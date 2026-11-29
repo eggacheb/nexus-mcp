@@ -3,7 +3,7 @@
 给云端 AI（Gemini 自定义 MCP、ChatGPT 连接器）用的本地 MCP 服务，暴露 9 个稳定工具：
 `read` / `write` / `edit` / `bash` / `glob` / `grep` / `job_start` / `job_output` / `job_kill`。
 
-装在 Windows 上，只监听 `127.0.0.1`，通过内置托盘宿主无黑框常驻，并在浏览器控制面板内提供三层公网接入渠道（单通道互斥）。
+装在 Windows 上，只监听 `127.0.0.1`，通过内置托盘宿主无黑框常驻，并在浏览器控制面板内提供三层公网接入渠道（单通道互斥）与公网入口安全防护。
 
 ## 快速上手（3 步连上云端 AI）
 
@@ -33,26 +33,35 @@
 ### 第三步：填进 Gemini / ChatGPT 连接器
 
 1. 在面板「**连接信息**」卡点「**复制地址+令牌**」。
-2. **Gemini 网页版自定义 MCP**：填入 `https://<公网地址>/mcp`，自动跳到 OAuth 授权页后输入面板上的令牌批准即可。
-3. **ChatGPT 连接器等支持自定义请求头的客户端**：填入相同地址，请求头带 `Authorization: Bearer <令牌>`。
+2. **Gemini 网页版自定义 MCP**：填入 `https://<公网地址>/mcp`，自动跳到 OAuth 授权页后输入面板上的令牌批准即可（首个连接器授权完成后自动开启**配对锁**；后续配对新设备可在面板开启 5 分钟限时配对窗口）。
+3. **ChatGPT 连接器等支持自定义请求头的客户端**：填入相同地址，请求头带 `Authorization: Bearer <令牌>`（如非 Google 官方来源，需先在面板将「公网入口门禁」切至 `any`）。
 
 > `read` / `write` / `edit` / `glob` / `grep` 开箱即用（`grep` 首次自动下载固定校验版 ripgrep 到全局缓存）；`bash` 与 `job_*` 需要本机装有 [Git for Windows](https://git-scm.com/download/win)（或在面板「快捷设置」改用 PowerShell 7 `pwsh`）。
 
 ## 9 个工具与并发能力
 
-执行器采用**双车道多路复用 IPC**（慢 `bash` / 长等待不阻塞并发 `read`、`job_kill` 与健康检查）与**按文件写锁**（同文件并发 `write`/`edit` 串行不丢改动）：
+执行器采用**双车道多路复用 IPC**（慢 `bash` / 长等待不阻塞并发 `read`、`job_kill` 与健康检查）与**按文件写锁**（同文件并发 `write`/`edit` 串行不丢改动）；全部 9 个工具统一启用严格入参校验（`additionalProperties: false`），拼错参数名直接回显未知键名且不泄露字段值；所有路径工具均经词法与真实路径双道验根并拦截 Windows 盘符相对路径（如 `C:sub`）：
 
 | 工具 | 能力亮点 |
 |---|---|
-| `read` | 带行号分片读取（`offset` / `limit`），支持负 `offset` 尾读（如 `-50` 读最后 50 行），单行超长按 UTF-8 字符边界安全截断 |
-| `write` | 整文件覆盖写入，自动创建沙箱内缺失的父目录，保留传入换行风格 |
-| `edit` | 三级匹配降级（精确 → Unicode 排版归一化 → 行尾空白容错）、CRLF 双向保真；多处命中直接报出所有行号，未命中给出 `miss_hint` 附近行提示；LF 大文件零拷贝匹配 |
-| `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回（全根数千文件亚秒级） |
-| `grep` | 基于 ripgrep，支持目录或单文件 `path`、`glob` 过滤、`ignore_case` 与 `context`（0–5 行上下文，`path:line-` 标记） |
-| `bash` | 默认 Git Bash（强制 UTF-8 与 `NO_COLOR=1`），内置命令闸门与 Windows Job Object 超时整树终止 |
-| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object 托管 |
-| `job_output` | 按字节偏移增量读取头尾有界缓冲，支持 `wait_ms`（最长 30 秒）、`wait_for_exit`（屏蔽中途零碎输出）与 `elapsed` 耗时回报 |
-| `job_kill` | 经 `TerminateJobObject` 毫秒级原子终止整棵进程树（含 detached 孙进程），已结束任务幂等返回退出码 |
+| `read` | 读文本文件（带行号、`offset`/`limit`、负 `offset` 尾读）或传目录自动分页列直属子项（目录优先带 `/` + 字母序，默认 200 项，过滤越界/悬空链接，列根目录传 `"."`）；自动剥离单前导 UTF-8 BOM、拦截 NUL 二进制、越界 `offset` 自动回退末尾最多 100 行；普通长行完整返回，单行超 `maxOutputBytes` 时按 2,000 字符与剩余字节双上限摘录并引导续读；全部状态元数据置顶第 1 行；路径不存在时附最多 3 条 `Did you mean` 建议 |
+| `write` | 整文件覆盖写入，自动创建沙箱内缺失的父目录，区分「已新建 / 已覆盖」回执；保留传入换行风格，覆写带 UTF-8 BOM 文件时自动保留单个 BOM |
+| `edit` | 三级匹配降级（精确 → Unicode 排版归一化 → 行尾空白容错）、混合 CRLF/LF 行尾保真与 LF 大文件零拷贝匹配；UTF-8 BOM 读写闭环（剥离单前导 BOM 匹配，写回规范为至多一个 BOM）、NUL 二进制拦截；多处命中报前 10 处行号，未命中给出 `miss_hint` 附近行提示（>1 MiB 大文件自动跳过扫描提示改用 `grep`），缺失文件附 `Did you mean` 建议 |
+| `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回；支持可选 `hidden` 开关（默认 `true` 包含隐藏文件，传 `false` 跳过隐藏文件与目录；`.git` 始终排除） |
+| `grep` | 基于 ripgrep，支持目录或单文件 `path`、`glob` 过滤、`ignore_case`、`literal: true` 字面量搜索与 `context`（0–10 行上下文）；按文件分组输出，超长行提供 2,000 字符居中窗口与同行多匹配计数（含 `100+`），叠加 50 KB 整条边界字节上限 |
+| `bash` | 默认 Git Bash（不硬编码 `MSYS_NO_PATHCONV`，跨盘符 `npm`/`npx`/`pnpm` 开箱即用；`pwsh` 透传原生退出码），统一注入 `NO_COLOR=1`、`PAGER=cat`、`TERM=dumb`；默认 **45 秒**超时自动转入后台任务并返回 `job_id`（抢在云端 60 秒断线前优雅交权；传 `kill_on_timeout: true` 可改为立即树杀）；超大输出自动落盘至沙箱外 `logs/outputs/`（10 MB 上限）并附只读 `job_id` 供 `job_output` 分段回查，退出后 1 秒管道宽限防孙进程卡死 |
+| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object 托管，工具描述动态显示当前配置的 Shell |
+| `job_output` | 按字节偏移增量读取沙箱外落盘/内存有界输出（单任务 10 MB 上限，启动自动清理旧文件），支持 `wait_ms`（最长 30 秒）、`wait_for_exit`（屏蔽中途零碎输出）、多字节 UTF-8 跨页对齐与 `elapsed` 耗时回报 |
+| `job_kill` | 经 `TerminateJobObject` 毫秒级原子终止整棵进程树（含 detached 孙进程），已结束任务幂等返回退出码与终止原因 |
+
+## 公网安全与鉴权
+
+`token` 非空时静态 Bearer 与 OAuth 2.1 并存，并默认开启多层公网防护（`token` 为空时仅限本机调试，切勿配合公网隧道使用）：
+
+- **公网入口门禁（`ingressMode`）**：默认 `google` 模式仅放行 Google 官方 CIDR + 精确 UA 与本机回环，未匹配来源与未匹配路径一律返回极简 404 隐身拒绝；需要接入 ChatGPT 等非 Google 客户端时，可在面板免重启热切换为 `any`。
+- **配对锁（Pairing Lock）**：首次 0 连接器自动放行注册与授权，签发首个 OAuth 令牌后自动上锁（锁定态 `/oauth/register` 与 `/oauth/authorize` 隐身 404，已配对连接器刷新令牌不受影响）；后续配对新设备可在面板开启 5 分钟限时配对窗口或手动立即上锁，并支持「一键吊销全部授权」（`POST /api/oauth/revoke-all`）。
+- **OAuth 2.1 与防爆破**：动态注册客户端与 refresh token 哈希落盘在 `config.json` 旁的 `oauth-store.json`；`/oauth/register` 按 IP 每分钟 10 次限速并保护已授权活跃连接器不被淘汰；`/mcp` 对令牌失败独立按 IP 滑动窗口限速，并强制校验 `Host` / `Origin` 与全局安全响应头（兼容 Gemini 无凭据 `DELETE /mcp` 清理真实会话）。
+- **静态 Bearer**：能自定义请求头的客户端直接携带 `Authorization: Bearer <令牌>` 即可。
 
 ## 托盘快捷操作与开机自启
 
@@ -65,26 +74,17 @@
 - **覆盖升级**：直接双击新版 `nexus-mcp_<版本>_x64-setup.exe` 安装即可。安装器会先通过托盘控制端口优雅退出旧托盘（保隧道不断），超时再兜底清理，不会改动 `config.json`、`oauth-store.json`、`sessions-store.json` 与 `workspace/`。
 - **卸载**：走「设置 → 应用 → nexus-mcp」。卸载会优雅停服并清理程序文件、桌面/开始菜单快捷方式、开机自启 `.lnk` 与热切换残留，但**保留 `config.json`、`oauth-store.json`、`sessions-store.json` 与 `workspace/`**。
 
-## 鉴权
-
-`token` 非空时两条路并存：服务先比对静态 Bearer，不匹配再验 OAuth 2.1。
-
-- **OAuth 2.1**（Gemini 走这条）：连接器填 `https://<公网地址>/mcp` 后自动发现授权端点，浏览器打开授权页输入 `config.json` 里的令牌批准即可。动态注册的客户端与 refresh token 落盘在 `config.json` 旁的 `oauth-store.json`，删掉它等于吊销所有已授权客户端。
-- **静态 Bearer**：能自定义请求头的客户端都能用，令牌就是面板上显示的那个。
-
-`token` 为空时服务不校验任何请求，仅限本机调试，别配着公网隧道用。
-
 ## 控制面板
 
 面板独立监听 `8788`（`panelPort`，默认 `port + 1`），停服务时面板不掉线：
 
 - **三盏状态灯**：执行器 / MCP 服务 / 隧道（命名隧道灯只读 `127.0.0.1:20241/ready` 本地信号，不靠公网往返，详见 `docs/tunnel.md`）。
 - **服务控制**：停止 / 启动 / 重启 / 重载配置。
-- **连接信息卡**：自动跟随当前激活隧道渠道显示 MCP 地址、令牌与 OAuth 授权入口。
+- **连接信息与安全卡**：自动跟随当前激活隧道渠道显示 MCP 地址、令牌与 OAuth 授权入口；支持免重启热切换 `ingressMode`、开关 5 分钟限时配对窗口与一键吊销全部授权。
 - **隧道卡**：四态单通道切换（关闭 / 临时隧道 / Tailscale Funnel / 命名隧道）、一键启停与公网可达性探测。
-- **根目录与快捷设置**：可视化选目录、改 `shell` / 超时 / `logLevel`（免重启热切换）/ 命令闸门，保存即写回 `config.json`；可用工具卡（9 个）与最近日志。
+- **根目录与快捷设置**：可视化选目录、改 `shell` / 超时 / `logLevel`（免重启热切换）/ 命令闸门，保存即写回 `config.json`；可用工具卡（9 个）与最近日志（支持四级着色与筛选）。
 - **排障与可观测端点**：
-  - `GET http://127.0.0.1:8787/health` / `GET http://127.0.0.1:8788/api/status`：返回运行指纹 `{ version, buildId, startedAt, pid }`；
+  - `GET http://127.0.0.1:8787/health` / `GET http://127.0.0.1:8788/api/status`：返回运行指纹 `{ version, buildId, startedAt, pid }` 与最近热切换结果；
   - `GET http://127.0.0.1:8788/api/hotswap`：返回最近一次本机热切换脱敏结果（`logs/last-hotswap.json`）；
   - `GET http://127.0.0.1:8788/api/logs?level=&limit=&q=`：过滤最近 1000 行脱敏服务日志（默认末尾 200 行）。
 
@@ -105,13 +105,14 @@
 |---|---|---|
 | `transport` | `http` | `stdio` 给本机客户端；打包版 `nexus-server.exe --stdio` 可无视配置强制 stdio |
 | `shell` | `auto` | `bash` / `job_*` 用的 shell，默认自动找 Git Bash，可指明 `pwsh`（PowerShell 7）；`powershell`（5.1）启动即报错 |
+| `ingressMode` | `google` | 公网入口门禁：`google`（仅放行 Google 官方来源与本机回环）或 `any`（放行所有来源），面板支持免重启热切换 |
 | `commandPolicy` | 空 | 命令白/黑名单，见「命令闸门」 |
 | `tunnelMode` | 自动推导 | 激活的公网渠道：`none` / `quick` / `tailscale` / `named`（省略时有 `tunnel` 段推导为 `named`，否则 `none`） |
 | `tunnelUrl` | — | 命名隧道固定公网地址（切换其他渠道时不覆盖） |
 | `tailscaleUrl` | — | Tailscale Funnel 固定公网地址（由面板开启时自动写入） |
 | `tunnel` | — | Cloudflare 命名隧道管理段（路径 / 配置 / `autoStart` / `autoRestart` / `metricsPort`） |
 | `logLevel` | `info` | 服务日志等级：`debug` / `info` / `warn` / `error`（面板支持免重启热切换，日志按日滚动且严守脱敏边界） |
-| `maxOutputBytes` / `defaultTimeoutMs` | 64KB / 120s | 单工具输出上限 / 单条命令默认超时 |
+| `maxOutputBytes` / `defaultTimeoutMs` | 64KB / 45s | 单工具输出上限 / `bash` 默认超时（超时默认自动转后台任务） |
 
 字段全表与校验规则见 `src/config.ts`。
 
@@ -148,7 +149,7 @@ npm run check         # build + lint:rs + test:vitest + test:rs + smoke，全绿
 npm run package:stage # 仅产 build/package/ 最小三件套（供本机热切换）
 npm run package       # 产 release/ 下的 NSIS 安装包与绿色 zip
 npm run package:smoke # 在最小环境下验证打包产物（stdio + HTTP）
-npm run release -- 0.2.1 --publish   # 本地一键发布：同步版本号 → check（命中 .git/last-check-ok 自动跳过，--force-check 强跑）→ 打包 → package:smoke → SHA256SUMS → gh Release（省略 --publish 为 Draft）
+npm run release -- 0.3.0 --publish   # 本地一键发布：同步版本号 → check（命中 .git/last-check-ok 自动跳过，--force-check 强跑）→ 打包 → package:smoke → SHA256SUMS → gh Release（省略 --publish 为 Draft）
 node scripts/deploy-local.mjs        # 本机一键热切换（保隧道不断，10 秒失败自动回滚；加 --reuse-stage 跳过重复构建与冒烟）
 ```
 
