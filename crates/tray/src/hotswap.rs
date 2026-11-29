@@ -374,6 +374,7 @@ fn write_http(mut stream: TcpStream, status: u16, reason: &str, body: &str) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn parse_request(stream: &mut TcpStream) -> Option<(String, String, Option<String>, String)> {

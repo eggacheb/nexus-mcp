@@ -66,7 +66,11 @@ fn post_control(port: u16, token: &str, path: &str, body: &str) -> (u16, String)
     );
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    match stream.read_to_end(&mut raw) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(err) => panic!("读取托盘控制响应失败: {err}"),
+    }
     let text = String::from_utf8_lossy(&raw).to_string();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
     let status: u16 = head
