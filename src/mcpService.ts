@@ -16,6 +16,7 @@ import {
   isLoopbackAddress,
   isPublicRequest,
   readBody,
+  SECURITY_HEADERS,
   sendJson,
   sendStealthNotFound,
 } from "./httpHelpers.js";
@@ -738,6 +739,31 @@ export function createMcpService(config: AppConfig): McpService {
     // ③ /mcp 的 Host / Origin 校验（位于入口门禁与配对锁之后、鉴权之前）
     if (!enforceMcpHostAndOrigin(req, res)) {
       return;
+    }
+
+    // 兼容 Gemini 后端清理会话时发无凭据 DELETE /mcp：仅在未带 Authorization 头且携带已存在的真实
+    // 122-bit 随机 Mcp-Session-Id 时立即释放对应会话；未知 sid 或错误令牌仍走下方鉴权返回 401。
+    if (
+      config.token &&
+      (req.method ?? "GET").toUpperCase() === "DELETE" &&
+      !headerString(req, "authorization")
+    ) {
+      const sid = sessionIdOf(req);
+      if (sid) {
+        const active = sessions.get(sid);
+        if (active) {
+          await releaseSession(active, sessions, "client", forgetSession);
+          res.writeHead(200, SECURITY_HEADERS);
+          res.end();
+          return;
+        }
+        if (hasValidPersistedSession(sid)) {
+          forgetSession(sid);
+          res.writeHead(200, SECURITY_HEADERS);
+          res.end();
+          return;
+        }
+      }
     }
 
     // ④ 鉴权与 invalid_token 独立防爆破锁（仅在携带非空 Authorization 头时检查锁定，不误伤无凭据发现探测）

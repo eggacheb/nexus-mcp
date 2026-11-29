@@ -1255,4 +1255,91 @@ describe("Ticket 05: /mcp 防爆破锁、Host/Origin 校验与日志降噪脱敏
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("兼容 Gemini 后端无凭据 DELETE /mcp 清理真实会话（返回 200 立即释放），未知 sid 或错误令牌仍回 401", async () => {
+    const token = "t05-delete-session-token";
+    const server = await startServer({ token });
+    try {
+      // 1. 合法鉴权初始化会话
+      const initRes = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "POST",
+        headers: {
+          "CF-Connecting-IP": "108.177.68.198",
+          "User-Agent": "Google",
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "gemini-cleanup", version: "0.1.0" },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sid = initRes.headers.get("mcp-session-id") ?? "";
+      expect(sid).toBeTruthy();
+      await initRes.text();
+
+      // 2. 未知 sid 的无凭据 DELETE -> 仍返回 401
+      const unknownDel = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "DELETE",
+        headers: {
+          "CF-Connecting-IP": "108.177.68.198",
+          "User-Agent": "Google",
+          "Mcp-Session-Id": "00000000-0000-0000-0000-000000000000",
+        },
+      });
+      expect(unknownDel.status).toBe(401);
+
+      // 3. 携带错误 Authorization 头的 DELETE（即使 sid 真实）-> 仍返回 401
+      const wrongTokDel = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "DELETE",
+        headers: {
+          "CF-Connecting-IP": "108.177.68.198",
+          "User-Agent": "Google",
+          Authorization: "Bearer wrong-token",
+          "Mcp-Session-Id": sid,
+        },
+      });
+      expect(wrongTokDel.status).toBe(401);
+
+      // 4. Google 后端无凭据 DELETE 携带真实 sid -> 200 立即释放会话
+      const delRes = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "DELETE",
+        headers: {
+          "CF-Connecting-IP": "108.177.68.198",
+          "User-Agent": "Google",
+          "Mcp-Session-Id": sid,
+        },
+      });
+      expect(delRes.status).toBe(200);
+      expectSecurityHeaders(delRes);
+
+      // 5. 面板会话数立刻归零，且旧 sid 不可复用（返回 404）
+      const status = (await (await fetch(`${server.panelUrl}/api/status`)).json()) as {
+        service: { sessions: number };
+      };
+      expect(status.service.sessions).toBe(0);
+
+      const reuseRes = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Mcp-Session-Id": sid,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(reuseRes.status).toBe(404);
+    } finally {
+      await server.stop();
+    }
+  }, 20_000);
 });
