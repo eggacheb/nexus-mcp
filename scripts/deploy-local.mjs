@@ -10,34 +10,66 @@ import { execFileSync, execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const rootDir = path.resolve(path.dirname(__filename), "..");
 
-const TRAY_EXE = "nexus-mcp.exe";
-const SERVER_EXE = "nexus-server.exe";
-const EXECUTOR_EXE = "nexus-executor.exe";
+export function binName(base, platform = process.platform) {
+  return platform === "win32" ? `${base}.exe` : base;
+}
+
+const TRAY_EXE = binName("nexus-mcp");
+const SERVER_EXE = binName("nexus-server");
+const EXECUTOR_EXE = binName("nexus-executor");
 const CONTROL_FILE = ".tray-control.json";
+
+function defaultStageDir(platform = process.platform) {
+  if (platform === "darwin") {
+    return path.join(rootDir, "build", "package", "Nexus MCP.app", "Contents", "MacOS");
+  }
+  return path.join(rootDir, "build", "package");
+}
+
+function defaultTargetDir(platform = process.platform) {
+  const override = process.env.NEXUS_DEPLOY_TARGET?.trim();
+  if (override) return override;
+  if (platform === "darwin") {
+    return path.join(os.homedir(), "Applications", "Nexus MCP.app", "Contents", "MacOS");
+  }
+  return path.join(process.env.LOCALAPPDATA ?? "", "Programs", "nexus-mcp");
+}
+
+function defaultDataDirFor(targetDir, platform = process.platform) {
+  if (platform === "darwin") {
+    // 若指向 .app/Contents/MacOS，运行期数据与控制文件统一收口至 Application Support
+    if (targetDir.endsWith(path.join("Nexus MCP.app", "Contents", "MacOS"))) {
+      return path.join(os.homedir(), "Library", "Application Support", "nexus-mcp");
+    }
+  }
+  return targetDir;
+}
 
 function parseArgs(argv) {
   const opts = {
     worker: false,
     skipBuild: false,
     skipSmoke: false,
-    targetDir:
-      process.env.NEXUS_DEPLOY_TARGET?.trim() ||
-      path.join(process.env.LOCALAPPDATA ?? "", "Programs", "nexus-mcp"),
-    stageDir: path.join(rootDir, "build", "package"),
+    targetDir: defaultTargetDir(),
+    dataDir: "",
+    stageDir: defaultStageDir(),
     delayMs: 1500,
     healthTimeoutMs: 10_000,
     logPath: "",
@@ -51,13 +83,17 @@ function parseArgs(argv) {
     } else if (arg === "--skip-build") opts.skipBuild = true;
     else if (arg === "--skip-smoke") opts.skipSmoke = true;
     else if (arg === "--target" && argv[i + 1]) opts.targetDir = path.resolve(argv[++i]);
+    else if (arg === "--data-dir" && argv[i + 1]) opts.dataDir = path.resolve(argv[++i]);
     else if (arg === "--stage-dir" && argv[i + 1]) opts.stageDir = path.resolve(argv[++i]);
     else if (arg === "--delay-ms" && argv[i + 1]) opts.delayMs = Number(argv[++i]);
     else if (arg === "--health-timeout-ms" && argv[i + 1]) opts.healthTimeoutMs = Number(argv[++i]);
     else if (arg === "--log-path" && argv[i + 1]) opts.logPath = path.resolve(argv[++i]);
   }
+  if (!opts.dataDir) {
+    opts.dataDir = defaultDataDirFor(opts.targetDir);
+  }
   if (!opts.logPath) {
-    opts.logPath = path.join(opts.targetDir, "logs", "deploy-hotswap.log");
+    opts.logPath = path.join(opts.dataDir, "logs", "deploy-hotswap.log");
   }
   return opts;
 }
@@ -160,11 +196,32 @@ function requestLoopback(port, method, pathname, headers, bodyText, timeoutMs = 
   });
 }
 
+/** Unix/macOS 原子替换：写同目录临时文件 -> chmod 0o755 -> rename 换出新 inode，防破坏 Mach-O 内核签名缓存 */
+export function atomicReplaceFile(src, dst) {
+  const dir = path.dirname(dst);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(dst)}.tmp.${process.pid}.${Date.now()}`);
+  try {
+    copyFileSync(src, tmp);
+    if (process.platform !== "win32") {
+      chmodSync(tmp, 0o755);
+    }
+    renameSync(tmp, dst);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 async function copyWithRetry(src, dst) {
   let lastErr;
   for (let i = 0; i < 30; i++) {
     try {
-      copyFileSync(src, dst);
+      if (process.platform === "win32") {
+        copyFileSync(src, dst);
+      } else {
+        atomicReplaceFile(src, dst);
+      }
       return;
     } catch (err) {
       lastErr = err;
@@ -198,11 +255,30 @@ function isPidAlive(pid) {
   }
 }
 
-async function stopRunningTray(targetDir, logPath) {
-  const ctrl = readControlInfo(targetDir);
-  if (!ctrl || !isPidAlive(ctrl.pid)) return;
+async function forceKillPid(pid, logPath) {
+  if (!pid || !isPidAlive(pid)) return;
   try {
-    await requestLoopback(
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+    } else {
+      process.kill(pid, "SIGTERM");
+      await sleep(200);
+      if (isPidAlive(pid)) {
+        process.kill(pid, "SIGKILL");
+      }
+    }
+    appendLog(logPath, `worker.force_killed pid=${pid}`);
+  } catch {
+    // ignore
+  }
+}
+
+async function stopRunningTray(dataDir, logPath) {
+  const ctrl = readControlInfo(dataDir);
+  if (!ctrl || !isPidAlive(ctrl.pid)) return;
+  let quitAccepted = false;
+  try {
+    const resp = await requestLoopback(
       ctrl.port,
       "POST",
       "/quit",
@@ -210,36 +286,37 @@ async function stopRunningTray(targetDir, logPath) {
       JSON.stringify({ includeTunnel: false }),
       2000,
     );
-    appendLog(logPath, `worker.quit_sent pid=${ctrl.pid} includeTunnel=false`);
+    if (resp.status === 200) {
+      quitAccepted = true;
+      appendLog(logPath, `worker.quit_sent pid=${ctrl.pid} includeTunnel=false`);
+    } else {
+      appendLog(logPath, `worker.quit_rejected pid=${ctrl.pid} status=${resp.status}`);
+    }
   } catch (err) {
     appendLog(logPath, `worker.quit_send_warn err=${err.message}`);
   }
+  if (!quitAccepted) return;
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     if (!isPidAlive(ctrl.pid)) return;
     await sleep(100);
   }
   if (isPidAlive(ctrl.pid)) {
-    try {
-      execFileSync("taskkill", ["/PID", String(ctrl.pid), "/T", "/F"], { windowsHide: true });
-      appendLog(logPath, `worker.force_killed pid=${ctrl.pid}`);
-    } catch {
-      // ignore
-    }
+    await forceKillPid(ctrl.pid, logPath);
   }
 }
 
-function spawnDetachedTray(targetDir) {
+function spawnDetachedTray(targetDir, dataDir) {
   const trayExe = path.join(targetDir, TRAY_EXE);
   const env = { ...process.env };
-  // 显式钉死目标目录配置，防止从父进程（例如运行中的宿主机托盘）继承到别处的 NEXUS_MCP_CONFIG
-  env.NEXUS_MCP_CONFIG = path.join(targetDir, "config.json");
+  // 显式钉死目标数据目录配置，防止从父进程继承到别处的 NEXUS_MCP_CONFIG
+  env.NEXUS_MCP_CONFIG = path.join(dataDir, "config.json");
   delete env.NEXUS_MCP_LOG_DIR;
   delete env.NEXUS_MCP_PORT;
   delete env.NEXUS_MCP_ROOT;
   delete env.NEXUS_MCP_TOKEN;
   const child = spawn(trayExe, [], {
-    cwd: targetDir,
+    cwd: dataDir,
     env,
     detached: true,
     stdio: "ignore",
@@ -251,15 +328,16 @@ function spawnDetachedTray(targetDir) {
 
 /** 脱离主进程树的独立切换器：支持托盘自身替换 + 10 秒 /health 失败回滚 */
 async function runWorker(opts) {
-  const { targetDir, stageDir, delayMs, healthTimeoutMs, logPath } = opts;
-  appendLog(logPath, `worker.start target=${targetDir} stage=${stageDir} delayMs=${delayMs}`);
+  const { targetDir, dataDir, stageDir, delayMs, healthTimeoutMs, logPath } = opts;
+  appendLog(logPath, `worker.start target=${targetDir} data=${dataDir} stage=${stageDir} delayMs=${delayMs}`);
   await sleep(delayMs);
 
   const files = [TRAY_EXE, SERVER_EXE, EXECUTOR_EXE];
-  const mcpPort = readMcpPort(targetDir);
+  const mcpPort = readMcpPort(dataDir);
   mkdirSync(targetDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
 
-  await stopRunningTray(targetDir, logPath);
+  await stopRunningTray(dataDir, logPath);
   await sleep(250);
 
   // 仅备份并替换内容确有变化的文件（跳过哈希一致的大二进制，严格不碰 config.json / oauth-store.json）
@@ -278,11 +356,12 @@ async function runWorker(opts) {
     }
   }
 
+  let newPid = null;
   try {
     for (const item of toReplace) {
       await copyWithRetry(item.src, item.dst);
     }
-    const newPid = spawnDetachedTray(targetDir);
+    newPid = spawnDetachedTray(targetDir, dataDir);
     appendLog(logPath, `worker.spawned_new pid=${newPid} port=${mcpPort}`);
 
     const healthy = await waitForHealth(mcpPort, healthTimeoutMs);
@@ -294,7 +373,10 @@ async function runWorker(opts) {
     throw new Error(`新版本在 ${healthTimeoutMs}ms 内未通过 127.0.0.1:${mcpPort}/health 校验`);
   } catch (err) {
     appendLog(logPath, `worker.failed err=${err.message}，开始自动回滚`);
-    await stopRunningTray(targetDir, logPath);
+    await stopRunningTray(dataDir, logPath);
+    if (newPid && isPidAlive(newPid)) {
+      await forceKillPid(newPid, logPath);
+    }
     await sleep(250);
     for (const item of backedUp) {
       try {
@@ -304,7 +386,7 @@ async function runWorker(opts) {
       }
     }
     if (existsSync(path.join(targetDir, TRAY_EXE))) {
-      const restoredPid = spawnDetachedTray(targetDir);
+      const restoredPid = spawnDetachedTray(targetDir, dataDir);
       const recoverTimeoutMs = Math.max(healthTimeoutMs, 10_000);
       const recovered = await waitForHealth(mcpPort, recoverTimeoutMs);
       writeLastHotswap(
@@ -337,7 +419,7 @@ async function runMain(opts) {
 
   const stageTrayHash = sha256File(path.join(opts.stageDir, TRAY_EXE));
   const targetTrayHash = sha256File(path.join(opts.targetDir, TRAY_EXE));
-  const ctrl = readControlInfo(opts.targetDir);
+  const ctrl = readControlInfo(opts.dataDir);
 
   // 路径 A：运行中的托盘存在且托盘 exe 哈希未变 -> 托盘内无缝换核
   if (ctrl && stageTrayHash && stageTrayHash === targetTrayHash) {
@@ -381,6 +463,8 @@ async function runMain(opts) {
     "--worker",
     "--target",
     opts.targetDir,
+    "--data-dir",
+    opts.dataDir,
     "--stage-dir",
     opts.stageDir,
     "--delay-ms",
@@ -440,9 +524,12 @@ async function runMain(opts) {
   );
 }
 
-const opts = parseArgs(process.argv.slice(2));
-const runner = opts.worker ? runWorker(opts) : runMain(opts);
-runner.catch((err) => {
-  console.error(`deploy-local 失败: ${err.message}`);
-  process.exit(1);
-});
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isEntrypoint) {
+  const opts = parseArgs(process.argv.slice(2));
+  const runner = opts.worker ? runWorker(opts) : runMain(opts);
+  runner.catch((err) => {
+    console.error(`deploy-local 失败: ${err.message}`);
+    process.exit(1);
+  });
+}

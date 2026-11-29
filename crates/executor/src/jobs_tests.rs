@@ -20,17 +20,30 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn git_bash() -> String {
-    let path = std::env::var("NEXUS_GIT_BASH")
-        .unwrap_or_else(|_| r"C:\Program Files\Git\bin\bash.exe".into());
-    assert!(
-        Path::new(&path).exists(),
-        "本测试需要 Git Bash（或设置 NEXUS_GIT_BASH）"
-    );
-    path
+fn test_shell() -> (&'static str, String) {
+    #[cfg(windows)]
+    {
+        let path = std::env::var("NEXUS_GIT_BASH")
+            .unwrap_or_else(|_| r"C:\Program Files\Git\bin\bash.exe".into());
+        assert!(
+            Path::new(&path).exists(),
+            "本测试需要 Git Bash（或设置 NEXUS_GIT_BASH）"
+        );
+        ("git-bash", path)
+    }
+    #[cfg(not(windows))]
+    {
+        for (kind, path) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
+            if Path::new(path).exists() {
+                return (kind, path.into());
+            }
+        }
+        panic!("本测试需要 /bin/zsh 或 /bin/bash");
+    }
 }
 
 fn start_request(command: &str, max_output_bytes: u64) -> JobStartRequest {
+    let (kind, program) = test_shell();
     JobStartRequest {
         id: 1,
         command: command.into(),
@@ -38,8 +51,8 @@ fn start_request(command: &str, max_output_bytes: u64) -> JobStartRequest {
         cwd: env!("CARGO_MANIFEST_DIR").into(),
         max_output_bytes,
         shell: ShellSpec {
-            kind: "git-bash".into(),
-            program: git_bash(),
+            kind: kind.into(),
+            program,
         },
         policy: None,
     }
@@ -318,8 +331,12 @@ fn kill_all_running_terminates_jobs() {
     loop {
         let response = registry.output(&output_request(&job_id, None, 4096));
         if response["status"] == "exited" {
-            // taskkill /F 的退出码非 0，关键是任务死了、状态可查
-            assert!(response["exit_code"].as_i64().unwrap() != 0);
+            // Windows taskkill /F 退出码非 0，Unix 信号终止为 null，关键是任务死了且非 0
+            assert_ne!(
+                response["exit_code"].as_i64(),
+                Some(0),
+                "被杀任务不应拿到 0 退出码: {response}"
+            );
             break;
         }
         assert!(Instant::now() < deadline, "kill_all 后任务没有退出");
@@ -355,11 +372,12 @@ fn kill_running_job_returns_receipt_then_converges_to_exited() {
     assert_eq!(receipt["status"], "running");
     assert_eq!(receipt["exit_code"], Value::Null);
 
-    // 监控线程收敛：任务死亡、退出码非 0，既有输出照旧可读
+    // 监控线程收敛：任务死亡、退出码非 0（Unix 信号终止为 null），既有输出照旧可读
     let final_response = wait_exited(&mut registry, &job_id, 4096, 10_000);
-    assert!(
-        final_response["exit_code"].as_i64().unwrap() != 0,
-        "被杀任务应拿到非 0 退出码: {final_response}"
+    assert_ne!(
+        final_response["exit_code"].as_i64(),
+        Some(0),
+        "被杀任务不应拿到 0 退出码: {final_response}"
     );
     assert!(
         final_response["output"].as_str().unwrap().contains("keep-me"),

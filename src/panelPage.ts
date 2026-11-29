@@ -205,9 +205,7 @@ export const PANEL_PAGE = `<!doctype html>
     <label>shell（bash 与 job_* 用的 shell）</label>
     <div class="row">
       <select id="set-shell">
-        <option value="auto">auto（自动找 Git Bash）</option>
-        <option value="git-bash">git-bash</option>
-        <option value="pwsh">pwsh（PowerShell 7）</option>
+        <option value="auto">auto（自动检测）</option>
       </select>
     </div>
     <label>单工具输出上限 maxOutputBytes（字节）</label>
@@ -531,8 +529,26 @@ export const PANEL_PAGE = `<!doctype html>
     }
   }
 
+  var SHELL_LABELS = {
+    "auto": "auto（自动检测）",
+    "git-bash": "git-bash",
+    "pwsh": "pwsh（PowerShell 7）",
+    "zsh": "zsh",
+    "bash": "bash"
+  };
+
   function fillSettings(s) {
-    document.getElementById("set-shell").value = s.shell;
+    var shellSelect = document.getElementById("set-shell");
+    if (Array.isArray(s.supportedShells) && s.supportedShells.length > 0) {
+      shellSelect.innerHTML = "";
+      s.supportedShells.forEach(function (item) {
+        var opt = document.createElement("option");
+        opt.value = item;
+        opt.textContent = SHELL_LABELS[item] || item;
+        shellSelect.appendChild(opt);
+      });
+    }
+    shellSelect.value = s.shell;
     document.getElementById("set-max-output").value = String(s.maxOutputBytes);
     document.getElementById("set-timeout").value = String(s.defaultTimeoutMs);
     document.getElementById("set-log-level").value = s.logLevel || "info";

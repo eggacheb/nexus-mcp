@@ -3,7 +3,7 @@ name = "nexus-tray"
 version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0"
-description = "nexus-mcp 托盘宿主：Windows 系统托盘常驻入口，托管协议层与隧道生命周期"
+description = "nexus-mcp 托盘宿主：Windows / macOS 常驻托盘入口，托管协议层与隧道生命周期"
 
 [[bin]]
 name = "nexus-mcp"
@@ -24,6 +24,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tao = "0.34"
+tray-icon = "0.21"
 
 [lints.rust]
 warnings = "deny"

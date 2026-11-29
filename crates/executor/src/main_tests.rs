@@ -8,18 +8,31 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-fn git_bash() -> Option<String> {
-    let path = std::env::var("NEXUS_GIT_BASH")
-        .unwrap_or_else(|_| r"C:\Program Files\Git\bin\bash.exe".into());
-    if Path::new(&path).exists() {
-        Some(path)
-    } else {
+fn test_shell() -> Option<(&'static str, String)> {
+    #[cfg(windows)]
+    {
+        let path = std::env::var("NEXUS_GIT_BASH")
+            .unwrap_or_else(|_| r"C:\Program Files\Git\bin\bash.exe".into());
+        Path::new(&path).exists().then_some(("git-bash", path))
+    }
+    #[cfg(not(windows))]
+    {
+        for (kind, path) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
+            if Path::new(path).exists() {
+                return Some((kind, path.into()));
+            }
+        }
         None
     }
 }
 
+fn test_shell_json() -> serde_json::Value {
+    let (kind, program) = test_shell().unwrap_or(("bash", String::new()));
+    json!({ "kind": kind, "program": program })
+}
+
 fn bash_line(command: &str, timeout_ms: u64, max_output_bytes: usize) -> String {
-    let program = git_bash().expect("本测试需要 Git Bash（或设置 NEXUS_GIT_BASH）");
+    let (kind, program) = test_shell().expect("本测试需要可用 POSIX Shell（Windows 需 Git Bash）");
     json!({
         "id": 7,
         "op": "bash",
@@ -28,7 +41,7 @@ fn bash_line(command: &str, timeout_ms: u64, max_output_bytes: usize) -> String 
         "cwd": env!("CARGO_MANIFEST_DIR"),
         "timeout_ms": timeout_ms,
         "max_output_bytes": max_output_bytes,
-        "shell": { "kind": "git-bash", "program": program }
+        "shell": { "kind": kind, "program": program }
     })
     .to_string()
 }
@@ -42,7 +55,7 @@ fn unknown_op_returns_error_with_id() {
         "cwd": env!("CARGO_MANIFEST_DIR"),
         "timeout_ms": 1000,
         "max_output_bytes": 1024,
-        "shell": { "kind": "git-bash", "program": git_bash().unwrap_or_default() }
+        "shell": test_shell_json()
     })
     .to_string();
     let response = handle_request(&line);
@@ -81,9 +94,9 @@ fn stderr_merged_and_nonzero_exit_code_preserved() {
 fn timeout_kills_child_and_reports() {
     let _guard = spawn_lock();
     let started = Instant::now();
-    // 显式传 kill_on_timeout: true：既留足 Windows Git Bash 启动 + 树杀开销，
+    // 显式传 kill_on_timeout: true：既留足启动 + 树杀开销，
     // 又明确证明 300ms 超时确实提前终止了子进程而非等到自然结束
-    let program = git_bash().expect("本测试需要 Git Bash（或设置 NEXUS_GIT_BASH）");
+    let (kind, program) = test_shell().expect("本测试需要可用 POSIX Shell（Windows 需 Git Bash）");
     let line = json!({
         "id": 7,
         "op": "bash",
@@ -93,7 +106,7 @@ fn timeout_kills_child_and_reports() {
         "timeout_ms": 300,
         "max_output_bytes": 64 * 1024,
         "kill_on_timeout": true,
-        "shell": { "kind": "git-bash", "program": program }
+        "shell": { "kind": kind, "program": program }
     })
     .to_string();
     let response = handle_request(&line);
@@ -126,22 +139,27 @@ fn missing_cwd_is_a_clean_error() {
         "cwd": missing_inside.to_string_lossy(),
         "timeout_ms": 1000,
         "max_output_bytes": 1024,
-        "shell": { "kind": "git-bash", "program": git_bash().unwrap_or_default() }
+        "shell": test_shell_json()
     })
     .to_string();
     let response = handle_request(&line);
     assert_eq!(response["ok"], json!(false));
     assert!(response["error"].as_str().unwrap().contains("工作目录"));
 
+    let outside_cwd = if cfg!(windows) {
+        r"X:\越界目录"
+    } else {
+        "/nexus-mcp-outside-never-exists"
+    };
     let outside_line = json!({
         "id": 9,
         "op": "bash",
         "command": "echo hi",
         "root": env!("CARGO_MANIFEST_DIR"),
-        "cwd": "X:\\越界目录",
+        "cwd": outside_cwd,
         "timeout_ms": 1000,
         "max_output_bytes": 1024,
-        "shell": { "kind": "git-bash", "program": git_bash().unwrap_or_default() }
+        "shell": test_shell_json()
     })
     .to_string();
     let outside_resp = handle_request(&outside_line);
@@ -248,9 +266,9 @@ fn make_escape_paths(root: &Path, outside_dir: &Path) -> Option<(PathBuf, PathBu
     }
     #[cfg(not(windows))]
     {
-        let link = root.join("leak.md");
-        std::os::unix::fs::symlink(outside_dir.join("target.txt"), &link).ok()?;
-        Some((link.clone(), link))
+        let link = root.join("leakdir");
+        std::os::unix::fs::symlink(outside_dir, &link).ok()?;
+        Some((link.join("target.txt"), link.join("new.txt")))
     }
 }
 
@@ -907,7 +925,7 @@ fn write_op_rejects_root_itself() {
     assert_eq!(response["ok"], json!(false));
     assert!(response["error"].as_str().unwrap().contains("根目录"));
     // 带尾部分隔符的同义写法同样拒绝
-    let with_slash = PathBuf::from(format!("{}\\", root.to_string_lossy()));
+    let with_slash = PathBuf::from(format!("{}{}", root.to_string_lossy(), std::path::MAIN_SEPARATOR));
     let response = handle_request(&write_request_line(&root, &with_slash, "x"));
     assert_eq!(response["ok"], json!(false));
     assert!(response["error"].as_str().unwrap().contains("根目录"));
@@ -1229,7 +1247,11 @@ fn concurrent_edits_same_file_do_not_lose_updates() {
             "并发编辑丢失第 {i} 行改动:\n{final_text}"
         );
     }
-    assert_eq!(file_lock::table().len(), 0, "锁释放后条目应自动清理");
+    let canonical_file = fs::canonicalize(&file).unwrap();
+    assert!(
+        !file_lock::table().contains(&canonical_file),
+        "锁释放后条目应自动清理"
+    );
     cleanup(&root);
 }
 
@@ -1359,4 +1381,47 @@ fn pwsh_named_block_detection_and_wrapping() {
     assert!(wrapped.starts_with("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"));
     assert!(wrapped.contains("cmd /c \"exit 2\""));
     assert!(wrapped.ends_with("if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1"));
+}
+
+#[test]
+fn unix_shell_command_uses_dash_c_and_never_injects_c_utf8() {
+    for (kind, program) in [("zsh", "/bin/zsh"), ("bash", "/bin/bash")] {
+        let cmd = build_shell_command(kind, program, "echo hi", Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("zsh/bash 应受支持");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec!["-c", "echo hi"]);
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            !envs.iter().any(|(k, v)| *k == "LC_ALL" && *v == Some(std::ffi::OsStr::new("C.UTF-8"))),
+            "{kind} 严禁注入 LC_ALL=C.UTF-8"
+        );
+    }
+}
+
+#[test]
+fn unix_path_augmentation_and_utf8_fallback() {
+    let merged = augment_unix_path(
+        Some("/usr/bin:/bin"),
+        Some("/Users/dev"),
+        Some("/Users/dev/.nvm/versions/node/v24/bin:/usr/bin"),
+    );
+    let parts: Vec<&str> = merged.split(':').collect();
+    assert!(parts.contains(&"/opt/homebrew/bin"));
+    assert!(parts.contains(&"/usr/local/bin"));
+    assert!(parts.contains(&"/Users/dev/.cargo/bin"));
+    assert!(parts.contains(&"/Users/dev/.local/bin"));
+    assert!(parts.contains(&"/Users/dev/.nvm/versions/node/v24/bin"));
+    assert_eq!(parts.iter().filter(|&&p| p == "/usr/bin").count(), 1);
+
+    assert_eq!(unix_utf8_lang_fallback(None, None, None), Some("en_US.UTF-8"));
+    assert_eq!(unix_utf8_lang_fallback(Some("C"), None, None), Some("en_US.UTF-8"));
+    assert_eq!(unix_utf8_lang_fallback(Some("zh_CN.UTF-8"), None, None), None);
+    assert_eq!(unix_utf8_lang_fallback(None, Some("en_US.utf8"), None), None);
+    assert_eq!(unix_utf8_lang_fallback(None, None, Some("en_US.UTF-8")), None);
+
+    assert_eq!(
+        extract_probed_path("Welcome to zsh!\n__NEXUS_PATH_START__/opt/homebrew/bin:/usr/bin__NEXUS_PATH_END__\nbye\n"),
+        Some("/opt/homebrew/bin:/usr/bin".to_string())
+    );
+    assert_eq!(extract_probed_path("noise without markers"), None);
 }

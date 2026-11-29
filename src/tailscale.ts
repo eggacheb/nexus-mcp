@@ -33,16 +33,22 @@ function resolveTailscaleInvocation(): { cmd: string; prefix: string[]; binaryPa
     return { cmd: envBin, prefix: [], binaryPath: envBin };
   }
 
-  const pf = process.env.ProgramFiles ?? "C:\\Program Files";
-  const pf86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
-  const candidates = [
-    path.join(pf, "Tailscale", "tailscale.exe"),
-    path.join(pf86, "Tailscale", "tailscale.exe"),
-  ];
+  const candidates: string[] = [];
+  const binName = process.platform === "win32" ? "tailscale.exe" : "tailscale";
+  if (process.platform === "win32") {
+    const pf = process.env.ProgramFiles ?? "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+    candidates.push(path.join(pf, "Tailscale", binName));
+    candidates.push(path.join(pf86, "Tailscale", binName));
+  } else if (process.platform === "darwin") {
+    candidates.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+    candidates.push("/opt/homebrew/bin/tailscale");
+    candidates.push("/usr/local/bin/tailscale");
+  }
   const pathEnv = process.env.PATH ?? "";
   for (const dir of pathEnv.split(path.delimiter)) {
     const trimmed = dir.trim();
-    if (trimmed) candidates.push(path.join(trimmed, "tailscale.exe"));
+    if (trimmed) candidates.push(path.join(trimmed, binName));
   }
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -55,7 +61,8 @@ function resolveTailscaleInvocation(): { cmd: string; prefix: string[]; binaryPa
 function runTailscale(args: string[], timeoutMs = 15_000): Promise<ExecResult> {
   const inv = resolveTailscaleInvocation();
   if (!inv) {
-    return Promise.resolve({ code: -1, stdout: "", stderr: "tailscale.exe 未安装" });
+    const label = process.platform === "win32" ? "tailscale.exe" : "tailscale";
+    return Promise.resolve({ code: -1, stdout: "", stderr: `${label} 未安装` });
   }
   return new Promise((resolve) => {
     execFile(

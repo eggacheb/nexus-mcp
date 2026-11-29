@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import path from "node:path";
@@ -370,14 +370,28 @@ function loadPersistedSessions(storePath: string): Map<string, number> {
 }
 
 function savePersistedSessions(storePath: string, map: Map<string, number>): void {
+  const tmp = `${storePath}.tmp.${process.pid}.${Date.now()}`;
   try {
     mkdirSync(path.dirname(storePath), { recursive: true });
     const obj: Record<string, number> = {};
     for (const [sid, ts] of map) {
       obj[sid] = ts;
     }
-    writeFileSync(storePath, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+    writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(tmp, 0o600);
+      } catch {
+        // ignore
+      }
+    }
+    renameSync(tmp, storePath);
   } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // ignore
+    }
     // 落盘失败不阻断正常请求
   }
 }

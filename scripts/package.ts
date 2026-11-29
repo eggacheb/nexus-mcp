@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { VERSION } from "../src/version.js";
+import { packageMacOs } from "./package-macos.js";
 
 // 打包工具要走系统代理取 NSIS；Node 24 的 fetch 默认不认 HTTPS_PROXY
 process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1";
@@ -105,7 +106,7 @@ async function bundleToCjs(): Promise<string> {
   return outfile;
 }
 
-/** 生成 SEA blob 并注入 node.exe 副本，产出 nexus-mcp.exe */
+/** 生成 SEA blob 并注入 node.exe 副本，产出 nexus-server.exe */
 async function buildSingleExe(bundle: string): Promise<string> {
   step("生成 SEA blob");
   const blob = path.join(seaDir, "sea-prep.blob");
@@ -200,9 +201,18 @@ function buildInstaller(nsis: string): string {
 }
 
 async function main(): Promise<void> {
-  if (process.platform !== "win32") fail("当前只做 Windows 发布包。");
-
   const stageOnly = process.argv.includes("--stage-only");
+  if (process.platform === "darwin") {
+    await packageMacOs(
+      { root, buildDir, stageDir, seaDir, releaseDir, version: VERSION, stageOnly },
+      bundleToCjs,
+      step,
+      requireFile,
+    );
+    return;
+  }
+  if (process.platform !== "win32") fail(`暂不支持当前平台打包：${process.platform}`);
+
   const traySrc = path.join(root, "crates", "target", "release", TRAY_EXE);
   const execSrc = path.join(root, "crates", "target", "release", EXECUTOR);
 

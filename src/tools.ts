@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
 import { getExecutor, resolveShell } from "./executor.js";
+import { configuredShellLabel } from "./shell.js";
 import { logDebug, logEvent, logWarn, summarizeText } from "./log.js";
 import type { LogFieldValue, LogLevel } from "./log.js";
 import {
@@ -99,11 +100,6 @@ function safeDisplayDir(root: string, dirInput: string | undefined, secret: stri
   } catch {
     return summarizeText(dirInput ?? ".", MAX_PATTERN_LOG_CHARS, secret);
   }
-}
-
-/** 仅凭配置安全推断展示用 Shell 名称，不探测磁盘以免缺 Git Bash 时阻断非 shell 工具注册 */
-function configuredShellLabel(shell: AppConfig["shell"]): "git-bash" | "pwsh" {
-  return shell === "pwsh" ? "pwsh" : "git-bash";
 }
 
 function formatElapsedMs(ms: number): string {

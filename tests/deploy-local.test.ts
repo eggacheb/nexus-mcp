@@ -6,15 +6,25 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { freePort, projectRoot } from "./support/server.js";
 
 const deployScript = path.join(projectRoot, "scripts", "deploy-local.mjs");
-const stageDir = path.join(projectRoot, "build", "package");
+const exeSuffix = process.platform === "win32" ? ".exe" : "";
+const trayBinName = `nexus-mcp${exeSuffix}`;
+const serverBinName = `nexus-server${exeSuffix}`;
+const executorBinName = `nexus-executor${exeSuffix}`;
+const crashHelperBinName = `crash-helper${exeSuffix}`;
+const stageDir =
+  process.platform === "darwin"
+    ? path.join(projectRoot, "build", "package", "Nexus MCP.app", "Contents", "MacOS")
+    : path.join(projectRoot, "build", "package");
 
 async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -59,7 +69,7 @@ describe("票 06: 本地一键热切换部署脚本（缝隙 3）", () => {
   const tempDirs: string[] = [];
 
   beforeAll(() => {
-    const missing = ["nexus-mcp.exe", "nexus-server.exe", "nexus-executor.exe"].some(
+    const missing = [trayBinName, serverBinName, executorBinName].some(
       (name) => !existsSync(path.join(stageDir, name)),
     );
     if (missing) {
@@ -91,7 +101,7 @@ describe("票 06: 本地一键热切换部署脚本（缝隙 3）", () => {
     "独立运行目录：首次脱离进程树部署 -> 同哈希走托盘内换核 -> 坏托盘包触发 10 秒内自动回滚，config/oauth 零改动",
     async () => {
       // 依赖 build/package 三件套（由 package:stage 生成）；未构建时先明确提示
-      for (const name of ["nexus-mcp.exe", "nexus-server.exe", "nexus-executor.exe"]) {
+      for (const name of [trayBinName, serverBinName, executorBinName]) {
         expect(existsSync(path.join(stageDir, name))).toBe(true);
       }
 
@@ -207,14 +217,14 @@ describe("票 06: 本地一键热切换部署脚本（缝隙 3）", () => {
       const lastOk = JSON.parse(readFileSync(lastOkPath, "utf8")) as { status: string; mode: string };
       expect(lastOk.status).toBe("ok");
 
-      // 3) 投喂崩溃托盘包（借用已构建的 crash-helper.exe 冒充坏 nexus-mcp.exe -> 哈希不同走 detached-worker 并触发回滚）
-      const crashHelper = path.join(projectRoot, "crates", "target", "release", "crash-helper.exe");
+      // 3) 投喂崩溃托盘包（借用已构建的 crash-helper 冒充坏 nexus-mcp -> 哈希不同走 detached-worker 并触发回滚）
+      const crashHelper = path.join(projectRoot, "crates", "target", "release", crashHelperBinName);
       expect(existsSync(crashHelper)).toBe(true);
-      copyFileSync(crashHelper, path.join(badStageDir, "nexus-mcp.exe"));
-      copyFileSync(path.join(stageDir, "nexus-server.exe"), path.join(badStageDir, "nexus-server.exe"));
+      copyFileSync(crashHelper, path.join(badStageDir, trayBinName));
+      copyFileSync(path.join(stageDir, serverBinName), path.join(badStageDir, serverBinName));
       copyFileSync(
-        path.join(stageDir, "nexus-executor.exe"),
-        path.join(badStageDir, "nexus-executor.exe"),
+        path.join(stageDir, executorBinName),
+        path.join(badStageDir, executorBinName),
       );
 
       const out3 = execFileSync(
@@ -271,4 +281,29 @@ describe("票 06: 本地一键热切换部署脚本（缝隙 3）", () => {
     },
     60_000,
   );
+
+  it("deploy-local 跨平台命名与原子临时文件 rename 替换（Unix 换出新 inode）", async () => {
+    const mod = (await import(pathToFileURL(deployScript).href)) as {
+      binName: (base: string, platform?: NodeJS.Platform) => string;
+      atomicReplaceFile: (src: string, dst: string) => void;
+    };
+    expect(mod.binName("nexus-mcp", "win32")).toBe("nexus-mcp.exe");
+    expect(mod.binName("nexus-mcp", "darwin")).toBe("nexus-mcp");
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nexus-deploy-atomic-"));
+    try {
+      const src = path.join(dir, "new-bin");
+      const dst = path.join(dir, "target-bin");
+      writeFileSync(dst, "v1-binary");
+      writeFileSync(src, "v2-binary");
+      const oldIno = statSync(dst).ino;
+      mod.atomicReplaceFile(src, dst);
+      expect(readFileSync(dst, "utf8")).toBe("v2-binary");
+      if (process.platform !== "win32") {
+        expect(statSync(dst).ino).not.toBe(oldIno);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

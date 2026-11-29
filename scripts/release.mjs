@@ -158,9 +158,40 @@ function isGhReady(cwd) {
   }
 }
 
+export function buildReleaseNotes(version, setupName, zipName) {
+  const tag = `v${version}`;
+  const macZipName = `nexus-mcp-${version}-darwin-arm64.zip`;
+  return [
+    `## nexus-mcp ${tag}`,
+    "",
+    "### Windows (x64)",
+    "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开控制面板）",
+    "- **绿色便携版**：`" + zipName + "`（解压双击 `nexus-mcp.exe`）",
+    "- **校验和**：`SHA256SUMS.txt`",
+    "",
+    "> 首次运行如遇 Windows SmartScreen 拦截，点「更多信息 → 仍要运行」即可。",
+    "",
+    "### macOS (Apple Silicon / darwin-arm64)",
+    "- **推荐（免 Gatekeeper 拦截，终端一键安装到 `~/Applications/Nexus MCP.app`）**：",
+    "  ```sh",
+    `  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install-macos.sh | NEXUS_VERSION=${version} sh`,
+    "  ```",
+    "- **手动下载**：`" + macZipName + "`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
+    "  ```sh",
+    '  xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"',
+    "  ```",
+  ].join("\n");
+}
+
 function main() {
+  const hasTestRoot = Boolean(process.env.NEXUS_RELEASE_ROOT?.trim());
+  if (process.platform !== "win32" && !hasTestRoot) {
+    fail(
+      `scripts/release.mjs 仅用于 Windows 打包发布；macOS darwin-arm64 产物请在 GitHub Actions 手动触发 workflow_dispatch（Build macOS (Manual)）附挂到 Draft Release。`,
+    );
+  }
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const root = process.env.NEXUS_RELEASE_ROOT?.trim()
+  const root = hasTestRoot
     ? path.resolve(process.env.NEXUS_RELEASE_ROOT.trim())
     : path.resolve(scriptDir, "..");
 
@@ -225,15 +256,7 @@ function main() {
   );
 
   const tag = `v${version}`;
-  const notes = [
-    `## nexus-mcp ${tag}`,
-    "",
-    "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开控制面板）",
-    "- **绿色便携版**：`" + zipName + "`（解压双击 `nexus-mcp.exe`）",
-    "- **校验和**：`SHA256SUMS.txt`",
-    "",
-    "> 首次运行如遇 Windows SmartScreen 拦截，点「更多信息 → 仍要运行」即可。",
-  ].join("\n");
+  const notes = buildReleaseNotes(version, setupName, zipName);
 
   const ghArgs = [
     "release",

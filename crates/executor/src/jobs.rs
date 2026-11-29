@@ -99,18 +99,27 @@ struct Job {
     /// Windows kill-on-close job：执行器进程怎么死，OS 都会把整棵树带走
     #[cfg(windows)]
     job_object: Option<crate::win_job::JobObject>,
-    /// 非 Windows 平台的占位，让构造逻辑不分支
-    #[cfg(not(windows))]
+    /// Unix 独立进程组：终止时按 `-pgid` 两阶段树杀（SIGTERM -> SIGKILL）
+    #[cfg(unix)]
+    process_group: Option<crate::unix_job::UnixProcessGroup>,
+    /// 其他平台的占位，让构造逻辑不分支
+    #[cfg(not(any(windows, unix)))]
     _job_guard: JobGuard,
 }
 
 impl Job {
-    /// 杀掉整棵进程树：Windows 优先走 TerminateJobObject（原子终止已入 job 的整棵树，毫秒级）；
-    /// 仅当 job 未建立或 TerminateJobObject 失败时才退回 taskkill /T /F + kill 兜底。
+    /// 杀掉整棵进程树：Windows 优先走 TerminateJobObject；Unix 走独立进程组 killpg；
+    /// 仅当句柄未建立或失败时才退回 kill_process_tree 兜底。
     fn terminate_tree(&self) {
         #[cfg(windows)]
         if let Some(job_object) = &self.job_object
             && job_object.terminate()
+        {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pg) = &self.process_group
+            && pg.terminate()
         {
             return;
         }
@@ -125,7 +134,9 @@ impl Job {
 
 #[cfg(windows)]
 pub(crate) type JobGuard = Option<crate::win_job::JobObject>;
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) type JobGuard = Option<crate::unix_job::UnixProcessGroup>;
+#[cfg(not(any(windows, unix)))]
 pub(crate) type JobGuard = ();
 
 #[cfg(windows)]
@@ -133,7 +144,12 @@ pub(crate) fn spawn_job_child(command: Command) -> std::io::Result<(Child, JobGu
     crate::win_job::JobObject::spawn_managed(command)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn spawn_job_child(command: Command) -> std::io::Result<(Child, JobGuard)> {
+    crate::unix_job::UnixProcessGroup::spawn_managed(command)
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn spawn_job_child(mut command: Command) -> std::io::Result<(Child, JobGuard)> {
     Ok((command.spawn()?, ()))
 }
@@ -264,7 +280,9 @@ impl JobRegistry {
             killed: AtomicBool::new(false),
             #[cfg(windows)]
             job_object: job_guard,
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            process_group: job_guard,
+            #[cfg(not(any(windows, unix)))]
             _job_guard: job_guard,
         });
         self.jobs.insert(job_id, Arc::clone(&job));
@@ -301,7 +319,9 @@ impl JobRegistry {
             killed: AtomicBool::new(false),
             #[cfg(windows)]
             job_object: job_guard,
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            process_group: job_guard,
+            #[cfg(not(any(windows, unix)))]
             _job_guard: job_guard,
         });
         self.jobs.insert(job_id, Arc::clone(&job));
@@ -333,7 +353,9 @@ impl JobRegistry {
             killed: AtomicBool::new(false),
             #[cfg(windows)]
             job_object: None,
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            process_group: None,
+            #[cfg(not(any(windows, unix)))]
             _job_guard: (),
         });
         self.jobs.insert(job_id, job);

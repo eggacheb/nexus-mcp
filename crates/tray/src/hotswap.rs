@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::http_client;
+use crate::platform;
 use crate::server_proc::{ManagedServer, ServerLaunchSpec};
 
 pub const CONTROL_FILE_NAME: &str = ".tray-control.json";
@@ -157,24 +158,14 @@ fn backup_file(target: &Path) -> io::Result<Option<PathBuf>> {
 
 fn restore_file(prev: &Path, target: &Path) -> io::Result<()> {
     if prev.exists() {
-        fs::copy(prev, target)?;
+        platform::replace_binary_with_retry(prev, target)?;
     }
     Ok(())
 }
 
-/// 拷贝覆盖目标文件，Windows 下旧进程刚退出可能短暂占句柄，做有界重试。
+/// 跨平台替换目标文件：Windows 下走有界重试 fs::copy；Unix/macOS 走同目录临时文件 -> chmod 0o755 -> rename 生成新 inode。
 fn copy_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut last_err = None;
-    for _ in 0..20 {
-        match fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::other("复制文件失败")))
+    platform::replace_binary_with_retry(src, dst)
 }
 
 fn wait_for_health(child: &mut ManagedServer, mcp_port: u16, timeout: Duration) -> Result<(), String> {
@@ -196,9 +187,9 @@ fn wait_for_health(child: &mut ManagedServer, mcp_port: u16, timeout: Duration) 
     ))
 }
 
-/// 托盘内热切换的输入计划（将路径、超时与日志位置收拢为单一参数对象）。
+/// 托盘内热切换的输入计划（将二进制目录、超时与日志位置收拢为单一参数对象）。
 pub struct HotswapPlan<'a> {
-    pub runtime_dir: &'a Path,
+    pub bin_dir: &'a Path,
     pub new_server_src: &'a Path,
     pub new_executor_src: Option<&'a Path>,
     pub shutdown_timeout: Duration,
@@ -213,7 +204,7 @@ pub fn perform_hotswap(
     plan: &HotswapPlan<'_>,
 ) -> Result<(), String> {
     let HotswapPlan {
-        runtime_dir,
+        bin_dir,
         new_server_src,
         new_executor_src,
         shutdown_timeout,
@@ -233,14 +224,18 @@ pub fn perform_hotswap(
     );
 
     // 决定被替换的目标路径：优先替换为 spec.args 中的首个脚本（测试 stub 模式），否则替换 spec.program
-    let target_server = if spec.program.file_name().and_then(|n| n.to_str()) == Some("node")
+    let target_server = if spec
+        .program
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("node"))
         && !spec.args.is_empty()
     {
         PathBuf::from(&spec.args[0])
     } else {
         spec.program.clone()
     };
-    let target_executor = runtime_dir.join("nexus-executor.exe");
+    let target_executor = bin_dir.join(platform::bin_name("nexus-executor"));
 
     let mut guard = server_slot
         .lock()
@@ -296,7 +291,7 @@ pub fn perform_hotswap(
         Ok(p) => p,
         Err(e) => {
             let reason = format!("备份旧协议层失败: {e}");
-            write_last_hotswap(log_path, "failed", &reason);
+            restore_and_record(&mut guard, &None, &None, &reason);
             return Err(reason);
         }
     };
@@ -305,7 +300,7 @@ pub fn perform_hotswap(
             Ok(p) => p,
             Err(e) => {
                 let reason = format!("备份旧执行器失败: {e}");
-                write_last_hotswap(log_path, "failed", &reason);
+                restore_and_record(&mut guard, &prev_server, &None, &reason);
                 return Err(reason);
             }
         }
@@ -440,7 +435,8 @@ fn parse_request(stream: &mut TcpStream) -> Option<(String, String, Option<Strin
 }
 
 pub fn start_control_server(
-    runtime_dir: PathBuf,
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
     log_dir: PathBuf,
     spec: ServerLaunchSpec,
     server_slot: Arc<Mutex<Option<ManagedServer>>>,
@@ -457,9 +453,44 @@ pub fn start_control_server(
         token: token.clone(),
     };
 
-    let control_file = runtime_dir.join(CONTROL_FILE_NAME);
+    let _ = fs::create_dir_all(&data_dir);
+    let control_file = data_dir.join(CONTROL_FILE_NAME);
     if let Ok(json) = serde_json::to_string_pretty(&info) {
-        let _ = fs::write(&control_file, format!("{json}\n"));
+        let payload = format!("{json}\n");
+        let tmp_file = data_dir.join(format!(".{CONTROL_FILE_NAME}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_file);
+        let written = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_file)
+                    .and_then(|mut file| file.write_all(payload.as_bytes()))
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp_file, payload)
+            }
+        };
+        if written.is_ok() {
+            let mut renamed = false;
+            for _ in 0..5 {
+                if fs::rename(&tmp_file, &control_file).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            if !renamed {
+                eprintln!("[nexus-tray] 原子替换 {} 失败", control_file.display());
+                let _ = fs::remove_file(&tmp_file);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_file);
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -530,13 +561,13 @@ pub fn start_control_server(
 
                         let slot = Arc::clone(&server_slot);
                         let spec_c = spec.clone();
-                        let dir_c = runtime_dir.clone();
+                        let bin_dir_c = bin_dir.clone();
                         let log_c = log_path.clone();
                         let busy_c = Arc::clone(&busy);
                         thread::spawn(move || {
                             thread::sleep(delay);
                             let plan = HotswapPlan {
-                                runtime_dir: &dir_c,
+                                bin_dir: &bin_dir_c,
                                 new_server_src: &new_server,
                                 new_executor_src: new_exec.as_deref(),
                                 shutdown_timeout,
@@ -573,6 +604,12 @@ pub fn start_control_server(
                             const DETACHED_PROCESS: u32 = 0x0000_0008;
                             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                             cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::CommandExt;
+                            // 独立进程组脱离当前托盘宿主，确保热切换期间外部隧道与切换器存活
+                            cmd.process_group(0);
                         }
                         match cmd.spawn() {
                             Ok(child) => {

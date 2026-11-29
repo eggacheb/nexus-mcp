@@ -1,12 +1,17 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { appRoot, isPackaged } from "./paths.js";
+import { dataDir, isPackaged } from "./paths.js";
 import { log } from "./log.js";
 import type { LogLevel } from "./log.js";
+import {
+  validateShellForPlatform,
+  type ConfiguredShellKind,
+  type ShellKind,
+} from "./shell.js";
 
 export type { LogLevel } from "./log.js";
-export type ShellKind = "auto" | "git-bash" | "pwsh" | "powershell";
+export { gitBashPath, type ShellKind } from "./shell.js";
 export type TunnelMode = "none" | "quick" | "tailscale" | "named";
 export type IngressMode = "google" | "any";
 
@@ -147,18 +152,18 @@ function normalizeTunnel(raw: unknown): TunnelConfig | undefined {
 
 /**
  * 配置文件位置：环境变量 NEXUS_MCP_CONFIG 显式指定优先，
- * 否则取程序根目录（打包版是 exe 同目录，开发态是仓库根）。
+ * 否则取默认数据目录（Windows 打包态是 exe 同目录，macOS 打包态是 ~/Library/Application Support/nexus-mcp/，开发态是仓库根）。
  */
 export function configFilePath(): string {
   const override = process.env.NEXUS_MCP_CONFIG;
   if (override && override.trim()) return path.resolve(override);
-  return path.join(appRoot, "config.json");
+  return path.join(dataDir, "config.json");
 }
 
-/** 没配 root 时的沙箱根：打包版固定为 exe 同目录的 workspace，开发态沿用当前目录 */
+/** 没配 root 时的沙箱根：打包版固定为数据目录下的 workspace，开发态沿用当前目录 */
 function defaultRoot(): string {
   if (!isPackaged) return process.cwd();
-  const workspace = path.join(appRoot, "workspace");
+  const workspace = path.join(dataDir, "workspace");
   try {
     mkdirSync(workspace, { recursive: true });
   } catch (error) {
@@ -172,6 +177,50 @@ function defaultRoot(): string {
  * 首次运行（没有 config.json）生成默认配置：令牌随机，用户照着填进云端连接器。
  * 写盘失败不拦着服务起来，退回相同的内置值继续跑。
  */
+function writePrivateJsonFile(file: string, content: string): void {
+  const dir = path.dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(tmp, 0o600);
+      } catch {
+        // ignore
+      }
+    }
+    let lastErr: unknown;
+    const maxAttempts = process.platform === "win32" ? 5 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        renameSync(tmp, file);
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (
+          attempt + 1 < maxAttempts &&
+          (code === "EPERM" || code === "EACCES" || code === "EBUSY")
+        ) {
+          lastErr = err;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
 function writeInitialConfig(file: string): Partial<AppConfig> {
   const initial: Partial<AppConfig> = {
     root: defaultRoot(),
@@ -185,22 +234,13 @@ function writeInitialConfig(file: string): Partial<AppConfig> {
     commandPolicy: { allow: [], deny: [], onUnmatched: "deny" },
   };
   try {
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
+    writePrivateJsonFile(file, `${JSON.stringify(initial, null, 2)}\n`);
     log(`首次运行，已生成默认配置: ${file}`);
     log(`访问令牌（token 字段）：${initial.token} —— 填进云端连接器的 Bearer 令牌，之后可在该文件里改`);
   } catch (error) {
     log(`默认配置写入失败（${file}）：${(error as Error).message}，本次按内置默认值运行`);
   }
   return initial;
-}
-
-/** 默认 Git Bash 路径；可用环境变量 NEXUS_GIT_BASH 覆盖（测试用） */
-export function gitBashPath(): string {
-  const override = process.env.NEXUS_GIT_BASH;
-  if (override && override.trim()) return path.resolve(override.trim());
-  const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
-  return path.join(programFiles, "Git", "bin", "bash.exe");
 }
 
 /** 正整数配置字段校验（loadConfig 与面板快捷设置同源复用） */
@@ -269,36 +309,8 @@ export function replaceConfigInPlace(target: AppConfig, next: AppConfig): void {
 }
 
 /** shell 配置在启动时校验，坏了直接不让服务起来；面板快捷设置保存前也走这道校验 */
-export function validateShell(shell: unknown): asserts shell is "auto" | "git-bash" | "pwsh" {
-  if (shell === "powershell") {
-    throw new Error(
-      "shell 配置为 powershell（Windows PowerShell 5.1）不受支持：5.1 的控制台编码跟随系统代码页，" +
-        "中文系统下子进程输出会乱码，无法满足工具输出一律 UTF-8 的约定。" +
-        "请把 config.json 里的 shell 改成 pwsh（PowerShell 7）或 git-bash。",
-    );
-  }
-  if (shell !== "auto" && shell !== "git-bash" && shell !== "pwsh") {
-    throw new Error(
-      `config.json 的 shell 只支持 "auto" / "git-bash" / "pwsh"，收到 ${JSON.stringify(shell)}`,
-    );
-  }
-  if (shell === "auto" || shell === "git-bash") {
-    const bash = gitBashPath();
-    if (!existsSync(bash)) {
-      // 显式选了 git-bash 就是用户点名要它，缺了必须报错。
-      // auto 在打包版里降级成警告：没装过开发工具链的机器也要能先跑文件类工具，
-      // bash / job_* 等真要用 shell 的时候再由 resolveShell 报错。
-      if (shell === "git-bash" || !isPackaged) {
-        throw new Error(
-          `找不到 Git Bash（${bash}）。请安装 Git for Windows，或在 config.json 里显式指定 shell 为 pwsh。`,
-        );
-      }
-      log(
-        `没找到 Git Bash（${bash}）：bash 与 job_* 会报错，read/write/edit/glob/grep 不受影响。` +
-          "需要命令执行时装一个 Git for Windows，或在 config.json 里把 shell 改成 pwsh。",
-      );
-    }
-  }
+export function validateShell(shell: unknown): asserts shell is ConfiguredShellKind {
+  validateShellForPlatform(shell);
 }
 
 function normalizePort(value: unknown, field: string, fallback: number): number {
@@ -452,5 +464,5 @@ export function saveConfig(config: AppConfig): void {
   if (config.tunnel) next.tunnel = config.tunnel;
   else delete next.tunnel;
 
-  writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  writePrivateJsonFile(file, `${JSON.stringify(next, null, 2)}\n`);
 }

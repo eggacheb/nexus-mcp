@@ -5,6 +5,7 @@ import { closeExecutor } from "./executor.js";
 import { configureLogger, logError, logInfo, logWarn, resolveLogDir } from "./log.js";
 import { createMcpService } from "./mcpService.js";
 import { startPanel } from "./panel.js";
+import { applyMacOsSystemProxy } from "./proxy.js";
 import { createServer } from "./server.js";
 import { resolveTunnelManager } from "./tunnel.js";
 import { VERSION } from "./version.js";
@@ -13,12 +14,16 @@ import { VERSION } from "./version.js";
 // 环境变量——面板的公网可达性探测会直连 Cloudflare 而超时。打开 NODE_USE_ENV_PROXY 让
 // fetch 跟随系统代理与 NO_PROXY（无代理环境的机器上这个开关是空操作）。
 process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1";
+applyMacOsSystemProxy();
 
-/** 打包版双击启动时替用户把面板拉起来；替用户开浏览器只在 Windows 上做 */
+/** 打包版双击启动时替用户把面板拉起来（Windows 走 cmd start，macOS 走 /usr/bin/open） */
 function openPanelInBrowser(url: string): void {
-  if (process.platform !== "win32") return;
   try {
-    spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    if (process.platform === "win32") {
+      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    } else if (process.platform === "darwin") {
+      spawn("/usr/bin/open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
   } catch (error) {
     logWarn("panel.open_browser_failed", { url, err: (error as Error).message });
   }

@@ -1,0 +1,75 @@
+name: Build macOS (Manual)
+
+# 遵守 ADR-0003 与 ADR-0014：严禁配置 push / pull_request / schedule 自动 CI，
+# 仅允许维护者手动触发 workflow_dispatch 构建 darwin-arm64 预编译产物并可选附挂到 Draft Release。
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选：要附挂 macOS 产物的 Draft Release tag（如 v0.3.0）；留空则仅构建验绿不上传"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate release_tag matches package.json
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          VERSION="$(node -p 'require("./package.json").version')"
+          EXPECTED_TAG="v${VERSION}"
+          if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
+            echo "release_tag ($RELEASE_TAG) 与 package.json 版本 ($EXPECTED_TAG) 不一致，已提前中止。" >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full check (build + clippy + vitest + cargo test + smoke)
+        run: npm run check
+
+      - name: Package macOS darwin-arm64 (.app + zip + SHA256SUMS-darwin-arm64.txt)
+        run: npm exec --no -- tsx scripts/package.ts
+
+      - name: Headless package smoke test
+        run: npm run package:smoke
+
+      - name: Upload darwin-arm64 artifacts to Draft Release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          VERSION="$(node -p 'require("./package.json").version')"
+          EXPECTED_TAG="v${VERSION}"
+          if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
+            echo "release_tag ($RELEASE_TAG) 与 package.json 版本 ($EXPECTED_TAG) 不一致，已中止上传。" >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" \
+            "release/nexus-mcp-${VERSION}-darwin-arm64.zip" \
+            "release/SHA256SUMS-darwin-arm64.txt" \
+            --clobber

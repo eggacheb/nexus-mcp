@@ -208,4 +208,105 @@ describe("打包与配置优先级", () => {
     expect(isPackaged).toBe(false);
     expect(appRoot).toBe(projectRoot);
   });
+
+  it("macOS 打包态将 dataDir 与日志目录收口至 Application Support，Windows 保持与 appRoot 一致", async () => {
+    const { dataDir, resolveDefaultDataDir } = await import("../src/paths.js");
+    const { resolveLogDir } = await import("../src/log.js");
+
+    expect(dataDir).toBe(appRoot);
+    const macAppDir = "/Users/dev/Applications/Nexus MCP.app/Contents/MacOS";
+    const macData = resolveDefaultDataDir({
+      platform: "darwin",
+      packaged: true,
+      appRootDir: macAppDir,
+      homeDir: "/Users/dev",
+    });
+    expect(macData).toBe("/Users/dev/Library/Application Support/nexus-mcp");
+    expect(macData).not.toContain("Nexus MCP.app");
+
+    // 开发态沿用仓库根
+    expect(
+      resolveDefaultDataDir({
+        platform: "darwin",
+        packaged: false,
+        appRootDir: "/Users/dev/code/nexus-mcp",
+        homeDir: "/Users/dev",
+      }),
+    ).toBe("/Users/dev/code/nexus-mcp");
+
+    // Windows 打包态保持 dataDir === appRoot
+    expect(
+      resolveDefaultDataDir({
+        platform: "win32",
+        packaged: true,
+        appRootDir: "C:\\Users\\dev\\AppData\\Local\\Programs\\nexus-mcp",
+        homeDir: "C:\\Users\\dev",
+      }),
+    ).toBe("C:\\Users\\dev\\AppData\\Local\\Programs\\nexus-mcp");
+
+    // macOS 打包态未设 NEXUS_MCP_CONFIG 时日志落在 Application Support/nexus-mcp/logs
+    expect(
+      resolveLogDir({
+        env: {},
+        packaged: true,
+        rootDir: macAppDir,
+        dataDir: macData,
+      }),
+    ).toBe(path.join(macData, "logs"));
+  });
+
+  it("macOS 打包清单、install-macos.sh 与 build-macos.yml 符合 ADR-0014 与 ADR-0003 边界", async () => {
+    const {
+      MACOS_CHECKSUM_FILE,
+      MACOS_ICON_FILE,
+      macosZipName,
+      renderHighResIconPng,
+      renderMacOsInfoPlist,
+    } = await import("../scripts/package-macos.js");
+
+    expect(MACOS_CHECKSUM_FILE).toBe("SHA256SUMS-darwin-arm64.txt");
+    expect(macosZipName("0.3.0")).toBe("nexus-mcp-0.3.0-darwin-arm64.zip");
+
+    const plist = renderMacOsInfoPlist("0.3.0");
+    expect(plist).toContain("<key>LSUIElement</key>");
+    expect(plist).toContain("<true/>");
+    expect(plist).toContain(`<string>${MACOS_ICON_FILE}</string>`);
+    expect(plist).toContain("NSDesktopFolderUsageDescription");
+    expect(plist).toContain("NSDocumentsFolderUsageDescription");
+    expect(plist).toContain("NSDownloadsFolderUsageDescription");
+
+    // 验证生成的是合法高分辨率 PNG（非 64x64 放大），用 128 尺寸快速验头与尺寸
+    const png = renderHighResIconPng(128);
+    expect(png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+    expect(png.readUInt32BE(16)).toBe(128);
+    expect(png.readUInt32BE(20)).toBe(128);
+
+    const installSh = readFileSync(path.join(projectRoot, "scripts", "install-macos.sh"), "utf8");
+    expect(installSh.startsWith("#!/bin/sh\n")).toBe(true);
+    expect(installSh).toContain("arm64");
+    expect(installSh).toContain("SHA256SUMS-darwin-arm64.txt");
+    expect(installSh).toContain(".tray-control.json");
+    expect(installSh).toContain("/quit");
+    expect(installSh).toContain("Applications");
+    expect(installSh).not.toMatch(/rm\s+-rf\s+["']?\$DATA_DIR/);
+
+    const workflow = readFileSync(
+      path.join(projectRoot, ".github", "workflows", "build-macos.yml"),
+      "utf8",
+    );
+    expect(workflow).toContain("workflow_dispatch:");
+    expect(workflow).toContain("release_tag:");
+    expect(workflow).toContain("contents: write");
+    expect(workflow).toContain("npm run check");
+    expect(workflow).toContain("npm run package:smoke");
+    expect(workflow).toContain("SHA256SUMS-darwin-arm64.txt");
+    expect(workflow).not.toMatch(/^\s*push\s*:/m);
+    expect(workflow).not.toMatch(/^\s*pull_request\s*:/m);
+    expect(workflow).not.toMatch(/^\s*schedule\s*:/m);
+
+    const readme = readFileSync(path.join(projectRoot, "README.md"), "utf8");
+    expect(readme).toContain("install-macos.sh");
+    expect(readme).toContain("LaunchAgents");
+    expect(readme).toContain("xattr -dr com.apple.quarantine");
+  });
 });

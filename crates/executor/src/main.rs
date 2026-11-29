@@ -15,6 +15,8 @@ mod ripgrep;
 mod sandbox;
 mod string;
 mod suggest;
+#[cfg(unix)]
+mod unix_job;
 #[cfg(windows)]
 mod win_job;
 
@@ -346,6 +348,146 @@ fn wrap_pwsh_command(command_line: &str) -> String {
     )
 }
 
+/// Unix/macOS 补齐保底 PATH：合并登录 Shell 探测结果（若有）、当前 PATH 与 Homebrew/用户常见工具目录，去重保序。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn augment_unix_path(
+    base_path: Option<&str>,
+    home: Option<&str>,
+    login_shell_path: Option<&str>,
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |segment: &str| {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() && !entries.iter().any(|item| item == trimmed) {
+            entries.push(trimmed.to_string());
+        }
+    };
+    if let Some(probed) = login_shell_path {
+        for seg in probed.split(':') {
+            push_unique(seg);
+        }
+    }
+    if let Some(base) = base_path {
+        for seg in base.split(':') {
+            push_unique(seg);
+        }
+    }
+    push_unique("/opt/homebrew/bin");
+    push_unique("/usr/local/bin");
+    if let Some(home_dir) = home.map(str::trim).filter(|h| !h.is_empty()) {
+        let trimmed_home = home_dir.trim_end_matches('/');
+        push_unique(&format!("{trimmed_home}/.cargo/bin"));
+        push_unique(&format!("{trimmed_home}/.local/bin"));
+    }
+    entries.join(":")
+}
+
+/// 判断 Unix/macOS 宿主 locale 是否已包含 UTF-8；未设 UTF-8 时兜底 `en_US.UTF-8`（绝不使用 macOS 不存在的 `C.UTF-8`）。
+fn unix_utf8_lang_fallback(
+    lang: Option<&str>,
+    lc_ctype: Option<&str>,
+    lc_all: Option<&str>,
+) -> Option<&'static str> {
+    let has_utf8 = [lc_all, lc_ctype, lang].into_iter().flatten().any(|val| {
+        let lower = val.to_ascii_lowercase();
+        lower.contains("utf-8") || lower.contains("utf8")
+    });
+    if has_utf8 {
+        None
+    } else {
+        Some("en_US.UTF-8")
+    }
+}
+
+/// Unix/macOS 启动期短超时（1.5s）探测一次登录 Shell 的 PATH（跳过 fish/nu），超时或失败安全回退到保底 PATH。
+#[cfg(unix)]
+fn resolved_unix_path() -> &'static str {
+    use std::sync::OnceLock;
+
+    static CACHED_PATH: OnceLock<String> = OnceLock::new();
+    CACHED_PATH.get_or_init(|| {
+        let base_path = std::env::var("PATH").ok();
+        let home = std::env::var("HOME").ok();
+        let probed = probe_login_shell_path();
+        augment_unix_path(base_path.as_deref(), home.as_deref(), probed.as_deref())
+    })
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path() -> Option<String> {
+    const PROBE_TIMEOUT_MS: u64 = 1_500;
+    let candidate = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            let base = Path::new(s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            matches!(base, "zsh" | "bash") && Path::new(s).exists()
+        })
+        .or_else(|| {
+            ["/bin/zsh", "/bin/bash"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .map(String::from)
+        })?;
+
+    let mut child = Command::new(&candidate)
+        .args([
+            "-lc",
+            "printf '__NEXUS_PATH_START__%s__NEXUS_PATH_END__' \"$PATH\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // 并发排空 stdout，避免 ~/.zprofile 输出超过管道缓冲导致子进程写阻塞到超时
+    let reader = child.stdout.take().map(|mut stdout| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stdout.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+                return extract_probed_path(&out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// 从登录 shell 输出中提取哨兵标记之间的 PATH，避免 ~/.zprofile 等打印欢迎语污染 PATH。
+#[cfg(any(unix, test))]
+pub(crate) fn extract_probed_path(raw: &str) -> Option<String> {
+    const START: &str = "__NEXUS_PATH_START__";
+    const END: &str = "__NEXUS_PATH_END__";
+    let start = raw.find(START)? + START.len();
+    let rest = &raw[start..];
+    let end = rest.find(END)?;
+    let trimmed = rest[..end].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// bash 与 job_start 共用：校验 command/shell kind 并组装 Command（cwd 已由 resolve_work_dir 验根并还原为真实目录）。
 fn build_shell_command(
     kind: &str,
@@ -358,13 +500,30 @@ fn build_shell_command(
     }
     let mut command = Command::new(program);
     match kind {
-        // Git Bash：非登录模式，避免 profile 脚本改掉环境变量；不硬编码 MSYS_NO_PATHCONV，
+        // Git Bash（Windows）：非登录模式，避免 profile 脚本改掉环境变量；不硬编码 MSYS_NO_PATHCONV，
         // 使跨盘符 npm/npx/pnpm 开箱即用
         "git-bash" => {
             command.arg("-c").arg(command_line);
             command
                 .env("LANG", "zh_CN.UTF-8")
                 .env("LC_ALL", "C.UTF-8");
+        }
+        // macOS / Unix POSIX Shell：使用 -c 避免 /usr/libexec/path_helper 重排用户 PATH；
+        // 严禁注入 macOS 不存在的 LC_ALL=C.UTF-8，仅在宿主无 UTF-8 locale 时兜底 LANG=en_US.UTF-8
+        "zsh" | "bash" => {
+            command.arg("-c").arg(command_line);
+            let lang = std::env::var("LANG").ok();
+            let lc_ctype = std::env::var("LC_CTYPE").ok();
+            let lc_all = std::env::var("LC_ALL").ok();
+            if let Some(fallback) =
+                unix_utf8_lang_fallback(lang.as_deref(), lc_ctype.as_deref(), lc_all.as_deref())
+            {
+                command.env("LANG", fallback);
+            }
+            #[cfg(unix)]
+            {
+                command.env("PATH", resolved_unix_path());
+            }
         }
         // PowerShell 7：强制控制台输出编码为 UTF-8 并透传原生退出码（含顶层命名块时原样透传）
         "pwsh" => {
@@ -586,7 +745,9 @@ fn run_bash(request: &BashRequest) -> Value {
 fn terminate_bash_child(child: &mut Child, job_guard: &jobs::JobGuard) {
     #[cfg(windows)]
     let terminated = job_guard.as_ref().is_some_and(|job| job.terminate());
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let terminated = job_guard.as_ref().is_some_and(|pg| pg.terminate());
+    #[cfg(not(any(windows, unix)))]
     let terminated = {
         let _ = job_guard;
         false
@@ -1073,6 +1234,12 @@ fn kill_process_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = unix_job::terminate_pgid(pgid);
+        }
     }
     let _ = child.kill();
 }

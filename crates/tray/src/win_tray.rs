@@ -34,43 +34,7 @@ pub const CMD_OPEN_LOGS: u16 = 1004;
 pub const CMD_TOGGLE_AUTOSTART: u16 = 1005;
 pub const CMD_EXIT: u16 = 1006;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayColor {
-    Green,
-    Yellow,
-    Red,
-}
-
-#[derive(Debug, Clone)]
-pub struct TrayUiState {
-    pub color: TrayColor,
-    pub tooltip: String,
-    pub tunnel_configured: bool,
-    pub tunnel_running: bool,
-    pub autostart_enabled: bool,
-}
-
-impl Default for TrayUiState {
-    fn default() -> Self {
-        Self {
-            color: TrayColor::Yellow,
-            tooltip: "nexus-mcp 启动中…".to_string(),
-            tunnel_configured: false,
-            tunnel_running: false,
-            autostart_enabled: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayCommand {
-    OpenPanel,
-    RestartService,
-    ToggleTunnel,
-    OpenLogs,
-    ToggleAutostart,
-    Exit,
-}
+pub use crate::tray_backend::{TrayColor, TrayCommand, TrayUiState};
 
 struct WindowCtx {
     state: TrayUiState,
@@ -354,6 +318,16 @@ impl TrayHandle {
         unsafe {
             PostMessageW(self.0 as HWND, WM_TRAY_QUIT, 0, 0);
         }
+    }
+}
+
+impl crate::tray_backend::TrayHandleBackend for TrayHandle {
+    fn update(&self, state: TrayUiState) {
+        TrayHandle::update(self, state);
+    }
+
+    fn quit(&self) {
+        TrayHandle::quit(self);
     }
 }
 

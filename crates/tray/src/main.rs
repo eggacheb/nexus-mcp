@@ -12,12 +12,13 @@ use std::time::Duration;
 use nexus_tray::autostart;
 use nexus_tray::hotswap;
 use nexus_tray::http_client;
+use nexus_tray::platform;
 use nexus_tray::server_proc::{ManagedServer, ServerLaunchSpec, read_ports_from_config};
 use nexus_tray::single_instance::{self, AcquireResult, DEFAULT_MUTEX_NAME};
 use nexus_tray::status_mapper::{LightColor, MappedStatus, map_status_json, unreachable_status};
 
-#[cfg(windows)]
-use nexus_tray::win_tray::{TrayColor, TrayCommand, TrayHandle, TrayUiState, run_tray_loop};
+#[cfg(any(windows, target_os = "macos"))]
+use nexus_tray::tray_backend::{TrayColor, TrayCommand, TrayHandle, TrayUiState, run_tray_loop};
 
 fn exe_dir() -> PathBuf {
     env::current_exe()
@@ -78,6 +79,15 @@ fn open_panel_url(panel_port: u16) {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 fn open_directory(dir: &Path) {
@@ -91,10 +101,42 @@ fn open_directory(dir: &Path) {
             .stderr(Stdio::null())
             .spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
-fn resolve_launch_spec(app_dir: &Path) -> ServerLaunchSpec {
-    let config_path = resolve_config_path(app_dir);
+/// 拆分二进制目录 (`bin_dir`) 与运行期数据目录 (`data_dir`)：
+/// - 若显式传 `NEXUS_TRAY_WORKDIR`（测试/隔离运行），`data_dir` 与 `bin_dir` 均取该目录；
+/// - 否则 `bin_dir = exe_dir()`（定位/热切换 `nexus-server` 与 `nexus-executor`），
+///   `data_dir` 在有 `NEXUS_MCP_CONFIG` 时取其父目录，未设时走 `platform::default_data_dir(&bin_dir)`
+///   （macOS 收口至 `~/Library/Application Support/nexus-mcp/`，Windows 保持与 `bin_dir` 一致）。
+fn resolve_runtime_dirs() -> (PathBuf, PathBuf) {
+    let exe = exe_dir();
+    if let Ok(workdir) = env::var("NEXUS_TRAY_WORKDIR") {
+        let trimmed = workdir.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            return (dir.clone(), dir);
+        }
+    }
+    let data_dir = env::var("NEXUS_MCP_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| platform::default_data_dir(&exe));
+    (exe, data_dir)
+}
+
+fn resolve_launch_spec(bin_dir: &Path, data_dir: &Path) -> ServerLaunchSpec {
+    let config_path = resolve_config_path(data_dir);
     let (mut mcp_port, mut panel_port) = read_ports_from_config(&config_path);
     if let Ok(p) = env::var("NEXUS_TRAY_MCP_PORT")
         && let Ok(parsed) = p.trim().parse::<u16>()
@@ -114,19 +156,14 @@ fn resolve_launch_spec(app_dir: &Path) -> ServerLaunchSpec {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| app_dir.join("nexus-server.exe"));
+        .unwrap_or_else(|| bin_dir.join(platform::bin_name("nexus-server")));
 
     let args: Vec<String> = env::var("NEXUS_TRAY_SERVER_ARGS")
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default();
 
-    let working_dir = env::var("NEXUS_TRAY_WORKDIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| app_dir.to_path_buf());
+    let working_dir = data_dir.to_path_buf();
 
     ServerLaunchSpec {
         program,
@@ -147,7 +184,7 @@ fn shutdown_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(3))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn to_tray_ui_state(mapped: &MappedStatus, autostart_enabled: bool) -> TrayUiState {
     let color = match mapped.color {
         LightColor::Green => TrayColor::Green,
@@ -163,7 +200,7 @@ fn to_tray_ui_state(mapped: &MappedStatus, autostart_enabled: bool) -> TrayUiSta
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn poll_once(panel_port: u16, mcp_port: u16) -> MappedStatus {
     // /api/status 内部包含执行器 ping 握手与 tasklist 查询，Windows 上实测可达 1.4s+，超时给足 5 秒
     match http_client::get(panel_port, "/api/status", Duration::from_secs(5)) {
@@ -210,10 +247,10 @@ fn run_headless(
 }
 
 fn main() {
-    let app_dir = exe_dir();
-    let spec = resolve_launch_spec(&app_dir);
-    let runtime_dir = spec.working_dir.clone();
-    let log_dir = resolve_log_dir(&runtime_dir, spec.config_path.as_deref().unwrap_or(&runtime_dir));
+    let (bin_dir, data_dir) = resolve_runtime_dirs();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let spec = resolve_launch_spec(&bin_dir, &data_dir);
+    let log_dir = resolve_log_dir(&data_dir, spec.config_path.as_deref().unwrap_or(&data_dir));
 
     let mutex_name = env::var("NEXUS_TRAY_MUTEX")
         .ok()
@@ -221,10 +258,14 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_MUTEX_NAME.to_string());
 
-    let _guard = match single_instance::acquire(&mutex_name) {
+    let _guard = match single_instance::acquire_in(&data_dir, &mutex_name) {
         Ok(AcquireResult::Acquired(guard)) => guard,
         Ok(AcquireResult::AlreadyRunning) => {
-            open_panel_url(spec.panel_port);
+            // 开机自启（--minimized）触发的重复实例静默退出，避免 launchctl bootstrap 时意外弹出浏览器
+            let minimized = env::args().any(|a| a == "--minimized");
+            if !minimized {
+                open_panel_url(spec.panel_port);
+            }
             return;
         }
         Err(_) => return,
@@ -246,7 +287,7 @@ fn main() {
     let headless_quit = Arc::new(AtomicBool::new(false));
     let quit_include_tunnel = Arc::new(AtomicBool::new(true));
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let handle_slot: Arc<Mutex<Option<TrayHandle>>> = Arc::new(Mutex::new(None));
     let stop_poller = Arc::new(AtomicBool::new(false));
 
@@ -254,7 +295,7 @@ fn main() {
     let on_quit_headless = Arc::clone(&headless_quit);
     let on_quit_inc = Arc::clone(&quit_include_tunnel);
     let on_quit_poller = Arc::clone(&stop_poller);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let on_quit_handle = Arc::clone(&handle_slot);
 
     let on_quit: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |include_tunnel| {
@@ -262,16 +303,17 @@ fn main() {
         on_quit_poller.store(true, Ordering::Relaxed);
         shutdown_server_slot(&on_quit_server, include_tunnel);
         on_quit_headless.store(true, Ordering::SeqCst);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Ok(guard) = on_quit_handle.lock()
-            && let Some(h) = *guard
+            && let Some(h) = guard.as_ref()
         {
             h.quit();
         }
     });
 
     let _control_guard = hotswap::start_control_server(
-        runtime_dir.clone(),
+        data_dir.clone(),
+        bin_dir.clone(),
         log_dir.clone(),
         spec.clone(),
         Arc::clone(&server),
@@ -306,11 +348,11 @@ fn main() {
         return;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let panel_port = spec.panel_port;
         let mcp_port = spec.mcp_port;
-        let self_exe = env::current_exe().unwrap_or_else(|_| app_dir.join("nexus-mcp.exe"));
+        let self_exe = env::current_exe().unwrap_or_else(|_| bin_dir.join(platform::bin_name("nexus-mcp")));
         let initial_autostart = autostart::startup_dir()
             .map(|d| autostart::is_enabled_in(&d))
             .unwrap_or(false);
@@ -341,7 +383,7 @@ fn main() {
             initial_ui,
             move |h| {
                 if let Ok(mut guard) = handle_for_ready.lock() {
-                    *guard = Some(h);
+                    *guard = Some(h.clone());
                 }
                 thread::spawn(move || {
                     while !stop_for_poll.load(Ordering::Relaxed) {
@@ -374,7 +416,7 @@ fn main() {
                             r#"{"action":"restart"}"#,
                             Duration::from_secs(5),
                         );
-                        // 若面板已失联（nexus-server.exe 进程已退出），由托盘宿主直接重新拉起协议层
+                        // 若面板已失联（协议层进程已退出），由托盘宿主直接重新拉起协议层
                         let panel_ok = matches!(resp, Ok(r) if r.status == 200);
                         if !panel_ok
                             && let Ok(mut guard) = server_copy.lock()
@@ -417,7 +459,7 @@ fn main() {
                             *st = mapped.clone();
                         }
                         if let Ok(guard) = handle_copy.lock()
-                            && let Some(h) = *guard
+                            && let Some(h) = guard.as_ref()
                         {
                             h.update(to_tray_ui_state(&mapped, auto_on));
                         }
@@ -429,7 +471,7 @@ fn main() {
                         let next = !autostart::is_enabled_in(&dir);
                         if autostart::set_enabled_in(&dir, &self_exe, next).is_ok()
                             && let Ok(guard) = handle_for_cmd.lock()
-                            && let Some(h) = *guard
+                            && let Some(h) = guard.as_ref()
                             && let Ok(st) = status_for_cmd.lock()
                         {
                             h.update(to_tray_ui_state(&st, next));

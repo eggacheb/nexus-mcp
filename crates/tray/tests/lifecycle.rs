@@ -59,7 +59,18 @@ fn is_pid_alive(pid: u32) -> bool {
     text.contains(&format!("\"{pid}\""))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn is_pid_alive(_pid: u32) -> bool {
     false
 }
@@ -144,6 +155,7 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
+        .env("NEXUS_TRAY_WORKDIR", &dir)
         .env("NEXUS_TRAY_OPEN_URL_LOG", &open_url_log)
         .status()
         .expect("启动第二个托盘实例");

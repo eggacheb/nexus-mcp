@@ -82,18 +82,50 @@ fn rg_binary_name() -> &'static str {
     if cfg!(windows) { "rg.exe" } else { "rg" }
 }
 
-/// 全局缓存目录：Windows `%LOCALAPPDATA%\nexus-mcp\bin`，Unix `$XDG_CACHE_HOME`
-/// 或 `~/.cache` 下的 `nexus-mcp/bin`。
+/// 全局缓存目录：
+/// - Windows: `%LOCALAPPDATA%\nexus-mcp\bin`
+/// - macOS: `~/Library/Application Support/nexus-mcp/bin`（对齐 ADR-0014 单目录收口）
+/// - 其他 Unix: `$XDG_CACHE_HOME` 或 `~/.cache` 下的 `nexus-mcp/bin`
 fn cache_bin_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        let local = std::env::var("LOCALAPPDATA").ok()?;
-        Some(PathBuf::from(local).join("nexus-mcp").join("bin"))
-    } else {
-        let base = match std::env::var("XDG_CACHE_HOME").ok() {
-            Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-            _ => PathBuf::from(std::env::var("HOME").ok()?.trim()).join(".cache"),
-        };
-        Some(base.join("nexus-mcp").join("bin"))
+    let localappdata = std::env::var("LOCALAPPDATA").ok();
+    let home = std::env::var("HOME").ok();
+    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
+    cache_bin_dir_for_platform(
+        std::env::consts::OS,
+        localappdata.as_deref(),
+        home.as_deref(),
+        xdg_cache.as_deref(),
+    )
+}
+
+fn cache_bin_dir_for_platform(
+    os: &str,
+    localappdata: Option<&str>,
+    home: Option<&str>,
+    xdg_cache: Option<&str>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => {
+            let local = localappdata.map(str::trim).filter(|s| !s.is_empty())?;
+            Some(PathBuf::from(local).join("nexus-mcp").join("bin"))
+        }
+        "macos" => {
+            let home_dir = home.map(str::trim).filter(|s| !s.is_empty())?;
+            Some(
+                PathBuf::from(home_dir)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("nexus-mcp")
+                    .join("bin"),
+            )
+        }
+        _ => {
+            let base = match xdg_cache.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(dir) => PathBuf::from(dir),
+                None => PathBuf::from(home.map(str::trim).filter(|s| !s.is_empty())?).join(".cache"),
+            };
+            Some(base.join("nexus-mcp").join("bin"))
+        }
     }
 }
 
@@ -140,6 +172,7 @@ fn download_archive(bin_dir: &Path, filename: &str, url: &str) -> Result<PathBuf
         .status()
         .map_err(|err| format!("启动 curl 失败: {err}"))?;
     if !status.success() {
+        let _ = fs::remove_file(bin_dir.join(filename));
         return Err(format!("下载 ripgrep 失败（curl 退出码 {:?}，URL: {url}）", status.code()));
     }
     Ok(bin_dir.join(filename))
@@ -191,8 +224,8 @@ fn verify_and_extract(bin_dir: &Path, archive: &Path, asset: &PlatformAsset) -> 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis();
-    let extract_dir = bin_dir.join(format!("ripgrep-extract-{stamp}"));
+        .as_nanos();
+    let extract_dir = bin_dir.join(format!("ripgrep-extract-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&extract_dir).map_err(|err| format!("创建解压目录失败: {err}"))?;
 
     let extract_result: Result<(), String> = if asset.archive_ext == "zip" {
@@ -228,12 +261,25 @@ fn verify_and_extract(bin_dir: &Path, archive: &Path, asset: &PlatformAsset) -> 
             return Err(format!("ripgrep 包里没有可执行文件: {}", extracted.display()));
         }
         let target = bin_dir.join(rg_binary_name());
-        fs::copy(&extracted, &target)
+        let staged = bin_dir.join(format!(
+            ".{}.tmp.{}",
+            rg_binary_name(),
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&staged);
+        fs::copy(&extracted, &staged)
             .map_err(|err| format!("安装 ripgrep 到缓存目录失败: {err}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+        }
+        if let Err(err) = fs::rename(&staged, &target) {
+            let _ = fs::remove_file(&staged);
+            if target.is_file() {
+                return Ok(target);
+            }
+            return Err(format!("原子替换 ripgrep 缓存失败: {err}"));
         }
         Ok(target)
     });
@@ -252,8 +298,14 @@ fn download_and_install(bin_dir: &Path) -> Result<PathBuf, String> {
     };
     fs::create_dir_all(bin_dir).map_err(|err| format!("创建缓存目录失败: {err}"))?;
     let filename = format!("ripgrep-{RG_VERSION}-{}.{}", asset.triple, asset.archive_ext);
+    let local_archive_name = format!(
+        "ripgrep-{RG_VERSION}-{}.{}.{}",
+        asset.triple,
+        std::process::id(),
+        asset.archive_ext
+    );
     let url = format!("https://github.com/BurntSushi/ripgrep/releases/download/{RG_VERSION}/{filename}");
-    let archive = download_archive(bin_dir, &filename, &url)?;
+    let archive = download_archive(bin_dir, &local_archive_name, &url)?;
     let result = verify_and_extract(bin_dir, &archive, &asset);
     let _ = fs::remove_file(&archive);
     result
@@ -290,9 +342,19 @@ fn discover_rg() -> Result<PathBuf, String> {
     if let Some(path) = find_in_path() {
         return Ok(path);
     }
-    // 测试钩子：跳过缓存与下载，模拟「机器上没有 ripgrep」
+    // 测试钩子：跳过固定路径兜底、缓存与下载，模拟「机器上没有 ripgrep」
     if env_flag_is_set(std::env::var("NEXUS_MCP_RG_SKIP_DOWNLOAD").ok().as_deref()) {
         return Err(format!("ripgrep 未安装（PATH 上找不到 rg）。{INSTALL_HINT}"));
+    }
+    // macOS GUI / LaunchAgent 启动环境 PATH 精简时，补探 Homebrew 与 /usr/local/bin
+    #[cfg(target_os = "macos")]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let candidate = Path::new(dir).join(rg_binary_name());
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
     }
     // 3. 全局缓存 → 4. 下载
     match cache_bin_dir() {
@@ -310,9 +372,14 @@ fn discover_rg() -> Result<PathBuf, String> {
     }
 }
 
-/// 解析 ripgrep 可执行文件路径。成功结果进程内缓存；失败每次重试。
+/// 解析 ripgrep 可执行文件路径。成功结果进程内缓存；首次并发探测通过互斥锁串行化防重复下载冲突，失败每次重试。
 pub fn resolve_rg() -> Result<PathBuf, String> {
     static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    static DISCOVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(path) = RESOLVED.get() {
+        return Ok(path.clone());
+    }
+    let _guard = DISCOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = RESOLVED.get() {
         return Ok(path.clone());
     }
@@ -370,5 +437,19 @@ mod tests {
         assert!(!env_flag_is_set(Some("  ")));
         assert!(env_flag_is_set(Some("1")));
         assert!(env_flag_is_set(Some("anything")));
+    }
+
+    #[test]
+    fn cache_bin_dir_for_macos_uses_application_support() {
+        let dir = cache_bin_dir_for_platform("macos", None, Some("/Users/dev"), None)
+            .expect("macOS 应解析出 Application Support 缓存目录");
+        assert_eq!(
+            dir,
+            PathBuf::from("/Users/dev")
+                .join("Library")
+                .join("Application Support")
+                .join("nexus-mcp")
+                .join("bin")
+        );
     }
 }

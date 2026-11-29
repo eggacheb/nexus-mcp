@@ -213,4 +213,21 @@ describe("本地一键 Release 脚本（scripts/release.mjs）", () => {
       repo.cleanup();
     }
   }, 20_000);
+
+  it("Release Notes 模板包含 macOS curl|sh 安装命令与 xattr 放行说明", async () => {
+    const mod = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as {
+      buildReleaseNotes: (version: string, setupName: string, zipName: string) => string;
+    };
+    const notes = mod.buildReleaseNotes(
+      "0.3.0",
+      "nexus-mcp_0.3.0_x64-setup.exe",
+      "nexus-mcp-0.3.0-win64.zip",
+    );
+    expect(notes).toContain("nexus-mcp_0.3.0_x64-setup.exe");
+    expect(notes).toContain("nexus-mcp-0.3.0-win64.zip");
+    expect(notes).toContain("SHA256SUMS.txt");
+    expect(notes).toContain("install-macos.sh | NEXUS_VERSION=0.3.0 sh");
+    expect(notes).toContain("SHA256SUMS-darwin-arm64.txt");
+    expect(notes).toContain('xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"');
+  });
 });

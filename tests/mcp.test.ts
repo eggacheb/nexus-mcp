@@ -185,9 +185,9 @@ describe("执行层多路并发与按文件写锁", () => {
     "单请求超时仅 reject 当前请求，不误杀同执行器内的后台任务",
     { timeout: 20_000 },
     async () => {
+      const { resolveShellForPlatform } = await import("../src/shell.js");
+      const shellSpec = resolveShellForPlatform("auto");
       const exec = new ExecutorClient();
-      const bashProgram =
-        process.env.NEXUS_GIT_BASH || String.raw`C:\Program Files\Git\bin\bash.exe`;
       try {
         const started = await exec.request<JobStartResponse>({
           op: "job_start",
@@ -195,7 +195,7 @@ describe("执行层多路并发与按文件写锁", () => {
           root: projectRoot,
           cwd: projectRoot,
           max_output_bytes: 4096,
-          shell: { kind: "git-bash", program: bashProgram },
+          shell: shellSpec,
         });
         expect(started.ok).toBe(true);
         if (!started.ok) return;
@@ -211,7 +211,7 @@ describe("执行层多路并发与按文件写锁", () => {
               cwd: projectRoot,
               timeout_ms: 5000,
               max_output_bytes: 4096,
-              shell: { kind: "git-bash", program: bashProgram },
+              shell: shellSpec,
             },
             { deadlineMs: 250 },
           );

@@ -1,5 +1,5 @@
-//! 协议层子进程监管：无窗口拉起同目录 nexus-server.exe 并纳入 Windows Job Object，
-//! 退出时先发面板优雅关停请求，超时后通过 Job Object 强制树杀兜底。
+//! 协议层子进程监管：无窗口拉起同目录协议层二进制（Windows 为 nexus-server.exe 并纳入 Job Object，
+//! Unix/macOS 为 nexus-server 并放入独立进程组），退出时先发面板优雅关停请求，超时后强制树杀兜底。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,11 @@ impl ManagedServer {
         }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         #[cfg(windows)]
         let job = JobObject::create();
@@ -150,6 +155,28 @@ impl ManagedServer {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             let _ = job.terminate();
+        }
+        #[cfg(unix)]
+        if let Ok(pgid) = i32::try_from(self.child.id())
+            && pgid > 0
+        {
+            // SAFETY: pgid > 0，向协议层独立进程组发送 SIGTERM，宽限期内确认整组清空后再返回，否则升级 SIGKILL
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGTERM);
+            }
+            let grace = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < grace {
+                let direct_exited = !self.is_running();
+                let group_gone = unsafe { libc::killpg(pgid, 0) != 0 }
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if direct_exited && group_gone {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

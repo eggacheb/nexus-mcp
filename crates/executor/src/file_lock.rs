@@ -27,13 +27,14 @@ impl FileLockTable {
     }
 
     fn normalize_key(path: &Path) -> String {
+        Self::normalize_key_with_case(path, cfg!(any(windows, target_os = "macos")))
+    }
+
+    pub(crate) fn normalize_key_with_case(path: &Path, fold_case: bool) -> String {
         let display = crate::sandbox::display_path(path);
-        #[cfg(windows)]
-        {
+        if fold_case {
             display.to_lowercase()
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             display
         }
     }
@@ -55,8 +56,12 @@ impl FileLockTable {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.state.lock().expect("文件锁表不应中毒").len()
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        let key = Self::normalize_key(path);
+        self.state
+            .lock()
+            .expect("文件锁表不应中毒")
+            .contains_key(&key)
     }
 }
 
@@ -87,4 +92,21 @@ pub(crate) fn table() -> &'static FileLockTable {
 
 pub(crate) fn acquire(path: &Path) -> FileLockGuard<'static> {
     table().acquire(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_key_folds_case_for_case_insensitive_filesystems() {
+        assert_eq!(
+            FileLockTable::normalize_key_with_case(Path::new("/private/tmp/Foo/Bar.TXT"), true),
+            FileLockTable::normalize_key_with_case(Path::new("/private/tmp/foo/bar.txt"), true),
+        );
+        assert_ne!(
+            FileLockTable::normalize_key_with_case(Path::new("/tmp/Foo.txt"), false),
+            FileLockTable::normalize_key_with_case(Path::new("/tmp/foo.txt"), false),
+        );
+    }
 }
