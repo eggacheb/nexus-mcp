@@ -342,7 +342,7 @@ describe("job_start / job_output 工具", () => {
   );
 
   it(
-    "超长输出采用有界缓冲：保留头尾并标注省略量",
+    "超长输出落盘保存：job_output 分段读回完整头中尾内容不丢中间段",
     { timeout: 30_000 },
     async () => {
       const start = await callTool(session.client, "job_start", { command: "seq 1 20000" });
@@ -357,29 +357,25 @@ describe("job_start / job_output 工具", () => {
       }, 15_000);
       expect(exitCodeOf(text)).toBe(0);
 
-      // 头部：不出现省略标记
-      const head = await callTool(session.client, "job_output", { job_id: jobId, offset: 0 });
-      expectOk(head);
-      expect(bodyOf(textOf(head))).not.toBe("");
-      expect(textOf(head)).not.toContain("bytes omitted");
-      expect(bodyOf(textOf(head))).toMatch(/^1\n/);
-
-      // 中段：已丢弃的区间给出省略标注并跳到尾部
-      let text2 = textOf(head);
-      let sawMarker = false;
-      for (let i = 0; i < 6; i++) {
-        const body = bodyOf(text2);
-        if (body.includes("20000")) break;
-        if (body.includes("bytes omitted")) {
-          sawMarker = true;
-          expect(body).toMatch(/\.\.\. \d+ bytes omitted \.\.\./);
-        }
-        const step = await callTool(session.client, "job_output", { job_id: jobId, offset: nextOffsetOf(text2) });
-        expectOk(step);
-        text2 = textOf(step);
+      // 逐页读回 108KB 全部输出（无中间段丢弃）
+      let offset = 0;
+      let combined = "";
+      let pageCount = 0;
+      for (let i = 0; i < 60; i++) {
+        const page = await callTool(session.client, "job_output", { job_id: jobId, offset });
+        expectOk(page);
+        const raw = textOf(page);
+        combined += bodyOf(raw);
+        pageCount += 1;
+        if (!raw.includes("下次调用用 offset=")) break;
+        const next = nextOffsetOf(raw);
+        expect(next).toBeGreaterThan(offset);
+        offset = next;
       }
-      expect(sawMarker).toBe(true);
-      expect(bodyOf(text2)).toContain("20000");
+      expect(pageCount).toBeGreaterThan(10);
+      expect(combined).toMatch(/^1\n/);
+      expect(combined).toContain("\n10000\n");
+      expect(combined).toContain("\n20000\n");
     },
   );
 

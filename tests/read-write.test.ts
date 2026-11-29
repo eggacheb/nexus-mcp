@@ -386,4 +386,100 @@ describe("read/write 工具", () => {
       expect(textOf(inner)).toContain("only");
     },
   );
+
+  it(
+    "write 区分已新建与已覆盖，并在覆写带 UTF-8 BOM 的文件时保留单个 BOM",
+    { timeout: 15_000 },
+    async () => {
+      const target = "create-vs-overwrite.txt";
+      const created = await callWrite(session.client, { path: target, content: "v1" });
+      expectOk(created);
+      expect(textOf(created)).toContain("已新建");
+      expect(textOf(created)).toContain(target);
+      expect(textOf(created)).toContain("2 字节");
+      // 新建文件不额外加 BOM
+      expect(readFileSync(path.join(root, target))).toEqual(Buffer.from("v1", "utf8"));
+
+      const overwritten = await callWrite(session.client, { path: target, content: "v2-updated" });
+      expectOk(overwritten);
+      expect(textOf(overwritten)).toContain("已覆盖");
+      expect(textOf(overwritten)).toContain(target);
+      expect(textOf(overwritten)).toContain("10 字节");
+
+      // 带 UTF-8 BOM 的已有文件：覆写无 BOM 内容时保留单个 BOM
+      const bomFile = path.join(root, "with-bom.txt");
+      const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+      writeFileSync(bomFile, Buffer.concat([BOM, Buffer.from("old-bom", "utf8")]));
+
+      const keepBom = await callWrite(session.client, { path: "with-bom.txt", content: "new-body" });
+      expectOk(keepBom);
+      expect(textOf(keepBom)).toContain("已覆盖");
+      expect(readFileSync(bomFile)).toEqual(Buffer.concat([BOM, Buffer.from("new-body", "utf8")]));
+
+      // 传入内容本身已带 BOM 时不重复叠加
+      const noDoubleBom = await callWrite(session.client, {
+        path: "with-bom.txt",
+        content: "\uFEFFalready-bom",
+      });
+      expectOk(noDoubleBom);
+      expect(readFileSync(bomFile)).toEqual(
+        Buffer.concat([BOM, Buffer.from("already-bom", "utf8")]),
+      );
+    },
+  );
+
+  it(
+    "所有路径类工具均拒绝异盘与同盘 Windows 盘符相对路径（如 C:sub / D:sub）",
+    { timeout: 25_000 },
+    async () => {
+      const rootDrive = /^[A-Za-z]:/.test(root) ? root[0]!.toUpperCase() : "C";
+      const otherDrive = rootDrive === "C" ? "D" : "C";
+      const candidates = [`${otherDrive}:sub`, `${rootDrive}:sub`, `${rootDrive.toLowerCase()}:foo/bar`];
+
+      for (const badPath of candidates) {
+        const rRead = await callRead(session.client, { path: badPath });
+        expect(rRead.isError).toBe(true);
+        expect(textOf(rRead)).toContain("盘符相对路径");
+
+        const rWrite = await callWrite(session.client, { path: badPath, content: "x" });
+        expect(rWrite.isError).toBe(true);
+        expect(textOf(rWrite)).toContain("盘符相对路径");
+
+        const rEdit = (await session.client.callTool({
+          name: "edit",
+          arguments: { path: badPath, old_string: "a", new_string: "b" },
+        })) as ToolResult;
+        expect(rEdit.isError).toBe(true);
+        expect(textOf(rEdit)).toContain("盘符相对路径");
+
+        const rGlob = (await session.client.callTool({
+          name: "glob",
+          arguments: { pattern: "*.txt", path: badPath },
+        })) as ToolResult;
+        expect(rGlob.isError).toBe(true);
+        expect(textOf(rGlob)).toContain("盘符相对路径");
+
+        const rGrep = (await session.client.callTool({
+          name: "grep",
+          arguments: { pattern: "foo", path: badPath },
+        })) as ToolResult;
+        expect(rGrep.isError).toBe(true);
+        expect(textOf(rGrep)).toContain("盘符相对路径");
+
+        const rBash = (await session.client.callTool({
+          name: "bash",
+          arguments: { command: "pwd", cwd: badPath },
+        })) as ToolResult;
+        expect(rBash.isError).toBe(true);
+        expect(textOf(rBash)).toContain("盘符相对路径");
+
+        const rJob = (await session.client.callTool({
+          name: "job_start",
+          arguments: { command: "pwd", cwd: badPath },
+        })) as ToolResult;
+        expect(rJob.isError).toBe(true);
+        expect(textOf(rJob)).toContain("盘符相对路径");
+      }
+    },
+  );
 });

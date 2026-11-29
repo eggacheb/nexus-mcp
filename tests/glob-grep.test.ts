@@ -203,12 +203,14 @@ describe("glob/grep 工具", () => {
   );
 
   it(
-    "grep 返回文件名、行号和匹配行内容",
+    "grep 返回按文件分组的匹配行内容",
     { timeout: 30_000 },
     async () => {
       const result = await callGrep(session.client, { pattern: "world" });
       expectOk(result);
-      expect(textOf(result)).toContain("src/app.ts:3: const world = 1;");
+      const text = textOf(result);
+      expect(text).toContain("src/app.ts\n");
+      expect(text).toContain("  3: const world = 1;");
     },
   );
 
@@ -222,7 +224,8 @@ describe("glob/grep 工具", () => {
       });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("src/app.ts:");
+      expect(text).toContain("src/app.ts\n");
+      expect(text).toContain("  1: const hello = 'app';");
       expect(text).not.toContain("docs/readme.md");
 
       const insensitive = await callGrep(session.client, {
@@ -231,7 +234,8 @@ describe("glob/grep 工具", () => {
         ignore_case: true,
       });
       expectOk(insensitive);
-      expect(textOf(insensitive)).toContain("src/app.ts:4: Hello Mixed Case");
+      expect(textOf(insensitive)).toContain("src/app.ts\n");
+      expect(textOf(insensitive)).toContain("  4: Hello Mixed Case");
 
       const missing = await callGrep(session.client, {
         pattern: "hello",
@@ -255,7 +259,8 @@ describe("glob/grep 工具", () => {
     async () => {
       const result = await callGrep(session.client, { pattern: "hello", glob: "*.md" });
       expectOk(result);
-      expect(textOf(result)).toContain("docs/readme.md:2: hello markdown");
+      expect(textOf(result)).toContain("docs/readme.md\n");
+      expect(textOf(result)).toContain("  2: hello markdown");
       expect(textOf(result)).not.toContain("src/app.ts");
     },
   );
@@ -273,7 +278,8 @@ describe("glob/grep 工具", () => {
         ignore_case: true,
       });
       expectOk(insensitive);
-      expect(textOf(insensitive)).toContain("src/app.ts:4: Hello Mixed Case");
+      expect(textOf(insensitive)).toContain("src/app.ts\n");
+      expect(textOf(insensitive)).toContain("  4: Hello Mixed Case");
     },
   );
 
@@ -314,9 +320,10 @@ describe("glob/grep 工具", () => {
       expectOk(grepResult);
       const grepText = textOf(grepResult);
       const grepLines = grepText.split("\n");
-      // 100 条匹配行 + 尾注前的空行 + 尾注
+      // 分组格式：文件头只出现一次 + 100 条匹配行
+      expect(grepLines.filter((line) => line === "grepbig.txt")).toHaveLength(1);
       expect(grepLines.filter((line) => line.includes("needle"))).toHaveLength(100);
-      expect(grepLines[99]).toBe("grepbig.txt:100: needle 100");
+      expect(grepText).toContain("  100: needle 100");
       expect(grepText).not.toContain("needle 101");
       expect(grepText).toContain("还有更多");
     },
@@ -343,27 +350,111 @@ describe("glob/grep 工具", () => {
       const result = await callGrep(session.client, { pattern: "hello" });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("src/app.ts:1: const hello = 'app';");
-      expect(text).toContain("src/util.ts:1: export function hello() {}");
-      expect(text).toContain("docs/readme.md:2: hello markdown");
+      expect(text).toContain("src/app.ts\n  1: const hello = 'app';");
+      expect(text).toContain("src/util.ts\n  1: export function hello() {}");
+      expect(text).toContain("docs/readme.md\n  2: hello markdown");
       expect(text).not.toContain("binary.dat");
       expect(text).not.toContain("\uFFFD");
     },
   );
 
   it(
-    "grep 支持 context 参数返回匹配行前后上下文（path:line- 格式）",
+    "grep 支持 context 最大 10 行（按文件分组、上下文行用 line- 标记）",
     { timeout: 15_000 },
     async () => {
+      const ctxFile = path.join(root, "ctx25.txt");
+      const lines = Array.from({ length: 25 }, (_, i) =>
+        i === 12 ? "TARGET_CENTER_LINE" : `line-${i + 1}`,
+      );
+      writeFileSync(ctxFile, lines.join("\n") + "\n", "utf8");
+
       const result = await callGrep(session.client, {
-        path: "docs/readme.md",
-        pattern: "hello markdown",
-        context: 1,
+        path: "ctx25.txt",
+        pattern: "TARGET_CENTER_LINE",
+        context: 10,
       });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("docs/readme.md:1- ");
-      expect(text).toContain("docs/readme.md:2: hello markdown");
+      expect(text).toContain("ctx25.txt\n");
+      expect(text).toContain("  3- line-3");
+      expect(text).toContain("  13: TARGET_CENTER_LINE");
+      expect(text).toContain("  23- line-23");
+      expect(text).not.toContain("  2- line-2");
+    },
+  );
+
+  it(
+    "grep 超长行居中窗口展示第 5000+ 字符处命中，并标注同行多匹配数（含 100+ 上限）",
+    { timeout: 15_000 },
+    async () => {
+      const minFile = path.join(root, "minified.js");
+      const longLine1 =
+        "a".repeat(5200) + "NEEDLE_AT_5200" + "b".repeat(100) + "NEEDLE_AT_5200" + "c".repeat(3000);
+      const longLine2 = "x".repeat(2500) + Array.from({ length: 105 }, () => "TOK").join("_") + "y".repeat(2500);
+      writeFileSync(minFile, `${longLine1}\n${longLine2}\n`, "utf8");
+
+      const r1 = await callGrep(session.client, {
+        path: "minified.js",
+        pattern: "NEEDLE_AT_5200",
+      });
+      expectOk(r1);
+      const t1 = textOf(r1);
+      expect(t1).toContain("1: (2 matches, showing the first) ...");
+      expect(t1).toContain("NEEDLE_AT_5200");
+      expect(t1.length).toBeLessThan(2600);
+
+      const r2 = await callGrep(session.client, {
+        path: "minified.js",
+        pattern: "TOK",
+      });
+      expectOk(r2);
+      expect(textOf(r2)).toContain("2: (100+ matches, showing the first) ...");
+    },
+  );
+
+  it(
+    "grep 叠加 50 KB 整条边界字节上限，截断在完整匹配行且不撑爆上下文",
+    { timeout: 15_000 },
+    async () => {
+      const heavyFile = path.join(root, "heavy.txt");
+      const row = "HEAVY_ROW_" + "Z".repeat(1400);
+      const content = Array.from({ length: 60 }, (_, i) => `${row}_${i}`).join("\n") + "\n";
+      writeFileSync(heavyFile, content, "utf8");
+
+      const result = await callGrep(session.client, {
+        path: "heavy.txt",
+        pattern: "HEAVY_ROW_",
+      });
+      expectOk(result);
+      const text = textOf(result);
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThan(55 * 1024);
+      expect(text).toContain("50 KB");
+      expect(text).toContain("还有更多");
+      expect(text).not.toContain("_59");
+    },
+  );
+
+  it(
+    "grep 支持 literal: true 字面量搜索与以 - 开头的 pattern 隔离",
+    { timeout: 15_000 },
+    async () => {
+      const litFile = path.join(root, "literal.txt");
+      writeFileSync(litFile, "regex=[a-z](1)+$\nflag=--no-config-test\n", "utf8");
+
+      const lit = await callGrep(session.client, {
+        path: "literal.txt",
+        pattern: "[a-z](1)+$",
+        literal: true,
+      });
+      expectOk(lit);
+      expect(textOf(lit)).toContain("1: regex=[a-z](1)+$");
+
+      const dash = await callGrep(session.client, {
+        path: "literal.txt",
+        pattern: "--no-config-test",
+      });
+      expectOk(dash);
+      expect(textOf(dash)).toContain("2: flag=--no-config-test");
     },
   );
 });

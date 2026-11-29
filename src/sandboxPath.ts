@@ -1,26 +1,41 @@
 import path from "node:path";
 
+/** Windows 驱动器相对路径（如 C:sub、d:foo/bar）：盘符后未紧跟 / 或 \，path.resolve 会借进程当前盘目录展开 */
+const WINDOWS_DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
+
+function assertNotDriveRelative(input: string): void {
+  if (WINDOWS_DRIVE_RELATIVE_RE.test(input)) {
+    throw new Error(
+      `非法路径（拒绝 Windows 盘符相对路径）: ${input}；请使用相对沙箱根的路径或完整绝对路径`,
+    );
+  }
+}
+
 /**
- * 必填文件路径（read / write / edit）：仅拦截空串并转为绝对坐标；
+ * 必填文件路径（read / write / edit）：拦截空串与 Windows 盘符相对路径后转为绝对坐标；
  * 遵照 ADR-0001，沙箱边界的词法与真实路径双道校验统一由 Rust 执行层裁决。
  */
 export function resolveRequiredFileTarget(
   root: string,
   filePath: string,
 ): { root: string; path: string } {
-  if (!filePath || filePath.trim() === "") {
+  const trimmed = filePath?.trim() ?? "";
+  if (!trimmed) {
     throw new Error("path 不能为空");
   }
+  assertNotDriveRelative(trimmed);
   return { root, path: path.resolve(root, filePath) };
 }
 
 /**
  * 可选目录参数（bash/job_start 的 cwd、glob/grep 的搜索起点 path）：
- * 未传或纯空白一律回退到沙箱根，非空转为绝对坐标交执行层双道验根。
+ * 未传或纯空白一律回退到沙箱根，非空先拦盘符相对路径再转为绝对坐标交执行层双道验根。
  */
 export function resolveOptionalDir(root: string, dirInput: string | undefined): string {
   const trimmed = dirInput?.trim();
-  return trimmed ? path.resolve(root, trimmed) : root;
+  if (!trimmed) return root;
+  assertNotDriveRelative(trimmed);
+  return path.resolve(root, trimmed);
 }
 
 /** 相对根目录展示，便于把结果喂给模型时更短（Windows 兼容盘符大小写差异） */

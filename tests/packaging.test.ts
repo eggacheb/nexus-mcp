@@ -159,7 +159,7 @@ describe("打包与配置优先级", () => {
     expect(config.port).toBe(8787);
     expect(config.panelPort).toBe(8788);
     expect(config.maxOutputBytes).toBe(64 * 1024);
-    expect(config.defaultTimeoutMs).toBe(120_000);
+    expect(config.defaultTimeoutMs).toBe(45_000);
     expect(config.commandPolicy).toEqual({ allow: [], deny: [], onUnmatched: "deny" });
   });
 

@@ -75,7 +75,7 @@ const DEFAULTS: Omit<AppConfig, "root" | "panelPort" | "commandPolicy"> = {
   token: "",
   shell: "auto",
   maxOutputBytes: 64 * 1024,
-  defaultTimeoutMs: 120_000,
+  defaultTimeoutMs: 45_000,
   logLevel: "info",
   ingressMode: "google",
 };

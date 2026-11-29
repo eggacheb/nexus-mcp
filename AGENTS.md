@@ -25,7 +25,7 @@
 - 自检：`npm run smoke`（起服务、列出工具、调一次 `read`）
 - 本地 CI：`npm run check`（`build` + `lint:rs` + `test:vitest` + `test:rs` + `smoke`，全绿且工作区干净时写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（克隆后执行一次）。`pre-commit` 拦构建产物与常见测试陷阱 + 快速检查（`typecheck` + `lint:rs`）；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过重复执行），别用 `--no-verify` 绕过。
-- **通过本服务自举执行时**：Git Bash 设了 `MSYS_NO_PATHCONV=1` 与 `NO_COLOR=1`，调 pnpm 下的 `npm` 脚本统一写 `npm.cmd`（如 `npm.cmd run build`、`npm.cmd run check`），本地二进制直接走 `./node_modules/.bin/<cmd>`（如 `./node_modules/.bin/tsc`、`./node_modules/.bin/vitest run --pool=vmThreads <file>`，别用 `npx`）；长命令走 `job_start` / `job_output`（`wait_ms` 最长 30000，构建/测试类命令加 `wait_for_exit: true`，响应头自带 `elapsed` 耗时；参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~55s、`deploy-local --reuse-stage` ~15s）；`write` 会自动创建沙箱内缺失父目录，`grep` 支持单文件路径与 `context`（0-5 行上下文），`read` 支持负 `offset` 尾读，`glob` 为并行遍历。
+- **通过本服务自举执行时**：Git Bash 已移除 `MSYS_NO_PATHCONV=1` 硬编码并注入 `NO_COLOR=1` 与防分页器变量，跨盘符 `npm`/`npx`/`pnpm` 可直接运行（若向 Windows 原生工具传 `/flag` 参数，按 Git Bash 惯例写 `//flag` 或单条命令前缀 `MSYS_NO_PATHCONV=1`）；`bash` 默认 45 秒超时自动转入后台任务返回 `job_id`（`kill_on_timeout: true` 可改硬杀），长命令也可直接走 `job_start` / `job_output`（`wait_ms` 最长 30000，构建/测试类命令加 `wait_for_exit: true`，响应头自带 `elapsed` 耗时；参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~55s、`deploy-local --reuse-stage` ~15s）；`write` 会自动创建沙箱内缺失父目录，`grep` 支持单文件路径、`literal` 字面量搜索与 `context`（0-10 行上下文），`read` 支持负 `offset` 尾读，`glob` 为并行遍历。
 
 ## 不能碰
 
@@ -36,7 +36,7 @@
 
 ## 约定
 
-- 工具输出与子进程一律强制 UTF-8：Git Bash 设 `LANG=zh_CN.UTF-8`、`LC_ALL=C.UTF-8`、`MSYS_NO_PATHCONV=1`；pwsh 7 设 `[Console]::OutputEncoding`。`tasklist`/`taskkill` 这类只做 ASCII 匹配的系统工具除外。
+- 工具输出与子进程一律强制 UTF-8：Git Bash 设 `LANG=zh_CN.UTF-8`、`LC_ALL=C.UTF-8`；pwsh 7 设 `[Console]::OutputEncoding`。`tasklist`/`taskkill` 这类只做 ASCII 匹配的系统工具除外。
 - 本机出网走系统代理（`HTTPS_PROXY` 等）。Node 24 的 `fetch` 默认忽略代理环境变量：需要公网请求的代码开 `NODE_USE_ENV_PROXY=1`（`src/index.ts` 已开），别裸写直连探测。
 - 测试不得依赖机器状态：stdio 测试必须显式传 `NEXUS_MCP_CONFIG` 隔离配置，隧道用例用 `NEXUS_TUNNEL_EXTERNAL=off` / `isRunningExternal` 桩与真隧道隔离。
 - 面板状态灯只读本地信号：隧道看 `127.0.0.1:20241/ready` 的 `readyConnections`，不拿公网往返驱动颜色（详见 `docs/tunnel.md`）。

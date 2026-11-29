@@ -81,15 +81,29 @@ fn stderr_merged_and_nonzero_exit_code_preserved() {
 fn timeout_kills_child_and_reports() {
     let _guard = spawn_lock();
     let started = Instant::now();
-    // sleep 10 远大于 5s 断言上限：既留足 Windows Git Bash 启动 + taskkill 开销，
+    // 显式传 kill_on_timeout: true：既留足 Windows Git Bash 启动 + 树杀开销，
     // 又明确证明 300ms 超时确实提前终止了子进程而非等到自然结束
-    let response = handle_request(&bash_line("sleep 10", 300, 64 * 1024));
+    let program = git_bash().expect("本测试需要 Git Bash（或设置 NEXUS_GIT_BASH）");
+    let line = json!({
+        "id": 7,
+        "op": "bash",
+        "command": "sleep 10",
+        "root": env!("CARGO_MANIFEST_DIR"),
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "timeout_ms": 300,
+        "max_output_bytes": 64 * 1024,
+        "kill_on_timeout": true,
+        "shell": { "kind": "git-bash", "program": program }
+    })
+    .to_string();
+    let response = handle_request(&line);
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(5_000),
         "超时应提前终止 sleep 10，实际耗时 {elapsed:?}"
     );
     assert_eq!(response["timed_out"], json!(true));
+    assert_eq!(response["terminated_reason"], json!("timeout"));
     assert_eq!(response["exit_code"], Value::Null);
 }
 
@@ -892,4 +906,41 @@ fn grep_op_accepts_single_file_within_sandbox() {
     assert_eq!(matches[0]["path"], json!("src/only.ts"));
     assert_eq!(matches[0]["line"], json!(2));
     cleanup(&root);
+}
+
+#[test]
+fn pwsh_named_block_detection_and_wrapping() {
+    // 直接顶层命名块（含大小写变体与块注释/单行注释）
+    assert!(has_pwsh_named_block("begin { 'a' } end { 'b' }"));
+    assert!(has_pwsh_named_block("PROCESS { $_ }"));
+    assert!(has_pwsh_named_block("  # comment\n<# block #>\nend { 'done' }"));
+    assert!(has_pwsh_named_block("clean { 'tidy' }"));
+    assert!(has_pwsh_named_block("dynamicparam { @{} }"));
+
+    // 带前导 using / [CmdletBinding()] / param(...)（含嵌套括号与引号）
+    let complex = r#"
+        # leading comment
+        using namespace System.Text
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param(
+            [string]$Name = "a)b",
+            [int]$Count = (1 + 2)
+        );
+        <# block comment #>
+        begin { Write-Output $Name }
+        process { Write-Output $Count }
+    "#;
+    assert!(has_pwsh_named_block(complex));
+    assert_eq!(wrap_pwsh_command(complex), complex);
+
+    // 非命名块：普通命令、命令名以 begin 开头、param 后接普通语句
+    assert!(!has_pwsh_named_block("Write-Output 'hello'"));
+    assert!(!has_pwsh_named_block("echo begin { hi }"));
+    assert!(!has_pwsh_named_block("begin-task { hi }"));
+    assert!(!has_pwsh_named_block("param($x = 1); Write-Output $x"));
+
+    let wrapped = wrap_pwsh_command("cmd /c \"exit 2\"");
+    assert!(wrapped.starts_with("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"));
+    assert!(wrapped.contains("cmd /c \"exit 2\""));
+    assert!(wrapped.ends_with("if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1"));
 }
