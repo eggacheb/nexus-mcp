@@ -22,10 +22,7 @@ impl UnixProcessGroup {
         // SAFETY: 仅调用 async-signal-safe 的 libc::getrlimit / libc::fcntl / libc::close，无堆分配或锁操作
         unsafe {
             command.pre_exec(|| {
-                // SAFETY: fork 后子进程上下文，仅调用 async-signal-safe 系统调用
-                unsafe {
-                    close_inherited_fds();
-                }
+                close_inherited_fds();
                 Ok(())
             });
         }
