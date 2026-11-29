@@ -8,7 +8,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import path from "node:path";
-import { appRoot, isPackaged } from "./paths.js";
+import { appRoot, dataDir as defaultDataDir, isPackaged } from "./paths.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -67,16 +67,18 @@ let trackedLogSize = 0;
  * 1. NEXUS_MCP_LOG_DIR 环境变量
  * 2. 显式设置 NEXUS_MCP_CONFIG 时落 <配置所在目录>/logs/
  * 3. 开发态落 <仓库根>/.scratch/logs/
- * 4. 打包版落 <可执行文件同目录>/logs/
+ * 4. 打包版落 <数据目录>/logs/（Windows 为 exe 同目录，macOS 为 ~/Library/Application Support/nexus-mcp/）
  */
 export function resolveLogDir(options?: {
   env?: NodeJS.ProcessEnv;
   packaged?: boolean;
   rootDir?: string;
+  dataDir?: string;
 }): string {
   const env = options?.env ?? process.env;
   const packaged = options?.packaged ?? isPackaged;
   const rootDir = options?.rootDir ?? appRoot;
+  const packagedDataDir = options?.dataDir ?? options?.rootDir ?? defaultDataDir;
 
   const envLogDir = env.NEXUS_MCP_LOG_DIR?.trim();
   if (envLogDir) return path.resolve(envLogDir);
@@ -84,7 +86,7 @@ export function resolveLogDir(options?: {
   const envConfig = env.NEXUS_MCP_CONFIG?.trim();
   if (envConfig) return path.join(path.dirname(path.resolve(envConfig)), "logs");
 
-  return packaged ? path.join(rootDir, "logs") : path.join(rootDir, ".scratch", "logs");
+  return packaged ? path.join(packagedDataDir, "logs") : path.join(rootDir, ".scratch", "logs");
 }
 
 /** 配置日志器（启动、配置重载或测试注入时调用） */

@@ -6,6 +6,7 @@ import path from "node:path";
 import type { AppConfig, TunnelConfig } from "./config.js";
 import { configFilePath } from "./config.js";
 import { logError, logInfo, logWarn } from "./log.js";
+import { defaultCloudflaredCacheDir } from "./quickTunnel.js";
 
 /** 日志尾部最多保留的行数与读取字节数 */
 const TAIL_LINES = 8;
@@ -58,17 +59,21 @@ function execFileText(command: string, args: string[]): Promise<string> {
   });
 }
 
-/** 用 tasklist 查是否有外部 cloudflared 在跑（与本机 nexus-tunnel.cmd 的判法一致） */
+/** 检查是否有外部 cloudflared 在跑（Windows 用 tasklist，Unix/macOS 用 pgrep -x） */
 async function cloudflaredRunningExternal(): Promise<boolean> {
   try {
-    const stdout = await execFileText("tasklist", [
-      "/FI",
-      "IMAGENAME eq cloudflared.exe",
-      "/FO",
-      "CSV",
-      "/NH",
-    ]);
-    return stdout.toLowerCase().includes("cloudflared.exe");
+    if (process.platform === "win32") {
+      const stdout = await execFileText("tasklist", [
+        "/FI",
+        "IMAGENAME eq cloudflared.exe",
+        "/FO",
+        "CSV",
+        "/NH",
+      ]);
+      return stdout.toLowerCase().includes("cloudflared.exe");
+    }
+    const stdout = await execFileText("pgrep", ["-x", "cloudflared"]);
+    return stdout.trim().length > 0;
   } catch {
     return false;
   }
@@ -102,8 +107,20 @@ function isAlive(child: ChildProcess | undefined): child is ChildProcess & { pid
 }
 
 function defaultCloudflaredPath(): string {
-  const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
-  return path.join(programFilesX86, "cloudflared", "cloudflared.exe");
+  if (process.platform === "win32") {
+    const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+    return path.join(programFilesX86, "cloudflared", "cloudflared.exe");
+  }
+  const candidates = ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"];
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (trimmed) candidates.push(path.join(trimmed, "cloudflared"));
+  }
+  candidates.push(path.join(defaultCloudflaredCacheDir(), "cloudflared"));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "/opt/homebrew/bin/cloudflared";
 }
 
 function defaultTunnelConfigPath(): string {
@@ -216,7 +233,7 @@ export class TunnelManager {
       return { started: false, reason: "已在运行（本面板拉起）", pid: this.child!.pid };
     }
     if (await this.isExternalRunning()) {
-      return { started: false, reason: "已在运行（外部进程，可能是启动文件夹拉起）" };
+      return { started: false, reason: "已在运行（外部进程，可能由系统自启项或其他终端拉起）" };
     }
 
     this.stopping = false;
@@ -264,8 +281,12 @@ export class TunnelManager {
         });
       });
     } else if (await this.isExternalRunning()) {
-      // 外部进程没有句柄，按镜像名结束（与本机 nexus-tunnel.cmd 相同做法）
-      await execFileText("taskkill", ["/IM", "cloudflared.exe", "/F"]).catch(() => undefined);
+      // 外部进程没有句柄，按镜像名结束
+      if (process.platform === "win32") {
+        await execFileText("taskkill", ["/IM", "cloudflared.exe", "/F"]).catch(() => undefined);
+      } else {
+        await execFileText("pkill", ["-x", "cloudflared"]).catch(() => undefined);
+      }
     }
     this.child = undefined;
     logInfo("tunnel.stop");

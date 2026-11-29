@@ -291,7 +291,7 @@ export async function tunnelStatus(
         quick: q,
         state: "connecting",
         label: "下载中",
-        detail: "正在按需下载并校验 cloudflared.exe…",
+        detail: "正在按需下载并校验 cloudflared…",
       };
     }
     if (q.running && q.url) {

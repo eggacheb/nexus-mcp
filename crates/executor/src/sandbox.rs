@@ -11,8 +11,10 @@ use serde_json::Value;
 
 use crate::error_response;
 
-/// 路径与根目录的包含关系（仅 glob 剪枝符号链接时跨模块使用）。
-#[derive(PartialEq)]
+/// 判定 target 与 root 的关系。两个参数必须同一种形态（要么都经 canonicalize、
+/// 要么都是词法形态），否则 `\\?\` verbatim 前缀差异会造成误判。
+/// Windows 与 macOS（默认大小写不敏感 APFS）按小写折叠比较。
+#[derive(Debug, PartialEq)]
 pub(crate) enum Containment {
     /// 目标就是根目录本身
     RootItself,
@@ -22,25 +24,68 @@ pub(crate) enum Containment {
     Outside,
 }
 
-/// 判定 target 与 root 的关系。两个参数必须同一种形态（要么都经 canonicalize、
-/// 要么都是词法形态），否则 `\\?\` verbatim 前缀差异会造成误判。
-/// Windows 文件系统大小写不敏感，比较按小写进行。
 pub(crate) fn classify(root: &Path, target: &Path) -> Containment {
-    #[cfg(windows)]
-    {
-        let r = root.to_string_lossy().to_lowercase();
-        let t = target.to_string_lossy().to_lowercase();
-        if t == r {
+    classify_with_options(root, target, root_is_case_insensitive(root), cfg!(windows))
+}
+
+#[cfg(target_os = "macos")]
+fn root_is_case_insensitive(root: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(root.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: c_path 为有效以 NUL 结尾的 C 字符串；_PC_CASE_SENSITIVE 返回 0 表示不区分大小写，1 表示区分，-1 表示失败（fail-closed）
+    unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn root_is_case_insensitive(_root: &Path) -> bool {
+    cfg!(windows)
+}
+
+#[cfg(test)]
+pub(crate) fn classify_with_case(root: &Path, target: &Path, fold_case: bool) -> Containment {
+    classify_with_options(root, target, fold_case, cfg!(windows))
+}
+
+pub(crate) fn classify_with_options(
+    root: &Path,
+    target: &Path,
+    fold_case: bool,
+    normalize_backslash: bool,
+) -> Containment {
+    if fold_case {
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy();
+            if normalize_backslash {
+                s.replace('\\', "/").to_lowercase()
+            } else {
+                s.to_lowercase()
+            }
+        };
+        let r = norm(root);
+        let t = norm(target);
+        if r.is_empty() || t.is_empty() {
+            return Containment::Outside;
+        }
+        let r_trimmed = r.trim_end_matches('/');
+        let t_trimmed = t.trim_end_matches('/');
+        if t_trimmed == r_trimmed {
             return Containment::RootItself;
         }
-        let r_trimmed = r.trim_end_matches(['\\', '/']);
-        if t.starts_with(r_trimmed) && t[r_trimmed.len()..].starts_with('\\') {
+        if r_trimmed.is_empty() {
+            return if t.starts_with('/') {
+                Containment::Inside
+            } else {
+                Containment::Outside
+            };
+        }
+        if t.starts_with(r_trimmed) && t[r_trimmed.len()..].starts_with('/') {
             return Containment::Inside;
         }
         Containment::Outside
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         if target == root {
             return Containment::RootItself;
         }
@@ -48,6 +93,30 @@ pub(crate) fn classify(root: &Path, target: &Path) -> Containment {
             return Containment::Inside;
         }
         Containment::Outside
+    }
+}
+
+/// 将路径中最近已存在的祖先 canonicalize，并把尚未创建的尾部重新拼回。
+/// 用于在 macOS `/tmp` -> `/private/tmp`、`/var` -> `/private/var` 等系统顶层符号链接下
+/// 做双端 canonicalize 对齐，同时保证用户越界软链仍会被解析到沙箱外而被拒绝。
+fn canonicalize_nearest_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        let name = cursor.file_name()?;
+        tail.push(name.to_os_string());
+        let parent = cursor.parent()?;
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
     }
 }
 
@@ -90,15 +159,22 @@ fn escape_error(input: &str, real: &Path, root: &Path) -> String {
     )
 }
 
-/// 沙箱校验第一道：词法检查。root 必须是词法形态（与 target 同形态，避免
-/// 8.3 短路径与 verbatim 前缀差异造成误判）。目标不存在时（canonicalize
-/// 不可用）也能给出「越界」而不是误导性的「文件不存在」。
-fn ensure_lexically_within(root: &Path, input: &str, target: &Path) -> Result<PathBuf, String> {
-    let normalized = lexical_normalize(target).map_err(|()| escape_error(input, target, root))?;
-    match classify(root, &normalized) {
-        Containment::Outside => Err(escape_error(input, &normalized, root)),
-        _ => Ok(normalized),
+/// 沙箱校验第一道：词法 + 双端 canonicalize 对齐检查。
+/// 兼容 macOS `/tmp` <-> `/private/tmp`、`/var` <-> `/private/var` 等系统顶层软链别名，
+/// 同时拒绝任何用户越界符号链接与 `..` 逃逸。
+fn ensure_lexically_within(root: &SandboxRoot, input: &str, target: &Path) -> Result<PathBuf, String> {
+    let normalized = lexical_normalize(target).map_err(|()| escape_error(input, target, &root.lexical))?;
+    if classify(&root.lexical, &normalized) != Containment::Outside
+        || classify(&root.canonical, &normalized) != Containment::Outside
+    {
+        return Ok(normalized);
     }
+    if let Some(resolved) = canonicalize_nearest_ancestor(&normalized)
+        && classify(&root.canonical, &resolved) != Containment::Outside
+    {
+        return Ok(resolved);
+    }
+    Err(escape_error(input, &normalized, &root.lexical))
 }
 
 /// 根目录的两种形态：词法（与请求路径同形态比较，避开 8.3 短路径/verbatim 差异）
@@ -224,14 +300,22 @@ fn suggest_for_missing(
     if fs::symlink_metadata(normalized).is_ok() {
         return Ok(Vec::new());
     }
-    if classify(&root.lexical, normalized) == Containment::RootItself {
+    let is_root = |p: &Path| {
+        classify(&root.lexical, p) == Containment::RootItself
+            || classify(&root.canonical, p) == Containment::RootItself
+    };
+    let is_outside_both = |p: &Path| {
+        classify(&root.lexical, p) == Containment::Outside
+            && classify(&root.canonical, p) == Containment::Outside
+    };
+    if is_root(normalized) {
         return Ok(Vec::new());
     }
 
     let mut cursor = normalized;
     let mut missing_name: Option<OsString> = None;
     loop {
-        if classify(&root.lexical, cursor) == Containment::RootItself {
+        if is_root(cursor) {
             break;
         }
         let Some(name) = cursor.file_name() else {
@@ -240,7 +324,7 @@ fn suggest_for_missing(
         let Some(parent) = cursor.parent() else {
             return Ok(Vec::new());
         };
-        if classify(&root.lexical, parent) == Containment::Outside {
+        if is_outside_both(parent) {
             return Ok(Vec::new());
         }
         if fs::symlink_metadata(parent).is_ok() {
@@ -301,7 +385,7 @@ fn resolve_existing_within_sandbox(
     } else {
         root.lexical.join(raw_target)
     };
-    let normalized = match ensure_lexically_within(&root.lexical, input, &target) {
+    let normalized = match ensure_lexically_within(root, input, &target) {
         Ok(p) => p,
         Err(message) => return Err(error_response(id, message)),
     };
@@ -414,12 +498,23 @@ pub(crate) fn resolve_write_target(
     let root = resolve_root(root_str, id)?;
     let target = Path::new(path_str);
 
-    // 第一道：词法校验（含「目标就是根目录」的提前拒绝）
+    // 第一道：词法 + 双端 canonicalize 校验（含「目标就是根目录」的提前拒绝）
     let normalized = match lexical_normalize(target) {
         Ok(p) => p,
         Err(()) => return Err(error_response(id, escape_error(path_str, target, &root.lexical))),
     };
-    match classify(&root.lexical, &normalized) {
+    let lexical_rel = classify(&root.lexical, &normalized);
+    let canonical_rel = classify(&root.canonical, &normalized);
+    let effective_rel = if lexical_rel != Containment::Outside {
+        lexical_rel
+    } else if canonical_rel != Containment::Outside {
+        canonical_rel
+    } else if let Some(resolved) = canonicalize_nearest_ancestor(&normalized) {
+        classify(&root.canonical, &resolved)
+    } else {
+        Containment::Outside
+    };
+    match effective_rel {
         Containment::Outside => {
             return Err(error_response(
                 id,
@@ -723,5 +818,72 @@ mod tests {
             let err = resolve_grep_target(root, Some(bad), Some(5)).unwrap_err();
             assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
         }
+    }
+
+    #[test]
+    fn classify_handles_macos_case_insensitive_apfs_and_posix_boundaries() {
+        assert_eq!(
+            classify_with_case(Path::new("/private/tmp/Root"), Path::new("/private/tmp/root"), true),
+            Containment::RootItself
+        );
+        assert_eq!(
+            classify_with_case(Path::new("/private/tmp/Root"), Path::new("/private/tmp/root/sub/a.txt"), true),
+            Containment::Inside
+        );
+        assert_eq!(
+            classify_with_case(Path::new("/private/tmp/Root"), Path::new("/private/tmp/root2/a.txt"), true),
+            Containment::Outside
+        );
+        assert_eq!(
+            classify_with_case(Path::new("/private/tmp/Root"), Path::new("/private/tmp/root/sub/a.txt"), false),
+            Containment::Outside
+        );
+        // macOS / Unix 上反斜杠是合法文件名字符，绝不能当作路径分隔符放行越界兄弟目录
+        assert_eq!(
+            classify_with_options(
+                Path::new("/tmp/app"),
+                Path::new(r"/tmp/app\evil/secret.txt"),
+                true,
+                false,
+            ),
+            Containment::Outside
+        );
+    }
+
+    #[test]
+    fn sandbox_accepts_canonical_alias_and_rejects_outside_escape() {
+        // 用真实临时目录的 canonical 与原路径测试双端 canonicalize 验根（在 macOS 上 /tmp <-> /private/tmp）
+        let base = std::env::temp_dir().join(format!("nexus-sb-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let file = base.join("sub").join("hello.txt");
+        fs::write(&file, "hi").unwrap();
+        let canonical_base = fs::canonicalize(&base).unwrap();
+        let canonical_file = canonical_base.join("sub").join("hello.txt");
+
+        // 传入 canonical_base 作 root、原始 file（或反向）都能通过双端 canonicalize 校验
+        let opened = open_within_sandbox(
+            &canonical_base.to_string_lossy(),
+            &file.to_string_lossy(),
+            Some(1),
+        );
+        assert!(opened.is_ok(), "合法别名路径不应误拒: {opened:?}");
+
+        let opened_rev = open_within_sandbox(
+            &base.to_string_lossy(),
+            &canonical_file.to_string_lossy(),
+            Some(2),
+        );
+        assert!(opened_rev.is_ok(), "反向别名路径不应误拒: {opened_rev:?}");
+
+        let new_target = canonical_base.join("sub").join("newdir").join("new.txt");
+        let write_ok = resolve_write_target(
+            &base.to_string_lossy(),
+            &new_target.to_string_lossy(),
+            Some(3),
+        );
+        assert!(write_ok.is_ok(), "未创建目标的合法别名路径不应误拒: {write_ok:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

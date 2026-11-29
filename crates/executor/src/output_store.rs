@@ -114,11 +114,14 @@ impl SpillWriter {
         let pid = std::process::id();
         let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("out-{ts}-{pid}-{seq}.log"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .ok()?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).ok()?;
         Some(Self {
             path,
             file,

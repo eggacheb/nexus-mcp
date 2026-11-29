@@ -110,7 +110,7 @@ function jobIdOf(text: string): string {
   return match[0];
 }
 
-/** Git Bash 自带的 sleep.exe，拷贝成哨兵进程用 */
+/** Git Bash 自带的 sleep.exe，仅 Windows 拷贝成哨兵进程用 */
 function gitSleepPath(): string {
   const candidates = [
     path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "usr", "bin", "sleep.exe"),
@@ -124,22 +124,39 @@ function gitSleepPath(): string {
   throw new Error(`找不到 Git Bash 的 sleep.exe，试过: ${candidates.join(", ")}`);
 }
 
-/** 哨兵进程的映像名：全系统唯一，tasklist 计数不受并行测试影响 */
+/** 哨兵进程的映像名/唯一标记：全系统唯一，进程计数不受并行测试影响 */
 const SENTRY_IMAGE = "nexus-orphan-sentry.exe";
-/** 孙进程测试的映像名：同样是唯一名，避免和并发测试里的同名进程混淆 */
+const SENTRY_UNIX_PREFIX = "nexus-orphan-sentry";
+const SENTRY_UNIX_SUFFIX = "-unix-300";
+const SENTRY_UNIX_TAG = `${SENTRY_UNIX_PREFIX}${SENTRY_UNIX_SUFFIX}`;
+/** 孙进程测试的映像名/唯一标记：同样是唯一名，避免和并发测试里的同名进程混淆 */
 const GRANDCHILD_IMAGE = "nexus-kill-grandchild.exe";
+const GRANDCHILD_UNIX_PREFIX = "nexus-kill-grandchild";
+const GRANDCHILD_UNIX_SUFFIX = "-unix-60";
+const GRANDCHILD_UNIX_TAG = `${GRANDCHILD_UNIX_PREFIX}${GRANDCHILD_UNIX_SUFFIX}`;
 
-/** 按映像名精确计数：映像名全系统唯一时，计数就是这族进程的条数 */
-function imageProcessCount(image: string): number {
-  const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${image}`, "/FO", "CSV", "/NH"], {
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  return out.split("\n").filter((line) => line.includes(image)).length;
+/** 按映像名/命令行标记精确计数 */
+function imageProcessCount(imageOrTag: string): number {
+  if (process.platform === "win32") {
+    const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${imageOrTag}`, "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    return out.split("\n").filter((line) => line.includes(imageOrTag)).length;
+  }
+  try {
+    const out = execFileSync("pgrep", ["-f", imageOrTag], { encoding: "utf8", timeout: 15_000 });
+    return out
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean).length;
+  } catch {
+    return 0;
+  }
 }
 
 function sentryProcessCount(): number {
-  return imageProcessCount(SENTRY_IMAGE);
+  return imageProcessCount(process.platform === "win32" ? SENTRY_IMAGE : SENTRY_UNIX_TAG);
 }
 
 /** job_kill 回执里的 killed 行 */
@@ -419,11 +436,11 @@ describe("job_start / job_output 工具", () => {
     { timeout: 60_000 },
     async () => {
       const orphanConfig = writeTempConfig();
-      // 独立 root：把 Git Bash 的 sleep.exe 拷成全系统唯一的哨兵名，
-      // 任务跑 300 秒，退出清理后必须消失
+      // 独立 root：Windows 把 Git Bash 的 sleep.exe 拷成唯一哨兵名；Unix 用带唯一标记参数的 node 睡眠进程
       const orphanRoot = mkdtempSync(path.join(os.tmpdir(), "nexus-mcp-jobs-root-"));
-      const sentryBinary = path.join(orphanRoot, SENTRY_IMAGE);
-      copyFileSync(gitSleepPath(), sentryBinary);
+      if (process.platform === "win32") {
+        copyFileSync(gitSleepPath(), path.join(orphanRoot, SENTRY_IMAGE));
+      }
       writeFileSync(
         orphanConfig.path,
         JSON.stringify(
@@ -436,8 +453,12 @@ describe("job_start / job_output 工具", () => {
       const orphanSession = await connectStdio({ NEXUS_MCP_CONFIG: orphanConfig.path });
       try {
         const baseline = sentryProcessCount();
+        const sentryCommand =
+          process.platform === "win32"
+            ? `./${SENTRY_IMAGE} 300`
+            : `TAG="${SENTRY_UNIX_PREFIX}""${SENTRY_UNIX_SUFFIX}"; exec "${process.execPath}" -e "setTimeout(()=>{},300000)" -- "$TAG"`;
         const start = await callTool(orphanSession.client, "job_start", {
-          command: `./${SENTRY_IMAGE} 300`,
+          command: sentryCommand,
         });
         expectOk(start);
         await waitFor(async () => sentryProcessCount() === baseline + 1, 10_000);
@@ -542,7 +563,10 @@ describe("job_kill 工具", () => {
       // 独立 root：把 Windows 原生 ping 拷成全系统唯一的映像名，
       // 孙进程断言按映像名精确计数，不受并发测试影响
       const root = mkdtempSync(path.join(os.tmpdir(), "nexus-mcp-kill-root-"));
-      copyFileSync(windowsPingPath(), path.join(root, GRANDCHILD_IMAGE));
+      const grandchildKey = process.platform === "win32" ? GRANDCHILD_IMAGE : GRANDCHILD_UNIX_TAG;
+      if (process.platform === "win32") {
+        copyFileSync(windowsPingPath(), path.join(root, GRANDCHILD_IMAGE));
+      }
       const childConfig = writeTempConfig();
       writeFileSync(
         childConfig.path,
@@ -551,20 +575,24 @@ describe("job_kill 工具", () => {
       );
       const childSession = await connectStdio({ NEXUS_MCP_CONFIG: childConfig.path });
       try {
-        const baseline = imageProcessCount(GRANDCHILD_IMAGE);
+        const baseline = imageProcessCount(grandchildKey);
+        const grandchildCommand =
+          process.platform === "win32"
+            ? `nohup ./${GRANDCHILD_IMAGE} -n 60 127.0.0.1 >/dev/null 2>&1 & echo grandchild-started; sleep 30`
+            : `TAG="${GRANDCHILD_UNIX_PREFIX}""${GRANDCHILD_UNIX_SUFFIX}"; nohup "${process.execPath}" -e "setTimeout(()=>{},60000)" -- "$TAG" >/dev/null 2>&1 & echo grandchild-started; sleep 30`;
         const start = await callTool(childSession.client, "job_start", {
-          command: `nohup ./${GRANDCHILD_IMAGE} -n 60 127.0.0.1 >/dev/null 2>&1 & echo grandchild-started; sleep 30`,
+          command: grandchildCommand,
         });
         expectOk(start);
         const jobId = jobIdOf(textOf(start));
-        await waitFor(async () => imageProcessCount(GRANDCHILD_IMAGE) === baseline + 1, 15_000);
+        await waitFor(async () => imageProcessCount(grandchildKey) === baseline + 1, 15_000);
 
         const killed = await callTool(childSession.client, "job_kill", { job_id: jobId });
         expectOk(killed);
         expect(killedOf(textOf(killed))).toBe(true);
 
-        // Job Object + taskkill 双保险：detached 孙进程必须一起消失
-        await waitFor(async () => imageProcessCount(GRANDCHILD_IMAGE) === baseline, 15_000, 200);
+        // Windows Job Object + taskkill / Unix 进程组 killpg：detached 孙进程必须一起消失
+        await waitFor(async () => imageProcessCount(grandchildKey) === baseline, 15_000, 200);
       } finally {
         await childSession?.close().catch(() => {});
         // 断言失败时孙进程可能还活着、握着 exe 句柄，清理失败不能盖住原始错误

@@ -3,9 +3,11 @@
 给云端 AI（Gemini 自定义 MCP、ChatGPT 连接器）用的本地 MCP 服务，暴露 9 个稳定工具：
 `read` / `write` / `edit` / `bash` / `glob` / `grep` / `job_start` / `job_output` / `job_kill`。
 
-装在 Windows 上，只监听 `127.0.0.1`，通过内置托盘宿主无黑框常驻，并在浏览器控制面板内提供三层公网接入渠道（单通道互斥）与公网入口安全防护。
+支持 **Windows (x64)** 与 **macOS (Apple Silicon / `darwin-arm64`)**，只监听 `127.0.0.1`，通过内置托盘宿主（Windows 系统托盘 / macOS 菜单栏）常驻，并在浏览器控制面板内提供三层公网接入渠道（单通道互斥）与公网入口安全防护。
 
 ## 快速上手（3 步连上云端 AI）
+
+### Windows (x64)
 
 前往 **[GitHub Releases](https://github.com/eggacheb/nexus-mcp/releases)** 下载最新版本，两个包任选其一（无需安装 Node.js 或 Rust）：
 
@@ -14,11 +16,26 @@
 
 > **首次运行提示**：当前安装包未购买商业代码签名证书，Windows Defender SmartScreen 首次可能会拦截，点「**更多信息 → 仍要运行**」即可放行。发布页同时附带 `SHA256SUMS.txt` 供核对校验和。
 
+### macOS (Apple Silicon / `darwin-arm64`)
+
+推荐通过终端一键安装到 `~/Applications/Nexus MCP.app`（无需安装 Node.js 或 Rust，免浏览器 `com.apple.quarantine` Gatekeeper 弹窗，自动校验 `SHA256SUMS-darwin-arm64.txt`）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install-macos.sh | sh
+open "$HOME/Applications/Nexus MCP.app"
+```
+
+- **菜单栏常驻与数据目录**：启动后常驻顶部菜单栏（Dock 不显示多余图标），配置、凭证、日志与默认 `workspace/` 统一收口于 `~/Library/Application Support/nexus-mcp/`（保持 `.app` 内部只读）；在菜单栏勾选「开机自启」会写入 `~/Library/LaunchAgents/com.nexus-mcp.tray.plist` 并自动注册。
+- **浏览器手动下载放行**：若从 Releases 页面直接用浏览器下载 `nexus-mcp-<版本>-darwin-arm64.zip`（免费 ad-hoc 签名），首次打开前执行一次清除隔离属性命令即可：
+  ```sh
+  xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"
+  ```
+- **Intel Mac**：按 `docs/adr/0014-macos-support-and-zero-cost-distribution.md` 不提供 `darwin-x64` 预编译包，可自行从源码构建。
+
 ### 第一步：安装并启动
 
-安装完成界面默认勾选「**现在启动 nexus-mcp**」（平时也可直接双击桌面图标 `nexus-mcp`）。程序会无黑框常驻右下角系统托盘，待面板就绪后**自动在浏览器打开控制面板**（`http://127.0.0.1:8788`）。
-
-首次启动会在程序目录自动生成 `config.json`（含随机访问令牌）与默认沙箱根目录 `workspace/`。
+- **Windows**：安装完成界面默认勾选「**现在启动 nexus-mcp**」（平时也可双击桌面图标 `nexus-mcp`），无黑框常驻右下角系统托盘，就绪后自动打开控制面板（`http://127.0.0.1:8788`）；首次启动在程序目录生成 `config.json` 与默认沙箱根目录 `workspace/`。
+- **macOS**：安装完成后运行 `open "$HOME/Applications/Nexus MCP.app"` 或从启动台打开，程序仅驻留右上角菜单栏（不占 Dock），就绪后自动打开控制面板；首次启动在 `~/Library/Application Support/nexus-mcp/` 下生成 `config.json` 与默认沙箱根目录 `workspace/`。
 
 ### 第二步：选一种公网接入渠道（单通道互斥）
 
@@ -26,7 +43,7 @@
 
 | 渠道 | 适合场景 | 是否需买域名 | 特点 |
 |---|---|---|---|
-| **临时隧道**（Cloudflare Quick Tunnel） | 首次试用 / 1 分钟跑通 | 否 | 零账号、零配置；点击切换后按需下载固定校验版 `cloudflared.exe`，几秒获得 `https://*.trycloudflare.com`；**重启进程后会换域名** |
+| **临时隧道**（Cloudflare Quick Tunnel） | 首次试用 / 1 分钟跑通 | 否 | 零账号、零配置；点击切换后按需下载固定校验版 `cloudflared`（Windows 为 `cloudflared.exe`，macOS 优先复用 Homebrew 否则自动下载 `darwin-arm64` 版），几秒获得 `https://*.trycloudflare.com`；**重启进程后会换域名** |
 | **Tailscale Funnel** | 零域名费长期使用 | 否 | 本机装好并登录 [Tailscale](https://tailscale.com/download) 后，面板一键开启即得永久固定 `https://<机名>.<tailnet>.ts.net`（无拦截页、无请求数硬上限）；账号首次使用按面板弹出的链接点一下启用即可 |
 | **Cloudflare 命名隧道** | 自有域名最稳方案 | 是 | 兼容既有 `~/.cloudflared/config.yml`，无流量/请求上限，支持 10 秒异常自动拉回；老用户已有 `tunnel` 配置时默认保持此渠道，绝不被本机 Tailscale 覆盖 |
 
@@ -36,7 +53,7 @@
 2. **Gemini 网页版自定义 MCP**：填入 `https://<公网地址>/mcp`，自动跳到 OAuth 授权页后输入面板上的令牌批准即可（首个连接器授权完成后自动开启**配对锁**；后续配对新设备可在面板开启 5 分钟限时配对窗口）。
 3. **ChatGPT 连接器等支持自定义请求头的客户端**：填入相同地址，请求头带 `Authorization: Bearer <令牌>`（如非 Google 官方来源，需先在面板将「公网入口门禁」切至 `any`）。
 
-> `read` / `write` / `edit` / `glob` / `grep` 开箱即用（`grep` 首次自动下载固定校验版 ripgrep 到全局缓存）；`bash` 与 `job_*` 需要本机装有 [Git for Windows](https://git-scm.com/download/win)（或在面板「快捷设置」改用 PowerShell 7 `pwsh`）。
+> `read` / `write` / `edit` / `glob` / `grep` 开箱即用（`grep` 首次优先复用本机/Homebrew `rg`，缺失时自动下载固定校验版 ripgrep 到全局缓存）；`bash` 与 `job_*` 在 Windows 需要 [Git for Windows](https://git-scm.com/download/win)（或 PowerShell 7 `pwsh`），在 macOS 直接复用系统 `/bin/zsh` 或 `/bin/bash`。
 
 ## 9 个工具与并发能力
 
@@ -50,9 +67,9 @@
 | `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回；支持可选 `hidden` 开关（默认 `true` 包含隐藏文件，传 `false` 跳过隐藏文件与目录；`.git` 始终排除） |
 | `grep` | 基于 ripgrep，支持目录或单文件 `path`、`glob` 过滤、`ignore_case`、`literal: true` 字面量搜索与 `context`（0–10 行上下文）；按文件分组输出，超长行提供 2,000 字符居中窗口与同行多匹配计数（含 `100+`），叠加 50 KB 整条边界字节上限 |
 | `bash` | 默认 Git Bash（不硬编码 `MSYS_NO_PATHCONV`，跨盘符 `npm`/`npx`/`pnpm` 开箱即用；`pwsh` 透传原生退出码），统一注入 `NO_COLOR=1`、`PAGER=cat`、`TERM=dumb`；默认 **45 秒**超时自动转入后台任务并返回 `job_id`（抢在云端 60 秒断线前优雅交权；传 `kill_on_timeout: true` 可改为立即树杀）；超大输出自动落盘至沙箱外 `logs/outputs/`（10 MB 上限）并附只读 `job_id` 供 `job_output` 分段回查，退出后 1 秒管道宽限防孙进程卡死 |
-| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object 托管，工具描述动态显示当前配置的 Shell |
+| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object / Unix 进程组托管，工具描述动态显示当前配置的 Shell |
 | `job_output` | 按字节偏移增量读取沙箱外落盘/内存有界输出（单任务 10 MB 上限，启动自动清理旧文件），支持 `wait_ms`（最长 30 秒）、`wait_for_exit`（屏蔽中途零碎输出）、多字节 UTF-8 跨页对齐与 `elapsed` 耗时回报 |
-| `job_kill` | 经 `TerminateJobObject` 毫秒级原子终止整棵进程树（含 detached 孙进程），已结束任务幂等返回退出码与终止原因 |
+| `job_kill` | 经 `TerminateJobObject`（Windows）或 `killpg` 两阶段信号（macOS/Unix）原子终止整棵进程树（含 detached 孙进程），已结束任务幂等返回退出码与终止原因 |
 
 ## 公网安全与鉴权
 
@@ -67,12 +84,16 @@
 
 - **托盘状态灯**：绿灯（正常）、黄灯（启动/连接中或仅本机模式）、红灯（面板/服务异常）。
 - **右键菜单**：打开控制面板、重启服务、启停隧道、打开日志目录、勾选「**开机自启**」、安全退出（优雅停服并连同受管隧道一并关闭）。
-- **静默开机自启**：勾选「开机自启」会在当前用户启动文件夹创建带 `--minimized` 参数的 `nexus-mcp.lnk`，开机静默驻留托盘不弹浏览器；平时手动双击桌面图标则会自动弹出控制面板。
+- **静默开机自启**：勾选「开机自启」会在 Windows 用户启动文件夹创建带 `--minimized` 的 `nexus-mcp.lnk`（在 macOS 写入 `~/Library/LaunchAgents/com.nexus-mcp.tray.plist`），开机静默驻留托盘/菜单栏不弹浏览器；平时手动启动则自动弹出控制面板。
 
 ## 升级与卸载
 
-- **覆盖升级**：直接双击新版 `nexus-mcp_<版本>_x64-setup.exe` 安装即可。安装器会先通过托盘控制端口优雅退出旧托盘（保隧道不断），超时再兜底清理，不会改动 `config.json`、`oauth-store.json`、`sessions-store.json` 与 `workspace/`。
-- **卸载**：走「设置 → 应用 → nexus-mcp」。卸载会优雅停服并清理程序文件、桌面/开始菜单快捷方式、开机自启 `.lnk` 与热切换残留，但**保留 `config.json`、`oauth-store.json`、`sessions-store.json` 与 `workspace/`**。
+- **覆盖升级**：
+  - **Windows**：直接双击新版 `nexus-mcp_<版本>_x64-setup.exe` 安装即可；安装器先经托盘控制端口优雅退出旧托盘（保隧道不断），不改动 `config.json`、`oauth-store.json`、`sessions-store.json` 与 `workspace/`。
+  - **macOS**：重新运行一键安装脚本 `install-macos.sh` 即可原子替换 `~/Applications/Nexus MCP.app`，保留 `~/Library/Application Support/nexus-mcp/` 下的全部配置、凭证与工作区。
+- **卸载**：
+  - **Windows**：走「设置 → 应用 → nexus-mcp」，清理程序文件与快捷方式并保留配置与 `workspace/`。
+  - **macOS**：在菜单栏先退出并取消勾选「开机自启」，删除 `~/Applications/Nexus MCP.app`（如需连同配置与日志一并清除，再删 `~/Library/Application Support/nexus-mcp/`）。
 
 ## 控制面板
 
@@ -90,11 +111,11 @@
 
 ## 配置
 
-优先级：**环境变量 > 程序目录的 config.json > 内置默认**。
+优先级：**环境变量 > 数据目录的 config.json > 内置默认**（Windows 为程序目录，macOS 打包态为 `~/Library/Application Support/nexus-mcp/`）。
 
 | 环境变量 | 对应 config.json 字段 | 说明 |
 |---|---|---|
-| `NEXUS_MCP_CONFIG` | — | 指定配置文件位置，直接顶掉程序目录的 `config.json` |
+| `NEXUS_MCP_CONFIG` | — | 指定配置文件位置，直接顶掉数据目录的 `config.json` |
 | `NEXUS_MCP_TOKEN` | `token` | Bearer 令牌 |
 | `NEXUS_MCP_ROOT` | `root` | 沙箱根目录，越界访问直接报错 |
 | `NEXUS_MCP_PORT` | `port` | MCP 端口，`panelPort` 未配时取 `port + 1` |
@@ -103,8 +124,8 @@
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `transport` | `http` | `stdio` 给本机客户端；打包版 `nexus-server.exe --stdio` 可无视配置强制 stdio |
-| `shell` | `auto` | `bash` / `job_*` 用的 shell，默认自动找 Git Bash，可指明 `pwsh`（PowerShell 7）；`powershell`（5.1）启动即报错 |
+| `transport` | `http` | `stdio` 给本机客户端；打包版 `nexus-server --stdio`（Windows 为 `nexus-server.exe`）可无视配置强制 stdio |
+| `shell` | `auto` | `bash` / `job_*` 用的 shell：Windows 支持 `auto`/`git-bash`/`pwsh`（`powershell` 5.1 启动即报错），macOS 支持 `auto`/`zsh`/`bash` |
 | `ingressMode` | `google` | 公网入口门禁：`google`（仅放行 Google 官方来源与本机回环）或 `any`（放行所有来源），面板支持免重启热切换 |
 | `commandPolicy` | 空 | 命令白/黑名单，见「命令闸门」 |
 | `tunnelMode` | 自动推导 | 激活的公网渠道：`none` / `quick` / `tailscale` / `named`（省略时有 `tunnel` 段推导为 `named`，否则 `none`） |
@@ -159,8 +180,9 @@ node scripts/deploy-local.mjs        # 本机一键热切换（保隧道不断�
 
 | 文件 | 说明 |
 |---|---|
-| `nexus-mcp_<版本>_x64-setup.exe` | NSIS 安装包，含托盘三件套（`nexus-mcp.exe`、`nexus-server.exe`、`nexus-executor.exe`）与 `使用说明.txt` |
-| `nexus-mcp-<版本>-win64.zip` | 绿色便携版，相同四文件平铺 |
+| `nexus-mcp_<版本>_x64-setup.exe` | Windows NSIS 安装包，含托盘三件套（`nexus-mcp.exe`、`nexus-server.exe`、`nexus-executor.exe`）与 `使用说明.txt` |
+| `nexus-mcp-<版本>-win64.zip` | Windows 绿色便携版，相同四文件平铺（校验和见 `SHA256SUMS.txt`） |
+| `nexus-mcp-<版本>-darwin-arm64.zip` | macOS Apple Silicon 预编译包（内含 ad-hoc 签名 `Nexus MCP.app`，校验和见 `SHA256SUMS-darwin-arm64.txt`） |
 
 目录：`src/` TypeScript 协议层、`crates/executor/` Rust 执行层、`crates/tray/` Rust 托盘宿主、`scripts/` 打包/热切换/发布、`docs/adr/` 架构决策记录。动手前读 `AGENTS.md` 与 `GLOSSARY.md`。
 

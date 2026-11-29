@@ -200,7 +200,7 @@ describe("bash 工具", () => {
   );
 
   it(
-    "Git Bash 环境变量按约定设置：不注入 MSYS_NO_PATHCONV，注入防分页器与终端变量",
+    "Shell 环境变量按约定设置：注入防分页器与终端变量，Windows 不注 MSYS_NO_PATHCONV，macOS 不注 LC_ALL=C.UTF-8",
     { timeout: 15_000 },
     async () => {
       const result = await callBash(session.client, {
@@ -208,8 +208,14 @@ describe("bash 工具", () => {
           'echo "$LANG|$LC_ALL|${MSYS_NO_PATHCONV:-UNSET}|$PAGER|$GIT_PAGER|$GH_PAGER|$TERM|${COLORTERM-UNSET}"',
       });
       expectOk(result);
-      expect(textOf(result)).toContain("zh_CN.UTF-8|C.UTF-8|UNSET|cat|cat|cat|dumb|");
-      expect(textOf(result)).not.toContain("dumb|UNSET");
+      const text = textOf(result);
+      if (process.platform === "win32") {
+        expect(text).toContain("zh_CN.UTF-8|C.UTF-8|UNSET|cat|cat|cat|dumb|");
+      } else {
+        expect(text).toContain("|cat|cat|cat|dumb|");
+        expect(text).not.toContain("|C.UTF-8|");
+      }
+      expect(text).not.toContain("dumb|UNSET");
     },
   );
 
@@ -504,7 +510,7 @@ describe("shell 配置校验", () => {
     },
   );
 
-  it(
+  it.runIf(process.platform === "win32")(
     "shell 为 auto 但找不到 Git Bash 时启动即报错",
     { timeout: 20_000 },
     async () => {
@@ -521,7 +527,7 @@ describe("shell 配置校验", () => {
     },
   );
 
-  it(
+  it.runIf(process.platform === "win32")(
     "shell 为 pwsh 时命令经 PowerShell 7 执行且中文不乱码、透传非零退出码且支持命名块",
     { timeout: 25_000 },
     async () => {
@@ -572,17 +578,19 @@ describe("shell 配置校验", () => {
   );
 
   it(
-    "动态工具描述含当前 Shell，且缺 Git Bash 时注册工具不阻断非 shell 工具",
+    "动态工具描述含当前 Shell，且缺默认 Shell 时注册工具不阻断非 shell 工具",
     { timeout: 20_000 },
     async () => {
+      const { configuredShellLabel } = await import("../src/shell.js");
+      const expectedLabel = configuredShellLabel("auto");
       const config = writeTempConfig({ shell: "auto" });
       const session = await connectStdio({ NEXUS_MCP_CONFIG: config.path });
       try {
         const tools = await session.client.listTools();
         const bashTool = tools.tools.find((t) => t.name === "bash");
         const jobStartTool = tools.tools.find((t) => t.name === "job_start");
-        expect(bashTool?.description).toContain("git-bash");
-        expect(jobStartTool?.description).toContain("git-bash");
+        expect(bashTool?.description).toContain(expectedLabel);
+        expect(jobStartTool?.description).toContain(expectedLabel);
       } finally {
         await session.close();
         rmSync(config.dir, { recursive: true, force: true });
@@ -616,4 +624,54 @@ describe("shell 配置校验", () => {
       }
     },
   );
+
+  it("macOS 平台 Shell 解析过滤 fish/nu 并回退 /bin/zsh -> /bin/bash，且工具文案不含 Windows 硬编码", async () => {
+    const {
+      configuredShellLabel,
+      resolveShellForPlatform,
+      supportedShellsForPlatform,
+      validateShellForPlatform,
+    } = await import("../src/shell.js");
+    const { missingExecutorMessage } = await import("../src/executor.js");
+
+    expect(supportedShellsForPlatform("darwin")).toEqual(["auto", "zsh", "bash"]);
+    expect(supportedShellsForPlatform("win32")).toEqual(["auto", "git-bash", "pwsh"]);
+
+    const hasZshAndBash = (p: string) => p === "/bin/zsh" || p === "/bin/bash";
+    const onlyBash = (p: string) => p === "/bin/bash";
+
+    // auto 过滤 fish / nu 回退 /bin/zsh
+    expect(
+      resolveShellForPlatform("auto", "darwin", { SHELL: "/opt/homebrew/bin/fish" }, hasZshAndBash),
+    ).toEqual({ kind: "zsh", program: "/bin/zsh" });
+    expect(
+      resolveShellForPlatform("auto", "darwin", { SHELL: "/opt/homebrew/bin/nu" }, hasZshAndBash),
+    ).toEqual({ kind: "zsh", program: "/bin/zsh" });
+    // 无 /bin/zsh 时回退 /bin/bash
+    expect(
+      resolveShellForPlatform("auto", "darwin", { SHELL: "/opt/homebrew/bin/fish" }, onlyBash),
+    ).toEqual({ kind: "bash", program: "/bin/bash" });
+    // $SHELL 为 bash 时直接沿用
+    expect(
+      resolveShellForPlatform("auto", "darwin", { SHELL: "/bin/bash" }, hasZshAndBash),
+    ).toEqual({ kind: "bash", program: "/bin/bash" });
+
+    // macOS 校验 auto/zsh/bash 放行且不依赖 git-bash
+    expect(() =>
+      validateShellForPlatform("auto", "darwin", false, { SHELL: "/bin/zsh" }, hasZshAndBash),
+    ).not.toThrow();
+    expect(() =>
+      validateShellForPlatform("zsh", "darwin", false, {}, hasZshAndBash),
+    ).not.toThrow();
+    expect(() =>
+      validateShellForPlatform("bash", "darwin", false, {}, onlyBash),
+    ).not.toThrow();
+
+    // 标签与错误提示不含 git-bash 或 nexus-mcp.exe
+    expect(configuredShellLabel("auto", "darwin", { SHELL: "/opt/homebrew/bin/fish" }, hasZshAndBash)).toBe("zsh");
+    expect(configuredShellLabel("auto", "darwin", { SHELL: "/bin/bash" }, hasZshAndBash)).toBe("bash");
+    const msg = missingExecutorMessage("/Applications/Nexus MCP.app/Contents/MacOS/nexus-executor", "darwin", true);
+    expect(msg).not.toContain("nexus-mcp.exe");
+    expect(msg).toContain("nexus-mcp");
+  });
 });

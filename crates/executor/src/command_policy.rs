@@ -60,12 +60,16 @@ struct Segment {
 
 /// opencode util/wildcard.ts 的零依赖 Rust 移植。
 /// `*` 匹配任意序列（含空格与空串）、`?` 匹配单个字符、其余字面量；
-/// `\` 在两侧统一归一成 `/`；Windows 上 ASCII 大小写折叠。
+/// `\` 在两侧统一归一成 `/`；Windows 与 macOS（默认大小写不敏感 APFS）上 ASCII 大小写折叠。
 /// 模式以 " *" 结尾时，裸前缀（无参数）也命中——对应 opencode 的 `" *" → "( .*)?"` 特例。
 pub fn wildcard_match(text: &str, pattern: &str) -> bool {
+    wildcard_match_with_case(text, pattern, cfg!(any(windows, target_os = "macos")))
+}
+
+pub fn wildcard_match_with_case(text: &str, pattern: &str, fold_case: bool) -> bool {
     let normalize = |s: &str| -> Vec<char> {
         let s = s.replace('\\', "/");
-        if cfg!(windows) {
+        if fold_case {
             s.chars().map(|c| c.to_ascii_lowercase()).collect()
         } else {
             s.chars().collect()
@@ -110,30 +114,42 @@ fn match_wildcard(text: &[char], pattern: &[char]) -> bool {
 
 // ── 可执行名归一化 ───────────────────────────────────────────────────────────
 
-/// 可执行名归一化（borrowed from codex shell-command/src/command_safety，
-/// `executable_name_lookup_key` 的 Windows 分支形状）：
-/// 剥路径与盘符 → ASCII 小写 → 去 `.exe/.cmd/.bat/.com` 后缀。
+/// 可执行名归一化（borrowed from codex shell-command/src/command_safety）：
+/// Windows 剥路径与盘符 → ASCII 小写 → 去 `.exe/.cmd/.bat/.com` 后缀；
+/// macOS 剥 `/` 前缀并做 ASCII 小写折叠（防大小写不敏感 APFS 上 `RM -rf` 绕过危险表）。
 pub fn executable_lookup_key(raw: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
+    executable_lookup_key_for_platform(raw, cfg!(windows), cfg!(any(windows, target_os = "macos")))
+}
+
+pub fn executable_lookup_key_for_platform(
+    raw: &str,
+    is_windows: bool,
+    fold_case: bool,
+) -> Option<String> {
+    if is_windows {
         let name = raw.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())?;
         let name = match name.as_bytes() {
             [drive, b':', ..] if drive.is_ascii_alphabetic() => &name[2..],
             _ => name,
         };
-        let name = name.to_ascii_lowercase();
+        let name = if fold_case {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        };
         for suffix in [".exe", ".cmd", ".bat", ".com"] {
             if let Some(stripped) = name.strip_suffix(suffix) {
                 return (!stripped.is_empty()).then(|| stripped.to_string());
             }
         }
         (!name.is_empty()).then_some(name)
-    }
-
-    #[cfg(not(windows))]
-    {
+    } else {
         let name = raw.rsplit('/').next().filter(|name| !name.is_empty())?;
-        Some(name.to_string())
+        Some(if fold_case {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        })
     }
 }
 
@@ -149,7 +165,7 @@ enum ShellKind {
 impl ShellKind {
     fn parse(raw: &str) -> Self {
         match raw {
-            "git-bash" => Self::GitBash,
+            "git-bash" | "bash" | "zsh" => Self::GitBash,
             "pwsh" => Self::Pwsh,
             _ => Self::Other,
         }
@@ -409,19 +425,272 @@ impl<'a> SegmentCollector<'a> {
         let Some(first) = words.first().cloned() else {
             return Ok(words);
         };
-        match first.as_str() {
-            "sudo" => self.strip_wrappers(words[1..].to_vec(), depth + 1),
-            "env" => {
+        let normalized_first = executable_lookup_key(&first);
+        match normalized_first.as_deref() {
+            Some("sudo") => {
                 let mut rest = words[1..].to_vec();
                 while let Some(arg) = rest.first().cloned() {
-                    if arg == "-i" || arg == "--ignore-environment" || is_assignment(&arg) {
-                        rest.remove(0);
-                    } else if arg == "--" {
+                    if arg == "--" {
                         rest.remove(0);
                         break;
+                    }
+                    if let Some(short_flags) = arg.strip_prefix('-') {
+                        if arg.contains('$') || arg.contains('`') {
+                            return Err(format!("sudo 选项含动态展开（{arg}），无法判定将要执行什么"));
+                        }
+                        if matches!(
+                            arg.as_str(),
+                            "--user"
+                                | "--group"
+                                | "--chdir"
+                                | "--close-from"
+                                | "--host"
+                                | "--prompt"
+                                | "--role"
+                                | "--type"
+                                | "--command-timeout"
+                        ) {
+                            rest.remove(0);
+                            if rest.is_empty() {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                        } else if arg.starts_with("--") {
+                            if matches!(
+                                arg.split('=').next().unwrap_or(""),
+                                "--user"
+                                    | "--group"
+                                    | "--chdir"
+                                    | "--close-from"
+                                    | "--host"
+                                    | "--prompt"
+                                    | "--role"
+                                    | "--type"
+                                    | "--command-timeout"
+                                    | "--non-interactive"
+                                    | "--preserve-env"
+                                    | "--set-home"
+                                    | "--reset-timestamp"
+                                    | "--background"
+                                    | "--bell"
+                                    | "--stdin"
+                            ) {
+                                rest.remove(0);
+                            } else if matches!(arg.as_str(), "--version" | "--list") {
+                                return Ok(words);
+                            } else if matches!(arg.as_str(), "--login" | "--shell") {
+                                if rest.len() == 1 {
+                                    return Ok(words);
+                                }
+                                return Err(format!("sudo {arg} 带后续命令参数，无法安全判定将要执行什么"));
+                            } else {
+                                return Err(format!("无法安全解析 sudo 选项（{arg}）"));
+                            }
+                        } else {
+                            // 逐字符解析 POSIX 短选项簇（如 -nu root）
+                            let chars: Vec<char> = short_flags.chars().collect();
+                            if chars.is_empty() {
+                                return Err(format!("无法安全解析 sudo 选项（{arg}）"));
+                            }
+                            let mut consumes_next = false;
+                            let mut keep_original = false;
+                            let mut shell_flag = false;
+                            for (i, ch) in chars.iter().enumerate() {
+                                match ch {
+                                    'u' | 'g' | 'C' | 'D' | 'R' | 'h' | 'p' | 'r' | 't' | 'T' => {
+                                        if i + 1 == chars.len() {
+                                            consumes_next = true;
+                                        }
+                                        break;
+                                    }
+                                    'n' | 'E' | 'H' | 'A' | 'b' | 'B' | 'k' | 'K' | 'P' | 'S' => {}
+                                    'v' | 'V' | 'l' => {
+                                        keep_original = true;
+                                        break;
+                                    }
+                                    'i' | 's' => {
+                                        shell_flag = true;
+                                        break;
+                                    }
+                                    _ => return Err(format!("无法安全解析 sudo 选项（{arg}）")),
+                                }
+                            }
+                            if shell_flag {
+                                if rest.len() == 1 {
+                                    return Ok(words);
+                                }
+                                return Err(format!("sudo {arg} 带后续命令参数，无法安全判定将要执行什么"));
+                            }
+                            if keep_original {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                            if consumes_next {
+                                if rest.is_empty() {
+                                    return Ok(words);
+                                }
+                                rest.remove(0);
+                            }
+                        }
+                    } else if is_assignment(&arg) {
+                        rest.remove(0);
                     } else {
                         break;
                     }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("env") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if arg == "-" {
+                        rest.remove(0);
+                    } else if let Some(short_flags) = arg.strip_prefix('-') {
+                        if arg.contains('$') || arg.contains('`') {
+                            return Err(format!("env 选项含动态展开（{arg}），无法判定将要执行什么"));
+                        }
+                        if matches!(arg.as_str(), "--unset" | "--chdir") {
+                            rest.remove(0);
+                            if rest.is_empty() {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                        } else if arg.starts_with("--") {
+                            if matches!(arg.as_str(), "--version" | "--help") {
+                                return Ok(words);
+                            }
+                            if matches!(
+                                arg.split('=').next().unwrap_or(""),
+                                "--ignore-environment" | "--null" | "--unset" | "--chdir"
+                            ) {
+                                rest.remove(0);
+                            } else {
+                                return Err(format!("无法安全解析 env 选项（{arg}）"));
+                            }
+                        } else {
+                            let chars: Vec<char> = short_flags.chars().collect();
+                            let mut consumes_next = false;
+                            for (i, ch) in chars.iter().enumerate() {
+                                match ch {
+                                    'u' | 'C' | 'P' => {
+                                        if i + 1 == chars.len() {
+                                            consumes_next = true;
+                                        }
+                                        break;
+                                    }
+                                    'i' | '0' => {}
+                                    _ => return Err(format!("无法安全解析 env 选项（{arg}）")),
+                                }
+                            }
+                            rest.remove(0);
+                            if consumes_next {
+                                if rest.is_empty() {
+                                    return Ok(words);
+                                }
+                                rest.remove(0);
+                            }
+                        }
+                    } else if is_assignment(&arg) {
+                        rest.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("command") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if let Some(short_flags) = arg.strip_prefix('-') {
+                        if short_flags.is_empty() {
+                            return Err(format!("无法安全解析 command 选项（{arg}）"));
+                        }
+                        let mut is_query = false;
+                        for ch in short_flags.chars() {
+                            match ch {
+                                'p' => {}
+                                'v' | 'V' => is_query = true,
+                                _ => return Err(format!("无法安全解析 command 选项（{arg}）")),
+                            }
+                        }
+                        if is_query {
+                            return Ok(words);
+                        }
+                        rest.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("exec") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if let Some(short_flags) = arg.strip_prefix('-') {
+                        if arg.contains('$') || arg.contains('`') {
+                            return Err(format!("exec 选项含动态展开（{arg}），无法判定将要执行什么"));
+                        }
+                        let chars: Vec<char> = short_flags.chars().collect();
+                        if chars.is_empty() {
+                            return Err(format!("无法安全解析 exec 选项（{arg}）"));
+                        }
+                        let mut consumes_next = false;
+                        for (i, ch) in chars.iter().enumerate() {
+                            match ch {
+                                'a' => {
+                                    if i + 1 == chars.len() {
+                                        consumes_next = true;
+                                    }
+                                    break;
+                                }
+                                'c' | 'l' => {}
+                                _ => return Err(format!("无法安全解析 exec 选项（{arg}）")),
+                            }
+                        }
+                        rest.remove(0);
+                        if consumes_next {
+                            if rest.is_empty() {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("builtin") => {
+                let mut rest = words[1..].to_vec();
+                if matches!(rest.first().map(String::as_str), Some("--")) {
+                    rest.remove(0);
+                }
+                if rest.is_empty() {
+                    return Ok(words);
                 }
                 self.strip_wrappers(rest, depth + 1)
             }

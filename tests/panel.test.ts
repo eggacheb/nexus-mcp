@@ -600,6 +600,7 @@ describe("快捷设置", () => {
 
   interface SettingsBody {
     shell: string;
+    supportedShells?: string[];
     maxOutputBytes: number;
     defaultTimeoutMs: number;
     tunnelUrl?: string;
@@ -678,13 +679,39 @@ describe("快捷设置", () => {
     30_000,
   );
 
-  it("shell 换成 pwsh：保存后接口返回新值（不牵涉命令执行）", async () => {
-    const response = await postJson(server, "/api/settings", { shell: "pwsh" });
+  it("shell 切换为当前平台支持的非 auto 值：保存后接口返回新值且下发 supportedShells", async () => {
+    const { supportedShellsForPlatform } = await import("../src/shell.js");
+    const initial = await getSettings();
+    expect(initial.supportedShells).toEqual(supportedShellsForPlatform());
+
+    const nextShell = process.platform === "win32" ? "pwsh" : "zsh";
+    const response = await postJson(server, "/api/settings", { shell: nextShell });
     expect(response.status).toBe(200);
-    expect((await getSettings()).shell).toBe("pwsh");
+    expect((await getSettings()).shell).toBe(nextShell);
 
     const disk = JSON.parse(readFileSync(server.configPath, "utf8")) as { shell: string };
-    expect(disk.shell).toBe("pwsh");
+    expect(disk.shell).toBe(nextShell);
+  });
+
+  it("macOS 目录选择（pickFolderForPlatform）调用 osascript 返回 POSIX 路径且用户取消返回空串", async () => {
+    const { pickFolderForPlatform } = await import("../src/panel.js");
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const picked = await pickFolderForPlatform("/Users/dev/work", "darwin", async (cmd, args) => {
+      calls.push({ cmd, args });
+      return "/Users/dev/Selected Folder/\n";
+    });
+    expect(picked).toBe("/Users/dev/Selected Folder");
+    expect(calls[0]?.cmd).toBe("osascript");
+    expect(calls[0]?.args.join(" ")).toContain("choose folder");
+    expect(calls[0]?.args).toContain("on run argv");
+    expect(calls[0]?.args.slice(-2)).toEqual(["--", "/Users/dev/work"]);
+
+    const canceled = await pickFolderForPlatform("/Users/dev/work", "darwin", async () => {
+      const err = new Error("User canceled. (-128)") as NodeJS.ErrnoException;
+      err.code = "1";
+      throw err;
+    });
+    expect(canceled).toBe("");
   });
 
   it("非法输入一律 400，config.json 原样不动", async () => {

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use nexus_tray::hotswap::{CONTROL_FILE_NAME, ControlEndpointInfo};
 use nexus_tray::http_client;
+use nexus_tray::platform;
 
 static SWAP_LOCK: Mutex<()> = Mutex::new(());
 
@@ -150,7 +151,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
     let oauth_content = r#"{"clients":{"c1":"keep-oauth"}}"#;
     fs::write(dir.join("config.json"), &config_content).unwrap();
     fs::write(dir.join("oauth-store.json"), oauth_content).unwrap();
-    fs::write(dir.join("nexus-executor.exe"), b"exec-v1").unwrap();
+    fs::write(dir.join(platform::bin_name("nexus-executor")), b"exec-v1").unwrap();
 
     let runtime_server = dir.join("server-runtime.cjs");
     fs::write(
@@ -165,12 +166,12 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
         make_stub_server_js(mcp_port, panel_port, "v2", &shutdown_log),
     )
     .unwrap();
-    let v2_exec = stage.join("nexus-executor.exe");
+    let v2_exec = stage.join(platform::bin_name("nexus-executor"));
     fs::write(&v2_exec, b"exec-v2").unwrap();
 
     let bad_server = stage.join("server-bad.cjs");
     fs::write(&bad_server, "console.error('boom'); process.exit(42);\n").unwrap();
-    let bad_exec = stage.join("nexus-executor-bad.exe");
+    let bad_exec = stage.join(platform::bin_name("nexus-executor-bad"));
     fs::write(&bad_exec, b"exec-bad").unwrap();
 
     let mutex_name = format!("Local\\nexus-tray-hotswap-{}", std::process::id());
@@ -213,19 +214,20 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
 
     wait_health_contains(mcp_port, "\"v2\"", Duration::from_secs(8));
     let log_file = dir.join("logs").join("hotswap.log");
+    let last_hotswap_file = dir.join("logs").join("last-hotswap.json");
     let v2_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < v2_deadline {
         if let Ok(text) = fs::read_to_string(&log_file)
             && text.contains("hotswap.success")
+            && last_hotswap_file.is_file()
         {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(fs::read(dir.join("nexus-executor.exe")).unwrap(), b"exec-v2");
+    assert_eq!(fs::read(dir.join(platform::bin_name("nexus-executor"))).unwrap(), b"exec-v2");
     let hs_ok: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("logs").join("last-hotswap.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(&last_hotswap_file).unwrap()).unwrap();
     assert_eq!(hs_ok["status"], "ok");
     assert_eq!(hs_ok["mode"], "in-place");
     // 确认换核期间关停旧核传的是 includeTunnel: false（保隧道不断）
@@ -258,7 +260,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
     assert!(rolled_back, "坏产物应触发自动回滚并记录 hotswap.log");
     wait_health_contains(mcp_port, "\"v2\"", Duration::from_secs(6));
     assert_eq!(
-        fs::read(dir.join("nexus-executor.exe")).unwrap(),
+        fs::read(dir.join(platform::bin_name("nexus-executor"))).unwrap(),
         b"exec-v2",
         "执行器也应一并回滚为 v2"
     );

@@ -18,6 +18,7 @@ import {
   validateShell,
 } from "./config.js";
 import { readBody, sendJson as sendJsonRaw } from "./httpHelpers.js";
+import { supportedShellsForPlatform } from "./shell.js";
 import type { LogLevel } from "./log.js";
 import {
   logError,
@@ -151,33 +152,87 @@ function blockUnsafeWrite(req: IncomingMessage, res: ServerResponse, panelPort: 
   return false;
 }
 
-/** 跑一段 PowerShell：优先 pwsh 7（AGENTS.md 的要求），机器上没有就退回自带的 5.1 */
-function runPowerShell(script: string): Promise<string> {
-  const args = ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script];
-  const attempt = (exe: string): Promise<string> =>
-    new Promise((resolve, reject) => {
-      execFile(exe, args, { windowsHide: true, timeout: 180_000 }, (error, stdout) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve(stdout.trim());
-      });
+type CommandRunner = (command: string, args: string[]) => Promise<string>;
+
+function defaultCommandRunner(command: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { windowsHide: true, timeout: 180_000 }, (error, stdout) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(String(stdout ?? ""));
     });
-  return attempt("pwsh.exe").catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-    return attempt("powershell.exe");
   });
 }
 
+/** 跑一段 PowerShell：优先 pwsh 7（AGENTS.md 的要求），机器上没有就退回自带的 5.1 */
+function runPowerShell(script: string, runner: CommandRunner = defaultCommandRunner): Promise<string> {
+  const args = ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script];
+  return runner("pwsh.exe", args)
+    .then((out) => out.trim())
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return runner("powershell.exe", args).then((out) => out.trim());
+    });
+}
+
 /**
- * 弹系统文件夹选择框（Windows）。用户取消时返回空串。
- * 面板在浏览器里，浏览器给不了本地绝对路径，只能借系统对话框。
- *
- * 必须把对话框绑到当前前台窗口当 owner：隐藏进程弹的「孤儿」对话框 z-order 会落到
- * 浏览器后面，用户得先把浏览器缩下去才看得见（2026-11-22 实测反馈）。
+ * 弹系统文件夹选择框（Windows 走 PowerShell WinForms，macOS 走 osascript choose folder）。
+ * 用户取消时返回空串；支持注入 runner 以便自动化测试。
  */
-async function pickFolder(initial: string): Promise<string> {
+export async function pickFolderForPlatform(
+  initial: string,
+  platform: NodeJS.Platform = process.platform,
+  runner: CommandRunner = defaultCommandRunner,
+): Promise<string> {
+  if (platform === "darwin") {
+    const args = [
+      "-e",
+      "on run argv",
+      "-e",
+      "if (count of argv) > 0 then",
+      "-e",
+      "  try",
+      "-e",
+      '    return POSIX path of (choose folder with prompt "选择 nexus-mcp 的沙箱根目录" default location POSIX file (item 1 of argv))',
+      "-e",
+      "  on error number -128",
+      "-e",
+      "    error number -128",
+      "-e",
+      "  on error",
+      "-e",
+      '    return POSIX path of (choose folder with prompt "选择 nexus-mcp 的沙箱根目录")',
+      "-e",
+      "  end try",
+      "-e",
+      "else",
+      "-e",
+      '  return POSIX path of (choose folder with prompt "选择 nexus-mcp 的沙箱根目录")',
+      "-e",
+      "end if",
+      "-e",
+      "end run",
+      "--",
+      ...(initial && initial.startsWith("/") ? [initial] : []),
+    ];
+    try {
+      const stdout = await runner("osascript", args);
+      const trimmed = stdout.trim();
+      return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+    } catch (error) {
+      const msg = (error as Error).message ?? "";
+      if (msg.includes("-128") || /user cancel/i.test(msg)) {
+        return "";
+      }
+      throw error;
+    }
+  }
+  if (platform !== "win32") {
+    throw new Error(`当前平台（${platform}）暂不支持系统文件夹选择框，请手动输入绝对路径`);
+  }
+
   // 单引号字符串里 PowerShell 不展开变量，只要把 ' 变成 ''
   const escaped = initial.replace(/'/g, "''");
   const script = [
@@ -209,7 +264,11 @@ async function pickFolder(initial: string): Promise<string> {
     "}",
     "if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }",
   ].join("\n");
-  return runPowerShell(script);
+  return runPowerShell(script, runner);
+}
+
+async function pickFolder(initial: string): Promise<string> {
+  return pickFolderForPlatform(initial);
 }
 
 export async function startPanel(
@@ -318,6 +377,7 @@ export async function startPanel(
   function settingsPayload() {
     return {
       shell: config.shell,
+      supportedShells: supportedShellsForPlatform(),
       maxOutputBytes: config.maxOutputBytes,
       defaultTimeoutMs: config.defaultTimeoutMs,
       logLevel: config.logLevel,

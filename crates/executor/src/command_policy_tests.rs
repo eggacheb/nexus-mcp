@@ -3,9 +3,9 @@
 //! 覆盖票 08 的验收线：前缀匹配、参数位置、大小写、路径形式、
 //! 内置危险表、白名单未命中策略、fail-closed。
 
-use super::{
-    evaluate, executable_lookup_key, wildcard_match, CommandPolicySpec, Decision, OnUnmatched,
-};
+#[cfg(windows)]
+use super::executable_lookup_key;
+use super::{evaluate, wildcard_match, CommandPolicySpec, Decision, OnUnmatched};
 
 fn spec(allow: &[&str], deny: &[&str], on_unmatched: OnUnmatched) -> CommandPolicySpec {
     CommandPolicySpec {
@@ -61,7 +61,7 @@ fn wildcard_case_insensitive_on_windows() {
 }
 
 #[test]
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn wildcard_case_sensitive_off_windows() {
     assert!(!wildcard_match("GIT PUSH origin dev", "git push *"));
 }
@@ -101,8 +101,43 @@ fn rm_recursive_force_variants_blocked() {
         "rm /tmp/example -f -r",
         "/bin/rm -rf /tmp/example",
         "sudo rm -rf /tmp/example",
+        "sudo -n rm -rf /tmp/example",
+        "sudo -nu root rm -rf /tmp/example",
+        "sudo --user root rm -rf /tmp/example",
+        "/usr/bin/sudo -u root rm -rf /tmp/example",
         "VAR=1 rm -rf /tmp/example",
         "env FOO=1 rm -rf /tmp/example",
+        "/usr/bin/env -u PATH rm -rf /tmp/example",
+        "env -iu PATH rm -rf /tmp/example",
+        "command rm -rf /tmp/example",
+        "exec -cl rm -rf /tmp/example",
+        "builtin exec rm -rf /tmp/example",
+    ] {
+        assert_blocked(command, "递归强制删除");
+    }
+    // env -S 等未知/拆分选项、sudo -s 带命令参数必须 fail-closed 拦截
+    assert!(matches!(
+        evaluate(&CommandPolicySpec::default(), r#"env -S "rm -rf /tmp/x""#, "zsh"),
+        Decision::Deny(_)
+    ));
+    assert!(matches!(
+        evaluate(&CommandPolicySpec::default(), r#"sudo -s "rm -rf /tmp/x""#, "zsh"),
+        Decision::Deny(_)
+    ));
+    // 裸 wrapper（sudo -i / env）不得被剥空后静默放行；常规查询命令（env --version / command -pv git）正常放行
+    let strict = spec(&["git *"], &[], OnUnmatched::Deny);
+    assert!(matches!(evaluate(&strict, "sudo -i", "zsh"), Decision::Deny(_)));
+    assert!(matches!(evaluate(&strict, "env", "zsh"), Decision::Deny(_)));
+    assert!(matches!(
+        evaluate(&CommandPolicySpec::default(), "env --version", "zsh"),
+        Decision::Allow
+    ));
+    assert!(matches!(
+        evaluate(&CommandPolicySpec::default(), "command -pv git", "zsh"),
+        Decision::Allow
+    ));
+    #[cfg(windows)]
+    for command in [
         "RM.EXE -RF x",
         // 未加引号的反斜杠路径会被 bash 当转义吃掉，真实命令必须带引号
         r#""C:\Windows\System32\rm.exe" -rf x"#,
@@ -123,6 +158,7 @@ fn rm_without_force_or_recursion_allowed() {
 fn format_diskpart_reg_delete_blocked() {
     assert_blocked("format c:", "磁盘");
     assert_blocked("format", "磁盘");
+    #[cfg(windows)]
     assert_blocked("FORMAT.COM c: /q", "磁盘");
     assert_blocked("diskpart", "磁盘");
     assert_blocked("diskpart /s wipe.txt", "磁盘");
@@ -141,6 +177,7 @@ fn reg_non_delete_allowed() {
 #[test]
 fn cmd_force_delete_rules_blocked() {
     assert_blocked("cmd /c del /f x.txt", "强制删除");
+    #[cfg(windows)]
     assert_blocked("cmd.exe /c erase /f x.txt", "强制删除");
     assert_blocked("cmd /c rd /s /q tmpdir", "递归删除");
     assert_blocked("cmd /c rmdir /s /q tmpdir", "递归删除");
@@ -503,4 +540,45 @@ fn bash_request_builtin_dangerous_without_policy() {
     assert_eq!(response["ok"], serde_json::json!(false));
     let error = response["error"].as_str().expect("error 应为字符串");
     assert!(error.contains("递归强制删除"), "{error}");
+}
+
+#[test]
+fn zsh_and_bash_use_posix_command_policy_branch() {
+    for kind in ["zsh", "bash"] {
+        let danger = evaluate(&CommandPolicySpec::default(), "rm -rf /tmp/example", kind);
+        let msg = denied_of(danger);
+        assert!(msg.contains("递归强制删除"), "{kind}: {msg}");
+
+        let subshell_deny = evaluate(
+            &CommandPolicySpec {
+                allow: vec![],
+                deny: vec!["git push *".into()],
+                on_unmatched: OnUnmatched::Deny,
+            },
+            "(git push origin main)",
+            kind,
+        );
+        let deny_msg = denied_of(subshell_deny);
+        assert!(deny_msg.contains("git push *"), "{kind}: {deny_msg}");
+    }
+}
+
+#[test]
+fn macos_apfs_case_folding_in_executable_key_and_wildcard() {
+    use crate::command_policy::{executable_lookup_key_for_platform, wildcard_match_with_case};
+    // 模拟 macOS 大小写不敏感 APFS（is_windows = false, fold_case = true）
+    assert_eq!(
+        executable_lookup_key_for_platform("RM", false, true).as_deref(),
+        Some("rm")
+    );
+    assert_eq!(
+        executable_lookup_key_for_platform("/BIN/RM", false, true).as_deref(),
+        Some("rm")
+    );
+    assert_eq!(
+        executable_lookup_key_for_platform("RM", false, false).as_deref(),
+        Some("RM")
+    );
+    assert!(wildcard_match_with_case("RM -RF /tmp/x", "rm *", true));
+    assert!(!wildcard_match_with_case("RM -RF /tmp/x", "rm *", false));
 }

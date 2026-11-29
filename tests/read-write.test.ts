@@ -530,28 +530,30 @@ describe("read/write 工具", () => {
   );
 
   it(
-    "路径解析对 Windows 盘符与反斜杠正确处理",
+    "路径解析对跨平台正斜杠与 Windows 反斜杠正确处理",
     { timeout: 20_000 },
     async () => {
       mkdirSync(path.join(root, "sub"), { recursive: true });
-      const written = await callWrite(session.client, { path: "sub\\back.txt", content: "反斜杠内容" });
+      const targetPath = process.platform === "win32" ? "sub\\back.txt" : "sub/back.txt";
+      const written = await callWrite(session.client, { path: targetPath, content: "路径内容" });
       expectOk(written);
       expect(existsSync(path.join(root, "sub", "back.txt"))).toBe(true);
 
-      const absBackslash = await callRead(session.client, {
+      const absNative = await callRead(session.client, {
         path: path.join(root, "sub", "back.txt"),
       });
-      expectOk(absBackslash);
-      expect(textOf(absBackslash)).toContain("反斜杠内容");
+      expectOk(absNative);
+      expect(textOf(absNative)).toContain("路径内容");
 
       const forwardSlash = await callRead(session.client, {
         path: root.replace(/\\/g, "/") + "/sub/back.txt",
       });
       expectOk(forwardSlash);
-      expect(textOf(forwardSlash)).toContain("反斜杠内容");
+      expect(textOf(forwardSlash)).toContain("路径内容");
 
-      // .. 留在根内时放行
-      const inner = await callRead(session.client, { path: "sub\\..\\crlf.txt" });
+      // .. 留在根内时放行（Windows 额外覆盖反斜杠分隔符）
+      const dotdotPath = process.platform === "win32" ? "sub\\..\\crlf.txt" : "sub/../crlf.txt";
+      const inner = await callRead(session.client, { path: dotdotPath });
       expectOk(inner);
       expect(textOf(inner)).toContain("only");
     },

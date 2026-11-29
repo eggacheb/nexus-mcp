@@ -280,7 +280,7 @@ describe("命令闸门（黑名单与归一化）", () => {
   );
 
   it(
-    "可执行名归一化：大写与 .exe 后缀不影响拦截",
+    "可执行名归一化：大写（及 Windows 下的 .exe 后缀）不影响拦截",
     { timeout: 20_000 },
     async () => {
       const config = writeTempConfig({
@@ -288,9 +288,12 @@ describe("命令闸门（黑名单与归一化）", () => {
       });
       const session = await connectStdio({ NEXUS_MCP_CONFIG: config.path });
       try {
-        const result = await callTool(session.client, "bash", { command: "RM.EXE -RF x" });
-        expect(result.isError).toBe(true);
-        expect(textOf(result)).toContain("递归强制删除");
+        const commands = process.platform === "win32" ? ["RM -RF x", "RM.EXE -RF x"] : ["RM -RF x"];
+        for (const command of commands) {
+          const result = await callTool(session.client, "bash", { command });
+          expect(result.isError).toBe(true);
+          expect(textOf(result)).toContain("递归强制删除");
+        }
       } finally {
         await session.close();
         rmSync(config.dir, { recursive: true, force: true });
@@ -298,7 +301,7 @@ describe("命令闸门（黑名单与归一化）", () => {
     },
   );
 
-  it(
+  it.runIf(process.platform === "win32")(
     "pwsh 模式下非段首括号子表达式与花括号脚本块同样受危险表与白/黑名单约束",
     { timeout: 25_000 },
     async () => {

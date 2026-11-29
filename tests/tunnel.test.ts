@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { cloudflaredBinaryName } from "../src/quickTunnel.js";
 import { TunnelManager } from "../src/tunnel.js";
 import type { TunnelManagerOptions } from "../src/tunnel.js";
-import { startServer } from "./support/server.js";
+import { projectRoot, startServer } from "./support/server.js";
 import type { RunningServer } from "./support/server.js";
 
 const TOKEN = "tunnel-token-3c9f21";
@@ -716,7 +717,7 @@ setInterval(() => {}, 1000);
       expect(res.status).toBe(500);
       const body = (await res.json()) as { error?: string };
       expect(body.error).toContain("校验和");
-      expect(existsSync(path.join(cacheDir, "cloudflared.exe"))).toBe(false);
+      expect(existsSync(path.join(cacheDir, cloudflaredBinaryName()))).toBe(false);
     } finally {
       await badServer.stop();
     }
@@ -740,7 +741,7 @@ setInterval(() => {}, 1000);
         body: JSON.stringify({ action: "mode", mode: "quick" }),
       });
       expect(res.status).toBe(200);
-      expect(existsSync(path.join(cacheDir, "cloudflared.exe"))).toBe(true);
+      expect(existsSync(path.join(cacheDir, cloudflaredBinaryName()))).toBe(true);
 
       const status = (await res.json()) as {
         tunnel: {
@@ -1083,4 +1084,77 @@ setInterval(() => {}, 1000);
       rmSync(workDir, { recursive: true, force: true });
     }
   }, 25_000);
+});
+
+describe("macOS 代理解析、隧道路径与 workflow_dispatch 边界", () => {
+  it("parseScutilProxy 正确解析启用中的 HTTP/HTTPS 代理，未启用或格式异常安全降级", async () => {
+    const { parseScutilProxy } = await import("../src/proxy.js");
+    const sample = `
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : ::1
+}
+`;
+    expect(parseScutilProxy(sample)).toEqual({
+      httpProxy: "http://127.0.0.1:7890",
+      httpsProxy: "http://[::1]:7891",
+      noProxy: ["*.local", "169.254/16"],
+    });
+
+    const disabled = `
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+}
+`;
+    expect(parseScutilProxy(disabled)).toEqual({});
+    expect(parseScutilProxy("not a valid output")).toEqual({});
+
+    const inlineEmptyExceptions = `
+<dictionary> {
+  ExceptionsList : <array> {}
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+}
+`;
+    expect(parseScutilProxy(inlineEmptyExceptions)).toEqual({
+      httpProxy: "http://127.0.0.1:7890",
+    });
+
+    const { mergeNoProxyEnv } = await import("../src/proxy.js");
+    const envWithLower: NodeJS.ProcessEnv = { NO_PROXY: "corp.internal", no_proxy: "dev.local" };
+    mergeNoProxyEnv(envWithLower, ["*.local"]);
+    expect(envWithLower.NO_PROXY).toBe("corp.internal,dev.local,127.0.0.1,localhost,::1,*.local");
+    expect(envWithLower.no_proxy).toBe(envWithLower.NO_PROXY);
+  });
+
+  it("macOS 下 cloudflared 缓存目录收口至 Application Support/nexus-mcp/bin 且不含 .exe", async () => {
+    const { cloudflaredBinaryName, defaultCloudflaredCacheDir } = await import("../src/quickTunnel.js");
+    expect(cloudflaredBinaryName("darwin")).toBe("cloudflared");
+    expect(cloudflaredBinaryName("win32")).toBe("cloudflared.exe");
+    expect(defaultCloudflaredCacheDir("darwin", {}, "/Users/dev")).toBe(
+      "/Users/dev/Library/Application Support/nexus-mcp/bin",
+    );
+  });
+
+  it(".github/workflows/build-macos.yml 仅允许 workflow_dispatch，严禁 push/pull_request 自动 CI", () => {
+    const workflowPath = path.join(projectRoot, ".github", "workflows", "build-macos.yml");
+    expect(existsSync(workflowPath)).toBe(true);
+    const content = readFileSync(workflowPath, "utf8");
+    expect(content).toContain("workflow_dispatch");
+    expect(content).not.toMatch(/^\s*push\s*:/m);
+    expect(content).not.toMatch(/^\s*pull_request\s*:/m);
+    expect(content).not.toMatch(/^\s*schedule\s*:/m);
+  });
 });
