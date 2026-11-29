@@ -520,13 +520,13 @@ describe("HTTP 传输（没有配置令牌）", () => {
   it(
     "超过 30 分钟空闲但仍在 7 天保留期内的持久化会话仍可透明恢复，超 7 天则过期返回 404",
     async () => {
-      const { writeFileSync } = await import("node:fs");
+      const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
       const { spawn } = await import("node:child_process");
       const { projectRoot } = await import("./support/server.js");
       const idleTwoHoursSid = "idle-2h-valid-session-00000001";
       const expiredEightDaysSid = "expired-8d-session-00000002";
       const now = Date.now();
-      const storeDir = path.dirname(server.configPath);
+      const storeDir = mkdtempSync(path.join(os.tmpdir(), "nexus-mcp-idle-ttl-"));
       writeFileSync(
         path.join(storeDir, "sessions-store.json"),
         JSON.stringify(
@@ -540,8 +540,8 @@ describe("HTTP 传输（没有配置令牌）", () => {
         "utf8",
       );
 
-      // 起一个独立端口的新进程验证加载 sessions-store.json 后的恢复与过期边界
-      const altConfigPath = path.join(storeDir, "config-idle-ttl.json");
+      // 起一个独立目录与端口的新进程验证加载 sessions-store.json 后的恢复与过期边界
+      const altConfigPath = path.join(storeDir, "config.json");
       const altPort = server.port + 17;
       const altPanelPort = server.panelPort + 17;
       writeFileSync(
@@ -595,7 +595,17 @@ describe("HTTP 传输（没有配置令牌）", () => {
         });
         expect(eightDaysRes.status).toBe(404);
       } finally {
-        child.kill();
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill();
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 3000);
+            child.once("exit", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        rmSync(storeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     },
     25_000,

@@ -312,16 +312,17 @@ describe("本地控制面板", () => {
       // 2) 面板停止服务：关闭执行器并树杀后台任务
       const stopped = await postJson(server, "/api/service", { action: "stop" });
       expect(stopped.status).toBe(200);
-
-      const deadline = Date.now() + 8_000;
-      while (isPidAlive(pid) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 100));
+      try {
+        const deadline = Date.now() + 8_000;
+        while (isPidAlive(pid) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        expect(isPidAlive(pid)).toBe(false);
+      } finally {
+        // 无论断言是否通过都拉回服务，避免后续共享用例连坐失败
+        const restarted = await postJson(server, "/api/service", { action: "start" });
+        expect(restarted.status).toBe(200);
       }
-      expect(isPidAlive(pid)).toBe(false);
-
-      // 重新启动服务后，旧后台任务记录已随旧执行器清空
-      const restarted = await postJson(server, "/api/service", { action: "start" });
-      expect(restarted.status).toBe(200);
 
       const third = await connectClient(server.mcpUrl);
       const gone = (await third.client.callTool({
