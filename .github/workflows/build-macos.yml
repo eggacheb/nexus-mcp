@@ -46,7 +46,7 @@ jobs:
           components: clippy
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Run full check (build + clippy + vitest + cargo test + smoke)
         run: npm run check
