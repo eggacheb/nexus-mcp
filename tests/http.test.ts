@@ -269,6 +269,58 @@ describe("HTTP 传输（配置了令牌）", () => {
     },
     40_000,
   );
+
+  it(
+    "携带已失效的旧 Mcp-Session-Id 重试 initialize 时忽略旧头并签发新会话",
+    async () => {
+      const reinit = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${TOKEN}`,
+          "mcp-session-id": "stale-expired-session-id",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "reinit-retry", version: "0.1.0" },
+          },
+        }),
+      });
+      expect(reinit.status).toBe(200);
+      const freshSid = reinit.headers.get("mcp-session-id");
+      expect(freshSid).toBeTruthy();
+      expect(freshSid).not.toBe("stale-expired-session-id");
+
+      const listRes = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${TOKEN}`,
+          "mcp-session-id": freshSid as string,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      });
+      expect(listRes.status).toBe(200);
+      expect(await listRes.text()).toContain("read");
+
+      // 清理新会话
+      await fetch(server.mcpUrl, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          "mcp-session-id": freshSid as string,
+        },
+      });
+    },
+    20_000,
+  );
 });
 
 describe("HTTP 传输（没有配置令牌）", () => {
@@ -435,6 +487,17 @@ describe("HTTP 传输（没有配置令牌）", () => {
         const resumedText = await resumed.text();
         expect(resumedText).toContain("read");
 
+        // 4b) 已恢复会话收到 GET /mcp（SSE）应返回 405 而非 404，避免客户端误判会话已终止
+        const resumedGet = await fetch(server.mcpUrl, {
+          method: "GET",
+          headers: {
+            Accept: "text/event-stream",
+            "mcp-session-id": savedSid,
+          },
+        });
+        expect(resumedGet.status).toBe(405);
+        expect(resumedGet.headers.get("allow")).toContain("POST");
+
         // 5) 伪造未知 sid 仍必须拒绝 404
         const forged = await fetch(server.mcpUrl, {
           method: "POST",
@@ -449,6 +512,90 @@ describe("HTTP 传输（没有配置令牌）", () => {
       } finally {
         nextChild.kill();
         await client.close().catch(() => undefined);
+      }
+    },
+    25_000,
+  );
+
+  it(
+    "超过 30 分钟空闲但仍在 7 天保留期内的持久化会话仍可透明恢复，超 7 天则过期返回 404",
+    async () => {
+      const { writeFileSync } = await import("node:fs");
+      const { spawn } = await import("node:child_process");
+      const { projectRoot } = await import("./support/server.js");
+      const idleTwoHoursSid = "idle-2h-valid-session-00000001";
+      const expiredEightDaysSid = "expired-8d-session-00000002";
+      const now = Date.now();
+      const storeDir = path.dirname(server.configPath);
+      writeFileSync(
+        path.join(storeDir, "sessions-store.json"),
+        JSON.stringify(
+          {
+            [idleTwoHoursSid]: now - 2 * 60 * 60 * 1000,
+            [expiredEightDaysSid]: now - 8 * 24 * 60 * 60 * 1000,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      // 起一个独立端口的新进程验证加载 sessions-store.json 后的恢复与过期边界
+      const altConfigPath = path.join(storeDir, "config-idle-ttl.json");
+      const altPort = server.port + 17;
+      const altPanelPort = server.panelPort + 17;
+      writeFileSync(
+        altConfigPath,
+        JSON.stringify({ root: projectRoot, port: altPort, panelPort: altPanelPort }, null, 2),
+        "utf8",
+      );
+      const child = spawn(process.execPath, [path.join(projectRoot, "dist", "index.js")], {
+        cwd: projectRoot,
+        env: { ...process.env, NEXUS_MCP_CONFIG: altConfigPath, NEXUS_TUNNEL_EXTERNAL: "off" },
+        stdio: "ignore",
+      });
+      try {
+        const deadline = Date.now() + 10_000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${altPort}/health`);
+            if (h.status === 200) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // retry
+          }
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        expect(ready).toBe(true);
+
+        const altMcpUrl = `http://127.0.0.1:${altPort}/mcp`;
+        const twoHoursRes = await fetch(altMcpUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "mcp-session-id": idleTwoHoursSid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        expect(twoHoursRes.status).toBe(200);
+        expect(await twoHoursRes.text()).toContain("read");
+
+        const eightDaysRes = await fetch(altMcpUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "mcp-session-id": expiredEightDaysSid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        });
+        expect(eightDaysRes.status).toBe(404);
+      } finally {
+        child.kill();
       }
     },
     25_000,
