@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-executor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "globset",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-tray"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
