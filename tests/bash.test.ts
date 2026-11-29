@@ -503,7 +503,7 @@ describe("shell 配置校验", () => {
       try {
         const stderr = await serverStderr(config.path);
         expect(stderr).toContain("5.1");
-        expect(stderr).toContain("pwsh");
+        expect(stderr).toContain(process.platform === "win32" ? "pwsh" : "zsh");
       } finally {
         rmSync(config.dir, { recursive: true, force: true });
       }

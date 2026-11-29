@@ -675,7 +675,9 @@ fn run_bash(request: &BashRequest) -> Value {
         Ok(status) => status,
         Err(err) => return error_response(Some(request.id), format!("回收子进程失败: {err}")),
     };
-    if let Some(done) = reader_done.take() {
+    if !STDIN_CLOSED.load(Ordering::Acquire)
+        && let Some(done) = reader_done.take()
+    {
         wait_readers_with_grace(done, BASH_READER_GRACE_MS);
     }
 
@@ -1359,7 +1361,7 @@ impl LanePool {
         }
     }
 
-    fn shutdown(&self) {
+    fn shutdown(self) {
         {
             let (lock, cvar) = &*self.shared;
             let mut state = lock.lock().expect("车道锁不应中毒");
@@ -1372,6 +1374,7 @@ impl LanePool {
                 let _ = handle.join();
             }
         }
+        // self 随方法结束被 drop，连同内部持有的 out_tx 一并释放，避免 writer.join() 死锁
     }
 }
 
@@ -1413,9 +1416,15 @@ fn main() {
         }
     }
 
-    // stdin EOF 或写响应失败意味着协议层已离开：置位通知在途 bash 收尾并等待工作线程退出，
-    // 再统一树杀所有仍在跑的后台任务，不留孤儿进程（Windows 侧另有 Job Object 兜底，见 win_job）
+    // stdin EOF 或写响应失败意味着协议层已离开：
+    // 1) 立即置位并先树杀已在跑的后台任务，不让慢 bash 拖慢后台清理；
+    // 2) 关闭双车道（消费 self 释放其持有的 out_tx）并回收 writer 线程；
+    // 3) 再扫一遍后台任务，兜底关停收尾瞬间由 bash 转入的后台任务。
     STDIN_CLOSED.store(true, Ordering::Release);
+    jobs::registry()
+        .lock()
+        .expect("任务注册表锁不应中毒")
+        .kill_all_running();
     control_lane.shutdown();
     ordinary_lane.shutdown();
     drop(out_tx);

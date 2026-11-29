@@ -141,12 +141,36 @@ export async function startServer(options: StartOptions = {}): Promise<RunningSe
     stderr += chunk;
   });
 
+  const stopChildAndClean = async (): Promise<void> => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 3000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    rmSync(configDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  };
+
   try {
     await waitForPort(port);
     await waitForPort(panelPort);
   } catch (error) {
-    child.kill();
-    rmSync(configDir, { recursive: true, force: true });
+    await stopChildAndClean();
     throw new Error(`${(error as Error).message}\n服务输出:\n${stderr}`);
   }
 
@@ -158,12 +182,7 @@ export async function startServer(options: StartOptions = {}): Promise<RunningSe
     configPath,
     stderrText: () => stderr,
     async stop() {
-      child.kill();
-      rmSync(configDir, { recursive: true, force: true });
-      await new Promise<void>((resolve) => {
-        child.once("exit", () => resolve());
-        setTimeout(resolve, 3000);
-      });
+      await stopChildAndClean();
     },
   };
 }
