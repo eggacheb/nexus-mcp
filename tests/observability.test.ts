@@ -84,10 +84,16 @@ describe("票 15.1：鉴权拒绝、OAuth 2.1 与会话生命周期日志", () =
         });
         expect(r2.status).toBe(401);
 
-        // 3. 错误 Bearer 令牌 -> 401
+        // 3. 错误 Bearer 令牌 -> 401（带 CF 来源头，验证脱敏来源字段入日志）
         const r3 = await fetch(authed.mcpUrl, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${wrongToken}` },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${wrongToken}`,
+            "CF-Connecting-IP": "198.51.100.42",
+            "CF-IPCountry": "US",
+            "User-Agent": "Gemini-Test-Probe/1.0",
+          },
           body: "{}",
         });
         expect(r3.status).toBe(401);
@@ -100,6 +106,9 @@ describe("票 15.1：鉴权拒绝、OAuth 2.1 与会话生命周期日志", () =
           expect(text).toContain("[WARN] [auth.deny] status=401 reason=missing_credentials");
           expect(text).toContain("[WARN] [auth.deny] status=401 reason=invalid_scheme");
           expect(text).toContain("[WARN] [auth.deny] status=401 reason=invalid_token");
+          expect(text).toContain("ip=198.51.100.42");
+          expect(text).toContain("country=US");
+          expect(text).toContain("ua=Gemini-Test-Probe/1.0");
           expect(text).not.toContain(token);
           expect(text).not.toContain(wrongToken);
           expect(text.toLowerCase()).not.toContain("authorization");
