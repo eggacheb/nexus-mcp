@@ -66,7 +66,7 @@ describe("票 15.1：鉴权拒绝、OAuth 2.1 与会话生命周期日志", () =
     async () => {
       const token = "auth-secret-tok-1501";
       const wrongToken = "wrong-secret-tok-9999";
-      const authed = await startServer({ token });
+      const authed = await startServer({ token, ingressMode: "any" });
       try {
         // 1. 缺少凭据 -> 401
         const r1 = await fetch(authed.mcpUrl, {
@@ -118,7 +118,7 @@ describe("票 15.1：鉴权拒绝、OAuth 2.1 与会话生命周期日志", () =
       }
 
       // 空令牌模式：代理转发头与非本机 Host 头触发 403
-      const openServer = await startServer({ token: "" });
+      const openServer = await startServer({ token: "", ingressMode: "any" });
       try {
         const proxyRes = await rawHttpRequest(openServer.port, {
           pathname: "/mcp",

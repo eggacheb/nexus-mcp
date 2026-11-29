@@ -275,7 +275,7 @@ describe("HTTP 传输（没有配置令牌）", () => {
   let server: RunningServer;
 
   beforeAll(async () => {
-    server = await startServer();
+    server = await startServer({ ingressMode: "any" });
   }, 30_000);
 
   afterAll(async () => {

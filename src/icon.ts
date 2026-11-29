@@ -55,6 +55,10 @@ const ICON_ROUTES: Record<string, { contentType: string; body: Buffer }> = {
   "/apple-touch-icon.png": { contentType: "image/png", body: ICON_PNG },
 };
 
+export function isIconPath(pathname: string): boolean {
+  return Object.prototype.hasOwnProperty.call(ICON_ROUTES, pathname);
+}
+
 /**
  * 免鉴权响应常见图标路径（GET / HEAD），不刷服务日志。
  * 云端连接器（如 Gemini）常向根域名的 /favicon.ico 抓取图标。

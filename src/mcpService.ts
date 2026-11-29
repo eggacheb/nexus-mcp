@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -8,12 +8,23 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
 import { configFilePath } from "./config.js";
 import { closeExecutor } from "./executor.js";
-import { readBody, sendJson } from "./httpHelpers.js";
-import { handleIconRequest } from "./icon.js";
+import { GoogleCidrMatcher } from "./googleCidr.js";
+import {
+  extractClientIp,
+  hasProxyForwardingHeaders,
+  headerString,
+  isLoopbackAddress,
+  isPublicRequest,
+  readBody,
+  sendJson,
+  sendStealthNotFound,
+} from "./httpHelpers.js";
+import { handleIconRequest, isIconPath } from "./icon.js";
 import { getRuntimeIdentity } from "./status.js";
 import { logDebug, logError, logInfo, logWarn, redactText, summarizeText } from "./log.js";
 import type { LogFieldValue } from "./log.js";
 import { OAuthProvider, safeEqual } from "./oauth.js";
+import type { PairingStatus, RevokeAllResult } from "./oauth.js";
 import { createServer } from "./server.js";
 
 const MCP_PATH = "/mcp";
@@ -26,6 +37,10 @@ const SESSION_HEADER = "mcp-session-id";
 /** 空闲超过这个时长且没有任何请求的会话直接回收，防止客户端异常断开造成泄漏 */
 const IDLE_SESSION_MS = 30 * 60 * 1000;
 const SESSION_SWEEP_MS = 60_000;
+/** /mcp 错误凭据（invalid_token）按 IP 独立滑动窗口防爆破锁定：每分钟超 10 次锁 5 分钟 */
+const INVALID_TOKEN_WINDOW_MS = 60_000;
+const INVALID_TOKEN_LIMIT = 10;
+const INVALID_TOKEN_LOCK_MS = 5 * 60 * 1000;
 
 /** JSON-RPC 自定义错误码，落在服务端保留区间 -32000~-32099 */
 const RPC_AUTH_FAILED = -32001;
@@ -51,12 +66,55 @@ export interface McpService {
   sessionCount(): number;
   /** OAuth 授权入口状态，面板直接展示 */
   oauthInfo(): { available: boolean; url: string };
+  /** 进程内随机生成的公网 /health 探针令牌（供面板可达性探测透传，严禁入日志） */
+  probeToken(): string;
+  /** 公网入口门禁拦截计数（不含静态图标 404） */
+  ingressBlockedCount(): number;
+  /** 当前配对锁状态（锁定态、限时窗口截止时间戳、已授权连接器数） */
+  pairingStatus(): PairingStatus;
+  /** 开启 5 分钟限时配对窗口 */
+  openPairingWindow(durationMs?: number): PairingStatus;
+  /** 立即手动上锁配对锁 */
+  lockPairing(): PairingStatus;
+  /** 吊销全部 OAuth 授权并清空活跃与持久化 MCP 会话 */
+  revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }>;
+  /** 由 panel.ts 同步当前活跃动态公网 URL（临时隧道 / 动态 Tailscale），供 /mcp Host/Origin 校验使用 */
+  setDynamicPublicUrls(urls: string[]): void;
 }
 
-function isLoopback(address: string | undefined): boolean {
-  if (!address) return false;
-  if (address === "::1") return true;
-  return address === "127.0.0.1" || address.startsWith("127.") || address.startsWith("::ffff:127.");
+function parseHostParts(hostHeader: string | undefined): { hostname: string; port: string } | null {
+  if (!hostHeader) return null;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/\\@]/.test(trimmed)) return null;
+
+  if (trimmed.startsWith("[")) {
+    const closeBracket = trimmed.indexOf("]");
+    if (closeBracket < 0) return null;
+    const rest = trimmed.slice(closeBracket + 1);
+    if (rest !== "" && !/^:\d+$/.test(rest)) return null;
+    const hostname = trimmed.slice(1, closeBracket).toLowerCase();
+    return hostname ? { hostname, port: rest ? rest.slice(1) : "" } : null;
+  }
+
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx >= 0) {
+    const portPart = trimmed.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portPart)) return null;
+    const hostname = trimmed.slice(0, colonIdx).toLowerCase();
+    return hostname ? { hostname, port: portPart } : null;
+  }
+  return { hostname: trimmed.toLowerCase(), port: "" };
+}
+
+function parseHostnameFromUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    return new URL(withProto).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -64,47 +122,12 @@ function isLoopback(address: string | undefined): boolean {
  * 或不带转发头的原始 TCP 隧道（如 ssh -R / frp tcp）绕过本机直连限制。
  */
 function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false;
-  const trimmed = hostHeader.trim();
-  if (!trimmed || /[\s/\\@]/.test(trimmed)) return false;
-
-  let hostname: string;
-  if (trimmed.startsWith("[")) {
-    const closeBracket = trimmed.indexOf("]");
-    if (closeBracket < 0) return false;
-    const rest = trimmed.slice(closeBracket + 1);
-    if (rest !== "" && !/^:\d+$/.test(rest)) return false;
-    hostname = trimmed.slice(1, closeBracket).toLowerCase();
-    return hostname === "::1";
-  }
-
-  const colonIdx = trimmed.indexOf(":");
-  if (colonIdx >= 0) {
-    const portPart = trimmed.slice(colonIdx + 1);
-    if (!/^\d+$/.test(portPart)) return false;
-    hostname = trimmed.slice(0, colonIdx).toLowerCase();
-  } else {
-    hostname = trimmed.toLowerCase();
-  }
-
-  if (hostname === "localhost") return true;
+  const parts = parseHostParts(hostHeader);
+  if (!parts) return false;
+  const { hostname } = parts;
+  if (hostname === "::1" || hostname === "localhost") return true;
   if (/^127(?:\.\d{1,3}){3}$/.test(hostname)) {
     return hostname.split(".").every((octet) => Number(octet) <= 255);
-  }
-  return false;
-}
-
-/**
- * 识别经 cloudflared 隧道或反向代理转发进本机回环端口的请求。
- * token 为空时仅允许本机进程直连，一旦带了代理转发头就说明流量可能来自外部入口，必须拒绝。
- */
-function hasProxyForwardingHeaders(req: IncomingMessage): boolean {
-  for (const name of ["cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip", "forwarded"]) {
-    const raw = req.headers[name];
-    const text = Array.isArray(raw) ? raw.join(",") : raw;
-    if (typeof text === "string" && text.trim() !== "") {
-      return true;
-    }
   }
   return false;
 }
@@ -117,23 +140,6 @@ interface AuthFailure {
   oauthError?: string;
 }
 
-function headerString(req: IncomingMessage, name: string): string | undefined {
-  const raw = req.headers[name];
-  const text = Array.isArray(raw) ? raw[0] : raw;
-  const trimmed = typeof text === "string" ? text.trim() : "";
-  return trimmed || undefined;
-}
-
-/** 仅 loopback 直连（经本机 cloudflared 转发）时采信 CF-Connecting-IP */
-function requestClientIp(req: IncomingMessage): string | undefined {
-  const remote = req.socket.remoteAddress;
-  if (isLoopback(remote)) {
-    const cfIp = headerString(req, "cf-connecting-ip");
-    if (cfIp) return cfIp.split(",")[0]?.trim() || remote;
-  }
-  return remote;
-}
-
 /** 脱敏提取请求来源元数据，严禁包含任何凭据或 "authorization" 字样 */
 function extractRequestMeta(req: IncomingMessage, secret: string): Record<string, LogFieldValue> {
   const ua = headerString(req, "user-agent");
@@ -141,7 +147,7 @@ function extractRequestMeta(req: IncomingMessage, secret: string): Record<string
   const host = headerString(req, "host");
   return {
     method: req.method ?? "GET",
-    ip: requestClientIp(req),
+    ip: extractClientIp(req),
     country: headerString(req, "cf-ipcountry"),
     host: host ? summarizeText(host, 80, secret) : undefined,
     origin: origin ? summarizeText(origin, 100, secret) : undefined,
@@ -161,10 +167,11 @@ function extractDebugRequestMeta(
   const cred = !rawCred
     ? "none"
     : rawCred.toLowerCase().startsWith("bearer ")
-      ? "bearer"
+      ? "tok"
       : "other";
   const safePath = pathname.replace(/authorization/gi, "auth");
   const hdrs = Object.keys(req.headers)
+    .filter((k) => k.toLowerCase() !== "x-nexus-probe")
     .map((k) => (k.toLowerCase() === "authorization" ? "auth-hdr" : k.toLowerCase()))
     .sort()
     .join(",");
@@ -188,7 +195,7 @@ function checkAuth(req: IncomingMessage, config: AppConfig, oauth: OAuthProvider
   const remote = req.socket.remoteAddress;
 
   if (!config.token) {
-    if (!isLoopback(remote)) {
+    if (!isLoopbackAddress(remote)) {
       return {
         status: 403,
         reason: "non_loopback",
@@ -376,6 +383,7 @@ function savePersistedSessions(storePath: string, map: Map<string, number>): voi
 
 export function createMcpService(config: AppConfig): McpService {
   const sessions = new Map<string, Session>();
+  const probeSecret = randomBytes(24).toString("base64url");
   let listener: Server | undefined;
   let actualPort = config.port;
   let ready = false;
@@ -395,6 +403,14 @@ export function createMcpService(config: AppConfig): McpService {
   const configDir = path.dirname(configFilePath());
   const oauthStorePath = path.join(configDir, "oauth-store.json");
   const sessionsStorePath = path.join(configDir, "sessions-store.json");
+  const googleCidr = new GoogleCidrMatcher({
+    cachePath: path.join(configDir, "google-cidr-cache.json"),
+    sourceUrl: process.env.NEXUS_GOOGLE_CIDR_URL?.trim() || undefined,
+  });
+  let blockedCount = 0;
+  let dynamicPublicUrls: string[] = [];
+  const invalidTokenHits = new Map<string, number[]>();
+  const invalidTokenLockedUntil = new Map<string, number>();
   const persistedSessions = loadPersistedSessions(sessionsStorePath);
   const resumedLogged = new Set<string>();
 
@@ -478,6 +494,205 @@ export function createMcpService(config: AppConfig): McpService {
     }
   }
 
+  /** 入口门禁（google 模式）按路径返回要求的精确 User-Agent；返回 null 表示该路径不允许公网访问 */
+  function requiredGoogleUserAgent(pathname: string): "Google" | "OpenAuth" | null {
+    if (
+      pathname === MCP_PATH ||
+      pathname === "/.well-known/oauth-protected-resource" ||
+      pathname.startsWith("/.well-known/oauth-protected-resource/") ||
+      pathname === "/.well-known/oauth-authorization-server"
+    ) {
+      return "Google";
+    }
+    if (pathname === "/oauth/register" || pathname === "/oauth/token") {
+      return "OpenAuth";
+    }
+    return null;
+  }
+
+  function blockIngress(req: IncomingMessage, res: ServerResponse, pathname: string, reason: string): void {
+    blockedCount += 1;
+    const safePath = pathname.replace(/authorization/gi, "auth");
+    logDebug("ingress.block", {
+      reason,
+      path: summarizeText(safePath, 120, config.token),
+      ...extractRequestMeta(req, config.token),
+    });
+    sendStealthNotFound(res);
+  }
+
+  /**
+   * 阶段 ①：公网/本机判定与入口门禁（置于 oauth.handle() 与 handleIconRequest() 之前）。
+   * 返回 true 表示放行继续后续路由，返回 false 表示已写完响应。
+   */
+  function enforceIngressGate(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
+    if (!isPublicRequest(req)) {
+      return true;
+    }
+
+    if (pathname === HEALTH_PATH) {
+      if (config.ingressMode === "any") {
+        sendJson(res, 200, { ok: true });
+        return false;
+      }
+      const providedProbe = headerString(req, "x-nexus-probe");
+      if (providedProbe && safeEqual(providedProbe, probeSecret)) {
+        sendJson(res, 200, { ok: true });
+        return false;
+      }
+      blockIngress(req, res, pathname, "health_probe_missing");
+      return false;
+    }
+
+    if (config.ingressMode === "any") {
+      return true;
+    }
+
+    // 公网静态图标路径直接隐身 404，不污染入口门禁拦截计数
+    if (isIconPath(pathname)) {
+      sendStealthNotFound(res);
+      return false;
+    }
+
+    // /oauth/authorize 交由阶段 ② 配对锁判定（开放态豁免 Google IP 与浏览器 Origin: null，锁定态回极简 404）
+    if (pathname === "/oauth/authorize") {
+      return true;
+    }
+
+    const expectedUa = requiredGoogleUserAgent(pathname);
+    if (!expectedUa) {
+      blockIngress(req, res, pathname, "path_not_allowed");
+      return false;
+    }
+
+    const ua = headerString(req, "user-agent");
+    if (ua !== expectedUa) {
+      blockIngress(req, res, pathname, "ua_mismatch");
+      return false;
+    }
+
+    const ip = extractClientIp(req);
+    if (!googleCidr.matches(ip)) {
+      blockIngress(req, res, pathname, "ip_not_google");
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * 阶段 ②：配对锁判定。锁定期间公网访问 /oauth/register 与 /oauth/authorize 一律回极简 404；
+   * 本机直连不受限；已配对连接器的 /oauth/token 与 /mcp 不受影响。
+   */
+  function enforcePairingLock(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
+    if (!isPublicRequest(req)) return true;
+    if (pathname !== "/oauth/register" && pathname !== "/oauth/authorize") return true;
+    if (oauth.isPairingOpen()) return true;
+
+    logDebug("pairing.block", {
+      path: summarizeText(pathname, 120, config.token),
+      ...extractRequestMeta(req, config.token),
+    });
+    sendStealthNotFound(res);
+    return false;
+  }
+
+  function allowedPublicHostnames(): Set<string> {
+    const hosts = new Set<string>();
+    for (const candidate of [config.tunnelUrl, config.tailscaleUrl, ...dynamicPublicUrls]) {
+      const host = parseHostnameFromUrl(candidate);
+      if (host) hosts.add(host);
+    }
+    return hosts;
+  }
+
+  /**
+   * 阶段 ③：/mcp 的 Host 与 Origin 校验（无论是否配置静态 token 均执行）。
+   * 允许回环主机与当前活跃公网隧道主机名；若带 Origin 头则必须与请求 Host 严格同源（含端口，拒绝 Origin: null 与跨站/跨端口 Origin）。
+   */
+  function enforceMcpHostAndOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+    const publicHosts = allowedPublicHostnames();
+    const rawHost = headerString(req, "host");
+    const hostParts = parseHostParts(rawHost);
+    const isLoopbackHost = Boolean(rawHost && isLoopbackHostHeader(rawHost));
+    const isPublicTunnelHost = Boolean(hostParts && publicHosts.has(hostParts.hostname));
+    if (!hostParts || (!isLoopbackHost && !isPublicTunnelHost)) {
+      logWarn("auth.deny", {
+        status: 403,
+        reason: "invalid_host",
+        ...extractRequestMeta(req, config.token),
+      });
+      sendRpcError(res, 403, RPC_AUTH_FAILED, "拒绝非法 Host 头的请求。");
+      return false;
+    }
+
+    if (req.headers.origin !== undefined) {
+      const rawOrigin = headerString(req, "origin");
+      let originOk = false;
+      if (rawOrigin && rawOrigin.toLowerCase() !== "null") {
+        try {
+          const parsed = new URL(rawOrigin);
+          if (parsed.origin === rawOrigin) {
+            const originHostParts = parseHostParts(parsed.host);
+            if (parsed.protocol === "http:" && isLoopbackHost && originHostParts) {
+              const reqPort = hostParts.port || "80";
+              const originPort = originHostParts.port || "80";
+              originOk = originHostParts.hostname === hostParts.hostname && originPort === reqPort;
+            } else if (parsed.protocol === "https:" && isPublicTunnelHost && originHostParts) {
+              const reqPort = hostParts.port || "443";
+              const originPort = originHostParts.port || "443";
+              originOk = originHostParts.hostname === hostParts.hostname && originPort === reqPort;
+            }
+          }
+        } catch {
+          originOk = false;
+        }
+      }
+      if (!originOk) {
+        logWarn("auth.deny", {
+          status: 403,
+          reason: "invalid_origin",
+          ...extractRequestMeta(req, config.token),
+        });
+        sendRpcError(res, 403, RPC_AUTH_FAILED, "拒绝非法 Origin 头的请求。");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sendBruteLocked(req: IncomingMessage, res: ServerResponse): void {
+    logWarn("auth.brute_lock", {
+      status: 429,
+      ...extractRequestMeta(req, config.token),
+    });
+    sendRpcError(res, 429, RPC_AUTH_FAILED, "错误令牌尝试过于频繁，请稍后再试。");
+  }
+
+  function isInvalidTokenLocked(ip: string, now: number): boolean {
+    const until = invalidTokenLockedUntil.get(ip);
+    if (until === undefined) return false;
+    if (now >= until) {
+      invalidTokenLockedUntil.delete(ip);
+      return false;
+    }
+    return true;
+  }
+
+  /** 记录一次 invalid_token 失败；若 1 分钟内超过 10 次则锁定 5 分钟并返回 true */
+  function recordInvalidTokenFailure(ip: string, now: number): boolean {
+    const cutoff = now - INVALID_TOKEN_WINDOW_MS;
+    const recent = (invalidTokenHits.get(ip) ?? []).filter((ts) => ts > cutoff);
+    recent.push(now);
+    if (recent.length > INVALID_TOKEN_LIMIT) {
+      invalidTokenHits.delete(ip);
+      invalidTokenLockedUntil.set(ip, now + INVALID_TOKEN_LOCK_MS);
+      return true;
+    }
+    invalidTokenHits.set(ip, recent);
+    return false;
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const requestUrl = new URL(req.url ?? "/", "http://localhost");
     if (requestUrl.pathname !== HEALTH_PATH && requestUrl.pathname !== "/favicon.ico") {
@@ -489,12 +704,22 @@ export function createMcpService(config: AppConfig): McpService {
       });
     }
 
+    // ① 公网/本机判定与入口门禁（置于 oauth.handle() 与 handleIconRequest() 之前）
+    if (!enforceIngressGate(req, res, requestUrl.pathname)) {
+      return;
+    }
+
+    // ② 配对锁判定
+    if (!enforcePairingLock(req, res, requestUrl.pathname)) {
+      return;
+    }
+
     // OAuth 元数据 / 注册 / 授权 / 令牌端点先于 MCP 端点处理
     if (await oauth.handle(req, res, requestUrl.pathname, requestUrl)) {
       return;
     }
 
-    // 健康检查在鉴权之前：暴露服务存活与非敏感运行指纹，不带任何凭据
+    // 本机直连健康检查：暴露服务存活与非敏感运行指纹，不带任何凭据（公网已在入口门禁处理）
     if (requestUrl.pathname === HEALTH_PATH) {
       sendJson(res, 200, { ok: true, service: "nexus-mcp", ...getRuntimeIdentity() });
       return;
@@ -506,19 +731,41 @@ export function createMcpService(config: AppConfig): McpService {
     }
 
     if (requestUrl.pathname !== MCP_PATH) {
-      sendJson(res, 404, {
-        error: `MCP 端点只有 ${MCP_PATH}，当前请求的是 ${requestUrl.pathname}`,
-      });
+      sendStealthNotFound(res);
+      return;
+    }
+
+    // ③ /mcp 的 Host / Origin 校验（位于入口门禁与配对锁之后、鉴权之前）
+    if (!enforceMcpHostAndOrigin(req, res)) {
+      return;
+    }
+
+    // ④ 鉴权与 invalid_token 独立防爆破锁（仅在携带非空 Authorization 头时检查锁定，不误伤无凭据发现探测）
+    const clientIpKey = extractClientIp(req) ?? "unknown";
+    const now = Date.now();
+    if (config.token && Boolean(headerString(req, "authorization")) && isInvalidTokenLocked(clientIpKey, now)) {
+      sendBruteLocked(req, res);
       return;
     }
 
     const auth = checkAuth(req, config, oauth);
     if (auth) {
-      logWarn("auth.deny", {
+      if (auth.reason === "invalid_token" && recordInvalidTokenFailure(clientIpKey, now)) {
+        sendBruteLocked(req, res);
+        return;
+      }
+      const isExpectedHeadProbe =
+        (req.method ?? "GET").toUpperCase() === "HEAD" && auth.reason === "missing_credentials";
+      const authLogFields = {
         status: auth.status,
         reason: auth.reason,
         ...extractRequestMeta(req, config.token),
-      });
+      };
+      if (isExpectedHeadProbe) {
+        logDebug("auth.deny", authLogFields);
+      } else {
+        logWarn("auth.deny", authLogFields);
+      }
       const headers: Record<string, string> = {};
       if (auth.status === 401) headers["WWW-Authenticate"] = oauth.wwwAuthenticate(auth.oauthError);
       sendRpcError(res, auth.status, RPC_AUTH_FAILED, auth.message, headers);
@@ -650,6 +897,7 @@ export function createMcpService(config: AppConfig): McpService {
     const address = server.address();
     actualPort = typeof address === "object" && address ? address.port : config.port;
     ready = true;
+    googleCidr.startBackgroundRefresh();
     sweeper = setInterval(() => sweepIdleSessions(), SESSION_SWEEP_MS);
     sweeper.unref();
     logInfo("service.start", {
@@ -663,6 +911,7 @@ export function createMcpService(config: AppConfig): McpService {
     const current = listener;
     listener = undefined;
     ready = false;
+    googleCidr.stop();
     if (sweeper) {
       clearInterval(sweeper);
       sweeper = undefined;
@@ -689,6 +938,21 @@ export function createMcpService(config: AppConfig): McpService {
     if (current) logInfo("service.stop", { url: url() });
   }
 
+  async function revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }> {
+    const oauthResult = oauth.revokeAll();
+    const activeSessions = [...sessions.values()];
+    for (const session of activeSessions) {
+      await releaseSession(session, sessions, "client", forgetSession);
+    }
+    sessions.clear();
+    persistedSessions.clear();
+    resumedLogged.clear();
+    savePersistedSessions(sessionsStorePath, persistedSessions);
+    const result = { ...oauthResult, closedSessions: activeSessions.length };
+    logWarn("oauth.revoke_all", result);
+    return result;
+  }
+
   return {
     start,
     stop,
@@ -697,5 +961,14 @@ export function createMcpService(config: AppConfig): McpService {
     url,
     sessionCount: () => sessions.size,
     oauthInfo: () => ({ available: oauth.oauthEnabled(), url: oauth.authorizeUrl() }),
+    probeToken: () => probeSecret,
+    ingressBlockedCount: () => blockedCount,
+    pairingStatus: () => oauth.pairingStatus(),
+    openPairingWindow: (durationMs?: number) => oauth.openPairingWindow(durationMs),
+    lockPairing: () => oauth.lockPairing(),
+    revokeAllAuth,
+    setDynamicPublicUrls: (urls: string[]) => {
+      dynamicPublicUrls = urls.filter((u) => typeof u === "string" && u.trim() !== "");
+    },
   };
 }

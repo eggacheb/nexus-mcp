@@ -150,9 +150,15 @@ export const PANEL_PAGE = `<!doctype html>
       <button id="copy-token" class="ghost">复制</button>
     </div>
     <p class="hint" id="mcp-hint">—</p>
-    <label>OAuth 授权</label>
+    <label>OAuth 授权与配对锁</label>
     <a id="oauth-link" aria-disabled="true">OAuth 授权入口</a>
     <p class="hint" id="oauth-hint">—</p>
+    <p class="hint" id="pairing-status">配对锁：读取中…</p>
+    <div class="row" style="margin-top: 8px;">
+      <button id="pairing-open" class="ghost">开放配对 5 分钟</button>
+      <button id="pairing-lock" class="ghost">立即锁定</button>
+      <button id="oauth-revoke-all" class="danger">吊销全部授权</button>
+    </div>
   </section>
 
   <section class="card" data-block="tunnel">
@@ -217,6 +223,14 @@ export const PANEL_PAGE = `<!doctype html>
         <option value="error">error（仅严重错误）</option>
       </select>
     </div>
+    <label>入口门禁 ingressMode（免重启即时生效）</label>
+    <div class="row">
+      <select id="set-ingress-mode">
+        <option value="google">google（默认，仅放行 Google 官方来源与本机直连）</option>
+        <option value="any">any（兼容 ChatGPT 等其他云端连接器）</option>
+      </select>
+    </div>
+    <p class="hint" id="ingress-blocked">入口门禁：读取中…</p>
     <label>隧道公网地址 tunnelUrl（留空清除）</label>
     <div class="row"><input id="set-tunnel-url" placeholder="https://nexus.example.com/" /></div>
     <label>命令白名单（一行一条通配模式，留空关闭白名单）</label>
@@ -379,6 +393,29 @@ export const PANEL_PAGE = `<!doctype html>
     tailBox.textContent = tailLines.join("\\n");
 
     if (document.activeElement !== rootInput) rootInput.value = s.root;
+
+    var ingressBox = document.getElementById("ingress-blocked");
+    if (ingressBox && s.security) {
+      ingressBox.textContent =
+        "入口门禁：" + s.security.ingressMode + " · 已拦截非允许公网请求 " + s.security.ingressBlockedCount + " 次";
+    }
+    var ingressSelect = document.getElementById("set-ingress-mode");
+    if (ingressSelect && document.activeElement !== ingressSelect && s.security && s.security.ingressMode) {
+      ingressSelect.value = s.security.ingressMode;
+    }
+    var pairingBox = document.getElementById("pairing-status");
+    if (pairingBox && s.security) {
+      var authCount = s.security.authorizedClients || 0;
+      if (s.security.locked) {
+        pairingBox.textContent = "配对锁：已锁定 · 已授权连接器 " + authCount + " 个（公网禁止新配对）";
+      } else if (s.security.openUntil) {
+        var leftSec = Math.max(0, Math.ceil((s.security.openUntil - Date.now()) / 1000));
+        pairingBox.textContent =
+          "配对锁：开放中（剩余 " + leftSec + " 秒）· 已授权连接器 " + authCount + " 个";
+      } else {
+        pairingBox.textContent = "配对锁：首次待配对（自动开放，首个连接器完成授权后自动上锁）";
+      }
+    }
   }
 
   function hasLogSelection() {
@@ -499,6 +536,7 @@ export const PANEL_PAGE = `<!doctype html>
     document.getElementById("set-max-output").value = String(s.maxOutputBytes);
     document.getElementById("set-timeout").value = String(s.defaultTimeoutMs);
     document.getElementById("set-log-level").value = s.logLevel || "info";
+    document.getElementById("set-ingress-mode").value = s.ingressMode || "google";
     document.getElementById("set-tunnel-url").value = s.tunnelUrl || "";
     document.getElementById("set-allow").value = (s.commandPolicy.allow || []).join("\\n");
     document.getElementById("set-deny").value = (s.commandPolicy.deny || []).join("\\n");
@@ -615,6 +653,7 @@ export const PANEL_PAGE = `<!doctype html>
       maxOutputBytes: Number(document.getElementById("set-max-output").value),
       defaultTimeoutMs: Number(document.getElementById("set-timeout").value),
       logLevel: document.getElementById("set-log-level").value,
+      ingressMode: document.getElementById("set-ingress-mode").value,
       tunnelUrl: document.getElementById("set-tunnel-url").value.trim(),
       commandPolicy: {
         allow: lines("set-allow"),
@@ -643,6 +682,23 @@ export const PANEL_PAGE = `<!doctype html>
 
   document.getElementById("reload").addEventListener("click", function () {
     post("/api/service", { action: "reload" });
+  });
+
+  document.getElementById("pairing-open").addEventListener("click", async function () {
+    var data = await post("/api/pairing/open", {});
+    if (data) showAlert("已开放配对窗口 5 分钟，完成后将自动重新上锁", "ok");
+  });
+
+  document.getElementById("pairing-lock").addEventListener("click", async function () {
+    var data = await post("/api/pairing/lock", {});
+    if (data) showAlert("配对锁已锁定", "ok");
+  });
+
+  document.getElementById("oauth-revoke-all").addEventListener("click", function () {
+    armConfirm(this, "吊销全部授权", async function () {
+      var data = await post("/api/oauth/revoke-all", {});
+      if (data) showAlert("已吊销全部 OAuth 授权并清理全部会话，连接器需重新配对", "ok");
+    });
   });
 
   document.getElementById("tunnel-apply").addEventListener("click", async function () {

@@ -14,12 +14,51 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  extractClientIp,
+  readBody,
+  sendHtml as sendBaseHtml,
+  sendJson as sendBaseJson,
+  sendStealthNotFound,
+} from "./httpHelpers.js";
 import { logError, logInfo, logWarn } from "./log.js";
 
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 小时
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 分钟
-const MAX_CLIENTS = 200;
+const DEFAULT_PAIRING_WINDOW_MS = 5 * 60 * 1000; // 5 分钟限时配对窗口
+const DEFAULT_MAX_CLIENTS = 200;
+const REGISTER_RATE_WINDOW_MS = 60_000;
+const REGISTER_RATE_LIMIT = 10;
+
+export interface PairingStatus {
+  locked: boolean;
+  openUntil: number | null;
+  authorizedClients: number;
+}
+
+export interface RevokeAllResult {
+  revokedClients: number;
+  revokedTokens: number;
+  revokedCodes: number;
+}
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+function defaultPairingWindowMs(): number {
+  return readPositiveIntEnv("NEXUS_PAIRING_WINDOW_MS", DEFAULT_PAIRING_WINDOW_MS);
+}
+
+function defaultMaxClients(): number {
+  return readPositiveIntEnv("NEXUS_OAUTH_MAX_CLIENTS", DEFAULT_MAX_CLIENTS);
+}
 const MAX_REDIRECT_URIS = 10;
 const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 /** 同一 IP 每分钟授权令牌输错超过 5 次就锁到窗口结束，挡公网爆破 */
@@ -76,20 +115,8 @@ export function safeEqual(a: string, b: string): boolean {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-/**
- * 限速用的客户端标识。请求只可能从两条路进来：
- * 隧道（cloudflared 在本机转发，socket 是 127.0.0.1）或本机直连。
- * 只有 loopback 直连时才信任 CF-Connecting-IP，外面直连伪造的头不采信。
- */
 function clientIp(req: IncomingMessage): string {
-  const remote = req.socket.remoteAddress ?? "unknown";
-  const loopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-  if (loopback) {
-    const forwarded = req.headers["cf-connecting-ip"];
-    const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (value) return String(value).split(",")[0]?.trim() || remote;
-  }
-  return remote;
+  return extractClientIp(req) ?? "unknown";
 }
 
 function randomToken(prefix: string): string {
@@ -134,13 +161,10 @@ function parseBody(raw: string, contentType = ""): Record<string, any> {
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
+  sendBaseJson(res, status, body, {
     Pragma: "no-cache",
     ...extraHeaders,
   });
-  res.end(JSON.stringify(body));
 }
 
 function sendOAuthError(res: ServerResponse, status: number, error: string, description: string): void {
@@ -148,26 +172,26 @@ function sendOAuthError(res: ServerResponse, status: number, error: string, desc
 }
 
 function sendHtml(res: ServerResponse, status: number, html: string): void {
-  res.writeHead(status, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
+  sendBaseHtml(res, status, html, {
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action *; frame-ancestors 'none'",
-    "Referrer-Policy": "no-referrer",
   });
-  res.end(html);
 }
 
 export class OAuthProvider {
   private store: OAuthStore;
   private codes = new Map<string, PendingCode>();
   private approvalFailures = new Map<string, { count: number; windowStart: number }>();
+  private registerHits = new Map<string, number[]>();
+  private pairingOpenUntil: number | null = null;
+  private readonly maxClients: number;
   private readonly opts: OAuthProviderOptions;
   private readonly now: () => number;
 
   constructor(opts: OAuthProviderOptions) {
     this.opts = opts;
     this.now = opts.now ?? Date.now;
+    this.maxClients = defaultMaxClients();
     this.store = this.load();
   }
 
@@ -231,6 +255,71 @@ export class OAuthProvider {
   }
 
   // ---------------------------------------------------------------- 对外 API
+
+  private expirePairingWindow(): void {
+    if (this.pairingOpenUntil !== null && this.now() >= this.pairingOpenUntil) {
+      this.pairingOpenUntil = null;
+    }
+  }
+
+  /** 持有至少一个未过期 access/refresh token 的已授权连接器 ID 集合 */
+  authorizedClientIds(): Set<string> {
+    const now = this.now();
+    const active = new Set<string>();
+    for (const map of [this.store.accessTokens, this.store.refreshTokens]) {
+      for (const entry of Object.values(map)) {
+        if (entry.exp > now && this.store.clients[entry.client_id]) {
+          active.add(entry.client_id);
+        }
+      }
+    }
+    return active;
+  }
+
+  authorizedClientCount(): number {
+    return this.authorizedClientIds().size;
+  }
+
+  /** 0 已授权连接器自动放行首次配对，或在 5 分钟限时窗口内放行 */
+  isPairingOpen(): boolean {
+    this.expirePairingWindow();
+    return this.authorizedClientCount() === 0 || this.pairingOpenUntil !== null;
+  }
+
+  pairingStatus(): PairingStatus {
+    this.expirePairingWindow();
+    const authorizedClients = this.authorizedClientCount();
+    const openUntil = this.pairingOpenUntil;
+    return {
+      locked: authorizedClients > 0 && openUntil === null,
+      openUntil,
+      authorizedClients,
+    };
+  }
+
+  openPairingWindow(durationMs = defaultPairingWindowMs()): PairingStatus {
+    this.pairingOpenUntil = this.now() + durationMs;
+    return this.pairingStatus();
+  }
+
+  lockPairing(): PairingStatus {
+    this.pairingOpenUntil = null;
+    return this.pairingStatus();
+  }
+
+  /** 一键吊销全部 OAuth 连接器、令牌与待兑换授权码，并立即落盘清空 oauth-store.json */
+  revokeAll(): RevokeAllResult {
+    const revokedClients = Object.keys(this.store.clients).length;
+    const revokedTokens =
+      Object.keys(this.store.accessTokens).length + Object.keys(this.store.refreshTokens).length;
+    const revokedCodes = this.codes.size;
+
+    this.store = { clients: {}, accessTokens: {}, refreshTokens: {} };
+    this.codes.clear();
+    this.pairingOpenUntil = null;
+    this.persist();
+    return { revokedClients, revokedTokens, revokedCodes };
+  }
 
   validateAccessToken(token: string): boolean {
     if (!this.oauthEnabled()) return false;
@@ -307,8 +396,8 @@ export class OAuthProvider {
       await this.handleToken(req, res);
       return true;
     }
-    if (pathname.startsWith("/oauth/") || pathname.startsWith("/.well-known/oauth")) {
-      sendOAuthError(res, 405, "invalid_request", "不支持的 OAuth 端点或方法");
+    if (pathname === "/oauth" || pathname.startsWith("/oauth/") || pathname.startsWith("/.well-known/oauth")) {
+      sendStealthNotFound(res);
       return true;
     }
     return false;
@@ -316,7 +405,27 @@ export class OAuthProvider {
 
   // ---------------------------------------------------------------- 动态注册
 
+  private checkRegisterRateLimit(req: IncomingMessage): boolean {
+    const ip = clientIp(req);
+    const now = this.now();
+    const cutoff = now - REGISTER_RATE_WINDOW_MS;
+    const recent = (this.registerHits.get(ip) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= REGISTER_RATE_LIMIT) {
+      this.registerHits.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    this.registerHits.set(ip, recent);
+    return true;
+  }
+
   private async handleRegister(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.checkRegisterRateLimit(req)) {
+      logWarn("oauth.register.rate_limited", { ip: clientIp(req) });
+      sendOAuthError(res, 429, "too_many_requests", "注册请求过于频繁，请稍后再试。");
+      return;
+    }
+
     let raw: string;
     try {
       raw = await readBody(req, MAX_OAUTH_BODY_BYTES);
@@ -349,12 +458,22 @@ export class OAuthProvider {
       return;
     }
 
-    // 超容量时挤掉最早的动态客户端，防止注册接口把磁盘撑爆
-    const dynamicClients = Object.values(this.store.clients);
-    if (dynamicClients.length >= MAX_CLIENTS) {
-      dynamicClients.sort((a, b) => a.created_at - b.created_at);
-      for (const client of dynamicClients.slice(0, dynamicClients.length - MAX_CLIENTS + 1)) {
-        delete this.store.clients[client.client_id];
+    // 超容量时优先淘汰不持有活跃令牌的僵尸注册记录，绝不淘汰已授权活跃连接器
+    this.prune();
+    const allClients = Object.values(this.store.clients);
+    if (allClients.length >= this.maxClients) {
+      const activeIds = this.authorizedClientIds();
+      const zombies = allClients
+        .filter((client) => !activeIds.has(client.client_id))
+        .sort((a, b) => a.created_at - b.created_at);
+      const needEvict = allClients.length - this.maxClients + 1;
+      if (zombies.length < needEvict) {
+        logWarn("oauth.register.capacity_full", { active: activeIds.size, max: this.maxClients });
+        sendOAuthError(res, 429, "too_many_requests", "已授权连接器数量已达上限，无法继续注册。");
+        return;
+      }
+      for (const zombie of zombies.slice(0, needEvict)) {
+        delete this.store.clients[zombie.client_id];
       }
     }
 
@@ -593,7 +712,10 @@ export class OAuthProvider {
         return;
       }
       logInfo("oauth.token.issue", { client_id: client.client_id, grant: "code" });
-      sendJson(res, 200, this.issueTokens(client.client_id));
+      const tokens = this.issueTokens(client.client_id);
+      // 首次配对或窗口期内新连接器签发令牌后立即自动上锁
+      this.pairingOpenUntil = null;
+      sendJson(res, 200, tokens);
       return;
     }
 
@@ -669,19 +791,4 @@ button.secondary{background:transparent;color:inherit;border:1px solid #999}
 code{font-size:12px;word-break:break-all}
 </style></head><body><div class="card"><h1>${escapeHtml(title)}</h1>${body}</div></body></html>`;
   }
-}
-
-async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.on("data", (chunk: Buffer) => {
-      body += chunk.toString("utf8");
-      if (body.length > maxBytes) {
-        req.destroy();
-        reject(new Error("请求体过大"));
-      }
-    });
-    req.on("end", () => resolve(body));
-    req.on("error", reject);
-  });
 }
