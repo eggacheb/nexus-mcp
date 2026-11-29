@@ -10,6 +10,7 @@ mod glob_search;
 mod grep_search;
 mod head_tail_buffer;
 mod jobs;
+mod output_store;
 mod ripgrep;
 mod sandbox;
 mod string;
@@ -29,9 +30,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[cfg(test)]
 use head_tail_buffer::{HeadTailBuffer, format_output_omission_marker};
+use output_store::OutputSink;
 use sandbox::{open_within_sandbox, resolve_work_dir, resolve_write_target};
-use string::{aligned_tail, truncated_prefix};
+#[cfg(test)]
+use string::aligned_tail;
+use string::truncated_prefix;
 
 use edit_match::{
     CRLF, Match, find_occurrences, match_view, miss_hint, region_replacement,
@@ -39,6 +44,8 @@ use edit_match::{
 
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const POLL_INTERVAL_MS: u64 = 10;
+/// bash 主进程退出后等待 stdout/stderr 读取线程排空的共享宽限期（防孙进程继承管道句柄卡死）
+const BASH_READER_GRACE_MS: u64 = 1_000;
 /// 协议层关闭 stdin 或父进程退出时由读线程置位，让阻塞中的同步 bash 立即感知并树杀收尾
 static STDIN_CLOSED: AtomicBool = AtomicBool::new(false);
 /// read 单次返回行数上限，与工具 schema 的 limit 上限一致（防御性重复）
@@ -66,6 +73,8 @@ struct BashRequest {
     shell: ShellSpec,
     #[serde(default)]
     policy: Option<command_policy::CommandPolicySpec>,
+    #[serde(default)]
+    kill_on_timeout: bool,
 }
 
 /// read 请求体。path 由协议层解析成根目录内的绝对路径，root 是沙箱根；
@@ -167,6 +176,166 @@ fn handle_request(line: &str) -> Value {
     }
 }
 
+/// 跳过 PowerShell 脚本前导空白与注释（`#` 单行注释与 `<# ... #>` 块注释）。
+fn skip_pwsh_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'<' && bytes[i + 1] == b'#' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'#' && bytes[i + 1] == b'>') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// 跳过成对定界符（`(...)` 或 `[...]`），正确处理单/双引号与反引号转义。
+fn skip_pwsh_delimited(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < len && depth > 0 {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'`' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b if b == open => {
+                depth += 1;
+                i += 1;
+            }
+            b if b == close => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (depth == 0).then_some(i)
+}
+
+/// 匹配不区分大小写的 PowerShell 关键字（后面不能紧跟字母/数字/`_`/`-`）。
+fn match_pwsh_keyword(bytes: &[u8], i: usize, keyword: &str) -> Option<usize> {
+    let end = i + keyword.len();
+    if end > bytes.len() || !bytes[i..end].eq_ignore_ascii_case(keyword.as_bytes()) {
+        return None;
+    }
+    if let Some(&next) = bytes.get(end)
+        && (next.is_ascii_alphanumeric() || next == b'_' || next == b'-')
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// 检测 PowerShell 脚本是否包含顶层命名块（`begin`/`process`/`end`/`clean`/`dynamicparam` 后接 `{`）。
+/// 拼接前跳过前导注释（`#` / `<# ... #>`）与 `using`/`[...]`/`param(...)` 声明。
+fn has_pwsh_named_block(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    loop {
+        i = skip_pwsh_ws_and_comments(bytes, i);
+        if i >= len {
+            return false;
+        }
+        // 前导 `using namespace/module/assembly ...`（以换行或 `;` 结束）
+        if let Some(after_using) = match_pwsh_keyword(bytes, i, "using") {
+            let mut j = after_using;
+            while j < len && bytes[j] != b'\n' && bytes[j] != b';' {
+                j += 1;
+            }
+            if j < len {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // 前导特性 `[CmdletBinding()]` 等
+        if bytes[i] == b'[' {
+            let Some(after_attr) = skip_pwsh_delimited(bytes, i, b'[', b']') else {
+                return false;
+            };
+            i = after_attr;
+            continue;
+        }
+        // 前导 `param(...)`
+        if let Some(after_param) = match_pwsh_keyword(bytes, i, "param") {
+            let paren_pos = skip_pwsh_ws_and_comments(bytes, after_param);
+            if let Some(after_paren) = skip_pwsh_delimited(bytes, paren_pos, b'(', b')') {
+                i = skip_pwsh_ws_and_comments(bytes, after_paren);
+                if i < len && bytes[i] == b';' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+
+    for kw in ["begin", "process", "end", "clean", "dynamicparam"] {
+        if let Some(after_kw) = match_pwsh_keyword(bytes, i, kw) {
+            let brace_pos = skip_pwsh_ws_and_comments(bytes, after_kw);
+            if bytes.get(brace_pos) == Some(&b'{') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 包装 `pwsh -Command` 脚本：强制 UTF-8 输出并在尾部透传原生命令的非零退出码；
+/// 若脚本包含顶层命名块则原样透传，避免破坏 PowerShell 语法。
+fn wrap_pwsh_command(command_line: &str) -> String {
+    if has_pwsh_named_block(command_line) {
+        return command_line.to_string();
+    }
+    format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n{command_line}\nif ($?) {{ exit 0 }}; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1"
+    )
+}
+
 /// bash 与 job_start 共用：校验 command/shell kind 并组装 Command（cwd 已由 resolve_work_dir 验根并还原为真实目录）。
 fn build_shell_command(
     kind: &str,
@@ -179,28 +348,32 @@ fn build_shell_command(
     }
     let mut command = Command::new(program);
     match kind {
-        // Git Bash：非登录模式，避免 profile 脚本改掉环境变量
+        // Git Bash：非登录模式，避免 profile 脚本改掉环境变量；不硬编码 MSYS_NO_PATHCONV，
+        // 使跨盘符 npm/npx/pnpm 开箱即用
         "git-bash" => {
             command.arg("-c").arg(command_line);
             command
                 .env("LANG", "zh_CN.UTF-8")
-                .env("LC_ALL", "C.UTF-8")
-                .env("MSYS_NO_PATHCONV", "1");
+                .env("LC_ALL", "C.UTF-8");
         }
-        // PowerShell 7：先强制控制台输出编码为 UTF-8，再跑命令
+        // PowerShell 7：强制控制台输出编码为 UTF-8 并透传原生退出码（含顶层命名块时原样透传）
         "pwsh" => {
             command
                 .arg("-NoProfile")
                 .arg("-NonInteractive")
                 .arg("-Command")
-                .arg(format!(
-                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {command_line}"
-                ));
+                .arg(wrap_pwsh_command(command_line));
         }
         other => return Err(format!("不支持的 shell kind: {other}")),
     }
-    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义，减少输出噪声
-    command.env("NO_COLOR", "1");
+    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义与交互分页器，减少噪声与假死
+    command
+        .env("NO_COLOR", "1")
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GH_PAGER", "cat")
+        .env("TERM", "dumb")
+        .env("COLORTERM", "");
     command.current_dir(cwd);
     Ok(command)
 }
@@ -238,40 +411,86 @@ fn run_bash(request: &BashRequest) -> Value {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    let (mut child, job_object) = match win_job::JobObject::spawn_managed(command) {
+    let (mut child, job_guard) = match jobs::spawn_job_child(command) {
         Ok(pair) => pair,
         Err(err) => {
             return error_response(Some(request.id), format!("启动 {} 失败: {err}", request.shell.program));
         }
     };
-    #[cfg(not(windows))]
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return error_response(Some(request.id), format!("启动 {} 失败: {err}", request.shell.program));
-        }
-    };
 
+    let started_at = Instant::now();
     let stdout_stream = child.stdout.take().expect("stdout 已声明为 piped");
     let stderr_stream = child.stderr.take().expect("stderr 已声明为 piped");
-    let buffer = Arc::new(Mutex::new(HeadTailBuffer::new(max_bytes)));
-    let readers = spawn_readers(stdout_stream, stderr_stream, Arc::clone(&buffer));
+    let sink = Arc::new(Mutex::new(OutputSink::new(
+        max_bytes,
+        output_store::configured_output_dir().as_deref(),
+    )));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    drain_stream(stdout_stream, Arc::clone(&sink), Some(stdout_tx));
+    drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
+    let mut terminated_reason: Option<&'static str> = None;
+    let mut active_child = Some((child, job_guard));
+    let mut reader_done = Some(vec![stdout_rx, stderr_rx]);
+
     loop {
-        match child.try_wait() {
+        let wait_result = active_child
+            .as_mut()
+            .expect("active_child checked Some")
+            .0
+            .try_wait();
+        match wait_result {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if STDIN_CLOSED.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if STDIN_CLOSED.load(Ordering::Acquire) {
+                    terminated_reason = Some("executor_restarted");
+                    if let Some((ref mut c, ref g)) = active_child {
+                        terminate_bash_child(c, g);
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    if !request.kill_on_timeout {
+                        let (c, g) = active_child.take().expect("active_child checked Some");
+                        let done = reader_done.take().expect("reader_done checked Some");
+                        match jobs::registry()
+                            .lock()
+                            .expect("任务注册表锁不应中毒")
+                            .promote_running_bash(started_at, Arc::clone(&sink), c, done, g)
+                        {
+                            Ok(job_id) => {
+                                let preview = sink
+                                    .lock()
+                                    .expect("输出缓冲锁不应中毒")
+                                    .render_preview();
+                                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                                return json!({
+                                    "id": request.id,
+                                    "ok": true,
+                                    "promoted_to_job": true,
+                                    "job_id": job_id,
+                                    "status": "running",
+                                    "exit_code": Value::Null,
+                                    "elapsed_ms": elapsed_ms,
+                                    "output": preview,
+                                });
+                            }
+                            Err((mut c, g)) => {
+                                timed_out = true;
+                                terminated_reason = Some("timeout_job_limit");
+                                terminate_bash_child(&mut c, &g);
+                                active_child = Some((c, g));
+                                break;
+                            }
+                        }
+                    }
                     timed_out = true;
-                    #[cfg(windows)]
-                    let terminated = job_object.as_ref().is_some_and(|job| job.terminate());
-                    #[cfg(not(windows))]
-                    let terminated = false;
-                    if !terminated {
-                        kill_process_tree(&mut child);
+                    terminated_reason = Some("timeout");
+                    if let Some((ref mut c, ref g)) = active_child {
+                        terminate_bash_child(c, g);
                     }
                     break;
                 }
@@ -280,19 +499,88 @@ fn run_bash(request: &BashRequest) -> Value {
             Err(err) => return error_response(Some(request.id), format!("等待子进程失败: {err}")),
         }
     }
+    let (mut child, _job_guard) = active_child.expect("active_child must be Some on exit");
     let status = match child.wait() {
         Ok(status) => status,
         Err(err) => return error_response(Some(request.id), format!("回收子进程失败: {err}")),
     };
-    for reader in readers {
-        let _ = reader.join();
+    if let Some(done) = reader_done.take() {
+        wait_readers_with_grace(done, BASH_READER_GRACE_MS);
     }
 
-    let output = render_output(&mut buffer.lock().expect("输出缓冲锁不应中毒"));
-    if timed_out {
-        json!({ "id": request.id, "ok": true, "timed_out": true, "exit_code": Value::Null, "output": output })
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    let aborted = timed_out || terminated_reason.is_some();
+    let (output, should_archive, total_bytes, spill_capped) = {
+        let mut guard = sink.lock().expect("输出缓冲锁不应中毒");
+        let preview = guard.render_preview();
+        let archive = !aborted && guard.is_preview_truncated() && guard.has_spill_file();
+        let total = guard.total_observed_bytes();
+        let capped = guard.cap_reached();
+        if !archive {
+            guard.remove_spill_file();
+        }
+        (preview, archive, total, capped)
+    };
+    if let Some(reason) = terminated_reason {
+        json!({
+            "id": request.id,
+            "ok": true,
+            "timed_out": timed_out,
+            "terminated_reason": reason,
+            "exit_code": Value::Null,
+            "elapsed_ms": elapsed_ms,
+            "output": output,
+        })
+    } else if should_archive {
+        let exit_code = status.code();
+        let exit_reason = if exit_code.is_none() {
+            Some("terminated")
+        } else {
+            None
+        };
+        let job_id = jobs::registry()
+            .lock()
+            .expect("任务注册表锁不应中毒")
+            .register_readonly_archive(sink, exit_code, exit_reason, elapsed_ms);
+        json!({
+            "id": request.id,
+            "ok": true,
+            "exit_code": exit_code,
+            "terminated_reason": exit_reason,
+            "elapsed_ms": elapsed_ms,
+            "output": output,
+            "job_id": job_id,
+            "total_bytes": total_bytes,
+            "spill_capped": spill_capped,
+        })
     } else {
-        json!({ "id": request.id, "ok": true, "exit_code": status.code().unwrap_or(-1), "output": output })
+        let exit_code = status.code();
+        let exit_reason = if exit_code.is_none() {
+            Some("terminated")
+        } else {
+            None
+        };
+        json!({
+            "id": request.id,
+            "ok": true,
+            "exit_code": exit_code,
+            "terminated_reason": exit_reason,
+            "elapsed_ms": elapsed_ms,
+            "output": output,
+        })
+    }
+}
+
+fn terminate_bash_child(child: &mut Child, job_guard: &jobs::JobGuard) {
+    #[cfg(windows)]
+    let terminated = job_guard.as_ref().is_some_and(|job| job.terminate());
+    #[cfg(not(windows))]
+    let terminated = {
+        let _ = job_guard;
+        false
+    };
+    if !terminated {
+        kill_process_tree(child);
     }
 }
 
@@ -385,12 +673,35 @@ fn run_write(request: &WriteRequest) -> Value {
     write_bytes(request, &target.write_path)
 }
 
-/// 整文件覆盖写：内容原样字节落盘，UTF-8 编码，换行风格保持传入形态。
+const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
+
+/// 整文件覆盖写：内容原样字节落盘，UTF-8 编码，换行风格保持传入形态；
+/// 若覆盖的已有文件带 UTF-8 BOM 则自动保留单个 BOM，并回报新建/覆盖状态。
 fn write_bytes(request: &WriteRequest, path: &Path) -> Value {
-    match fs::write(path, request.content.as_bytes()) {
+    let (existed, preserve_bom) = match fs::File::open(path) {
+        Ok(mut f) => {
+            let mut head = [0u8; 3];
+            let n = f.read(&mut head).unwrap_or(0);
+            (true, n == 3 && &head == UTF8_BOM)
+        }
+        Err(_) => (false, false),
+    };
+    let content_bytes = request.content.as_bytes();
+    let need_bom = preserve_bom && !content_bytes.starts_with(UTF8_BOM);
+    let (bytes_written, result) = if need_bom {
+        let mut combined = Vec::with_capacity(UTF8_BOM.len() + content_bytes.len());
+        combined.extend_from_slice(UTF8_BOM);
+        combined.extend_from_slice(content_bytes);
+        let len = combined.len();
+        (len, fs::write(path, &combined))
+    } else {
+        (content_bytes.len(), fs::write(path, content_bytes))
+    };
+    match result {
         Ok(()) => json!({
             "id": request.id, "ok": true,
-            "bytes_written": request.content.len()
+            "created": !existed,
+            "bytes_written": bytes_written
         }),
         Err(err) => error_response(
             Some(request.id),
@@ -518,24 +829,24 @@ fn line_number_at(text: &str, offset: usize) -> u64 {
         + 1
 }
 
-/// stdout 与 stderr 各起一个线程，按到达顺序合并写进同一个有界缓冲。
-fn spawn_readers(
-    stdout_stream: impl Read + Send + 'static,
-    stderr_stream: impl Read + Send + 'static,
-    buffer: Arc<Mutex<HeadTailBuffer>>,
-) -> Vec<thread::JoinHandle<()>> {
-    vec![
-        drain_stream(stdout_stream, Arc::clone(&buffer), None),
-        drain_stream(stderr_stream, buffer, None),
-    ]
+/// 在共享宽限期内等待 stdout/stderr 读取线程收到 EOF；到期仍有孙进程握着管道句柄即放行返回。
+pub(crate) fn wait_readers_with_grace(receivers: Vec<mpsc::Receiver<()>>, grace_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(grace_ms);
+    for receiver in receivers {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        if receiver.recv_timeout(remain).is_err() {
+            break;
+        }
+    }
 }
 
-/// 泵一个输出流到有界缓冲，读尽（EOF/错误）后发一次完成信号。
-/// bash 等待用不到信号传 None（直接 join）；后台任务的监控线程
-/// 用信号在宽限内判断泵是否收尾，避免被握着管道的泄漏孙进程卡住。
-fn drain_stream<R: Read + Send + 'static>(
+/// 泵一个输出流到统一输出汇聚器（内存预览 + 可选落盘），读尽（EOF/错误）后发一次完成信号。
+pub(crate) fn drain_stream<R: Read + Send + 'static>(
     mut stream: R,
-    buffer: Arc<Mutex<HeadTailBuffer>>,
+    sink: Arc<Mutex<OutputSink>>,
     done: Option<mpsc::Sender<()>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -544,7 +855,7 @@ fn drain_stream<R: Read + Send + 'static>(
             match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if let Ok(mut guard) = buffer.lock() {
+                    if let Ok(mut guard) = sink.lock() {
                         guard.push_chunk(&chunk[..n]);
                     }
                 }
@@ -570,8 +881,8 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// 把有界缓冲渲染成给模型看的文本：超限时保留头部与尾部，中间标注省略的字节数。
-/// 头尾切点可能落在多字节字符中间，两端各丢掉不完整的碎字节，整段输出仍是合法 UTF-8。
+/// 把有界缓冲渲染成给模型看的文本（单测复用入口；运行时由 `OutputSink::render_preview` 提供）。
+#[cfg(test)]
 fn render_output(buffer: &mut HeadTailBuffer) -> String {
     let omitted = buffer.omitted_bytes();
     if omitted == 0 {
@@ -702,6 +1013,7 @@ impl LanePool {
 }
 
 fn main() {
+    output_store::startup_cleanup();
     let (out_tx, out_rx) = mpsc::channel::<Value>();
     let writer = thread::spawn(move || {
         let stdout = stdout();

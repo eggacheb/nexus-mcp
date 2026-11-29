@@ -151,6 +151,28 @@ enum SandboxEntryKind {
     },
 }
 
+/// 拦截 Windows 盘符相对路径（形如 `C:sub`、`d:foo/bar`、`C:`，即 `[A-Za-z]:` 后未紧跟 `/` 或 `\`），
+/// 防止在路径展开或 `Path::join` 阶段借进程当前盘目录绕过沙箱边界。
+fn is_windows_drive_relative(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+fn reject_if_drive_relative(input: &str, id: Option<u64>) -> Result<(), Value> {
+    if is_windows_drive_relative(input.trim()) {
+        return Err(error_response(
+            id,
+            format!(
+                "非法路径（拒绝 Windows 盘符相对路径）: {input}；请使用相对沙箱根的路径或完整绝对路径"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 已存在路径的统一沙箱双道校验（词法越界检查 + metadata 类型核对 + canonicalize 真实路径验根）。
 fn resolve_existing_within_sandbox(
     root: &SandboxRoot,
@@ -158,6 +180,7 @@ fn resolve_existing_within_sandbox(
     expected: SandboxEntryKind,
     id: Option<u64>,
 ) -> Result<PathBuf, Value> {
+    reject_if_drive_relative(input, id)?;
     let raw_target = Path::new(input);
     let target = if raw_target.is_absolute() {
         raw_target.to_path_buf()
@@ -243,6 +266,7 @@ pub(crate) fn resolve_work_dir(
 }
 
 /// write 校验通过后的落盘目标：lock_path 供按文件写锁规范化定位，write_path 供实际写入。
+#[derive(Debug)]
 pub(crate) struct WriteTarget {
     pub(crate) lock_path: PathBuf,
     pub(crate) write_path: PathBuf,
@@ -258,6 +282,7 @@ pub(crate) fn resolve_write_target(
     if path_str.trim().is_empty() {
         return Err(error_response(id, "path 不能为空"));
     }
+    reject_if_drive_relative(path_str, id)?;
     let root = resolve_root(root_str, id)?;
     let target = Path::new(path_str);
 
@@ -443,6 +468,7 @@ pub(crate) fn resolve_search_dir(
     Ok((root.canonical, canonical))
 }
 
+#[derive(Debug)]
 pub(crate) enum GrepTarget {
     Dir(PathBuf),
     File(PathBuf),
@@ -495,4 +521,37 @@ pub(crate) fn open_within_sandbox(
     }
     let root = resolve_root(root_str, id)?;
     resolve_existing_within_sandbox(&root, path_str, SandboxEntryKind::File, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_windows_drive_relative_paths_before_join() {
+        assert!(is_windows_drive_relative("C:sub"));
+        assert!(is_windows_drive_relative("d:foo/bar"));
+        assert!(is_windows_drive_relative("D:"));
+        assert!(!is_windows_drive_relative("C:\\sub"));
+        assert!(!is_windows_drive_relative("C:/sub"));
+        assert!(!is_windows_drive_relative("sub/file.txt"));
+
+        let root = env!("CARGO_MANIFEST_DIR");
+        for bad in ["C:sub", "D:sub", "d:foo/bar"] {
+            let err = open_within_sandbox(root, bad, Some(1)).unwrap_err();
+            assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
+
+            let err = resolve_write_target(root, bad, Some(2)).unwrap_err();
+            assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
+
+            let err = resolve_work_dir(root, bad, Some(3)).unwrap_err();
+            assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
+
+            let err = resolve_search_dir(root, Some(bad), Some(4)).unwrap_err();
+            assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
+
+            let err = resolve_grep_target(root, Some(bad), Some(5)).unwrap_err();
+            assert!(err["error"].as_str().unwrap().contains("盘符相对路径"));
+        }
+    }
 }

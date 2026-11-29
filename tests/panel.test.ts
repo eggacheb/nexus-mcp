@@ -624,7 +624,7 @@ describe("快捷设置", () => {
     const settings = await getSettings();
     expect(settings.shell).toBe("auto");
     expect(settings.maxOutputBytes).toBe(64 * 1024);
-    expect(settings.defaultTimeoutMs).toBe(120_000);
+    expect(settings.defaultTimeoutMs).toBe(45_000);
     expect(settings.tunnelUrl ?? "").toBe("");
     expect(settings.commandPolicy).toEqual({ allow: [], deny: [], onUnmatched: "deny" });
   });

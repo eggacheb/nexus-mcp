@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { gitBashPath } from "./config.js";
+import { configFilePath, gitBashPath } from "./config.js";
 import type { AppConfig } from "./config.js";
 import { logDebug, logError } from "./log.js";
 import { appRoot, isPackaged } from "./paths.js";
@@ -14,8 +14,27 @@ export interface ShellSpec {
 
 export interface BashSuccess {
   ok: true;
-  exit_code: number;
+  exit_code: number | null;
   timed_out?: false;
+  promoted_to_job?: false;
+  terminated_reason?: string | null;
+  elapsed_ms?: number;
+  output: string;
+  /** 输出超过 maxOutputBytes 且已落盘时登记的只读后台任务 id */
+  job_id?: string;
+  /** 命令产生的总字节数（含被预览省略的中间段） */
+  total_bytes?: number;
+  /** 是否触发 10 MB 落盘硬上限 */
+  spill_capped?: boolean;
+}
+
+export interface BashPromoted {
+  ok: true;
+  promoted_to_job: true;
+  job_id: string;
+  status: "running";
+  exit_code: null;
+  elapsed_ms?: number;
   output: string;
 }
 
@@ -23,6 +42,8 @@ export interface BashTimeout {
   ok: true;
   exit_code: null;
   timed_out: true;
+  terminated_reason?: string | null;
+  elapsed_ms?: number;
   output: string;
 }
 
@@ -31,7 +52,7 @@ export interface BashFailure {
   error: string;
 }
 
-export type BashResponse = BashSuccess | BashTimeout | BashFailure;
+export type BashResponse = BashSuccess | BashPromoted | BashTimeout | BashFailure;
 
 export interface ReadSuccess {
   ok: true;
@@ -51,6 +72,8 @@ export interface ReadSuccess {
 
 export interface WriteSuccess {
   ok: true;
+  /** true 表示新建文件，false 表示覆盖已有文件 */
+  created?: boolean;
   /** 实际落盘字节数（UTF-8） */
   bytes_written: number;
 }
@@ -86,17 +109,23 @@ export interface GrepMatch {
   path: string;
   /** 1 起的行号 */
   line: number;
-  /** 匹配行内容（超长行已截断） */
+  /** 匹配行内容（超长行已居中截断） */
   text: string;
   /** 上下文行标记（context > 0 时出现） */
   is_context?: boolean;
+  /** 同行子匹配计数（达到 100 时封顶为 100，用于超长行提示 `100+`） */
+  line_matches?: number;
+  /** 本行因超过 2000 字符被截断 */
+  line_truncated?: boolean;
 }
 
 export interface GrepSuccess {
   ok: true;
   matches: GrepMatch[];
-  /** 匹配数超过单次上限被截断 */
+  /** 匹配数或字节数超过上限被截断 */
   truncated: boolean;
+  /** 因触及 50 KB 字节上限而截断 */
+  truncated_by_bytes?: boolean;
 }
 
 export type ReadResponse = ReadSuccess | ExecutorFailure;
@@ -118,8 +147,10 @@ export interface JobOutputSuccess {
   job_id: string;
   /** running 表示任务还在跑；exited 表示已结束（failed 不会出现：启动失败在 job_start 直接报错） */
   status: "running" | "exited";
-  /** 结束后为退出码；运行中为 null */
+  /** 结束后为退出码；运行中或被树杀无退出码时为 null */
   exit_code: number | null;
+  /** 异常终止原因（如 killed / terminated），正常退出时为 null */
+  terminated_reason?: string | null;
   /** 本次增量输出（请求落在已丢弃区间时为省略标注文本） */
   output: string;
   /** 下一次 job_output 应传的字节偏移 */
@@ -130,6 +161,8 @@ export interface JobOutputSuccess {
   omitted_bytes: number;
   /** 任务已运行毫秒数（退出后冻结为总耗时） */
   elapsed_ms?: number;
+  /** 是否触发 10 MB 落盘硬上限 */
+  spill_capped?: boolean;
 }
 
 export interface JobKillSuccess {
@@ -141,6 +174,8 @@ export interface JobKillSuccess {
   status: "running" | "exited";
   /** 已结束任务的退出码；killed=true 时为 null */
   exit_code: number | null;
+  /** 终止原因（如 killed） */
+  terminated_reason?: string | null;
 }
 
 export type JobStartResponse = JobStartSuccess | ExecutorFailure;
@@ -157,6 +192,13 @@ export function executorBinaryPath(): string {
 /** 测试辅助 bin：模拟执行器启动即崩溃，随 npm run build:executor 一并构建 */
 export function crashHelperBinaryPath(): string {
   return releaseBinaryPath("crash-helper");
+}
+
+/** 执行器统一输出落盘目录：位于 config.json 同级的 logs/outputs/（沙箱根之外）；NEXUS_OUTPUT_DIR 可覆写 */
+export function executorOutputDir(): string {
+  const override = process.env.NEXUS_OUTPUT_DIR;
+  if (override && override.trim()) return path.resolve(override.trim());
+  return path.join(path.dirname(configFilePath()), "logs", "outputs");
 }
 
 /** 打包产物里执行器与 nexus-mcp.exe 同目录；开发态在 cargo 的 release 目录 */
@@ -245,7 +287,11 @@ export class ExecutorClient {
     if (!existsSync(binary)) {
       throw new Error(missingExecutorMessage(binary));
     }
-    const child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(binary, [], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: { ...process.env, NEXUS_OUTPUT_DIR: executorOutputDir() },
+    });
     this.child = child;
     this.lineBuffer = "";
     this.stderrTail = "";
@@ -413,7 +459,13 @@ export async function probeExecutorHandshake(): Promise<ExecutorProbe> {
       resolve(result);
     };
     timer = setTimeout(() => finish({ ok: false, detail: "执行器 2s 内没有响应 ping" }), 2_000);
-    child = spawn(binary, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const probeEnv = { ...process.env };
+    delete probeEnv.NEXUS_OUTPUT_DIR;
+    child = spawn(binary, [], {
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+      env: probeEnv,
+    });
     child.on("error", (err) => finish({ ok: false, detail: `执行器启动失败: ${err.message}` }));
     child.on("exit", (code) =>
       finish({ ok: false, detail: `执行器在响应 ping 前退出（exit ${code ?? "signal"}）` }),

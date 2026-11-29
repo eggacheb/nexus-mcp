@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { projectRoot } from "./support/server.js";
@@ -24,12 +24,16 @@ interface StdioSession {
 }
 
 /** 起一个 stdio 模式的真实 dist 进程，env 透传给服务进程（用来覆盖执行器路径等） */
-async function connectStdio(env: Record<string, string> = {}): Promise<StdioSession> {
+async function connectStdio(env: Record<string, string | undefined> = {}): Promise<StdioSession> {
+  const merged: Record<string, string> = {};
+  for (const [k, v] of Object.entries({ ...process.env, ...env })) {
+    if (v !== undefined) merged[k] = v;
+  }
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(projectRoot, "dist", "index.js"), "--stdio"],
     cwd: projectRoot,
-    env: { ...process.env, ...env } as Record<string, string>,
+    env: merged,
     stderr: "ignore",
   });
   const client = new Client({ name: "vitest-bash", version: "0.1.0" });
@@ -87,7 +91,10 @@ describe("bash 工具", () => {
 
   beforeAll(async () => {
     mainConfig = writeTempConfig();
-    session = await connectStdio({ NEXUS_MCP_CONFIG: mainConfig.path });
+    session = await connectStdio({
+      NEXUS_MCP_CONFIG: mainConfig.path,
+      MSYS_NO_PATHCONV: undefined,
+    });
   }, 30_000);
 
   afterAll(async () => {
@@ -193,28 +200,119 @@ describe("bash 工具", () => {
   );
 
   it(
-    "Git Bash 环境变量按约定设置",
+    "Git Bash 环境变量按约定设置：不注入 MSYS_NO_PATHCONV，注入防分页器与终端变量",
     { timeout: 15_000 },
     async () => {
       const result = await callBash(session.client, {
-        command: 'echo "$LANG|$LC_ALL|$MSYS_NO_PATHCONV"',
+        command:
+          'echo "$LANG|$LC_ALL|${MSYS_NO_PATHCONV:-UNSET}|$PAGER|$GIT_PAGER|$GH_PAGER|$TERM|${COLORTERM-UNSET}"',
       });
       expectOk(result);
-      expect(textOf(result)).toContain("zh_CN.UTF-8|C.UTF-8|1");
+      expect(textOf(result)).toContain("zh_CN.UTF-8|C.UTF-8|UNSET|cat|cat|cat|dumb|");
+      expect(textOf(result)).not.toContain("dumb|UNSET");
     },
   );
 
   it(
-    "超过 timeout_ms 的命令被终止并返回超时信息",
+    "传入 kill_on_timeout: true 时超时立即终止进程树并返回超时原因",
     { timeout: 15_000 },
     async () => {
       const started = Date.now();
-      const result = await callBash(session.client, { command: "sleep 5", timeout_ms: 1000 });
+      const result = await callBash(session.client, {
+        command: "sleep 5",
+        timeout_ms: 1000,
+        kill_on_timeout: true,
+      });
       const elapsed = Date.now() - started;
       expectOk(result);
       const text = textOf(result);
       expect(text).toContain("timed_out");
+      expect(text).toContain("terminated_reason: timeout");
       expect(elapsed).toBeLessThan(8_000);
+    },
+  );
+
+  it(
+    "超时默认自动转入后台任务，返回 promoted_to_job 与 job_id 并可由 job_output / job_kill 接管",
+    { timeout: 25_000 },
+    async () => {
+      const started = Date.now();
+      const result = await callBash(session.client, {
+        command: "echo before-promote; sleep 20",
+        timeout_ms: 1000,
+      });
+      const elapsed = Date.now() - started;
+      expectOk(result);
+      expect(elapsed).toBeLessThan(6_000);
+      const text = textOf(result);
+      expect(text).toContain("promoted_to_job: true");
+      expect(text).toContain("status: running");
+      const match = text.match(/job_id:\s*(job-\d+)/);
+      expect(match).not.toBeNull();
+      const jobId = match![1]!;
+      // 元数据置顶于输出正文之前
+      expect(text.indexOf("promoted_to_job: true")).toBeLessThan(text.indexOf("before-promote"));
+      expect(text).toContain("before-promote");
+
+      // 用 job_output 确认任务仍在运行并保留已采集输出
+      const out = (await session.client.callTool({
+        name: "job_output",
+        arguments: { job_id: jobId, offset: 0 },
+      })) as ToolResult;
+      expectOk(out);
+      expect(textOf(out)).toContain("status: running");
+      expect(textOf(out)).toContain("before-promote");
+
+      // 用 job_kill 终止并确认 terminated_reason: killed
+      const kill = (await session.client.callTool({
+        name: "job_kill",
+        arguments: { job_id: jobId },
+      })) as ToolResult;
+      expectOk(kill);
+      expect(textOf(kill)).toContain("killed: true");
+      expect(textOf(kill)).toContain("terminated_reason: killed");
+
+      const after = (await session.client.callTool({
+        name: "job_output",
+        arguments: { job_id: jobId, wait_ms: 5_000, wait_for_exit: true },
+      })) as ToolResult;
+      expectOk(after);
+      expect(textOf(after)).toContain("status: exited");
+      expect(textOf(after)).toContain("terminated_reason: killed");
+    },
+  );
+
+  it(
+    "运行中后台任务达 MAX_RUNNING_JOBS 上限时，超时降级为树杀并明示原因",
+    { timeout: 25_000 },
+    async () => {
+      const cfg = writeTempConfig();
+      const isolated = await connectStdio({
+        NEXUS_MCP_CONFIG: cfg.path,
+        NEXUS_MAX_RUNNING_JOBS: "1",
+      });
+      try {
+        const bg = (await isolated.client.callTool({
+          name: "job_start",
+          arguments: { command: "sleep 15" },
+        })) as ToolResult;
+        expectOk(bg);
+
+        const started = Date.now();
+        const res = await callBash(isolated.client, {
+          command: "sleep 15",
+          timeout_ms: 1000,
+        });
+        const elapsed = Date.now() - started;
+        expectOk(res);
+        expect(elapsed).toBeLessThan(6_000);
+        const text = textOf(res);
+        expect(text).toContain("timed_out");
+        expect(text).toContain("terminated_reason: timeout_job_limit");
+      } finally {
+        await isolated.close();
+        rmSync(cfg.dir, { recursive: true, force: true });
+      }
     },
   );
 
@@ -257,6 +355,111 @@ describe("bash 工具", () => {
       expect(text).toContain("bytes omitted");
       expect(text).toContain("HEAD_BEFORE");
       expect(text).toContain("HEAD_AFTER");
+    },
+  );
+
+  it(
+    "孙进程继承管道句柄时，主进程退出后约 1 秒返回不卡死到超时",
+    { timeout: 20_000 },
+    async () => {
+      const started = Date.now();
+      const result = await callBash(session.client, {
+        command: "sleep 15 & echo parent-done; exit 0",
+        timeout_ms: 12_000,
+      });
+      const elapsed = Date.now() - started;
+      expectOk(result);
+      const text = textOf(result);
+      expect(text).toContain("exit_code: 0");
+      expect(text).toContain("parent-done");
+      expect(elapsed).toBeLessThan(6_000);
+    },
+  );
+
+  it(
+    "大输出截断返回头尾预览与 job_id，通过 job_output 读回完整中间内容且沙箱根零临时文件",
+    { timeout: 25_000 },
+    async () => {
+      const sandboxRoot = mkdtempSync(path.join(os.tmpdir(), "nexus-spill-root-"));
+      const cfg = writeTempConfig({ root: sandboxRoot, maxOutputBytes: 2048 });
+      const isolated = await connectStdio({ NEXUS_MCP_CONFIG: cfg.path });
+      try {
+        const result = await callBash(isolated.client, {
+          command: 'for i in $(seq 1 1200); do echo "LINE_${i}_MARKER_0123456789"; done',
+        });
+        expectOk(result);
+        const text = textOf(result);
+        expect(text).toContain("exit_code: 0");
+        expect(text).toContain("bytes omitted");
+        expect(text).toContain("LINE_1_MARKER_0123456789");
+        expect(text).toContain("LINE_1200_MARKER_0123456789");
+        expect(text).not.toContain("LINE_600_MARKER_0123456789");
+
+        // 元数据置顶：job_id 与续读引导出现在预览正文之前
+        const jobMatch = text.match(/job_id:\s*(job-\d+)/);
+        expect(jobMatch).not.toBeNull();
+        const jobId = jobMatch![1]!;
+        expect(text.indexOf(jobId)).toBeLessThan(text.indexOf("LINE_1_MARKER_0123456789"));
+        expect(text).toContain("job_output");
+
+        // 沙箱根内不得产生任何临时文件
+        expect(readdirSync(sandboxRoot)).toEqual([]);
+
+        // 通过 job_output 分段读回完整输出，找回中间被截断的 LINE_600
+        let offset = 0;
+        let full = "";
+        for (let page = 0; page < 40; page++) {
+          const out = (await isolated.client.callTool({
+            name: "job_output",
+            arguments: { job_id: jobId, offset },
+          })) as ToolResult;
+          expectOk(out);
+          const pageText = textOf(out);
+          expect(pageText).toContain("status: exited");
+          const bodyStart = pageText.indexOf("\n\n");
+          let body = bodyStart >= 0 ? pageText.slice(bodyStart + 2) : "";
+          const hintIdx = body.indexOf("\n\n[下次调用用 offset=");
+          if (hintIdx >= 0) body = body.slice(0, hintIdx);
+          full += body;
+          const nextMatch = pageText.match(/offset=(\d+)/);
+          if (!nextMatch) break;
+          const nextOffset = Number(nextMatch[1]);
+          if (nextOffset <= offset) break;
+          offset = nextOffset;
+        }
+        expect(full).toContain("LINE_1_MARKER_0123456789");
+        expect(full).toContain("LINE_600_MARKER_0123456789");
+        expect(full).toContain("LINE_1200_MARKER_0123456789");
+      } finally {
+        await isolated.close();
+        rmSync(sandboxRoot, { recursive: true, force: true });
+        rmSync(cfg.dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "probeExecutorHandshake 临时探活不传入 NEXUS_OUTPUT_DIR，不触发旧落盘文件清理",
+    { timeout: 15_000 },
+    async () => {
+      const { probeExecutorHandshake } = await import("../src/executor.js");
+      const outDir = mkdtempSync(path.join(os.tmpdir(), "nexus-probe-out-"));
+      const staleFile = path.join(outDir, "stale.log");
+      writeFileSync(staleFile, "old-content", "utf8");
+      const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
+      utimesSync(staleFile, oldDate, oldDate);
+
+      const prev = process.env.NEXUS_OUTPUT_DIR;
+      process.env.NEXUS_OUTPUT_DIR = outDir;
+      try {
+        const probe = await probeExecutorHandshake();
+        expect(probe.ok).toBe(true);
+        expect(existsSync(staleFile)).toBe(true);
+      } finally {
+        if (prev === undefined) delete process.env.NEXUS_OUTPUT_DIR;
+        else process.env.NEXUS_OUTPUT_DIR = prev;
+        rmSync(outDir, { recursive: true, force: true });
+      }
     },
   );
 });
@@ -319,12 +522,18 @@ describe("shell 配置校验", () => {
   );
 
   it(
-    "shell 为 pwsh 时命令经 PowerShell 7 执行且中文不乱码",
-    { timeout: 20_000 },
+    "shell 为 pwsh 时命令经 PowerShell 7 执行且中文不乱码、透传非零退出码且支持命名块",
+    { timeout: 25_000 },
     async () => {
       const config = writeTempConfig({ shell: "pwsh" });
       const session = await connectStdio({ NEXUS_MCP_CONFIG: config.path });
       try {
+        const tools = await session.client.listTools();
+        const bashTool = tools.tools.find((t) => t.name === "bash");
+        const jobStartTool = tools.tools.find((t) => t.name === "job_start");
+        expect(bashTool?.description).toContain("pwsh");
+        expect(jobStartTool?.description).toContain("pwsh");
+
         const result = await callBash(session.client, {
           command: 'Write-Output "pwsh-中文-7"',
         });
@@ -332,9 +541,78 @@ describe("shell 配置校验", () => {
         const text = textOf(result);
         expect(text).toContain("exit_code: 0");
         expect(text).toContain("pwsh-中文-7");
+
+        // 原生命令返回非零退出码 2 时不得被 pwsh -Command 折叠为 1
+        const exit2 = await callBash(session.client, {
+          command: 'cmd /c "exit 2"',
+        });
+        expectOk(exit2);
+        expect(textOf(exit2)).toContain("exit_code: 2");
+
+        // 含 begin/end 顶层命名块的脚本不被拼接破坏
+        const namedBlock = await callBash(session.client, {
+          command: 'begin { Write-Output "named-begin" } end { Write-Output "named-end" }',
+        });
+        expectOk(namedBlock);
+        expect(textOf(namedBlock)).toContain("exit_code: 0");
+        expect(textOf(namedBlock)).toContain("named-begin");
+        expect(textOf(namedBlock)).toContain("named-end");
+
+        // pwsh 同样注入防分页器与终端变量
+        const envCheck = await callBash(session.client, {
+          command: 'Write-Output "$env:PAGER|$env:GIT_PAGER|$env:GH_PAGER|$env:TERM"',
+        });
+        expectOk(envCheck);
+        expect(textOf(envCheck)).toContain("cat|cat|cat|dumb");
       } finally {
         await session.close();
         rmSync(config.dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "动态工具描述含当前 Shell，且缺 Git Bash 时注册工具不阻断非 shell 工具",
+    { timeout: 20_000 },
+    async () => {
+      const config = writeTempConfig({ shell: "auto" });
+      const session = await connectStdio({ NEXUS_MCP_CONFIG: config.path });
+      try {
+        const tools = await session.client.listTools();
+        const bashTool = tools.tools.find((t) => t.name === "bash");
+        const jobStartTool = tools.tools.find((t) => t.name === "job_start");
+        expect(bashTool?.description).toContain("git-bash");
+        expect(jobStartTool?.description).toContain("git-bash");
+      } finally {
+        await session.close();
+        rmSync(config.dir, { recursive: true, force: true });
+      }
+
+      // 直接验证 registerTools 在找不到 Git Bash 时不抛错，非 shell 工具照常注册
+      const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+      const { registerTools } = await import("../src/tools.js");
+      const prevGitBash = process.env.NEXUS_GIT_BASH;
+      process.env.NEXUS_GIT_BASH = "X:\\不存在的路径\\bash.exe";
+      try {
+        const server = new McpServer({ name: "test-no-git-bash", version: "0.1.0" });
+        expect(() =>
+          registerTools(server, {
+            root: projectRoot,
+            transport: "stdio",
+            port: 8787,
+            panelPort: 8788,
+            token: "",
+            shell: "auto",
+            maxOutputBytes: 64 * 1024,
+            defaultTimeoutMs: 120_000,
+            logLevel: "info",
+            ingressMode: "google",
+            commandPolicy: { allow: [], deny: [], onUnmatched: "deny" },
+          }),
+        ).not.toThrow();
+      } finally {
+        if (prevGitBash === undefined) delete process.env.NEXUS_GIT_BASH;
+        else process.env.NEXUS_GIT_BASH = prevGitBash;
       }
     },
   );

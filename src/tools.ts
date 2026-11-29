@@ -103,11 +103,21 @@ function safeDisplayDir(root: string, dirInput: string | undefined, secret: stri
   }
 }
 
+/** 仅凭配置安全推断展示用 Shell 名称，不探测磁盘以免缺 Git Bash 时阻断非 shell 工具注册 */
+function configuredShellLabel(shell: AppConfig["shell"]): "git-bash" | "pwsh" {
+  return shell === "pwsh" ? "pwsh" : "git-bash";
+}
+
+function formatElapsedMs(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
 export function registerTools(
   server: McpServer,
   config: AppConfig,
   options?: RegisterToolsOptions,
 ): void {
+  const shellLabel = configuredShellLabel(config.shell);
   function beginTool(
     tool: string,
     extra: ToolExtra | undefined,
@@ -227,9 +237,10 @@ export function registerTools(
           content,
         });
         if (!response.ok) return trace.fail(response.error);
+        const action = response.created ? "已新建" : "已覆盖";
         return trace.ok(
-          `已写入 ${displayPath(config.root, target.path)}（${response.bytes_written} 字节）`,
-          { bytes: response.bytes_written },
+          `${action} ${displayPath(config.root, target.path)}（${response.bytes_written} 字节）`,
+          { bytes: response.bytes_written, created: response.created },
         );
       } catch (err) {
         return trace.fail((err as Error).message);
@@ -288,15 +299,18 @@ export function registerTools(
     "bash",
     {
       title: "Run command",
-      description:
-        "在工作目录执行命令并返回输出与退出码。默认 120 秒超时；跑构建、测试这类长任务请用 job_start。",
+      description: `在工作目录执行命令（当前 Shell：${shellLabel}）并返回输出与退出码。默认 45 秒超时自动转入后台任务并返回 job_id（传 kill_on_timeout: true 可改为超时直接终止）；长任务也可直接用 job_start。`,
       inputSchema: {
         command: z.string().describe("要执行的命令"),
         cwd: z.string().optional().describe("工作目录，默认根目录"),
-        timeout_ms: z.number().int().min(1000).max(600_000).optional().describe("超时毫秒"),
+        timeout_ms: z.number().int().min(1000).max(600_000).optional().describe("超时毫秒（默认 45000）"),
+        kill_on_timeout: z
+          .boolean()
+          .optional()
+          .describe("为 true 时超时立即终止进程树，默认 false（超时自动转入后台任务）"),
       },
     },
-    async ({ command, cwd, timeout_ms }, extra) => {
+    async ({ command, cwd, timeout_ms, kill_on_timeout }, extra) => {
       const trace = beginTool("bash", extra, {
         cwd: safeDisplayDir(config.root, cwd, config.token),
         cmd: summarizeText(command, MAX_CMD_LOG_CHARS, config.token),
@@ -311,15 +325,71 @@ export function registerTools(
           cwd: dir,
           timeout_ms: timeout,
           max_output_bytes: config.maxOutputBytes,
+          kill_on_timeout: kill_on_timeout ?? false,
           shell: resolveShell(config),
           policy: config.commandPolicy,
         });
         if (!response.ok) return trace.fail(response.error);
         const body = response.output ? `\n\n${response.output}` : "";
-        if (response.timed_out) {
-          return trace.ok(`timed_out: ${timeout}ms（命令已终止）${body}`, { timed_out: true });
+        if ("promoted_to_job" in response && response.promoted_to_job) {
+          const head = [
+            `status: ${response.status}`,
+            "promoted_to_job: true",
+            `job_id: ${response.job_id}`,
+          ];
+          if (typeof response.elapsed_ms === "number") {
+            head.push(`elapsed: ${formatElapsedMs(response.elapsed_ms)}`);
+          }
+          head.push(
+            `note: 命令超过 ${timeout}ms 已自动转入后台任务继续运行；用 job_output(job_id="${response.job_id}", offset=0) 查看输出，或用 job_kill(job_id="${response.job_id}") 终止`,
+          );
+          return trace.ok(`${head.join("\n")}${body}`, {
+            promoted_to_job: true,
+            job_id: response.job_id,
+          });
         }
-        return trace.ok(`exit_code: ${response.exit_code}${body}`, { exit: response.exit_code });
+        if (response.timed_out) {
+          const reason = response.terminated_reason ?? "timeout";
+          const reasonText =
+            reason === "timeout_job_limit"
+              ? "运行中后台任务已达上限，无法转入后台，命令已终止"
+              : "命令已终止";
+          const head = [
+            "status: exited",
+            `timed_out: ${timeout}ms（${reasonText}）`,
+            `terminated_reason: ${reason}`,
+          ];
+          if (typeof response.elapsed_ms === "number") {
+            head.push(`elapsed: ${formatElapsedMs(response.elapsed_ms)}`);
+          }
+          return trace.ok(`${head.join("\n")}${body}`, {
+            timed_out: true,
+            terminated_reason: reason,
+          });
+        }
+        const head = ["status: exited"];
+        if (response.exit_code !== null) {
+          head.push(`exit_code: ${response.exit_code}`);
+        } else {
+          head.push(`terminated_reason: ${response.terminated_reason ?? "terminated"}`);
+        }
+        if (typeof response.elapsed_ms === "number") {
+          head.push(`elapsed: ${formatElapsedMs(response.elapsed_ms)}`);
+        }
+        if (response.job_id) {
+          const totalBytes = response.total_bytes ?? 0;
+          head.push(`job_id: ${response.job_id}`);
+          head.push(
+            `truncated: 总计 ${totalBytes} 字节，下方仅展示头尾预览；用 job_output(job_id="${response.job_id}", offset=0) 分段读取完整输出`,
+          );
+          if (response.spill_capped) {
+            head.push("spill_capped: 输出已达 10 MB 落盘上限，后续字节已省略");
+          }
+        }
+        return trace.ok(`${head.join("\n")}${body}`, {
+          exit: response.exit_code ?? undefined,
+          job_id: response.job_id,
+        });
       } catch (err) {
         return trace.fail((err as Error).message);
       }
@@ -375,23 +445,24 @@ export function registerTools(
     "grep",
     {
       title: "Search content",
-      description: "在文件内容里搜索正则，返回匹配的文件与行号。底层调用 ripgrep。",
+      description: "在文件内容里搜索正则或字面量，按文件分组返回匹配行与行号。底层调用 ripgrep。",
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
-        pattern: z.string().describe("正则表达式"),
+        pattern: z.string().describe("正则表达式（传 literal: true 时按字面量匹配）"),
         path: z.string().optional().describe("搜索起点（目录或单文件），默认根目录"),
         glob: z.string().optional().describe("限定文件范围，例如 *.ts"),
         ignore_case: z.boolean().optional().describe("是否忽略大小写"),
+        literal: z.boolean().optional().describe("为 true 时按字面量搜索（不解析正则元字符）"),
         context: z
           .number()
           .int()
           .min(0)
-          .max(5)
+          .max(10)
           .optional()
-          .describe("可选上下文行数（0-5，默认 0；上下文行用 path:line- 格式展示）"),
+          .describe("可选上下文行数（0-10，默认 0；上下文行用 line- 格式展示）"),
       },
     },
-    async ({ pattern, path: searchPath, glob, ignore_case, context }, extra) => {
+    async ({ pattern, path: searchPath, glob, ignore_case, literal, context }, extra) => {
       const trace = beginTool("grep", extra, {
         path: safeDisplayDir(config.root, searchPath, config.token),
         pattern: summarizeText(pattern, MAX_PATTERN_LOG_CHARS, config.token),
@@ -407,6 +478,7 @@ export function registerTools(
           pattern,
           glob,
           ignore_case: ignore_case ?? false,
+          literal: literal ?? false,
           context: context ?? 0,
           max_results: MAX_SEARCH_RESULTS,
           timeout_ms: GREP_TIMEOUT_MS,
@@ -419,11 +491,33 @@ export function registerTools(
           );
         }
         const matchCount = response.matches.filter((m) => !m.is_context).length;
-        let body = response.matches
-          .map((m) => `${m.path}:${m.line}${m.is_context ? "-" : ":"} ${m.text}`)
-          .join("\n");
+        const sections: string[] = [];
+        let currentPath: string | null = null;
+        let currentLines: string[] = [];
+        for (const m of response.matches) {
+          if (m.path !== currentPath) {
+            if (currentPath !== null) {
+              sections.push(`${currentPath}\n${currentLines.join("\n")}`);
+            }
+            currentPath = m.path;
+            currentLines = [];
+          }
+          const sep = m.is_context ? "-" : ":";
+          const extraMatches =
+            !m.is_context && m.line_truncated && (m.line_matches ?? 0) >= 2
+              ? ` (${m.line_matches! >= 100 ? "100+" : m.line_matches} matches, showing the first)`
+              : "";
+          currentLines.push(`  ${m.line}${sep}${extraMatches} ${m.text}`);
+        }
+        if (currentPath !== null) {
+          sections.push(`${currentPath}\n${currentLines.join("\n")}`);
+        }
+        let body = sections.join("\n\n");
         if (response.truncated) {
-          body += `\n\n已显示前 ${matchCount} 条匹配，还有更多未显示；用 glob 参数限定文件类型、指定 path 缩小搜索范围，或换更精确的 pattern。`;
+          const reason = response.truncated_by_bytes
+            ? `已达 50 KB 输出上限，已显示前 ${matchCount} 条匹配`
+            : `已显示前 ${matchCount} 条匹配`;
+          body += `\n\n${reason}，还有更多未显示；用 glob 参数限定文件类型、指定 path 缩小搜索范围，或换更精确的 pattern。`;
         }
         return trace.ok(body, {
           matches: matchCount,
@@ -439,8 +533,7 @@ export function registerTools(
     "job_start",
     {
       title: "Start background job",
-      description:
-        "在后台启动长任务（构建、测试、监听），立刻返回 job_id。用 job_output 查看进度。",
+      description: `在后台启动长任务（当前 Shell：${shellLabel}；构建、测试、监听），立刻返回 job_id。用 job_output 查看进度。`,
       inputSchema: {
         command: z.string().describe("要执行的命令"),
         cwd: z.string().optional().describe("工作目录，默认根目录"),
@@ -517,14 +610,18 @@ export function registerTools(
           { deadlineMs: Math.max(120_000, effectiveWait + 15_000) },
         );
         if (!response.ok) return trace.fail(response.error);
-        const head = [`status: ${response.status}`];
+        const head = [`status: ${response.status}`, `job_id: ${response.job_id}`];
         if (response.exit_code !== null) head.push(`exit_code: ${response.exit_code}`);
+        if (response.terminated_reason) {
+          head.push(`terminated_reason: ${response.terminated_reason}`);
+        } else if (response.status === "exited" && response.exit_code === null) {
+          head.push("terminated_reason: terminated");
+        }
         if (typeof response.elapsed_ms === "number") {
-          const elapsed =
-            response.elapsed_ms < 1000
-              ? `${response.elapsed_ms}ms`
-              : `${(response.elapsed_ms / 1000).toFixed(1)}s`;
-          head.push(`elapsed: ${elapsed}`);
+          head.push(`elapsed: ${formatElapsedMs(response.elapsed_ms)}`);
+        }
+        if (response.spill_capped) {
+          head.push("spill_capped: 输出已达 10 MB 落盘上限，后续字节已省略");
         }
         let body = response.output;
         if (body === "" && response.status === "running") body = "（暂无新输出）";
@@ -567,11 +664,24 @@ export function registerTools(
           job_id,
         });
         if (!response.ok) return trace.fail(response.error);
-        const head = [`killed: ${response.killed}`, `status: ${response.status}`];
-        if (response.exit_code !== null) head.push(`exit_code: ${response.exit_code}`);
+        const head = [`killed: ${response.killed}`, `status: ${response.status}`, `job_id: ${response.job_id}`];
+        if (response.exit_code !== null) {
+          head.push(`exit_code: ${response.exit_code}`);
+        }
+        if (response.terminated_reason) {
+          head.push(`terminated_reason: ${response.terminated_reason}`);
+        } else if (response.killed) {
+          head.push("terminated_reason: killed");
+        } else if (response.status === "exited" && response.exit_code === null) {
+          head.push("terminated_reason: terminated");
+        }
+        const detail =
+          response.exit_code !== null
+            ? `exit_code: ${response.exit_code}`
+            : `terminated_reason: ${response.terminated_reason ?? "terminated"}`;
         const note = response.killed
-          ? `已终止 ${response.job_id} 的进程树。用 job_output 确认退出码。`
-          : `${response.job_id} 已经结束（exit_code: ${response.exit_code}），无需终止。`;
+          ? `已终止 ${response.job_id} 的进程树。用 job_output 确认退出状态。`
+          : `${response.job_id} 已经结束（${detail}），无需终止。`;
         return trace.ok(`${head.join("\n")}\n\n${note}`, {
           killed: response.killed,
           status: response.status,
