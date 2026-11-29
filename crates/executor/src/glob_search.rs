@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use super::sandbox::{Containment, classify, display_rel_prefix, resolve_search_dir};
 use super::{default_max_results, error_response};
 
+fn default_glob_hidden() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 pub struct GlobRequest {
     id: u64,
@@ -27,6 +31,8 @@ pub struct GlobRequest {
     pattern: String,
     #[serde(default = "default_max_results")]
     max_results: u64,
+    #[serde(default = "default_glob_hidden")]
+    hidden: bool,
 }
 
 pub fn run_glob(request: &GlobRequest) -> Value {
@@ -54,7 +60,7 @@ pub fn run_glob(request: &GlobRequest) -> Value {
     let sandbox_root = root_canonical.clone();
     let mut builder = WalkBuilder::new(&search_dir);
     builder
-        .hidden(false)
+        .hidden(!request.hidden)
         .follow_links(true)
         .require_git(true)
         .filter_entry(move |entry| {

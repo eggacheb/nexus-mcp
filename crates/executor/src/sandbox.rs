@@ -173,11 +173,125 @@ fn reject_if_drive_relative(input: &str, id: Option<u64>) -> Result<(), Value> {
     Ok(())
 }
 
+/// 安全枚举沙箱内指定目录的直属子项：对每条直属项做 canonicalize 验根，
+/// 过滤悬空链接、指向沙箱外的符号链接/Windows 目录 junction 以及非文件/目录的特殊条目。
+pub(crate) fn list_sandbox_dir_entries(
+    root_canonical: &Path,
+    dir_canonical: &Path,
+) -> std::io::Result<Vec<(String, bool)>> {
+    let read_dir = fs::read_dir(dir_canonical)?;
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !(ft.is_symlink() || ft.is_dir() || ft.is_file()) {
+            continue;
+        }
+        let Ok(real) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if let Containment::Outside = classify(root_canonical, &real) {
+            continue;
+        }
+        let Ok(real_meta) = fs::metadata(&real) else {
+            continue;
+        };
+        let is_dir = if real_meta.is_dir() {
+            true
+        } else if real_meta.is_file() {
+            false
+        } else {
+            continue;
+        };
+        entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+    }
+    Ok(entries)
+}
+
+/// 目标在沙箱词法范围内但不存在时，定位首个缺失父目录并给出最多 3 条相似路径建议。
+/// 上溯严格硬停在沙箱根；在 read_dir 之前先对最近存在祖先做 canonicalize 验根，
+/// 若祖先指向沙箱外（如目录符号链接逃逸）直接返回越界错误，绝不枚举。
+fn suggest_for_missing(
+    root: &SandboxRoot,
+    input: &str,
+    normalized: &Path,
+) -> Result<Vec<String>, String> {
+    // 悬空符号链接或沙箱根自身直接跳过建议
+    if fs::symlink_metadata(normalized).is_ok() {
+        return Ok(Vec::new());
+    }
+    if classify(&root.lexical, normalized) == Containment::RootItself {
+        return Ok(Vec::new());
+    }
+
+    let mut cursor = normalized;
+    let mut missing_name: Option<OsString> = None;
+    loop {
+        if classify(&root.lexical, cursor) == Containment::RootItself {
+            break;
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(Vec::new());
+        };
+        let Some(parent) = cursor.parent() else {
+            return Ok(Vec::new());
+        };
+        if classify(&root.lexical, parent) == Containment::Outside {
+            return Ok(Vec::new());
+        }
+        if fs::symlink_metadata(parent).is_ok() {
+            missing_name = Some(name.to_os_string());
+            cursor = parent;
+            break;
+        }
+        cursor = parent;
+    }
+
+    let Some(target_name) = missing_name else {
+        return Ok(Vec::new());
+    };
+    let target_name_str = target_name.to_string_lossy();
+    if target_name_str.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 关键安全边界：在 read_dir 之前先对最近存在祖先做 canonicalize 验根
+    let ancestor_canonical = match fs::canonicalize(cursor) {
+        Ok(p) => p,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if let Containment::Outside = classify(&root.canonical, &ancestor_canonical) {
+        return Err(escape_error(input, &ancestor_canonical, &root.canonical));
+    }
+    let Ok(meta) = fs::metadata(&ancestor_canonical) else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let Ok(candidates) = list_sandbox_dir_entries(&root.canonical, &ancestor_canonical) else {
+        return Ok(Vec::new());
+    };
+
+    let rel_prefix = display_rel_prefix(&root.canonical, &ancestor_canonical);
+    Ok(crate::suggest::rank_similar(
+        &target_name_str,
+        &candidates,
+        &rel_prefix,
+    ))
+}
+
 /// 已存在路径的统一沙箱双道校验（词法越界检查 + metadata 类型核对 + canonicalize 真实路径验根）。
 fn resolve_existing_within_sandbox(
     root: &SandboxRoot,
     input: &str,
     expected: SandboxEntryKind,
+    suggest_on_missing: bool,
     id: Option<u64>,
 ) -> Result<PathBuf, Value> {
     reject_if_drive_relative(input, id)?;
@@ -187,9 +301,10 @@ fn resolve_existing_within_sandbox(
     } else {
         root.lexical.join(raw_target)
     };
-    if let Err(message) = ensure_lexically_within(&root.lexical, input, &target) {
-        return Err(error_response(id, message));
-    }
+    let normalized = match ensure_lexically_within(&root.lexical, input, &target) {
+        Ok(p) => p,
+        Err(message) => return Err(error_response(id, message)),
+    };
     let metadata = match fs::metadata(&target) {
         Ok(meta) => meta,
         Err(_) => {
@@ -198,6 +313,18 @@ fn resolve_existing_within_sandbox(
                 SandboxEntryKind::Directory { missing_prefix, .. }
                 | SandboxEntryKind::FileOrDirectory { missing_prefix, .. } => missing_prefix,
             };
+            if suggest_on_missing {
+                match suggest_for_missing(root, input, &normalized) {
+                    Err(escape_msg) => return Err(error_response(id, escape_msg)),
+                    Ok(suggestions) => {
+                        let mut msg = format!("{prefix}: {input}");
+                        if let Some(hint) = crate::suggest::format_did_you_mean(&suggestions) {
+                            msg.push_str(&hint);
+                        }
+                        return Err(error_response(id, msg));
+                    }
+                }
+            }
             return Err(error_response(id, format!("{prefix}: {input}")));
         }
     };
@@ -260,6 +387,7 @@ pub(crate) fn resolve_work_dir(
             wrong_kind_prefix: "工作目录是文件不是目录",
             canonicalize_prefix: "工作目录解析失败",
         },
+        false,
         id,
     )?;
     Ok(PathBuf::from(display_path(&canonical)))
@@ -463,6 +591,7 @@ pub(crate) fn resolve_search_dir(
             wrong_kind_prefix: "搜索起点是文件不是目录，glob 需要目录起点",
             canonicalize_prefix: "路径解析失败",
         },
+        false,
         id,
     )?;
     Ok((root.canonical, canonical))
@@ -491,6 +620,7 @@ pub(crate) fn resolve_grep_target(
             missing_prefix: "搜索起点不存在",
             canonicalize_prefix: "路径解析失败",
         },
+        false,
         id,
     )?;
     let target = if fs::metadata(&canonical).map(|m| m.is_file()).unwrap_or(false) {
@@ -510,7 +640,47 @@ pub(crate) fn display_rel_prefix(root_canonical: &Path, search_dir: &Path) -> St
         .unwrap_or_default()
 }
 
-/// read 与 edit 共用的「存在性 + 沙箱两道校验」，返回 canonicalize 后的真实路径。
+#[derive(Debug)]
+pub(crate) enum ReadTarget {
+    File(PathBuf),
+    Dir {
+        root_canonical: PathBuf,
+        dir_canonical: PathBuf,
+    },
+}
+
+/// read 专用：接受沙箱根内的文件或目录（词法 + canonicalize 双道验根），按真实节点类型分流。
+pub(crate) fn open_read_target(
+    root_str: &str,
+    path_str: &str,
+    id: Option<u64>,
+) -> Result<ReadTarget, Value> {
+    if path_str.trim().is_empty() {
+        return Err(error_response(id, "path 不能为空"));
+    }
+    let root = resolve_root(root_str, id)?;
+    let canonical = resolve_existing_within_sandbox(
+        &root,
+        path_str,
+        SandboxEntryKind::FileOrDirectory {
+            missing_prefix: "文件或目录不存在",
+            canonicalize_prefix: "路径解析失败",
+        },
+        true,
+        id,
+    )?;
+    let is_dir = fs::metadata(&canonical).map(|m| m.is_dir()).unwrap_or(false);
+    if is_dir {
+        Ok(ReadTarget::Dir {
+            root_canonical: root.canonical,
+            dir_canonical: canonical,
+        })
+    } else {
+        Ok(ReadTarget::File(canonical))
+    }
+}
+
+/// edit 专用的「存在性 + 沙箱两道校验」，返回 canonicalize 后的真实文件路径。
 pub(crate) fn open_within_sandbox(
     root_str: &str,
     path_str: &str,
@@ -520,7 +690,7 @@ pub(crate) fn open_within_sandbox(
         return Err(error_response(id, "path 不能为空"));
     }
     let root = resolve_root(root_str, id)?;
-    resolve_existing_within_sandbox(&root, path_str, SandboxEntryKind::File, id)
+    resolve_existing_within_sandbox(&root, path_str, SandboxEntryKind::File, true, id)
 }
 
 #[cfg(test)]

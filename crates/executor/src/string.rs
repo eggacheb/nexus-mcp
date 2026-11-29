@@ -22,6 +22,23 @@ pub fn take_bytes_at_char_boundary(s: &str, maxb: usize) -> &str {
     &s[..last_ok]
 }
 
+/// Truncate a &str to both a char count cap and a byte budget at a UTF-8 char boundary.
+#[inline]
+pub fn take_chars_and_bytes(s: &str, max_chars: usize, max_bytes: usize) -> &str {
+    let mut last_ok = 0;
+    for (count, (i, ch)) in s.char_indices().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        let next = i + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        last_ok = next;
+    }
+    &s[..last_ok]
+}
+
 /// 流式 UTF-8 lossy 解码：返回 `(解码文本, 实际消费的原始输入字节数)`。
 /// - 合法 UTF-8 片段原样输出；
 /// - 明确非法的字节序列（`error_len() == Some(k)`）替换为 `U+FFFD`，消费 `k` 个原始字节继续往后走；
