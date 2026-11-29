@@ -794,14 +794,15 @@ export function createMcpService(config: AppConfig): McpService {
         sendBruteLocked(req, res);
         return;
       }
-      const isExpectedHeadProbe =
-        (req.method ?? "GET").toUpperCase() === "HEAD" && auth.reason === "missing_credentials";
+      const reqMethod = (req.method ?? "GET").toUpperCase();
+      const isExpectedUnauthProbe =
+        (reqMethod === "HEAD" || reqMethod === "DELETE") && auth.reason === "missing_credentials";
       const authLogFields = {
         status: auth.status,
         reason: auth.reason,
         ...extractRequestMeta(req, config.token),
       };
-      if (isExpectedHeadProbe) {
+      if (isExpectedUnauthProbe) {
         logDebug("auth.deny", authLogFields);
       } else {
         logWarn("auth.deny", authLogFields);
