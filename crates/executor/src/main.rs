@@ -366,14 +366,16 @@ fn build_shell_command(
         }
         other => return Err(format!("不支持的 shell kind: {other}")),
     }
-    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义与交互分页器，减少噪声与假死
+    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义与交互分页器，减少噪声与假死；
+    // 同时剥离执行器内部环境变量，避免泄漏进子命令（如嵌套测试）
     command
         .env("NO_COLOR", "1")
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GH_PAGER", "cat")
         .env("TERM", "dumb")
-        .env("COLORTERM", "");
+        .env("COLORTERM", "")
+        .env_remove(output_store::OUTPUT_DIR_ENV);
     command.current_dir(cwd);
     Ok(command)
 }

@@ -2,3 +2,9 @@
 # git 的 autocrlf=true 在 Windows 上会把文本文件 checkout 成 CRLF，
 # 所以用 eol=lf 钉死 hook 目录（票 08 复盘发现 pre-commit 从装上起就没跑通过）。
 scripts/hooks/** text eol=lf
+
+# 统一源码与文档行尾为 LF，消除 Windows 下 git diff/commit 的 LF→CRLF 警告
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

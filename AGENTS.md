@@ -8,7 +8,7 @@
 ## 目录
 
 - `src/` — TypeScript 协议层：MCP 协议、工具定义、HTTP 传输、面板（路由 `panel.ts` + 前端模板 `panelPage.ts`）、配置与服务日志、执行器客户端（`executor.ts`）
-- `crates/executor/` — Rust 执行层：唯一接触沙箱磁盘与子进程的部分，stdio 单行 JSON 协议（沙箱路径边界集中在 `sandbox.rs`；rg 缺失时自动下载 pinned 版本到全局缓存，测试钩子见 `crates/executor/src/ripgrep.rs` 头注释）
+- `crates/executor/` — Rust 执行层：唯一接触沙箱磁盘与子进程的部分，stdio 单行 JSON 协议（沙箱路径边界在 `sandbox.rs`；统一输出落盘在 `output_store.rs`，经 `NEXUS_OUTPUT_DIR` 传入且探活不传；rg 缺失自动下载与测试钩子见 `ripgrep.rs` 头注释；运行中并发上限测试钩子 `NEXUS_MAX_RUNNING_JOBS` 见 `jobs.rs`）
 - `scripts/` — 打包、自检与本地 CI 钩子
 
 ## 命令
@@ -25,7 +25,7 @@
 - 自检：`npm run smoke`（起服务、列出工具、调一次 `read`）
 - 本地 CI：`npm run check`（`build` + `lint:rs` + `test:vitest` + `test:rs` + `smoke`，全绿且工作区干净时写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（克隆后执行一次）。`pre-commit` 拦构建产物与常见测试陷阱 + 快速检查（`typecheck` + `lint:rs`）；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过重复执行），别用 `--no-verify` 绕过。
-- **通过本服务自举执行时**：Git Bash 已移除 `MSYS_NO_PATHCONV=1` 硬编码并注入 `NO_COLOR=1` 与防分页器变量，跨盘符 `npm`/`npx`/`pnpm` 可直接运行（若向 Windows 原生工具传 `/flag` 参数，按 Git Bash 惯例写 `//flag` 或单条命令前缀 `MSYS_NO_PATHCONV=1`）；`bash` 默认 45 秒超时自动转入后台任务返回 `job_id`（`kill_on_timeout: true` 可改硬杀），长命令也可直接走 `job_start` / `job_output`（`wait_ms` 最长 30000，构建/测试类命令加 `wait_for_exit: true`，响应头自带 `elapsed` 耗时；参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~55s、`deploy-local --reuse-stage` ~15s）；`write` 会自动创建沙箱内缺失父目录，`grep` 支持单文件路径、`literal` 字面量搜索与 `context`（0-10 行上下文），`read` 支持负 `offset` 尾读，`glob` 为并行遍历。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；构建/全量测试走 `job_start` + `job_output(wait_for_exit: true)`（参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~25-55s、`--reuse-stage` ~15s）；定向跑单个测试文件用 `./node_modules/.bin/vitest run --pool=vmThreads <file>`。
 
 ## 不能碰
 

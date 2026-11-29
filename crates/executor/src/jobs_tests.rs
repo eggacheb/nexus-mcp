@@ -211,7 +211,7 @@ fn incremental_reads_do_not_repeat_content() {
 #[test]
 fn bounded_output_keeps_head_and_tail_with_marker() {
     let _guard = spawn_lock();
-    let mut registry = JobRegistry::new();
+    let mut registry = JobRegistry::new_in_memory();
     // 约 108KB 输出，缓冲上限 4096（头尾各 2048）
     let start = registry.start(&start_request("seq 1 20000", 4096));
     let job_id = start["job_id"].as_str().unwrap().to_string();
@@ -234,7 +234,7 @@ fn bounded_output_keeps_head_and_tail_with_marker() {
 #[test]
 fn multibyte_output_stays_valid_across_read_boundaries() {
     let _guard = spawn_lock();
-    let mut registry = JobRegistry::new();
+    let mut registry = JobRegistry::new_in_memory();
     let command = "for i in $(seq 1 300); do echo \"第${i}行中文输出测试\"; done";
     let start = registry.start(&start_request(command, 1024));
     let job_id = start["job_id"].as_str().unwrap().to_string();
