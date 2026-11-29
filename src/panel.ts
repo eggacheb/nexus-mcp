@@ -579,14 +579,14 @@ export async function startPanel(
 
       try {
         if (action === "stop") {
-          await service.stop();
+          await service.stop({ preserveSessions: true });
           logInfo("panel.service", { action: "stop" });
         } else if (action === "start") {
           await service.start();
           logInfo("panel.service", { action: "start" });
         } else if (action === "restart") {
-          // 只断开重连，不重读磁盘配置；要带上配置文件改动就用「重载配置」
-          await service.stop();
+          // 重启端点与执行器，保留持久化会话索引以防云端对话撞 404 锁死；要吊销会话请走「吊销全部授权」
+          await service.stop({ preserveSessions: true });
           await service.start();
           logInfo("panel.service", { action: "restart" });
         } else if (action === "reload") {
@@ -599,7 +599,7 @@ export async function startPanel(
             logWarn("panel.reload_port_pending", { panelPort: next.panelPort });
           }
           if (service.isRunning()) {
-            await service.stop();
+            await service.stop({ preserveSessions: true });
             await service.start();
           }
         } else {

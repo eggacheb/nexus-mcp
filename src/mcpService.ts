@@ -35,8 +35,14 @@ const HEALTH_PATH = "/health";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LISTEN_HOST = "127.0.0.1";
 const SESSION_HEADER = "mcp-session-id";
-/** 空闲超过这个时长且没有任何请求的会话直接回收，防止客户端异常断开造成泄漏 */
+/** 空闲超过这个时长且没有任何请求的会话释放内存实例，防止客户端异常断开造成泄漏 */
 const IDLE_SESSION_MS = 30 * 60 * 1000;
+/** 持久化会话索引保留时长（7 天）：空闲释放或重启后仍可按原 Mcp-Session-Id 透明恢复，避免云端对话因 404 卡死 */
+const PERSISTED_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** 持久化会话索引最大条数，按最近活跃时间淘汰最旧记录 */
+const MAX_PERSISTED_SESSIONS = 500;
+/** 恢复/活跃会话更新磁盘时间戳的最小节流间隔，避免每次请求都刷盘 */
+const SESSION_TOUCH_PERSIST_MS = 60_000;
 const SESSION_SWEEP_MS = 60_000;
 /** /mcp 错误凭据（invalid_token）按 IP 独立滑动窗口防爆破锁定：每分钟超 10 次锁 5 分钟 */
 const INVALID_TOKEN_WINDOW_MS = 60_000;
@@ -297,7 +303,7 @@ async function releaseSession(
   const sid = session.id;
   if (sid) {
     sessions.delete(sid);
-    if (reason === "client" || reason === "idle") {
+    if (reason === "client" || reason === "init_failed") {
       onForget?.(sid);
     }
   }
@@ -333,8 +339,8 @@ function createSession(
     },
   });
   transport.onclose = () => {
-    // 仅客户端显式 DELETE（onsessionclosed）或空闲回收才遗忘持久化会话；
-    // 停机/重启触发的底层连接关闭走 shutdown，保留 persistedSessions 以便重启后透明恢复。
+    // 仅客户端显式 DELETE（onsessionclosed）或初始化失败才遗忘持久化会话；
+    // 停机/重启或空闲回收只释放内存实例，保留 persistedSessions 以便原对话透明恢复。
     void releaseSession(session, sessions, "shutdown");
   };
   transport.onerror = (error) => {
@@ -359,7 +365,7 @@ function loadPersistedSessions(storePath: string): Map<string, number> {
     const raw = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, unknown>;
     const now = Date.now();
     for (const [sid, ts] of Object.entries(raw)) {
-      if (typeof ts === "number" && now - ts <= IDLE_SESSION_MS) {
+      if (typeof ts === "number" && now - ts <= PERSISTED_SESSION_TTL_MS) {
         map.set(sid, ts);
       }
     }
@@ -370,6 +376,13 @@ function loadPersistedSessions(storePath: string): Map<string, number> {
 }
 
 function savePersistedSessions(storePath: string, map: Map<string, number>): void {
+  if (map.size > MAX_PERSISTED_SESSIONS) {
+    const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_PERSISTED_SESSIONS);
+    map.clear();
+    for (const [sid, ts] of sorted) {
+      map.set(sid, ts);
+    }
+  }
   const tmp = `${storePath}.tmp.${process.pid}.${Date.now()}`;
   try {
     mkdirSync(path.dirname(storePath), { recursive: true });
@@ -444,11 +457,19 @@ export function createMcpService(config: AppConfig): McpService {
   function hasValidPersistedSession(id: string): boolean {
     const ts = persistedSessions.get(id);
     if (ts === undefined) return false;
-    if (Date.now() - ts > IDLE_SESSION_MS) {
+    if (Date.now() - ts > PERSISTED_SESSION_TTL_MS) {
       forgetSession(id);
       return false;
     }
     return true;
+  }
+
+  function touchPersistedSession(id: string, now: number): void {
+    const prev = persistedSessions.get(id);
+    persistedSessions.set(id, now);
+    if (prev === undefined || now - prev >= SESSION_TOUCH_PERSIST_MS) {
+      savePersistedSessions(sessionsStorePath, persistedSessions);
+    }
   }
 
   const oauth = new OAuthProvider({
@@ -470,12 +491,13 @@ export function createMcpService(config: AppConfig): McpService {
     const now = Date.now();
     for (const session of [...sessions.values()]) {
       if (now - session.lastSeen > IDLE_SESSION_MS) {
-        void releaseSession(session, sessions, "idle", forgetSession);
+        // 仅释放内存中的 transport/server 实例，保留 persistedSessions 以便云端对话稍后透明恢复
+        void releaseSession(session, sessions, "idle");
       }
     }
     let changed = false;
     for (const [sid, ts] of [...persistedSessions]) {
-      if (now - ts > IDLE_SESSION_MS) {
+      if (now - ts > PERSISTED_SESSION_TTL_MS) {
         persistedSessions.delete(sid);
         resumedLogged.delete(sid);
         changed = true;
@@ -490,7 +512,7 @@ export function createMcpService(config: AppConfig): McpService {
     parsed: unknown,
     sessionId: string,
   ): Promise<void> {
-    persistedSessions.set(sessionId, Date.now());
+    touchPersistedSession(sessionId, Date.now());
     if (!resumedLogged.has(sessionId)) {
       resumedLogged.add(sessionId);
       logInfo("session.resume", { sid: sessionId.slice(0, 8) });
@@ -842,20 +864,25 @@ export function createMcpService(config: AppConfig): McpService {
       if (sessionId) {
         const existing = sessions.get(sessionId);
         if (!existing) {
-          if (hasValidPersistedSession(sessionId)) {
+          if (hasInitializeMessage(parsed)) {
+            // 客户端带着旧/已失效的 Mcp-Session-Id 重试 initialize 时忽略旧头，直接签发新会话
+            delete req.headers[SESSION_HEADER];
+          } else if (hasValidPersistedSession(sessionId)) {
             await handleResumedPost(req, res, parsed, sessionId);
             return;
+          } else {
+            sendSessionNotFound(res, sessionId, method);
+            return;
           }
-          sendSessionNotFound(res, sessionId, method);
+        } else {
+          existing.lastSeen = Date.now();
+          touchPersistedSession(sessionId, existing.lastSeen);
+          for (const rpcMethod of rpcControlMethods(parsed)) {
+            logDebug("mcp.rpc", { sid: sessionId.slice(0, 8), method: rpcMethod });
+          }
+          await existing.transport.handleRequest(req, res, parsed);
           return;
         }
-        existing.lastSeen = Date.now();
-        persistedSessions.set(sessionId, existing.lastSeen);
-        for (const rpcMethod of rpcControlMethods(parsed)) {
-          logDebug("mcp.rpc", { sid: sessionId.slice(0, 8), method: rpcMethod });
-        }
-        await existing.transport.handleRequest(req, res, parsed);
-        return;
       }
 
       if (!hasInitializeMessage(parsed)) {
@@ -892,8 +919,16 @@ export function createMcpService(config: AppConfig): McpService {
     if (!existing) {
       if (method === "DELETE" && hasValidPersistedSession(sessionId)) {
         forgetSession(sessionId);
-        res.writeHead(200);
+        res.writeHead(200, SECURITY_HEADERS);
         res.end();
+        return;
+      }
+      if (method === "GET" && hasValidPersistedSession(sessionId)) {
+        // 已持久化恢复的会话不提供长连 SSE 流；按 MCP Streamable HTTP 规范返回 405 而非 404，
+        // 避免客户端误判会话已终止并锁死原对话。
+        sendRpcError(res, 405, RPC_INVALID_REQUEST, "已恢复的会话不支持 SSE 监听，请继续使用 POST。", {
+          Allow: "POST, DELETE",
+        });
         return;
       }
       sendSessionNotFound(res, sessionId, method);

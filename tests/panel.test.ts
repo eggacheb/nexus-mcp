@@ -230,25 +230,34 @@ describe("本地控制面板", () => {
   );
 
   it(
-    "重启服务：旧会话作废、端点恢复，面板不掉线",
+    "重启服务：释放内存会话并保留持久化索引，旧会话透明恢复且面板不掉线",
     async () => {
       const before = await connectClient(server.mcpUrl);
-      expect(before.transport.sessionId).toBeTruthy();
+      const savedSid = before.transport.sessionId as string;
+      expect(savedSid).toBeTruthy();
 
       const response = await postJson(server, "/api/service", { action: "restart" });
       expect(response.status).toBe(200);
       const status = (await response.json()) as StatusBody;
       expect(status.service.state).toBe("running");
+      expect(status.service.sessions).toBe(0);
 
       // 面板自己还在
       expect((await fetch(server.panelUrl)).status).toBe(200);
 
-      // 旧会话被断开
-      const stale = await before.client.listTools().then(
-        () => null,
-        (error: unknown) => error as Error,
-      );
-      expect(stale).toBeTruthy();
+      // 旧会话 ID 经持久化索引透明恢复，不因重启撞 404 锁死原对话
+      const resumed = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${TOKEN}`,
+          "mcp-session-id": savedSid,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      expect(resumed.status).toBe(200);
+      expect(await resumed.text()).toContain("read");
 
       // 新会话照常工作
       const after = await connectClient(server.mcpUrl);
@@ -354,12 +363,10 @@ describe("本地控制面板", () => {
         expect(after.root).toBe(path.resolve(altRoot));
         expect(after.root).not.toBe(before.root);
 
-        // 重载真的重启了端点：旧会话不再可用（不用 toBeInstanceOf，避免 vmThreads 跨 realm 假阴性）
-        const stale = await client.listTools().then(
-          () => null,
-          (error: unknown) => error as Error,
-        );
-        expect(stale?.message.length ?? 0).toBeGreaterThan(0);
+        // 重载真的重启了端点：内存会话已清空，但旧 sessionId 仍可按新配置透明恢复
+        expect(after.service.sessions).toBe(0);
+        const resumed = await client.listTools();
+        expect(resumed.tools.length).toBe(9);
       } finally {
         writeFileSync(server.configPath, original, "utf8");
         await postJson(server, "/api/service", { action: "reload" });
