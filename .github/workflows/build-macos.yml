@@ -22,9 +22,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate release_tag matches package.json
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Validate release_tag and target Release
         if: ${{ inputs.release_tag != '' }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           VERSION="$(node -p 'require("./package.json").version')"
@@ -33,12 +40,7 @@ jobs:
             echo "release_tag ($RELEASE_TAG) 与 package.json 版本 ($EXPECTED_TAG) 不一致，已提前中止。" >&2
             exit 1
           fi
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: "npm"
+          gh release view "$RELEASE_TAG" --json isDraft,tagName >/dev/null
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -64,12 +66,14 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           VERSION="$(node -p 'require("./package.json").version')"
-          EXPECTED_TAG="v${VERSION}"
-          if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
-            echo "release_tag ($RELEASE_TAG) 与 package.json 版本 ($EXPECTED_TAG) 不一致，已中止上传。" >&2
-            exit 1
-          fi
-          gh release upload "$RELEASE_TAG" \
-            "release/nexus-mcp-${VERSION}-darwin-arm64.zip" \
-            "release/SHA256SUMS-darwin-arm64.txt" \
-            --clobber
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" \
+              "release/nexus-mcp-${VERSION}-darwin-arm64.zip" \
+              "release/SHA256SUMS-darwin-arm64.txt" \
+              --clobber; then
+              exit 0
+            fi
+            echo "gh release upload 第 ${attempt} 次失败，5 秒后重试..." >&2
+            sleep 5
+          done
+          exit 1

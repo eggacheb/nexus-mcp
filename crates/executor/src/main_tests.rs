@@ -1322,6 +1322,9 @@ fn read_op_negative_offset_reads_tail_and_rejects_zero() {
 
 #[test]
 fn grep_op_accepts_single_file_within_sandbox() {
+    if ripgrep::find_in_path().is_none() {
+        return;
+    }
     let root = temp_root("grep-file");
     let sub = root.join("src");
     fs::create_dir_all(&sub).unwrap();

@@ -245,19 +245,25 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
     let (bad_status, _) = post_control(ctrl.port, &ctrl.token, "/hotswap", &swap_bad_body);
     assert_eq!(bad_status, 202);
 
-    // 等待自动回滚完成，hotswap.log 出现 rollback_done 且 /health 恢复 v2
+    // 等待自动回滚完成，hotswap.log 出现 rollback_done 且 last-hotswap.json 落盘为 rolled_back
+    let last_hotswap_file = dir.join("logs").join("last-hotswap.json");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut rolled_back = false;
     while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string(&log_file)
-            && text.contains("hotswap.rollback_done")
-        {
+        let log_ok = fs::read_to_string(&log_file)
+            .map(|text| text.contains("hotswap.rollback_done"))
+            .unwrap_or(false);
+        let json_ok = fs::read_to_string(&last_hotswap_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v["status"] == "rolled_back");
+        if log_ok && json_ok {
             rolled_back = true;
             break;
         }
         thread::sleep(Duration::from_millis(80));
     }
-    assert!(rolled_back, "坏产物应触发自动回滚并记录 hotswap.log");
+    assert!(rolled_back, "坏产物应触发自动回滚并记录 hotswap.log 与 last-hotswap.json");
     wait_health_contains(mcp_port, "\"v2\"", Duration::from_secs(6));
     assert_eq!(
         fs::read(dir.join(platform::bin_name("nexus-executor"))).unwrap(),

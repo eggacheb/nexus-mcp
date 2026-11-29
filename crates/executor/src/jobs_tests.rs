@@ -154,7 +154,7 @@ fn start_returns_unique_ids_without_waiting_for_command() {
 fn output_reports_running_then_exit_code() {
     let _guard = spawn_lock();
     let mut registry = JobRegistry::new();
-    let start = registry.start(&start_request("echo marker-final", 4096));
+    let start = registry.start(&start_request("sleep 0.2; echo marker-final", 4096));
     let job_id = start["job_id"].as_str().unwrap().to_string();
     let response = registry.output(&output_request(&job_id, None, 4096));
     assert_eq!(response["ok"], Value::Bool(true));
@@ -299,13 +299,24 @@ fn finished_jobs_are_evicted_to_bound_memory() {
     let _guard = spawn_lock();
     let mut registry = JobRegistry::new();
     let mut ids = Vec::new();
-    for index in 0..60 {
-        let start = registry.start(&start_request(&format!("echo evict-{index}"), 4096));
-        ids.push(start["job_id"].as_str().unwrap().to_string());
+    // 分批（每批 16 个 < MAX_RUNNING_JOBS=32）启动并等待退出，避免 Apple Silicon 等快平台紧循环撞并发上限
+    for batch_start in (0..60).step_by(16) {
+        let batch_end = (batch_start + 16).min(60);
+        let mut batch_ids = Vec::with_capacity(batch_end - batch_start);
+        for index in batch_start..batch_end {
+            let start = registry.start(&start_request(&format!("echo evict-{index}"), 4096));
+            let id = start["job_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("start 应返回 job_id，实际: {start}"))
+                .to_string();
+            batch_ids.push(id.clone());
+            ids.push(id);
+        }
+        for id in &batch_ids {
+            wait_exited(&mut registry, id, 4096, 10_000);
+        }
     }
-    // 等最后一条退出（前面的都在启动过程中被逐个 reconcile 进 finished 队列）
     let last = ids.last().unwrap().clone();
-    wait_exited(&mut registry, &last, 4096, 10_000);
     // 触发一次淘汰
     let _ = registry.output(&output_request(&last, None, 4096));
     // 最老的记录被淘汰：查不到；新记录还在
