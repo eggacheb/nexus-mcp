@@ -11,7 +11,8 @@ import { closeExecutor } from "./executor.js";
 import { readBody, sendJson } from "./httpHelpers.js";
 import { handleIconRequest } from "./icon.js";
 import { getRuntimeIdentity } from "./status.js";
-import { logDebug, logError, logInfo, logWarn, redactText } from "./log.js";
+import { logDebug, logError, logInfo, logWarn, redactText, summarizeText } from "./log.js";
+import type { LogFieldValue } from "./log.js";
 import { OAuthProvider, safeEqual } from "./oauth.js";
 import { createServer } from "./server.js";
 
@@ -114,6 +115,72 @@ interface AuthFailure {
   message: string;
   /** 令牌无效时带给 WWW-Authenticate 的 OAuth 错误码（RFC 6750） */
   oauthError?: string;
+}
+
+function headerString(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name];
+  const text = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  return trimmed || undefined;
+}
+
+/** 仅 loopback 直连（经本机 cloudflared 转发）时采信 CF-Connecting-IP */
+function requestClientIp(req: IncomingMessage): string | undefined {
+  const remote = req.socket.remoteAddress;
+  if (isLoopback(remote)) {
+    const cfIp = headerString(req, "cf-connecting-ip");
+    if (cfIp) return cfIp.split(",")[0]?.trim() || remote;
+  }
+  return remote;
+}
+
+/** 脱敏提取请求来源元数据，严禁包含任何凭据或 "authorization" 字样 */
+function extractRequestMeta(req: IncomingMessage, secret: string): Record<string, LogFieldValue> {
+  const ua = headerString(req, "user-agent");
+  const origin = headerString(req, "origin");
+  const host = headerString(req, "host");
+  return {
+    method: req.method ?? "GET",
+    ip: requestClientIp(req),
+    country: headerString(req, "cf-ipcountry"),
+    host: host ? summarizeText(host, 80, secret) : undefined,
+    origin: origin ? summarizeText(origin, 100, secret) : undefined,
+    ua: ua ? summarizeText(ua, 120, secret) : undefined,
+    ray: headerString(req, "cf-ray"),
+  };
+}
+
+/** debug 级别全量请求诊断字段：保留完整路径、头名清单与凭据形态，零凭据原文泄露 */
+function extractDebugRequestMeta(
+  req: IncomingMessage,
+  pathname: string,
+  status: number,
+  secret: string,
+): Record<string, LogFieldValue> {
+  const rawCred = headerString(req, "authorization");
+  const cred = !rawCred
+    ? "none"
+    : rawCred.toLowerCase().startsWith("bearer ")
+      ? "bearer"
+      : "other";
+  const safePath = pathname.replace(/authorization/gi, "auth");
+  const hdrs = Object.keys(req.headers)
+    .map((k) => (k.toLowerCase() === "authorization" ? "auth-hdr" : k.toLowerCase()))
+    .sort()
+    .join(",");
+  const sid = sessionIdOf(req);
+  const accept = headerString(req, "accept");
+  const ctype = headerString(req, "content-type");
+  return {
+    ...extractRequestMeta(req, secret),
+    path: summarizeText(safePath, 120, secret),
+    status,
+    cred,
+    sid: sid ? sid.slice(0, 8) : undefined,
+    accept: accept ? summarizeText(accept, 80, secret) : undefined,
+    ctype: ctype ? summarizeText(ctype, 60, secret) : undefined,
+    hdrs: hdrs ? summarizeText(hdrs, 200, secret) : undefined,
+  };
 }
 
 /** 日志只记录状态码与原因码；令牌、Authorization 头一律不进日志 */
@@ -413,6 +480,14 @@ export function createMcpService(config: AppConfig): McpService {
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const requestUrl = new URL(req.url ?? "/", "http://localhost");
+    if (requestUrl.pathname !== HEALTH_PATH && requestUrl.pathname !== "/favicon.ico") {
+      res.once("finish", () => {
+        logDebug(
+          "http.req",
+          extractDebugRequestMeta(req, requestUrl.pathname, res.statusCode, config.token),
+        );
+      });
+    }
 
     // OAuth 元数据 / 注册 / 授权 / 令牌端点先于 MCP 端点处理
     if (await oauth.handle(req, res, requestUrl.pathname, requestUrl)) {
@@ -439,7 +514,11 @@ export function createMcpService(config: AppConfig): McpService {
 
     const auth = checkAuth(req, config, oauth);
     if (auth) {
-      logWarn("auth.deny", { status: auth.status, reason: auth.reason });
+      logWarn("auth.deny", {
+        status: auth.status,
+        reason: auth.reason,
+        ...extractRequestMeta(req, config.token),
+      });
       const headers: Record<string, string> = {};
       if (auth.status === 401) headers["WWW-Authenticate"] = oauth.wwwAuthenticate(auth.oauthError);
       sendRpcError(res, auth.status, RPC_AUTH_FAILED, auth.message, headers);
