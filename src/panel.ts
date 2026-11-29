@@ -3,11 +3,12 @@ import { existsSync, statSync } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import type { AppConfig, TunnelMode } from "./config.js";
+import type { AppConfig, IngressMode, TunnelMode } from "./config.js";
 import {
   effectiveTunnelMode,
   loadConfig,
   normalizeCommandPolicy,
+  normalizeIngressMode,
   normalizeLogLevel,
   normalizePositiveInt,
   normalizeTunnelMode,
@@ -68,6 +69,14 @@ export interface PanelStatus {
   pid: number;
   /** 最近一次热切换的结构化结果（来自日志目录 last-hotswap.json） */
   lastHotswap: LastHotswapInfo | null;
+  /** 协议层安全防护状态（入口门禁模式、拦截计数与配对锁状态） */
+  security: {
+    ingressMode: IngressMode;
+    ingressBlockedCount: number;
+    locked: boolean;
+    openUntil: number | null;
+    authorizedClients: number;
+  };
 }
 
 export interface PanelHandle {
@@ -222,6 +231,14 @@ export async function startPanel(
     return config.tunnelUrl?.trim() ?? "";
   }
 
+  function syncDynamicPublicUrls(): void {
+    const urls: string[] = [];
+    const quickUrl = quickTunnel.currentUrl();
+    if (quickUrl) urls.push(quickUrl);
+    if (lastTailscale?.url) urls.push(lastTailscale.url);
+    service.setDynamicPublicUrls(urls);
+  }
+
   async function syncTunnelManager(nextConfig: AppConfig): Promise<void> {
     const options = resolveTunnelOptions(nextConfig);
     if (!options) {
@@ -245,7 +262,9 @@ export async function startPanel(
       lastTailscale = await detectTailscale(service.port());
       lastTailscaleAt = Date.now();
     }
+    syncDynamicPublicUrls();
     const identity = getRuntimeIdentity();
+    const pairing = service.pairingStatus();
     return {
       service: {
         state: running ? "running" : "stopped",
@@ -263,6 +282,13 @@ export async function startPanel(
       startedAt: identity.startedAt,
       pid: identity.pid,
       lastHotswap: readLastHotswap(resolveLogDir(), config.token),
+      security: {
+        ingressMode: config.ingressMode,
+        ingressBlockedCount: service.ingressBlockedCount(),
+        locked: pairing.locked,
+        openUntil: pairing.openUntil,
+        authorizedClients: pairing.authorizedClients,
+      },
     };
   }
 
@@ -295,6 +321,7 @@ export async function startPanel(
       maxOutputBytes: config.maxOutputBytes,
       defaultTimeoutMs: config.defaultTimeoutMs,
       logLevel: config.logLevel,
+      ingressMode: config.ingressMode,
       tunnelUrl: config.tunnelUrl ?? "",
       commandPolicy: config.commandPolicy,
     };
@@ -425,6 +452,7 @@ export async function startPanel(
         maxOutputBytes?: number;
         defaultTimeoutMs?: number;
         logLevel?: AppConfig["logLevel"];
+        ingressMode?: AppConfig["ingressMode"];
         tunnelUrl?: string;
         commandPolicy?: AppConfig["commandPolicy"];
       } = {};
@@ -442,6 +470,9 @@ export async function startPanel(
         }
         if (body.logLevel !== undefined) {
           patch.logLevel = normalizeLogLevel(body.logLevel);
+        }
+        if (body.ingressMode !== undefined) {
+          patch.ingressMode = normalizeIngressMode(body.ingressMode);
         }
         if (body.tunnelUrl !== undefined) {
           patch.tunnelUrl = normalizeTunnelUrl(body.tunnelUrl) ?? "";
@@ -462,6 +493,9 @@ export async function startPanel(
         config.logLevel = patch.logLevel;
         setLogLevel(patch.logLevel);
       }
+      if (patch.ingressMode !== undefined) {
+        config.ingressMode = patch.ingressMode;
+      }
       if (patch.tunnelUrl !== undefined) {
         if (patch.tunnelUrl) config.tunnelUrl = patch.tunnelUrl;
         else delete config.tunnelUrl;
@@ -469,7 +503,11 @@ export async function startPanel(
       if (patch.commandPolicy !== undefined) config.commandPolicy = patch.commandPolicy;
 
       saveConfig(config);
-      logInfo("panel.settings", { shell: config.shell, logLevel: config.logLevel });
+      logInfo("panel.settings", {
+        shell: config.shell,
+        logLevel: config.logLevel,
+        ingressMode: config.ingressMode,
+      });
       sendJson(res, 200, { ...(await statusPayload()), settings: settingsPayload() });
       return;
     }
@@ -625,7 +663,7 @@ export async function startPanel(
         } else if (action === "probe") {
           // 手动探测：真的往外打一次，把状态码和往返耗时报给面板。
           // 状态灯已经不靠它了（见 status.ts 的 tunnelStatus），这里只是链路体检。
-          const probe = await probePublicTunnel(config, activePublicUrl() || undefined);
+          const probe = await probePublicTunnel(config, activePublicUrl() || undefined, service.probeToken());
           if (probe.ok) {
             logInfo("tunnel.probe", { ok: true, status: probe.status, ms: probe.ms });
           } else {
@@ -643,7 +681,32 @@ export async function startPanel(
         return;
       }
 
+      syncDynamicPublicUrls();
       sendJson(res, 200, await statusPayload());
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/pairing/open") {
+      if (blockUnsafeWrite(req, res, panelPort)) return;
+      const pairing = service.openPairingWindow();
+      logInfo("panel.pairing", { action: "open", openUntil: pairing.openUntil });
+      sendJson(res, 200, { ...(await statusPayload()), ...pairing });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/pairing/lock") {
+      if (blockUnsafeWrite(req, res, panelPort)) return;
+      const pairing = service.lockPairing();
+      logInfo("panel.pairing", { action: "lock" });
+      sendJson(res, 200, { ...(await statusPayload()), ...pairing });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/oauth/revoke-all") {
+      if (blockUnsafeWrite(req, res, panelPort)) return;
+      const revoked = await service.revokeAllAuth();
+      logWarn("panel.oauth_revoke_all", { ...revoked });
+      sendJson(res, 200, { ...(await statusPayload()), revoked });
       return;
     }
 

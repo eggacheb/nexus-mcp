@@ -8,9 +8,11 @@ import type { LogLevel } from "./log.js";
 export type { LogLevel } from "./log.js";
 export type ShellKind = "auto" | "git-bash" | "pwsh" | "powershell";
 export type TunnelMode = "none" | "quick" | "tailscale" | "named";
+export type IngressMode = "google" | "any";
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>(["debug", "info", "warn", "error"]);
 const VALID_TUNNEL_MODES: ReadonlySet<string> = new Set<TunnelMode>(["none", "quick", "tailscale", "named"]);
+const VALID_INGRESS_MODES: ReadonlySet<string> = new Set<IngressMode>(["google", "any"]);
 
 export interface CommandPolicyConfig {
   /** 白名单：通配模式（如 "git push *"），非空时启用白名单 */
@@ -51,6 +53,8 @@ export interface AppConfig {
   defaultTimeoutMs: number;
   /** 服务日志输出阈值，默认 info */
   logLevel: LogLevel;
+  /** 公网入口门禁模式：google（默认，仅放行 Google 官方来源与本机直连）或 any */
+  ingressMode: IngressMode;
   /** 命令闸门：白/黑名单与未命中策略，原样透传给执行器 */
   commandPolicy: CommandPolicyConfig;
   /** 隧道公网地址（命名隧道固定地址），配了面板才会去探测连通性 */
@@ -73,6 +77,7 @@ const DEFAULTS: Omit<AppConfig, "root" | "panelPort" | "commandPolicy"> = {
   maxOutputBytes: 64 * 1024,
   defaultTimeoutMs: 120_000,
   logLevel: "info",
+  ingressMode: "google",
 };
 
 /** 命令闸门配置校验：形状不对启动即报错，不带着坏配置起服务 */
@@ -241,6 +246,14 @@ export function normalizeTunnelMode(value: unknown): TunnelMode | undefined {
   return value as TunnelMode;
 }
 
+/** 入口门禁模式校验（loadConfig 与面板快捷设置同源复用） */
+export function normalizeIngressMode(value: unknown, sourceLabel = "config.json 的 ingressMode"): IngressMode {
+  if (typeof value !== "string" || !VALID_INGRESS_MODES.has(value)) {
+    throw new Error(`${sourceLabel} 只支持 "google" / "any"，收到 ${JSON.stringify(value)}`);
+  }
+  return value as IngressMode;
+}
+
 /** 生效中的单通道模式：老用户未写 tunnelMode 但已有 tunnel 段时默认保持 named */
 export function effectiveTunnelMode(config: Pick<AppConfig, "tunnelMode" | "tunnel">): TunnelMode {
   if (config.tunnelMode) return config.tunnelMode;
@@ -377,6 +390,8 @@ export function loadConfig(): AppConfig {
   const logLevel = rawEnvLogLevel
     ? normalizeLogLevel(rawEnvLogLevel, "环境变量 NEXUS_MCP_LOG_LEVEL")
     : fileLogLevel;
+  const ingressMode =
+    raw.ingressMode !== undefined ? normalizeIngressMode(raw.ingressMode) : DEFAULTS.ingressMode;
   const tunnelUrl = normalizeTunnelUrl(raw.tunnelUrl);
   const tailscaleUrl = normalizeTunnelUrl(raw.tailscaleUrl);
   const tunnelMode = normalizeTunnelMode(raw.tunnelMode);
@@ -392,6 +407,7 @@ export function loadConfig(): AppConfig {
     maxOutputBytes,
     defaultTimeoutMs,
     logLevel,
+    ingressMode,
     commandPolicy: normalizeCommandPolicy(raw.commandPolicy),
     ...(tunnelUrl ? { tunnelUrl } : {}),
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
@@ -423,6 +439,7 @@ export function saveConfig(config: AppConfig): void {
     maxOutputBytes: config.maxOutputBytes,
     defaultTimeoutMs: config.defaultTimeoutMs,
     logLevel: config.logLevel,
+    ingressMode: config.ingressMode,
     commandPolicy: config.commandPolicy,
   };
   // 可选键：配置里已不存在时要把旧键从文件里清掉，否则 {...raw} 会把它一直带着

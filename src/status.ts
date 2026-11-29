@@ -120,13 +120,17 @@ async function probeEndpoint(
   publicUrl: string,
   pathname = "/health",
   timeoutMs = 8000,
+  probeToken?: string,
 ): Promise<ProbeResult> {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
   try {
+    const headers: Record<string, string> = {};
+    if (probeToken) headers["X-Nexus-Probe"] = probeToken;
     const response = await fetch(`${publicUrl.replace(/\/+$/, "")}${pathname}`, {
       signal: AbortSignal.timeout(timeoutMs),
       redirect: "manual",
+      ...(probeToken ? { headers } : {}),
     });
     await response.body?.cancel();
     return response.status === 200
@@ -189,10 +193,14 @@ function probeMetrics(port: number): Promise<MetricsProbe> {
 }
 
 /** 手动「检测可达性」：一次性公网探测。状态灯不走它，用户可以随时点一次看链路真实往返 */
-export async function probePublicTunnel(config: AppConfig, overrideUrl?: string): Promise<ProbeResult> {
+export async function probePublicTunnel(
+  config: AppConfig,
+  overrideUrl?: string,
+  probeToken?: string,
+): Promise<ProbeResult> {
   const target = (overrideUrl ?? config.tunnelUrl)?.trim();
   if (!target) return { ok: false, error: "当前没有可用的公网隧道地址" };
-  return probeEndpoint(target);
+  return probeEndpoint(target, "/health", 8000, probeToken);
 }
 
 /**
