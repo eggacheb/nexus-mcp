@@ -1256,9 +1256,9 @@ describe("Ticket 05: /mcp 防爆破锁、Host/Origin 校验与日志降噪脱敏
     }
   }, 20_000);
 
-  it("兼容 Gemini 后端无凭据 DELETE /mcp 清理真实会话（返回 200 立即释放），未知 sid 或错误令牌仍回 401", async () => {
+  it("兼容 Gemini 后端无凭据 DELETE /mcp 清理真实会话（返回 200 立即释放），未知 sid 回 401 降级 DEBUG，错误令牌回 401 保持 WARN", async () => {
     const token = "t05-delete-session-token";
-    const server = await startServer({ token });
+    const server = await startServer({ token, logLevel: "debug" });
     try {
       // 1. 合法鉴权初始化会话
       const initRes = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
@@ -1338,6 +1338,12 @@ describe("Ticket 05: /mcp 防爆破锁、Host/Origin 校验与日志降噪脱敏
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       });
       expect(reuseRes.status).toBe(404);
+
+      // 6. 未知 sid 的无凭据 DELETE 降级 DEBUG（不刷 WARN），错误令牌 DELETE 保持 WARN
+      const stderr = server.stderrText();
+      expect(stderr).toContain("[DEBUG] [auth.deny] status=401 reason=missing_credentials method=DELETE");
+      expect(stderr).not.toContain("[WARN] [auth.deny] status=401 reason=missing_credentials method=DELETE");
+      expect(stderr).toContain("[WARN] [auth.deny] status=401 reason=invalid_token method=DELETE");
     } finally {
       await server.stop();
     }
