@@ -29,7 +29,7 @@
 
 ## 不能碰
 
-- **不要启用 GitHub Actions**。CI 全部在本地跑，推送 workflow 文件有账号风险。
+- **不要在 GitHub Actions 上跑日常 CI**（严禁配置 `push`/`pull_request` 自动检查，CI 全部在本地 `npm run check` 跑）；按 `docs/adr/0014-macos-support-and-zero-cost-distribution.md`，仅允许使用手动触发（`workflow_dispatch`）的 workflow 构建 macOS 预编译产物。
 - **不要读取或打印仓库根的 `config.json`**（含本机部署令牌与私有路径）；未经明确同意不执行 `git commit` / `git push` 或修改 git 配置。
 - **`bash` 工具默认走 Git Bash**（`C:\Program Files\Git\bin\bash.exe`）。PowerShell 只在配置显式指定时使用，且必须是 PowerShell 7，不碰 5.1。
 - **本机自举连接保护**：宿主机通过独立安装目录（`%LOCALAPPDATA%\Programs\nexus-mcp\`）的托盘宿主承载当前 MCP 会话，严禁手动杀 `8787`/`8788` 进程，更新一律走 `node scripts/deploy-local.mjs`；`cargo build --release` 若因旧执行器占用报 `os error 5`，将 `crates/target/release/nexus-executor.exe` 原地 `mv` 为 `nexus-executor.running.exe` 即可解锁重编。
