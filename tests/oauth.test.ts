@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OAuthProvider } from "../src/oauth.js";
+import { freePort } from "./support/server.js";
 
 const APPROVAL = "nexus-test-token";
 const REDIRECT = "https://gemini.example.com/oauth/callback";
@@ -78,18 +79,23 @@ beforeEach(async () => {
     }
   });
   let port = 0;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = await freePort();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(candidate, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
       });
-    });
-    const addr = server.address();
-    port = typeof addr === "object" && addr && typeof addr.port === "number" ? addr.port : 0;
-    if (port > 0) break;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+      const addr = server.address();
+      port = typeof addr === "object" && addr && typeof addr.port === "number" ? addr.port : 0;
+      if (port > 0) break;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    } catch {
+      // 并发抢占时重取一个避开 bad ports 的空闲端口
+    }
   }
   if (port <= 0) throw new Error("无法为 OAuth 测试分配有效的本机临时端口");
   base = `http://127.0.0.1:${port}`;
