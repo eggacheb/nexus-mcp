@@ -300,6 +300,53 @@ fn glob_op_respects_gitignore_and_reports_relpaths() {
 }
 
 #[test]
+fn glob_op_hidden_flag_toggles_dotfiles_and_always_excludes_git() {
+    let root = search_root("glob-hidden");
+    fs::create_dir(root.join(".hidden-dir")).unwrap();
+    fs::write(root.join(".hidden-dir").join("h.txt"), "hidden\n").unwrap();
+    fs::write(root.join(".dotfile.txt"), "dot\n").unwrap();
+
+    // 默认（不传 hidden）：包含隐藏文件与隐藏目录，但始终排除 .git
+    let default_line = json!({
+        "id": 201, "op": "glob", "root": root.to_string_lossy(),
+        "pattern": "**/*", "max_results": 50
+    })
+    .to_string();
+    let default_resp = handle_request(&default_line);
+    assert_eq!(default_resp["ok"], json!(true), "实际: {default_resp}");
+    let default_paths: Vec<&str> = default_resp["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(default_paths.contains(&".dotfile.txt"), "实际: {default_paths:?}");
+    assert!(default_paths.contains(&".hidden-dir/h.txt"), "实际: {default_paths:?}");
+    assert!(!default_paths.iter().any(|p| p.starts_with(".git/") || *p == ".git"));
+
+    // hidden: false：跳过隐藏文件与隐藏目录，.git 仍排除
+    let no_hidden_line = json!({
+        "id": 202, "op": "glob", "root": root.to_string_lossy(),
+        "pattern": "**/*", "max_results": 50, "hidden": false
+    })
+    .to_string();
+    let no_hidden_resp = handle_request(&no_hidden_line);
+    assert_eq!(no_hidden_resp["ok"], json!(true), "实际: {no_hidden_resp}");
+    let no_hidden_paths: Vec<&str> = no_hidden_resp["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(no_hidden_paths.contains(&"src/a.txt"), "实际: {no_hidden_paths:?}");
+    assert!(!no_hidden_paths.contains(&".dotfile.txt"), "实际: {no_hidden_paths:?}");
+    assert!(!no_hidden_paths.contains(&".hidden-dir/h.txt"), "实际: {no_hidden_paths:?}");
+    assert!(!no_hidden_paths.iter().any(|p| p.starts_with(".git/") || *p == ".git"));
+
+    cleanup(&root);
+}
+
+#[test]
 fn glob_op_rejects_escape_and_missing_start() {
     let root = search_root("glob-escape");
     let line = json!({
@@ -383,7 +430,7 @@ fn read_op_offset_limit_slice_keeps_real_line_numbers() {
 }
 
 #[test]
-fn read_op_offset_beyond_eof_returns_existing_part() {
+fn read_op_offset_beyond_eof_falls_back_to_tail_lines() {
     let root = temp_root("read-eof");
     let file = root.join("t.txt");
     fs::write(&file, "一\n二\n三\n").unwrap();
@@ -393,11 +440,29 @@ fn read_op_offset_beyond_eof_returns_existing_part() {
     assert_eq!(partial["end_line"], json!(3));
     assert!(partial["content"].as_str().unwrap().contains("     3\t三"));
 
+    // 3 行文件传 offset=99：自动回退从第 1 行读到第 3 行
     let beyond = handle_request(&read_request_line(&root, &file, Some(99), None, 64 * 1024));
     assert_eq!(beyond["ok"], json!(true));
-    assert_eq!(beyond["start_line"], json!(0));
-    assert_eq!(beyond["end_line"], json!(0));
-    assert_eq!(beyond["content"], json!(""));
+    assert_eq!(beyond["start_line"], json!(1));
+    assert_eq!(beyond["end_line"], json!(3));
+    assert_eq!(beyond["offset_fallback_from"], json!(99));
+    assert!(beyond["content"].as_str().unwrap().contains("     3\t三"));
+
+    // 150 行文件传 offset=999：默认回退末尾 100 行（51..=150）；传 limit=10 回退末尾 10 行
+    let big = root.join("many.txt");
+    let lines: Vec<String> = (1..=150).map(|i| format!("row-{i}")).collect();
+    fs::write(&big, format!("{}\n", lines.join("\n"))).unwrap();
+    let tail100 = handle_request(&read_request_line(&root, &big, Some(999), None, 64 * 1024));
+    assert_eq!(tail100["ok"], json!(true));
+    assert_eq!(tail100["start_line"], json!(51));
+    assert_eq!(tail100["end_line"], json!(150));
+    assert_eq!(tail100["offset_fallback_from"], json!(999));
+
+    let tail10 = handle_request(&read_request_line(&root, &big, Some(999), Some(10), 64 * 1024));
+    assert_eq!(tail10["ok"], json!(true));
+    assert_eq!(tail10["start_line"], json!(141));
+    assert_eq!(tail10["end_line"], json!(150));
+    assert_eq!(tail10["offset_fallback_from"], json!(999));
 
     let empty_path = root.join("empty.txt");
     fs::write(&empty_path, "").unwrap();
@@ -435,8 +500,8 @@ fn read_op_line_cap_stops_at_limit_and_byte_cap_marks_omitted() {
 #[test]
 fn read_op_rejects_non_utf8_with_readable_error() {
     let root = temp_root("read-utf8");
-    let file = root.join("bin.dat");
-    fs::write(&file, [0xFFu8, 0xFE, 0x41, 0x00]).unwrap();
+    let file = root.join("non-utf8.dat");
+    fs::write(&file, [0xFFu8, 0xFE, 0x41, 0x9A]).unwrap();
     let response = handle_request(&read_request_line(&root, &file, None, None, 64 * 1024));
     assert_eq!(response["ok"], json!(false));
     let error = response["error"].as_str().unwrap();
@@ -446,7 +511,105 @@ fn read_op_rejects_non_utf8_with_readable_error() {
 }
 
 #[test]
-fn read_op_missing_file_and_directory_are_clean_errors() {
+fn read_op_rejects_nul_binary_even_if_valid_utf8() {
+    let root = temp_root("read-nul");
+    let file = root.join("nul.bin");
+    fs::write(&file, b"hello\x00world").unwrap();
+    let response = handle_request(&read_request_line(&root, &file, None, None, 64 * 1024));
+    assert_eq!(response["ok"], json!(false));
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("二进制") || error.contains("NUL"), "实际: {error}");
+    assert!(error.contains("UTF-8"), "实际: {error}");
+    cleanup(&root);
+}
+
+#[test]
+fn read_op_strips_single_leading_utf8_bom_and_keeps_inner_bom() {
+    let root = temp_root("read-bom");
+    // 首行单个前导 BOM 剥离，第 2 行行内 BOM 保留
+    let file = root.join("bom.txt");
+    let mut bytes = Vec::from(&b"\xEF\xBB\xBF"[..]);
+    bytes.extend_from_slice("first\n\u{FEFF}second\n".as_bytes());
+    fs::write(&file, bytes).unwrap();
+    let response = handle_request(&read_request_line(&root, &file, None, None, 64 * 1024));
+    assert_eq!(response["ok"], json!(true));
+    assert_eq!(response["total_lines"], json!(2));
+    let content = response["content"].as_str().unwrap();
+    assert!(content.starts_with("     1\tfirst\n"), "实际: {content:?}");
+    assert!(content.contains("     2\t\u{FEFF}second"), "实际: {content:?}");
+
+    // 纯 3 字节 BOM 视作 0 行空文件
+    let only_bom = root.join("only-bom.txt");
+    fs::write(&only_bom, b"\xEF\xBB\xBF").unwrap();
+    let empty_resp = handle_request(&read_request_line(&root, &only_bom, None, None, 64 * 1024));
+    assert_eq!(empty_resp["ok"], json!(true));
+    assert_eq!(empty_resp["total_lines"], json!(0));
+
+    // \u{FEFF}\nfoo -> 第 1 行为空，第 2 行为 foo（与 edit 行号一致）
+    let bom_nl = root.join("bom-nl.txt");
+    fs::write(&bom_nl, b"\xEF\xBB\xBF\nfoo\n").unwrap();
+    let nl_resp = handle_request(&read_request_line(&root, &bom_nl, None, None, 64 * 1024));
+    assert_eq!(nl_resp["ok"], json!(true));
+    assert_eq!(nl_resp["total_lines"], json!(2));
+    assert!(nl_resp["content"].as_str().unwrap().contains("     2\tfoo"));
+    cleanup(&root);
+}
+
+#[test]
+fn read_op_oversized_single_line_excerpt_and_normal_long_line() {
+    let root = temp_root("read-oversized");
+    // 1. 普通长行（5000 字符 < 64 KiB）完整返回，不截断
+    let normal = root.join("normal-long.txt");
+    let long_5k = "x".repeat(5_000);
+    fs::write(&normal, format!("{long_5k}\n")).unwrap();
+    let normal_resp = handle_request(&read_request_line(&root, &normal, None, None, 64 * 1024));
+    assert_eq!(normal_resp["ok"], json!(true));
+    assert_eq!(normal_resp["truncated_line_bytes"], json!(0));
+    assert!(normal_resp["content"].as_str().unwrap().contains(&long_5k));
+
+    // 2. 超大单行位于中间行（第 2 行 > 64 KiB）：停在第 1 行并标注 oversized_next_line=2
+    let mid = root.join("mid-oversized.txt");
+    let huge = "a".repeat(70_000);
+    fs::write(&mid, format!("header\n{huge}\nfooter\n")).unwrap();
+    let mid_resp = handle_request(&read_request_line(&root, &mid, None, None, 64 * 1024));
+    assert_eq!(mid_resp["ok"], json!(true));
+    assert_eq!(mid_resp["start_line"], json!(1));
+    assert_eq!(mid_resp["end_line"], json!(1));
+    assert_eq!(mid_resp["oversized_next_line"], json!(2));
+
+    // 3. 超大单行位于首行（offset=2）：摘录前 2000 字符，报告原始字节数与省略字节数
+    let head_resp = handle_request(&read_request_line(&root, &mid, Some(2), None, 64 * 1024));
+    assert_eq!(head_resp["ok"], json!(true));
+    assert_eq!(head_resp["start_line"], json!(2));
+    assert_eq!(head_resp["end_line"], json!(2));
+    assert_eq!(head_resp["oversized_line_bytes"], json!(70_000));
+    assert_eq!(head_resp["truncated_line_bytes"], json!(68_000));
+    let excerpt = head_resp["content"].as_str().unwrap();
+    assert_eq!(excerpt, format!("     2\t{}", "a".repeat(2_000)));
+
+    // 4. 多字节 UTF-8 超大单行受 max_output_bytes 双上限钳制，不产生乱码
+    let utf8_file = root.join("cn-huge.txt");
+    let cn_line = "汉".repeat(3_000); // 9000 字节
+    fs::write(&utf8_file, format!("{cn_line}\n")).unwrap();
+    let clamped = handle_request(&read_request_line(&root, &utf8_file, Some(1), None, 200));
+    assert_eq!(clamped["ok"], json!(true));
+    let clamped_content = clamped["content"].as_str().unwrap();
+    assert!(clamped_content.len() <= 200, "实际 {} 字节", clamped_content.len());
+    assert!(!clamped_content.contains('\u{FFFD}'));
+    assert_eq!(clamped["oversized_line_bytes"], json!(9_000));
+    assert!(clamped["truncated_line_bytes"].as_u64().unwrap() > 8_800);
+
+    // 5. 越界回退与超大单行同时发生：同时保留 offset_fallback_from 与 oversized_next_line
+    let combo = handle_request(&read_request_line(&root, &mid, Some(99), None, 64 * 1024));
+    assert_eq!(combo["ok"], json!(true));
+    assert_eq!(combo["offset_fallback_from"], json!(99));
+    assert_eq!(combo["end_line"], json!(1));
+    assert_eq!(combo["oversized_next_line"], json!(2));
+    cleanup(&root);
+}
+
+#[test]
+fn read_op_missing_file_is_clean_error_and_directory_lists_entries() {
     let root = temp_root("read-missing");
     let missing = handle_request(&read_request_line(
         &root,
@@ -458,10 +621,169 @@ fn read_op_missing_file_and_directory_are_clean_errors() {
     assert_eq!(missing["ok"], json!(false));
     assert!(missing["error"].as_str().unwrap().contains("不存在"));
 
-    let dir = handle_request(&read_request_line(&root, &root, None, None, 64 * 1024));
-    assert_eq!(dir["ok"], json!(false));
-    assert!(dir["error"].as_str().unwrap().contains("目录"));
+    // 空目录返回 0 项，不报错
+    let empty_dir = handle_request(&read_request_line(&root, &root, None, None, 64 * 1024));
+    assert_eq!(empty_dir["ok"], json!(true), "实际: {empty_dir}");
+    assert_eq!(empty_dir["kind"], json!("directory"));
+    assert_eq!(empty_dir["total_entries"], json!(0));
+    assert_eq!(empty_dir["start_entry"], json!(0));
+    assert_eq!(empty_dir["end_entry"], json!(0));
+    assert_eq!(empty_dir["entries"], json!([]));
     cleanup(&root);
+}
+
+#[test]
+fn read_op_directory_sorts_paginates_filters_escapes_and_rejects_negative_offset() {
+    let root = temp_root("read-dir-sort");
+    let outside = temp_root("read-dir-out");
+    fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+    fs::create_dir(root.join("Zebra")).unwrap();
+    fs::create_dir(root.join("alpha")).unwrap();
+    fs::create_dir(root.join(".scratch")).unwrap();
+    fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(root.join("ignored.txt"), "still-visible").unwrap();
+    fs::write(root.join("Beta.txt"), "b").unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    // 孙目录里的文件不应出现在直属列举里
+    fs::write(root.join("alpha").join("nested.txt"), "nested").unwrap();
+    // 造一个指向沙箱外的目录链接（若系统允许）
+    let _ = make_escape_paths(&root, &outside);
+
+    let resp = handle_request(&read_request_line(&root, &root, None, None, 64 * 1024));
+    assert_eq!(resp["ok"], json!(true), "实际: {resp}");
+    assert_eq!(resp["kind"], json!("directory"));
+    let entries: Vec<&str> = resp["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // 目录带 / 且排在文件前面，按大小写不敏感字母序，包含点文件与 gitignored 文件，过滤越界链接
+    assert_eq!(
+        entries,
+        vec![".scratch/", "alpha/", "Zebra/", ".gitignore", "a.txt", "Beta.txt", "ignored.txt"]
+    );
+    assert!(!entries.iter().any(|e| e.contains("leak")));
+    assert!(!entries.iter().any(|e| e.contains("nested")));
+
+    // 负 offset 报错
+    let neg_req = json!({
+        "id": 9, "op": "read",
+        "path": root.to_string_lossy(),
+        "root": root.to_string_lossy(),
+        "offset": -5,
+        "max_output_bytes": 64 * 1024
+    })
+    .to_string();
+    let neg_resp = handle_request(&neg_req);
+    assert_eq!(neg_resp["ok"], json!(false));
+    assert!(neg_resp["error"].as_str().unwrap().contains("负"));
+
+    // offset 超出总项数返回 0 项不回退
+    let beyond = handle_request(&read_request_line(&root, &root, Some(99), None, 64 * 1024));
+    assert_eq!(beyond["ok"], json!(true));
+    assert_eq!(beyond["total_entries"], json!(7));
+    assert_eq!(beyond["start_entry"], json!(0));
+    assert_eq!(beyond["end_entry"], json!(0));
+    assert_eq!(beyond["entries"], json!([]));
+
+    // 字节上限在整项边界截停
+    let capped = handle_request(&read_request_line(&root, &root, Some(1), Some(200), 18));
+    assert_eq!(capped["ok"], json!(true));
+    assert!(capped["omitted_entries"].as_u64().unwrap() > 0);
+    assert!(capped["end_entry"].as_u64().unwrap() < 7);
+
+    // 默认 limit=200 分页
+    let many_dir = root.join("many");
+    fs::create_dir(&many_dir).unwrap();
+    for i in 1..=205 {
+        fs::write(many_dir.join(format!("f-{i:03}.txt")), "x").unwrap();
+    }
+    let page1 = handle_request(&read_request_line(&root, &many_dir, None, None, 64 * 1024));
+    assert_eq!(page1["ok"], json!(true));
+    assert_eq!(page1["total_entries"], json!(205));
+    assert_eq!(page1["start_entry"], json!(1));
+    assert_eq!(page1["end_entry"], json!(200));
+
+    cleanup(&root);
+    cleanup(&outside);
+}
+
+#[test]
+fn read_and_edit_missing_path_returns_did_you_mean_and_blocks_escape_symlink() {
+    let root = temp_root("did-you-mean");
+    let outside = temp_root("did-you-mean-out");
+    fs::write(outside.join("secret-tools.ts"), "secret").unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join("scripts")).unwrap();
+    fs::write(root.join("src").join("tools.ts"), "export {};\n").unwrap();
+    fs::write(root.join("src").join("tools.js"), "export {};\n").unwrap();
+    fs::write(root.join("src").join("toolset.ts"), "export {};\n").unwrap();
+    fs::write(root.join("src").join("other.txt"), "x\n").unwrap();
+    fs::write(root.join("existing.txt"), "plain\n").unwrap();
+
+    // 1. 拼错文件名：read 与 edit 均返回错误并附带 Did you mean（正斜杠相对路径，最多 3 条）
+    let read_miss = handle_request(&read_request_line(
+        &root,
+        &root.join("src").join("toosl.ts"),
+        None,
+        None,
+        64 * 1024,
+    ));
+    assert_eq!(read_miss["ok"], json!(false));
+    let read_err = read_miss["error"].as_str().unwrap();
+    assert!(read_err.contains("Did you mean"), "实际: {read_err}");
+    assert!(read_err.contains("src/tools.ts"), "实际: {read_err}");
+
+    let edit_miss = handle_request(&edit_request_line(
+        &root,
+        &root.join("src").join("toosl.ts"),
+        "a",
+        "b",
+        false,
+    ));
+    assert_eq!(edit_miss["ok"], json!(false));
+    let edit_err = edit_miss["error"].as_str().unwrap();
+    assert!(edit_err.contains("Did you mean"), "实际: {edit_err}");
+    assert!(edit_err.contains("src/tools.ts"), "实际: {edit_err}");
+
+    // 2. 拼错中间子目录：上溯到首个缺失父目录并提示带 / 的目录候选
+    let dir_miss = handle_request(&read_request_line(
+        &root,
+        &root.join("srct").join("nested").join("x.ts"),
+        None,
+        None,
+        64 * 1024,
+    ));
+    assert_eq!(dir_miss["ok"], json!(false));
+    let dir_err = dir_miss["error"].as_str().unwrap();
+    assert!(dir_err.contains("Did you mean"), "实际: {dir_err}");
+    assert!(dir_err.contains("src/"), "实际: {dir_err}");
+
+    // 3. 中段祖先是普通文件：安全跳过建议返回原错不崩溃
+    let file_ancestor = handle_request(&read_request_line(
+        &root,
+        &root.join("existing.txt").join("child.ts"),
+        None,
+        None,
+        64 * 1024,
+    ));
+    assert_eq!(file_ancestor["ok"], json!(false));
+    assert!(!file_ancestor["error"].as_str().unwrap().contains("Did you mean"));
+
+    // 4. 经由指向沙箱外的目录链接访问不存在文件：必须报越界且绝不泄露沙箱外文件名
+    if let Some((escape_read, _)) = make_escape_paths(&root, &outside) {
+        let escape_missing = escape_read.parent().unwrap().join("secret-toosl.ts");
+        let resp = handle_request(&read_request_line(&root, &escape_missing, None, None, 64 * 1024));
+        assert_eq!(resp["ok"], json!(false));
+        let err = resp["error"].as_str().unwrap();
+        assert!(err.contains("越界"), "实际: {err}");
+        assert!(!err.contains("secret-tools.ts"), "不得泄露沙箱外文件: {err}");
+    }
+
+    cleanup(&root);
+    cleanup(&outside);
 }
 
 #[test]
@@ -770,6 +1092,100 @@ fn edit_op_preserves_crlf_and_mixed_endings() {
     let response = handle_request(&edit_request_line(&root, &file, "nope", "x", false));
     assert_eq!(response["ok"], json!(false));
     assert!(response["error"].as_str().unwrap().contains("缩进"));
+    cleanup(&root);
+}
+
+#[test]
+fn edit_op_bom_loop_nul_guard_and_large_file_miss_hint() {
+    let root = temp_root("edit-v2");
+
+    // 1. 首行带 UTF-8 BOM + 混合 CRLF/LF：按 read 剥离后的首行原文编辑，保留单个 BOM 与原行尾
+    let bom_file = root.join("bom-mixed.txt");
+    let mut initial = Vec::from(&b"\xEF\xBB\xBF"[..]);
+    initial.extend_from_slice(b"first\r\nsecond\nthird\r\n");
+    fs::write(&bom_file, &initial).unwrap();
+    let res = handle_request(&edit_request_line(&root, &bom_file, "first", "FIRST", false));
+    assert_eq!(res["ok"], json!(true), "实际: {res}");
+    assert_eq!(res["start_line"], json!(1));
+    assert_eq!(res["end_line"], json!(1));
+    assert_eq!(fs::read(&bom_file).unwrap(), b"\xEF\xBB\xBFFIRST\r\nsecond\nthird\r\n");
+
+    // endings_only 在首行带 BOM 时同样生效且保留 BOM
+    let end_res = handle_request(&edit_request_line(
+        &root,
+        &bom_file,
+        "FIRST\r\n",
+        "FIRST\n",
+        false,
+    ));
+    assert_eq!(end_res["ok"], json!(true), "实际: {end_res}");
+    assert_eq!(fs::read(&bom_file).unwrap(), b"\xEF\xBB\xBFFIRST\nsecond\nthird\r\n");
+
+    // 零字节变动（把已带 BOM 文件的首行替成 \uFEFF + 原文）不误报成功；连续多个前导 \uFEFF 折叠为单个 BOM
+    let noop_res = handle_request(&edit_request_line(
+        &root,
+        &bom_file,
+        "FIRST",
+        "\u{FEFF}FIRST",
+        false,
+    ));
+    assert_eq!(noop_res["ok"], json!(false));
+
+    let multi_bom_res = handle_request(&edit_request_line(
+        &root,
+        &bom_file,
+        "FIRST",
+        "\u{FEFF}\u{FEFF}SECOND",
+        false,
+    ));
+    assert_eq!(multi_bom_res["ok"], json!(true), "实际: {multi_bom_res}");
+    assert_eq!(fs::read(&bom_file).unwrap(), b"\xEF\xBB\xBFSECOND\nsecond\nthird\r\n");
+
+    // \u{FEFF}\nfoo\n 行号与 read 对齐（第 2 行）
+    let bom_nl = root.join("bom-nl.txt");
+    fs::write(&bom_nl, b"\xEF\xBB\xBF\nfoo\n").unwrap();
+    let nl_res = handle_request(&edit_request_line(&root, &bom_nl, "foo", "bar", false));
+    assert_eq!(nl_res["ok"], json!(true), "实际: {nl_res}");
+    assert_eq!(nl_res["start_line"], json!(2));
+    assert_eq!(fs::read(&bom_nl).unwrap(), b"\xEF\xBB\xBF\nbar\n");
+
+    // 非 BOM 文件第 2 行含 \uFEFF，编辑后不误给文件头加 BOM
+    let inner_bom = root.join("inner-bom.txt");
+    fs::write(&inner_bom, "head\n\u{FEFF}body\n").unwrap();
+    let inner_res = handle_request(&edit_request_line(&root, &inner_bom, "head", "HEAD", false));
+    assert_eq!(inner_res["ok"], json!(true));
+    assert_eq!(fs::read(&inner_bom).unwrap(), "HEAD\n\u{FEFF}body\n".as_bytes());
+
+    // 2. NUL 字节二进制拦截，不修改原文件
+    let nul_file = root.join("bin.dat");
+    fs::write(&nul_file, b"abc\x00def").unwrap();
+    let nul_res = handle_request(&edit_request_line(&root, &nul_file, "abc", "xyz", false));
+    assert_eq!(nul_res["ok"], json!(false));
+    let nul_err = nul_res["error"].as_str().unwrap();
+    assert!(nul_err.contains("NUL") || nul_err.contains("二进制"), "实际: {nul_err}");
+    assert_eq!(fs::read(&nul_file).unwrap(), b"abc\x00def");
+
+    // 3. > 1 MiB 大文件未命中时跳过 miss_hint 并提示用 grep
+    let huge = root.join("huge.txt");
+    let line = "const needle = 12345;\n";
+    let mut big_buf = String::with_capacity(1_100_000);
+    big_buf.push_str(line);
+    while big_buf.len() <= 1_048_576 {
+        big_buf.push_str("padding_line_0123456789_abcdefghijklmnopqrstuvwxyz\n");
+    }
+    fs::write(&huge, &big_buf).unwrap();
+    let big_miss = handle_request(&edit_request_line(
+        &root,
+        &huge,
+        "const needle = 99999;",
+        "const needle = 12345;",
+        false,
+    ));
+    assert_eq!(big_miss["ok"], json!(false));
+    let big_err = big_miss["error"].as_str().unwrap();
+    assert!(big_err.contains("grep"), "实际: {big_err}");
+    assert!(!big_err.contains("最接近的原文"), "大文件应跳过 miss_hint 扫描: {big_err}");
+
     cleanup(&root);
 }
 

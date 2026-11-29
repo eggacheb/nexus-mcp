@@ -21,8 +21,6 @@ import type {
   WriteResponse,
 } from "./executor.js";
 
-/** read 未传 limit 时的默认行数，与工具 schema 的 limit 上限一致 */
-const MAX_READ_LINES = 2000;
 /** glob/grep 单次返回条数上限；工具 schema 没有 limit 参数，上限在协议层固定 */
 const MAX_SEARCH_RESULTS = 100;
 /**
@@ -56,7 +54,7 @@ export interface RegisterToolsOptions {
  * tests/panel.test.ts 会拿它跟 MCP 客户端列出来的清单比对，防止两处漂移。
  */
 export const TOOL_SUMMARY: ReadonlyArray<{ name: string; summary: string }> = [
-  { name: "read", summary: "读文件，支持行范围" },
+  { name: "read", summary: "读文件或列目录，支持分页" },
   { name: "write", summary: "覆盖写文件，自动建父目录" },
   { name: "edit", summary: "按上下文替换文件片段" },
   { name: "bash", summary: "在沙箱里跑命令" },
@@ -112,6 +110,11 @@ function formatElapsedMs(ms: number): string {
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** 全部 9 个工具统一启用严格对象校验：导出 additionalProperties: false，并在传错键名时直接回显未知键名（不回显值） */
+function strictInputSchema<T extends z.ZodRawShape>(shape: T) {
+  return z.object(shape).strict();
+}
+
 export function registerTools(
   server: McpServer,
   config: AppConfig,
@@ -154,20 +157,26 @@ export function registerTools(
   server.registerTool(
     "read",
     {
-      title: "Read file",
+      title: "Read file or directory",
       description:
-        "读取文本文件，返回带行号的内容。用 offset/limit 读取片段，避免一次拉太长。",
+        "读取文本文件（带行号）或列出目录直属子项（目录优先带 /）。用 offset/limit 分页，列根目录传 \".\"。",
       annotations: READ_ONLY_ANNOTATIONS,
-      inputSchema: {
-        path: z.string().describe("文件路径，绝对路径或相对根目录"),
+      inputSchema: strictInputSchema({
+        path: z.string().describe("文件或目录路径，绝对路径或相对根目录（列根目录传 \".\"）"),
         offset: z
           .number()
           .int()
           .refine((n) => n !== 0, "offset 不能为 0")
           .optional()
-          .describe("起始行号（正数从 1 开始；负数从文件末尾倒数，如 -50 读最后 50 行）"),
-        limit: z.number().int().min(1).max(2000).optional().describe("最多读取多少行"),
-      },
+          .describe("起始行号或目录项序号（正数从 1 开始；仅文件支持负数从末尾倒数，如 -50）"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .describe("最多读取多少行或目录项（文件默认 2000，目录默认 200，上限 2000）"),
+      }),
     },
     async ({ path: filePath, offset, limit }, extra) => {
       const trace = beginTool("read", extra, {
@@ -177,34 +186,81 @@ export function registerTools(
       });
       try {
         const target = resolveRequiredFileTarget(config.root, filePath);
-        const response = await getExecutor().request<ReadResponse>({
+        const payload: Record<string, unknown> = {
           op: "read",
           ...target,
-          offset: offset ?? 1,
-          limit: limit ?? MAX_READ_LINES,
           max_output_bytes: config.maxOutputBytes,
-        });
+        };
+        if (offset !== undefined) payload.offset = offset;
+        if (limit !== undefined) payload.limit = limit;
+        const response = await getExecutor().request<ReadResponse>(payload);
         if (!response.ok) return trace.fail(response.error);
+        const relPath = displayPath(config.root, target.path);
+        if (response.kind === "directory") {
+          const reqOffset = offset ?? 1;
+          if (response.total_entries === 0) {
+            return trace.ok(`[目录 ${relPath} | 共 0 项（空目录）]`, { entries: "0/0" });
+          }
+          if (response.end_entry === 0) {
+            return trace.ok(
+              `[目录 ${relPath} | 共 ${response.total_entries} 项，offset=${reqOffset} 超出末尾]`,
+              { entries: `0/${response.total_entries}` },
+            );
+          }
+          const base = `第 ${response.start_entry}-${response.end_entry} 项，共 ${response.total_entries} 项`;
+          const notes: string[] = [];
+          if (response.omitted_entries > 0) {
+            notes.push(`输出超过字节上限，还有 ${response.omitted_entries} 项未显示`);
+          }
+          if (response.end_entry < response.total_entries) {
+            notes.push(`用 offset=${response.end_entry + 1} 继续`);
+          }
+          const header =
+            notes.length > 0
+              ? `[目录 ${relPath} | ${base}；${notes.join("；")}]`
+              : `[目录 ${relPath} | ${base}]`;
+          const text =
+            response.entries.length > 0 ? `${header}\n${response.entries.join("\n")}` : header;
+          return trace.ok(text, {
+            entries: `${response.start_entry}-${response.end_entry}/${response.total_entries}`,
+          });
+        }
         if (response.total_lines === 0) {
-          return trace.ok("（空文件，共 0 行）", { lines: "0/0" });
+          const emptyHeader =
+            offset !== undefined && offset > 1
+              ? `[文件 ${relPath} | 共 0 行（空文件，请求 offset=${offset} 超出末尾）]`
+              : `[文件 ${relPath} | 共 0 行（空文件）]`;
+          return trace.ok(emptyHeader, { lines: "0/0" });
         }
-        if (response.end_line === 0) {
-          return trace.ok(
-            `文件共 ${response.total_lines} 行，offset=${offset ?? 1} 超出文件末尾，没有内容可读`,
-            { lines: `0/${response.total_lines}` },
-          );
+        const base = `第 ${response.start_line}-${response.end_line} 行，共 ${response.total_lines} 行`;
+        const notes: string[] = [];
+        if (typeof response.offset_fallback_from === "number") {
+          notes.push(`请求 offset=${response.offset_fallback_from} 超出末尾，已自动回退读取末尾`);
         }
-        let text = response.content;
         const singleLineTruncated = (response.truncated_line_bytes ?? 0) > 0;
         if (singleLineTruncated) {
-          text += `\n[第 ${response.start_line} 行单行超过字节上限，行尾已省略 ${response.truncated_line_bytes} 字节]`;
+          const origBytes = response.oversized_line_bytes ?? 0;
+          notes.push(
+            `第 ${response.start_line} 行单行 ${origBytes} 字节超过字节上限，已摘录前段（省略 ${response.truncated_line_bytes} 字节）`,
+          );
+        } else if (typeof response.oversized_next_line === "number") {
+          notes.push(
+            `第 ${response.oversized_next_line} 行单行超过字节上限，已停在上一行；用 offset=${response.oversized_next_line} 单独查看该行`,
+          );
+        } else if (response.omitted_lines > 0) {
+          notes.push(`输出超过字节上限，还有 ${response.omitted_lines} 行未显示`);
         }
-        if (response.end_line < response.total_lines) {
-          text += `\n[已显示 ${response.start_line}-${response.end_line} 行，文件共 ${response.total_lines} 行；用 offset=${response.end_line + 1} 继续读取]`;
+        if (
+          response.end_line < response.total_lines &&
+          typeof response.oversized_next_line !== "number"
+        ) {
+          notes.push(`用 offset=${response.end_line + 1} 继续`);
         }
-        if (response.omitted_lines > 0 && !singleLineTruncated) {
-          text += `\n[输出超过字节上限，还有 ${response.omitted_lines} 行未显示；用 limit 缩小范围分次读取]`;
-        }
+        const header =
+          notes.length > 0
+            ? `[文件 ${relPath} | ${base}；${notes.join("；")}]`
+            : `[文件 ${relPath} | ${base}]`;
+        const text = response.content ? `${header}\n${response.content}` : header;
         return trace.ok(text, {
           lines: `${response.start_line}-${response.end_line}/${response.total_lines}`,
         });
@@ -219,10 +275,10 @@ export function registerTools(
     {
       title: "Write file",
       description: "把内容整体写入文件，覆盖原文件（沙箱内缺失的父目录会自动创建）。需要局部修改请用 edit。",
-      inputSchema: {
+      inputSchema: strictInputSchema({
         path: z.string().describe("文件路径，绝对路径或相对根目录"),
         content: z.string().describe("完整文件内容"),
-      },
+      }),
     },
     async ({ path: filePath, content }, extra) => {
       const trace = beginTool("write", extra, {
@@ -254,12 +310,12 @@ export function registerTools(
       title: "Edit file",
       description:
         "在文件中把 old_string 替换成 new_string。old_string 必须在文件里唯一出现，否则失败。这是修改代码的默认方式。",
-      inputSchema: {
+      inputSchema: strictInputSchema({
         path: z.string().describe("文件路径"),
         old_string: z.string().describe("要被替换的原文，必须唯一"),
         new_string: z.string().describe("替换后的内容"),
         replace_all: z.boolean().optional().describe("为 true 时替换所有匹配"),
-      },
+      }),
     },
     async ({ path: filePath, old_string, new_string, replace_all }, extra) => {
       const trace = beginTool("edit", extra, {
@@ -300,7 +356,7 @@ export function registerTools(
     {
       title: "Run command",
       description: `在工作目录执行命令（当前 Shell：${shellLabel}）并返回输出与退出码。默认 45 秒超时自动转入后台任务并返回 job_id（传 kill_on_timeout: true 可改为超时直接终止）；长任务也可直接用 job_start。`,
-      inputSchema: {
+      inputSchema: strictInputSchema({
         command: z.string().describe("要执行的命令"),
         cwd: z.string().optional().describe("工作目录，默认根目录"),
         timeout_ms: z.number().int().min(1000).max(600_000).optional().describe("超时毫秒（默认 45000）"),
@@ -308,7 +364,7 @@ export function registerTools(
           .boolean()
           .optional()
           .describe("为 true 时超时立即终止进程树，默认 false（超时自动转入后台任务）"),
-      },
+      }),
     },
     async ({ command, cwd, timeout_ms, kill_on_timeout }, extra) => {
       const trace = beginTool("bash", extra, {
@@ -400,14 +456,19 @@ export function registerTools(
     "glob",
     {
       title: "Find files",
-      description: "按通配符查找文件路径，遵循 .gitignore，返回按修改时间倒序的列表。",
+      description:
+        "按通配符查找文件路径，遵循 .gitignore（默认包含隐藏文件，传 hidden: false 可排除；.git 始终排除），返回按修改时间倒序的列表。",
       annotations: READ_ONLY_ANNOTATIONS,
-      inputSchema: {
+      inputSchema: strictInputSchema({
         pattern: z.string().describe("通配符，例如 **/*.ts"),
         path: z.string().optional().describe("搜索起点，默认根目录"),
-      },
+        hidden: z
+          .boolean()
+          .optional()
+          .describe("是否包含隐藏文件与隐藏目录（默认 true，.git 始终排除）"),
+      }),
     },
-    async ({ pattern, path: searchPath }, extra) => {
+    async ({ pattern, path: searchPath, hidden }, extra) => {
       const trace = beginTool("glob", extra, {
         path: safeDisplayDir(config.root, searchPath, config.token),
         pattern: summarizeText(pattern, MAX_PATTERN_LOG_CHARS, config.token),
@@ -419,6 +480,7 @@ export function registerTools(
           root: config.root,
           path: dir,
           pattern,
+          hidden: hidden ?? true,
           max_results: MAX_SEARCH_RESULTS,
         });
         if (!response.ok) return trace.fail(response.error);
@@ -447,7 +509,7 @@ export function registerTools(
       title: "Search content",
       description: "在文件内容里搜索正则或字面量，按文件分组返回匹配行与行号。底层调用 ripgrep。",
       annotations: READ_ONLY_ANNOTATIONS,
-      inputSchema: {
+      inputSchema: strictInputSchema({
         pattern: z.string().describe("正则表达式（传 literal: true 时按字面量匹配）"),
         path: z.string().optional().describe("搜索起点（目录或单文件），默认根目录"),
         glob: z.string().optional().describe("限定文件范围，例如 *.ts"),
@@ -460,7 +522,7 @@ export function registerTools(
           .max(10)
           .optional()
           .describe("可选上下文行数（0-10，默认 0；上下文行用 line- 格式展示）"),
-      },
+      }),
     },
     async ({ pattern, path: searchPath, glob, ignore_case, literal, context }, extra) => {
       const trace = beginTool("grep", extra, {
@@ -534,10 +596,10 @@ export function registerTools(
     {
       title: "Start background job",
       description: `在后台启动长任务（当前 Shell：${shellLabel}；构建、测试、监听），立刻返回 job_id。用 job_output 查看进度。`,
-      inputSchema: {
+      inputSchema: strictInputSchema({
         command: z.string().describe("要执行的命令"),
         cwd: z.string().optional().describe("工作目录，默认根目录"),
-      },
+      }),
     },
     async ({ command, cwd }, extra) => {
       const trace = beginTool("job_start", extra, {
@@ -573,7 +635,7 @@ export function registerTools(
       description:
         "读取后台任务的增量输出与退出状态。任务结束后保留结果供反复查看；传 wait_ms 可短等待任务退出或新输出。",
       annotations: READ_ONLY_ANNOTATIONS,
-      inputSchema: {
+      inputSchema: strictInputSchema({
         job_id: z.string().describe("job_start 返回的 id"),
         offset: z.number().int().min(0).optional().describe("从第几个字节开始读"),
         wait_ms: z
@@ -587,7 +649,7 @@ export function registerTools(
           .boolean()
           .optional()
           .describe("为 true 时等待任务退出或 wait_ms 到期才返回，不被中途零碎输出提前唤醒（默认 false）"),
-      },
+      }),
     },
     async ({ job_id, offset, wait_ms, wait_for_exit }, extra) => {
       const effectiveWait = wait_ms ?? 0;
@@ -652,9 +714,9 @@ export function registerTools(
       title: "Kill background job",
       description:
         "终止后台任务（连同它派生的子进程），立刻返回回执，用 job_output 确认退出。",
-      inputSchema: {
+      inputSchema: strictInputSchema({
         job_id: z.string().describe("job_start 返回的 id"),
-      },
+      }),
     },
     async ({ job_id }, extra) => {
       const trace = beginTool("job_kill", extra, { job_id });

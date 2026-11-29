@@ -56,6 +56,7 @@ export type BashResponse = BashSuccess | BashPromoted | BashTimeout | BashFailur
 
 export interface ReadSuccess {
   ok: true;
+  kind?: "file";
   /** 带行号的文件内容片段（行号右对齐 6 位 + tab），无尾部换行 */
   content: string;
   /** 文件总行数 */
@@ -66,8 +67,29 @@ export interface ReadSuccess {
   end_line: number;
   /** 因字节上限未显示的行数 */
   omitted_lines: number;
-  /** 首行单行超过字节上限被截断时，该行末尾省略的字节数 */
+  /** 首行单行超过字节上限被摘录时，该行末尾省略的字节数 */
   truncated_line_bytes?: number;
+  /** 首行单行超过字节上限被摘录时，该行原始总字节数 */
+  oversized_line_bytes?: number;
+  /** 本页中间行单行自身超过字节上限时，被跳过的该行行号 */
+  oversized_next_line?: number;
+  /** 正 offset 超出文件末尾触发自动回退时，记录原始请求的 offset */
+  offset_fallback_from?: number;
+}
+
+export interface ReadDirectorySuccess {
+  ok: true;
+  kind: "directory";
+  /** 本页直属子项名（目录末尾带 /） */
+  entries: string[];
+  /** 目录直属子项总数 */
+  total_entries: number;
+  /** 本页起始序号（1 起）；无内容时为 0 */
+  start_entry: number;
+  /** 本页结束序号；无内容时为 0 */
+  end_entry: number;
+  /** 因字节上限未显示的项数 */
+  omitted_entries: number;
 }
 
 export interface WriteSuccess {
@@ -128,7 +150,7 @@ export interface GrepSuccess {
   truncated_by_bytes?: boolean;
 }
 
-export type ReadResponse = ReadSuccess | ExecutorFailure;
+export type ReadResponse = ReadSuccess | ReadDirectorySuccess | ExecutorFailure;
 export type WriteResponse = WriteSuccess | ExecutorFailure;
 export type EditResponse = EditSuccess | ExecutorFailure;
 export type GlobResponse = GlobSuccess | ExecutorFailure;

@@ -293,4 +293,95 @@ describe("edit 工具", () => {
       expect(readRaw("leading-blank.txt")).toBe("\nsecond line\n");
     },
   );
+
+  it(
+    "edit 目标文件不存在时返回错误并附带 Did you mean 相似路径建议",
+    { timeout: 15_000 },
+    async () => {
+      write("profile.ts", "export const v = 1;\n");
+      const res = await callEdit(session.client, {
+        path: "proflie.ts",
+        old_string: "1",
+        new_string: "2",
+      });
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toContain("Did you mean");
+      expect(textOf(res)).toContain("profile.ts");
+    },
+  );
+
+  it(
+    "edit 对带 UTF-8 BOM 文件支持首行替换/多匹配/replace_all/混合行尾并保留单个 BOM，非首行 BOM 不误加头 BOM",
+    { timeout: 15_000 },
+    async () => {
+      // 带 BOM + 混合 CRLF/LF + 多匹配
+      writeFileSync(
+        path.join(root, "bom-combo.txt"),
+        Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("tag=1\r\ntag=1\nother\r\n", "utf8"),
+        ]),
+      );
+      // 多匹配未开 replace_all 报行号 1、2
+      const multi = await callEdit(session.client, {
+        path: "bom-combo.txt",
+        old_string: "tag=1",
+        new_string: "tag=2",
+      });
+      expect(multi.isError).toBe(true);
+      expect(textOf(multi)).toContain("第 1、2 行");
+
+      // replace_all 替换并保留单个 BOM 与各自原始行尾
+      const all = await callEdit(session.client, {
+        path: "bom-combo.txt",
+        old_string: "tag=1",
+        new_string: "tag=2",
+        replace_all: true,
+      });
+      expectOk(all);
+      expect(readBytes("bom-combo.txt")).toEqual(
+        Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("tag=2\r\ntag=2\nother\r\n", "utf8"),
+        ]),
+      );
+
+      // 非首行含 \uFEFF 的无 BOM 文件编辑后不误加文件头 BOM
+      write("inner-bom.txt", "top\n\uFEFFmid\n");
+      const inner = await callEdit(session.client, {
+        path: "inner-bom.txt",
+        old_string: "top",
+        new_string: "TOP",
+      });
+      expectOk(inner);
+      expect(readBytes("inner-bom.txt")).toEqual(Buffer.from("TOP\n\uFEFFmid\n", "utf8"));
+    },
+  );
+
+  it(
+    "edit 拦截含 NUL 字节的二进制文件，且超过 1 MiB 大文件未命中时跳过近似行扫描并提示用 grep",
+    { timeout: 15_000 },
+    async () => {
+      writeFileSync(path.join(root, "nul.bin"), Buffer.from("hello\0world", "utf8"));
+      const nulRes = await callEdit(session.client, {
+        path: "nul.bin",
+        old_string: "hello",
+        new_string: "hi",
+      });
+      expect(nulRes.isError).toBe(true);
+      expect(textOf(nulRes)).toMatch(/NUL|二进制/);
+      expect(readBytes("nul.bin")).toEqual(Buffer.from("hello\0world", "utf8"));
+
+      const bigContent = "const alpha = 1;\n" + "x".repeat(1_050_000) + "\n";
+      write("over-1mb.txt", bigContent);
+      const miss = await callEdit(session.client, {
+        path: "over-1mb.txt",
+        old_string: "const alpha = 2;",
+        new_string: "const alpha = 1;",
+      });
+      expect(miss.isError).toBe(true);
+      expect(textOf(miss)).toContain("grep");
+      expect(textOf(miss)).not.toContain("最接近的原文");
+    },
+  );
 });

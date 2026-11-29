@@ -12,7 +12,7 @@ function assertNotDriveRelative(input: string): void {
 }
 
 /**
- * 必填文件路径（read / write / edit）：拦截空串与 Windows 盘符相对路径后转为绝对坐标；
+ * 必填目标路径（read 可为文件或目录，write / edit 为文件）：拦截空串与 Windows 盘符相对路径后转为绝对坐标；
  * 遵照 ADR-0001，沙箱边界的词法与真实路径双道校验统一由 Rust 执行层裁决。
  */
 export function resolveRequiredFileTarget(

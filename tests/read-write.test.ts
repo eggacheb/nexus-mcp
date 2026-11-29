@@ -170,7 +170,7 @@ describe("read/write 工具", () => {
   );
 
   it(
-    "offset 超出文件末尾时返回已有部分而不是报错",
+    "offset 超出文件末尾时自动回退读取末尾最多 100 行并在头部标注，空文件提示空文件",
     { timeout: 15_000 },
     async () => {
       const file = path.join(root, "tail.txt");
@@ -178,24 +178,48 @@ describe("read/write 工具", () => {
       const partial = await callRead(session.client, { path: "tail.txt", offset: 2, limit: 50 });
       expectOk(partial);
       const text = textOf(partial);
+      expect(text.split("\n")[0]).toMatch(/^\[文件 tail\.txt \| 第 2-3 行，共 3 行\]$/);
       expect(text).toMatch(/2\t二/);
       expect(text).toMatch(/3\t三/);
       expect(text).not.toMatch(/1\t一/);
 
       const beyond = await callRead(session.client, { path: "tail.txt", offset: 99 });
       expectOk(beyond);
-      expect(textOf(beyond)).toMatch(/共 3 行/);
-      expect(textOf(beyond)).toContain("99");
+      const beyondText = textOf(beyond);
+      expect(beyondText.split("\n")[0]).toContain("共 3 行");
+      expect(beyondText.split("\n")[0]).toContain("99");
+      expect(beyondText).toMatch(/1\t一/);
+      expect(beyondText).toMatch(/3\t三/);
+
+      const bigTail = path.join(root, "big-tail.txt");
+      writeFileSync(
+        bigTail,
+        Array.from({ length: 150 }, (_, i) => `r-${i + 1}`).join("\n") + "\n",
+        "utf8",
+      );
+      const fallback100 = await callRead(session.client, { path: "big-tail.txt", offset: 999 });
+      expectOk(fallback100);
+      const fbText = textOf(fallback100);
+      expect(fbText.split("\n")[0]).toContain("第 51-150 行，共 150 行");
+      expect(fbText.split("\n")[0]).toContain("999");
+      expect(fbText).toMatch(/51\tr-51/);
+      expect(fbText).toMatch(/150\tr-150/);
+      expect(fbText).not.toContain("r-50\n");
 
       writeFileSync(path.join(root, "empty.txt"), "", "utf8");
       const empty = await callRead(session.client, { path: "empty.txt" });
       expectOk(empty);
       expect(textOf(empty)).toContain("空文件");
+
+      const emptyBeyond = await callRead(session.client, { path: "empty.txt", offset: 5 });
+      expectOk(emptyBeyond);
+      expect(textOf(emptyBeyond)).toContain("空文件");
+      expect(textOf(emptyBeyond)).toContain("5");
     },
   );
 
   it(
-    "单次读取行数有上限，超限时提示用 offset 继续",
+    "单次读取行数有上限，超限时在头部提示用 offset 继续",
     { timeout: 15_000 },
     async () => {
       const file = path.join(root, "big.txt");
@@ -204,46 +228,192 @@ describe("read/write 工具", () => {
       const result = await callRead(session.client, { path: "big.txt" });
       expectOk(result);
       const text = textOf(result);
+      const firstLine = text.split("\n")[0] ?? "";
+      expect(firstLine).toContain("第 1-2000 行，共 2100 行");
+      expect(firstLine).toContain("offset=2001");
       expect(text).toMatch(/2000\tline-2000/);
       expect(text).not.toContain("line-2001");
-      expect(text).toContain("offset=2001");
-      expect(text).toContain("2100");
 
       const small = await callRead(session.client, { path: "big.txt", limit: 1 });
+      expect(textOf(small).split("\n")[0]).toContain("offset=2");
       expect(textOf(small)).toMatch(/1\tline-1/);
-      expect(textOf(small)).toContain("offset=2");
     },
   );
 
   it(
-    "单行超长文件触发字节上限时明确提示该行被截断及省略字节数，且不输出矛盾的 limit 缩小提示",
+    "普通长行完整返回；单行超字节上限时中间行停在上一行，首行摘录前 2000 字符并在头部引导续读",
     { timeout: 15_000 },
     async () => {
+      const normal = path.join(root, "normal-5k.txt");
+      const long5k = "z".repeat(5_000);
+      writeFileSync(normal, `${long5k}\n`, "utf8");
+      const normalRes = await callRead(session.client, { path: "normal-5k.txt" });
+      expectOk(normalRes);
+      expect(textOf(normalRes)).toContain(long5k);
+
       const file = path.join(root, "minified-single-line.js");
       writeFileSync(file, "var x = '" + "a".repeat(80_000) + "';\nconst secondLine = 2;\n", "utf8");
       const result = await callRead(session.client, { path: "minified-single-line.js" });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("1\tvar x = '");
+      const header = text.split("\n")[0] ?? "";
+      expect(header).toContain("超过字节上限");
+      expect(header).toContain("字节");
+      expect(header).toContain("offset=2");
+      expect(header).not.toContain("用 limit 缩小范围");
+      const bodyLine = text.split("\n")[1] ?? "";
+      expect(bodyLine).toContain("1\tvar x = '");
+      expect(bodyLine.length).toBeLessThan(2_100);
       expect(text).not.toContain("';");
-      expect(text).toContain("超过字节上限");
-      expect(text).toContain("字节");
-      expect(text).toContain("offset=2");
-      expect(text).not.toContain("用 limit 缩小范围");
+
+      const midFile = path.join(root, "mid-oversized.js");
+      writeFileSync(midFile, "const a = 1;\n" + "b".repeat(80_000) + "\nconst c = 3;\n", "utf8");
+      const midRes = await callRead(session.client, { path: "mid-oversized.js" });
+      expectOk(midRes);
+      const midHeader = textOf(midRes).split("\n")[0] ?? "";
+      expect(midHeader).toContain("第 1-1 行，共 3 行");
+      expect(midHeader).toContain("offset=2");
+      expect(textOf(midRes)).toContain("const a = 1;");
+      expect(textOf(midRes)).not.toContain("bbbbbb");
     },
   );
 
   it(
-    "非 UTF-8 文件返回可读错误，不返回乱码",
+    "read 自动剥离文件头单个 UTF-8 BOM 并拦截含 NUL 字节的二进制文件与非 UTF-8 文件",
     { timeout: 15_000 },
     async () => {
-      const file = path.join(root, "binary.dat");
-      writeFileSync(file, Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x9a]));
-      const result = await callRead(session.client, { path: "binary.dat" });
+      const bomFile = path.join(root, "with-bom.txt");
+      writeFileSync(bomFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("首行\n\uFEFF次行\n", "utf8")]));
+      const bomRes = await callRead(session.client, { path: "with-bom.txt" });
+      expectOk(bomRes);
+      const bomLines = textOf(bomRes).split("\n");
+      expect(bomLines[1]).toBe("     1\t首行");
+      expect(bomLines[2]).toBe("     2\t\uFEFF次行");
+
+      const onlyBom = path.join(root, "only-bom.txt");
+      writeFileSync(onlyBom, Buffer.from([0xef, 0xbb, 0xbf]));
+      const onlyBomRes = await callRead(session.client, { path: "only-bom.txt" });
+      expectOk(onlyBomRes);
+      expect(textOf(onlyBomRes)).toContain("空文件");
+
+      const nulFile = path.join(root, "nul-binary.dat");
+      writeFileSync(nulFile, Buffer.from("valid-utf8\0tail", "utf8"));
+      const nulRes = await callRead(session.client, { path: "nul-binary.dat" });
+      expect(nulRes.isError).toBe(true);
+      expect(textOf(nulRes)).toMatch(/二进制|NUL/);
+
+      const nonUtf8 = path.join(root, "non-utf8.dat");
+      writeFileSync(nonUtf8, Buffer.from([0xff, 0xfe, 0x41, 0x9a]));
+      const result = await callRead(session.client, { path: "non-utf8.dat" });
       expect(result.isError).toBe(true);
       const text = textOf(result);
       expect(text).toContain("UTF-8");
       expect(text).not.toContain("\uFFFD");
+    },
+  );
+
+  it(
+    "read 传入目录路径时自动按「目录优先带 / + 字母序」分页列直属子项，支持 '.' 且空串仍报错",
+    { timeout: 15_000 },
+    async () => {
+      const dir = path.join(root, "list-demo");
+      mkdirSync(path.join(dir, "ZDir"), { recursive: true });
+      mkdirSync(path.join(dir, "adir"), { recursive: true });
+      mkdirSync(path.join(dir, ".hidden-dir"), { recursive: true });
+      writeFileSync(path.join(dir, ".env.example"), "K=1\n", "utf8");
+      writeFileSync(path.join(dir, "b.txt"), "b\n", "utf8");
+      writeFileSync(path.join(dir, "A.txt"), "a\n", "utf8");
+      writeFileSync(path.join(dir, "adir", "child.txt"), "nested\n", "utf8");
+
+      // 空串仍报 path 不能为空
+      const emptyPath = await callRead(session.client, { path: "   " });
+      expect(emptyPath.isError).toBe(true);
+      expect(textOf(emptyPath)).toContain("path 不能为空");
+
+      // "." 列出沙箱根
+      const rootList = await callRead(session.client, { path: "." });
+      expectOk(rootList);
+      expect(textOf(rootList).split("\n")[0]).toMatch(/^\[目录 \. \| 第 1-/);
+      expect(textOf(rootList)).toContain("list-demo/");
+
+      // 子目录排序与非递归
+      const subList = await callRead(session.client, { path: "list-demo" });
+      expectOk(subList);
+      const lines = textOf(subList).split("\n");
+      expect(lines[0]).toBe("[目录 list-demo | 第 1-6 项，共 6 项]");
+      expect(lines.slice(1)).toEqual([
+        ".hidden-dir/",
+        "adir/",
+        "ZDir/",
+        ".env.example",
+        "A.txt",
+        "b.txt",
+      ]);
+
+      // 负 offset 报错
+      const negRes = await callRead(session.client, { path: "list-demo", offset: -1 });
+      expect(negRes.isError).toBe(true);
+      expect(textOf(negRes)).toContain("负");
+
+      // offset 超出末尾返回 0 项不回退、不拼 0-0
+      const beyondRes = await callRead(session.client, { path: "list-demo", offset: 99 });
+      expectOk(beyondRes);
+      expect(textOf(beyondRes)).toContain("共 6 项");
+      expect(textOf(beyondRes)).toContain("offset=99");
+      expect(textOf(beyondRes)).not.toContain("0-0");
+
+      // 空目录
+      mkdirSync(path.join(root, "empty-subdir"), { recursive: true });
+      const emptyDirRes = await callRead(session.client, { path: "empty-subdir" });
+      expectOk(emptyDirRes);
+      expect(textOf(emptyDirRes)).toContain("共 0 项");
+      expect(textOf(emptyDirRes)).not.toContain("0-0");
+
+      // 默认 200 项分页 + 续读
+      const pagedDir = path.join(root, "paged-205");
+      mkdirSync(pagedDir, { recursive: true });
+      for (let i = 1; i <= 205; i++) {
+        writeFileSync(path.join(pagedDir, `item-${String(i).padStart(3, "0")}.txt`), "x", "utf8");
+      }
+      const p1 = await callRead(session.client, { path: "paged-205" });
+      expectOk(p1);
+      expect(textOf(p1).split("\n")[0]).toBe(
+        "[目录 paged-205 | 第 1-200 项，共 205 项；用 offset=201 继续]",
+      );
+      const p2 = await callRead(session.client, { path: "paged-205", offset: 201 });
+      expectOk(p2);
+      expect(textOf(p2).split("\n")[0]).toBe("[目录 paged-205 | 第 201-205 项，共 205 项]");
+    },
+  );
+
+  it(
+    "read 目标不存在时给出最多 3 条 Did you mean 建议，不静默改读且不经由越界链接泄露",
+    { timeout: 15_000 },
+    async () => {
+      const dir = path.join(root, "dym-src");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "config.ts"), "export const a = 1;\n", "utf8");
+      writeFileSync(path.join(dir, "config.js"), "export const a = 1;\n", "utf8");
+      writeFileSync(path.join(dir, "configure.ts"), "export const b = 2;\n", "utf8");
+      writeFileSync(path.join(dir, "config-extra.ts"), "export const c = 3;\n", "utf8");
+
+      // 拼错文件名
+      const typoFile = await callRead(session.client, { path: "dym-src/confgi.ts" });
+      expect(typoFile.isError).toBe(true);
+      const errText = textOf(typoFile);
+      expect(errText).toContain("Did you mean");
+      expect(errText).toContain("dym-src/config.ts");
+      const suggestions = errText
+        .split("\n")
+        .filter((line) => line.startsWith("- "));
+      expect(suggestions.length).toBeGreaterThanOrEqual(1);
+      expect(suggestions.length).toBeLessThanOrEqual(3);
+
+      // 拼错子目录名
+      const typoDir = await callRead(session.client, { path: "dym-scr/config.ts" });
+      expect(typoDir.isError).toBe(true);
+      expect(textOf(typoDir)).toContain("Did you mean");
+      expect(textOf(typoDir)).toContain("dym-src/");
     },
   );
 

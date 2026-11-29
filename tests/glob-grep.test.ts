@@ -457,4 +457,75 @@ describe("glob/grep 工具", () => {
       expect(textOf(dash)).toContain("2: flag=--no-config-test");
     },
   );
+
+  it(
+    "glob 默认包含隐藏文件，传 hidden: false 跳过隐藏文件与隐藏目录，且始终排除 .git",
+    { timeout: 15_000 },
+    async () => {
+      const hiddenDir = path.join(root, ".secret-dir");
+      mkdirSync(hiddenDir, { recursive: true });
+      writeFileSync(path.join(hiddenDir, "inside.txt"), "h\n", "utf8");
+      writeFileSync(path.join(root, ".env.sample"), "K=1\n", "utf8");
+
+      const withHidden = await callGlob(session.client, { pattern: "**/*" });
+      expectOk(withHidden);
+      const t1 = textOf(withHidden);
+      expect(t1).toContain(".env.sample");
+      expect(t1).toContain(".secret-dir/inside.txt");
+      expect(t1).not.toContain(".git/");
+
+      const withoutHidden = await callGlob(session.client, { pattern: "**/*", hidden: false });
+      expectOk(withoutHidden);
+      const t2 = textOf(withoutHidden);
+      expect(t2).not.toContain(".env.sample");
+      expect(t2).not.toContain(".secret-dir/inside.txt");
+      expect(t2).not.toContain(".git/");
+    },
+  );
+
+  it(
+    "全部 9 个工具 schema 导出 additionalProperties: false，传入未知键时回显键名且不回显字段值",
+    { timeout: 15_000 },
+    async () => {
+      const listed = await session.client.listTools();
+      expect(listed.tools.length).toBe(9);
+      for (const tool of listed.tools) {
+        expect(
+          (tool.inputSchema as Record<string, unknown>).additionalProperties,
+          `${tool.name} 缺少 additionalProperties: false`,
+        ).toBe(false);
+      }
+
+      const secretVal = "TOP_SECRET_VALUE_999";
+      const readBad = (await session.client.callTool({
+        name: "read",
+        arguments: { file_path: secretVal },
+      })) as ToolResult;
+      expect(readBad.isError).toBe(true);
+      const readErr = textOf(readBad);
+      expect(readErr).toContain("file_path");
+      expect(readErr).not.toContain(secretVal);
+
+      const editBad = (await session.client.callTool({
+        name: "edit",
+        arguments: {
+          path: "literal.txt",
+          oldString: secretVal,
+          new_string: "x",
+        },
+      })) as ToolResult;
+      expect(editBad.isError).toBe(true);
+      const editErr = textOf(editBad);
+      expect(editErr).toContain("oldString");
+      expect(editErr).not.toContain(secretVal);
+
+      const globBad = (await session.client.callTool({
+        name: "glob",
+        arguments: { pattern: "*.txt", extra_flag: secretVal },
+      })) as ToolResult;
+      expect(globBad.isError).toBe(true);
+      expect(textOf(globBad)).toContain("extra_flag");
+      expect(textOf(globBad)).not.toContain(secretVal);
+    },
+  );
 });
