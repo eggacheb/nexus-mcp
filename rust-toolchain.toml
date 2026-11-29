@@ -1,0 +1,8 @@
+# 本地与 CI 共用同一个编译器版本，避免 dtolnay/rust-toolchain@stable 浮动带来的
+# 「本机绿、CI 红」（2026-11 的 clippy::needless_bool 就是这么冒出来的）。
+# 升版本时改这里一处即可，CI 的 rustup show 会自动跟着装。
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+profile = "minimal"

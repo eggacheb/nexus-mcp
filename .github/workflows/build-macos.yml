@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -40,12 +42,16 @@ jobs:
             echo "release_tag ($RELEASE_TAG) 与 package.json 版本 ($EXPECTED_TAG) 不一致，已提前中止。" >&2
             exit 1
           fi
-          gh release view "$RELEASE_TAG" --json isDraft,tagName >/dev/null
+          IS_DRAFT="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "目标 Release ($RELEASE_TAG) 不是 Draft（isDraft=${IS_DRAFT:-unknown}），已拒绝上传。" >&2
+            exit 1
+          fi
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      # 版本由仓库根的 rust-toolchain.toml 钉住，不再跟随浮动 stable；
+      # 避免上游新增 lint 导致「本机绿、CI 红」的版本漂移。
+      - name: Setup Rust (pinned by rust-toolchain.toml)
+        run: rustup show
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
