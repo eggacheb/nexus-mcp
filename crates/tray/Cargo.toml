@@ -1,6 +1,6 @@
 [package]
 name = "nexus-tray"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 托盘宿主：Windows / macOS 常驻托盘入口，托管协议层与隧道生命周期"
