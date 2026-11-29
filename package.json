@@ -13,7 +13,7 @@
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test:vitest": "vitest run --pool=vmThreads",
-    "test": "npm run build:executor && npm run test:vitest",
+    "test": "npm run build:executor && tsc -p tsconfig.json && npm run test:vitest",
     "test:rs": "cargo test --manifest-path crates/Cargo.toml",
     "lint:rs": "cargo clippy --manifest-path crates/Cargo.toml --all-targets -- -D warnings",
     "smoke": "tsx scripts/smoke.ts",

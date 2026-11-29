@@ -7,6 +7,7 @@
 //! Windows 侧树终止由 `win_job` 的 Job Object 加固。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -150,6 +151,7 @@ fn configured_max_running_jobs() -> usize {
 pub struct JobRegistry {
     next_id: u64,
     max_running_jobs: usize,
+    output_dir: Option<PathBuf>,
     jobs: HashMap<u64, Arc<Job>>,
     /// 已退出任务的 id，按发现顺序排队，超出上限时从队首淘汰
     finished: VecDeque<u64>,
@@ -160,6 +162,19 @@ impl JobRegistry {
         Self {
             next_id: 0,
             max_running_jobs: configured_max_running_jobs(),
+            output_dir: output_store::configured_output_dir(),
+            jobs: HashMap::new(),
+            finished: VecDeque::new(),
+        }
+    }
+
+    /// 供单测显式构造纯内存注册表，不受外部 `NEXUS_OUTPUT_DIR` 环境变量干扰。
+    #[cfg(test)]
+    pub fn new_in_memory() -> Self {
+        Self {
+            next_id: 0,
+            max_running_jobs: configured_max_running_jobs(),
+            output_dir: None,
             jobs: HashMap::new(),
             finished: VecDeque::new(),
         }
@@ -229,7 +244,7 @@ impl JobRegistry {
         let job_id = self.next_id;
         let sink = Arc::new(Mutex::new(OutputSink::new(
             request.max_output_bytes.max(1) as usize,
-            output_store::configured_output_dir().as_deref(),
+            self.output_dir.as_deref(),
         )));
 
         // stdout/stderr 各起一个输出泵并入统一输出汇聚器，完成时发信号
