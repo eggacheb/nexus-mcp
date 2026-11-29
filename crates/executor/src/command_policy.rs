@@ -777,10 +777,7 @@ fn is_separator(chars: &[char], i: usize) -> bool {
             let next = chars.get(i + 1).copied();
             let prev = if i > 0 { Some(chars[i - 1]) } else { None };
             // &> 与 >& 是重定向，不是分隔符
-            if next == Some('>') || prev == Some('>') {
-                return false;
-            }
-            true
+            next != Some('>') && prev != Some('>')
         }
         '|' => true,
         _ => false,
