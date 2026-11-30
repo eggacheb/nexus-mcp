@@ -7,7 +7,7 @@
 
 ## 目录
 
-- `src/` — TypeScript 协议层：MCP 协议、工具定义、HTTP 传输、面板（路由 `panel.ts` + 前端模板 `panelPage.ts`）、配置与服务日志、执行器客户端（`executor.ts`）
+- `src/` — TypeScript 协议层：MCP 协议、工具定义、HTTP 传输与会话持久化（`mcpService.ts`）、面板（路由 `panel.ts` + 前端模板 `panelPage.ts`）、配置与服务日志、执行器客户端（`executor.ts`）
 - `crates/executor/` — Rust 执行层：唯一接触沙箱磁盘与子进程的部分，stdio 单行 JSON 协议（沙箱路径边界在 `sandbox.rs`；统一输出落盘在 `output_store.rs`，经 `NEXUS_OUTPUT_DIR` 传入且探活不传；rg 缺失自动下载与测试钩子见 `ripgrep.rs` 头注释；运行中并发上限测试钩子 `NEXUS_MAX_RUNNING_JOBS` 见 `jobs.rs`）
 - `scripts/` — 打包、自检与本地 CI 钩子
 
@@ -18,7 +18,7 @@
 - 类型检查：`npm run typecheck`
 - 编译：`npm run build`（先 `cargo build --release` 构建执行器与托盘宿主，再 `tsc`）
 - 最小三件套打包：`npm run package:stage`（产出 `build/package/` 下的 `nexus-mcp.exe` + `nexus-server.exe` + `nexus-executor.exe`，跳过 NSIS）
-- 本地一键发布：`npm run release [-- <semver>] [--publish] [--force-check]`（同步版本号 → `check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过）→ `scripts/package.ts` + `package:smoke` → `release/SHA256SUMS.txt` → 本机 `gh release create`，默认 Draft，不触碰 GitHub Actions）
+- 本地一键发布：`npm run release [-- <semver>] [--update-draft] [--publish] [--force-check]`（同步版本号 → `check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过）→ `scripts/package.ts` + `package:smoke` → `release/SHA256SUMS.txt` → 本机 `gh release create` / `--update-draft` 覆盖上传，默认 Draft，不触碰 GitHub Actions）
 - 本机一键热切换：`node scripts/deploy-local.mjs`（最小打包 → 临时端口 `package:smoke` → 托盘内换核或脱离切换，保隧道不断、10 秒 `/health` 失败自动回滚，零改动 `config.json` / `oauth-store.json`；刚跑完 `package` + `package:smoke` 未改源码时加 `--reuse-stage` 跳过重复构建与冒烟，约 15 秒完成）
 - 运行指纹与自检：`GET http://127.0.0.1:8787/health` / `GET http://127.0.0.1:8788/api/status` 返回 `{ version, buildId, startedAt, pid }`；`GET http://127.0.0.1:8788/api/hotswap` 返回最近一次热切换脱敏结果（`logs/last-hotswap.json`）；`GET http://127.0.0.1:8788/api/logs` 支持 `?level=&limit=&q=` 过滤最近 1000 行服务日志（默认返回末尾 200 行）
 - 测试：`npm run test`（vitest，跨组件验收一律走 MCP 客户端入口）；Rust 侧单独跑 `npm run test:rs`
@@ -38,7 +38,7 @@
 
 - 工具输出与子进程一律强制 UTF-8：Git Bash 设 `LANG=zh_CN.UTF-8`、`LC_ALL=C.UTF-8`；pwsh 7 设 `[Console]::OutputEncoding`。`tasklist`/`taskkill` 这类只做 ASCII 匹配的系统工具除外。
 - 本机出网走系统代理（`HTTPS_PROXY` 等）。Node 24 的 `fetch` 默认忽略代理环境变量：需要公网请求的代码开 `NODE_USE_ENV_PROXY=1`（`src/index.ts` 已开），别裸写直连探测。
-- 测试不得依赖机器状态：stdio 测试必须显式传 `NEXUS_MCP_CONFIG` 隔离配置，隧道用例用 `NEXUS_TUNNEL_EXTERNAL=off` / `isRunningExternal` 桩与真隧道隔离。
+- 测试不得依赖机器状态：stdio 测试必须显式传 `NEXUS_MCP_CONFIG` 隔离配置，隧道用例用 `NEXUS_TUNNEL_EXTERNAL=off` / `isRunningExternal` 桩与真隧道隔离；Unix 上 `child.kill()` 发 `SIGTERM` 会异步落盘，删临时目录前必先等 `exit`，持久化/状态用例用独立 `mkdtempSync`，平台差异文案按 `process.platform` 断言。
 - 面板状态灯只读本地信号：隧道看 `127.0.0.1:20241/ready` 的 `readyConnections`，不拿公网往返驱动颜色（详见 `docs/tunnel.md`）。
 - 路径一律相对沙箱根解析，越界直接报错，不做静默裁剪；工具描述简洁直观，不带 `providerId`、`rpcMethod`、`safetyClassification` 等治理元数据。
 - 日志与 `stderr` 严守脱敏边界：绝不输出令牌、密码、文件/补丁正文或 `"Authorization"`（不区分大小写，`tests/http.test.ts` 有强断言）字样。

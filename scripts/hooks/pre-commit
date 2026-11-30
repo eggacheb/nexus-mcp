@@ -49,6 +49,32 @@ if [ -n "$cross_realm" ]; then
   exit 1
 fi
 
+# 跨平台测试护栏：Unix 上 child.kill() 发 SIGTERM 会异步落盘，紧跟 rmSync 会触发 ENOTEMPTY
+kill_then_rm=$(node -e '
+const fs = require("node:fs");
+const files = process.argv.slice(1);
+const hits = [];
+for (const f of files) {
+  const lines = fs.readFileSync(f, "utf8").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\bkill\s*\(\s*\)/.test(lines[i])) continue;
+    for (let j = i + 1; j <= Math.min(i + 2, lines.length - 1); j++) {
+      if (/\brmSync\s*\(/.test(lines[j])) {
+        hits.push(`${f}:${i + 1}-${j + 1}: ${lines[i].trim()} -> ${lines[j].trim()}`);
+      }
+      if (/\bawait\b/.test(lines[j])) break;
+    }
+  }
+}
+if (hits.length) process.stdout.write(hits.join("\n"));
+' tests/*.test.ts tests/support/*.ts || true)
+if [ -n "$kill_then_rm" ]; then
+  echo "pre-commit: 禁止在 child.kill() 后未等 exit 就立刻 rmSync（macOS 会撞 ENOTEMPTY）：" >&2
+  printf '%s\n' "$kill_then_rm" | sed 's/^/  /' >&2
+  echo "请先 await 子进程 exit 再清理临时目录，参见 tests/support/server.ts。" >&2
+  exit 1
+fi
+
 # GLOSSARY.md 禁用词静态检查（仅扫描本次暂存新增行，避免误伤历史注释）
 glossary_hits=$(git diff --cached -U0 -- src crates | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层' || true)
 if [ -n "$glossary_hits" ]; then

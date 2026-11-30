@@ -29,11 +29,14 @@ function step(title) {
 function parseArgs(argv) {
   let targetVersion = "";
   let publish = false;
+  let updateDraft = false;
   let skipCheck = false;
   let forceCheck = false;
   for (const arg of argv) {
     if (arg === "--publish") {
       publish = true;
+    } else if (arg === "--update-draft") {
+      updateDraft = true;
     } else if (arg === "--skip-check") {
       skipCheck = true;
     } else if (arg === "--force-check") {
@@ -46,7 +49,7 @@ function parseArgs(argv) {
       fail(`多余的位置参数：${arg}`);
     }
   }
-  return { targetVersion, publish, skipCheck, forceCheck };
+  return { targetVersion, publish, updateDraft, skipCheck, forceCheck };
 }
 
 /** 工作区干净且 .git/last-check-ok 与当前 HEAD 一致时返回 fresh=true，免重复跑 55s 全量检查 */
@@ -195,7 +198,7 @@ function main() {
     ? path.resolve(process.env.NEXUS_RELEASE_ROOT.trim())
     : path.resolve(scriptDir, "..");
 
-  const { targetVersion, publish, skipCheck, forceCheck } = parseArgs(process.argv.slice(2));
+  const { targetVersion, publish, updateDraft, skipCheck, forceCheck } = parseArgs(process.argv.slice(2));
 
   if (targetVersion) {
     step(`同步版本号到 ${targetVersion}`);
@@ -278,9 +281,32 @@ function main() {
     console.log(`- 绿色包: ${zipPath}`);
     console.log(`- 校验和: ${sumsPath}`);
     console.log(`\n安装并登录 GitHub CLI 后，可手动执行：`);
-    console.log(
-      `  gh release create ${tag} "${setupPath}" "${zipPath}" "${sumsPath}" --title "nexus-mcp ${tag}"${publish ? "" : " --draft"}`,
+    if (updateDraft) {
+      console.log(`  gh release upload ${tag} "${setupPath}" "${zipPath}" "${sumsPath}" --clobber`);
+      if (publish) {
+        console.log(`  gh release edit ${tag} --draft=false --target main`);
+      }
+    } else {
+      console.log(
+        `  gh release create ${tag} "${setupPath}" "${zipPath}" "${sumsPath}" --title "nexus-mcp ${tag}"${publish ? "" : " --draft"}`,
+      );
+    }
+    return;
+  }
+
+  if (updateDraft) {
+    step(`覆盖上传 Windows 产物到 Draft Release ${tag}`);
+    const uploadOut = runGh(
+      ["release", "upload", tag, setupPath, zipPath, sumsPath, "--clobber"],
+      root,
     );
+    if (uploadOut.trim()) console.log(uploadOut.trim());
+    if (publish) {
+      step(`将 Draft Release ${tag} 转为正式发布（target=main）`);
+      const pubOut = runGh(["release", "edit", tag, "--draft=false", "--target", "main"], root);
+      if (pubOut.trim()) console.log(pubOut.trim());
+    }
+    console.log(`\n完成：${tag}（${publish ? "已更新 Windows 产物并正式发布" : "已更新 Draft Release 中的 Windows 产物"}）`);
     return;
   }
 
