@@ -1,6 +1,6 @@
 {
   "name": "nexus-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Minimal MCP server exposing local filesystem and shell tools to web AI clients",
