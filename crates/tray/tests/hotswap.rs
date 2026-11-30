@@ -69,18 +69,22 @@ fn post_control(port: u16, token: &str, path: &str, body: &str) -> (u16, String)
     match stream.read_to_end(&mut raw) {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
-            let preview = String::from_utf8_lossy(&raw);
-            let complete = preview.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-                let expected = head.lines().find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.eq_ignore_ascii_case("content-length") {
-                        v.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
+            let complete = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .is_some_and(|sep| {
+                    let head = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+                    let body_bytes = &raw[sep + 4..];
+                    let expected = head.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    });
+                    expected.is_some_and(|len| body_bytes.len() >= len)
                 });
-                expected.is_none_or(|len| body.len() >= len)
-            });
             if !complete {
                 panic!("读取托盘控制响应在正文收齐前被重置: {err}");
             }

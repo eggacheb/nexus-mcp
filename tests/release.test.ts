@@ -56,7 +56,7 @@ function writeFakeArtifacts(repoDir: string, version: string): { setupSha: strin
   };
 }
 
-function writeGhStub(dir: string, logPath: string, isDraft = "true"): string {
+function writeGhStub(dir: string, logPath: string, isDraft = "true", viewFail = false): string {
   const stubPath = path.join(dir, "gh-stub.cjs");
   writeFileSync(
     stubPath,
@@ -65,6 +65,10 @@ const fs = require("fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
 if (args[0] === "release" && args[1] === "view" && args.includes(".isDraft")) {
+  if (${JSON.stringify(viewFail)}) {
+    process.stderr.write("release not found\\n");
+    process.exit(1);
+  }
   process.stdout.write(${JSON.stringify(`${isDraft}\n`)});
 }
 process.exit(0);
@@ -282,6 +286,45 @@ describe("本地一键 Release 脚本（scripts/release.mjs）", () => {
         failedMsg = `${e.stderr ?? ""}\n${e.message ?? ""}`;
       }
       expect(failedMsg).toContain("不是 Draft");
+
+      const calls = readFileSync(ghLog, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line) as string[]);
+      expect(calls.some((args) => args[0] === "release" && args[1] === "upload")).toBe(false);
+    } finally {
+      repo.cleanup();
+    }
+  }, 20_000);
+
+  it("--update-draft 查询 Release 状态失败时输出可读失败提示且不调用 upload", async () => {
+    const repo = createFakeRepo("0.4.0");
+    try {
+      writeFakeArtifacts(repo.dir, "0.4.0");
+      const ghLog = path.join(repo.dir, "gh-view-fail.log");
+      const ghStub = writeGhStub(repo.dir, ghLog, "true", true);
+
+      let stderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [RELEASE_SCRIPT, "--update-draft", "--skip-check"],
+          {
+            cwd: repo.dir,
+            env: {
+              ...process.env,
+              NEXUS_RELEASE_ROOT: repo.dir,
+              NEXUS_GH_STUB: ghStub,
+            },
+            timeout: 15_000,
+          },
+        );
+      } catch (err) {
+        stderr = String((err as { stderr?: string }).stderr ?? "");
+      }
+      expect(stderr).toContain("发布失败：查询 Release v0.4.0 状态失败");
+      expect(stderr).toContain("release not found");
+      expect(stderr).not.toContain("at execFileSync");
 
       const calls = readFileSync(ghLog, "utf8")
         .trim()

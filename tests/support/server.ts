@@ -89,6 +89,30 @@ function waitForPort(port: number, timeoutMs = 15_000): Promise<void> {
   });
 }
 
+/** 终止测试子进程并等待退出（超时兜底 SIGKILL），避免 Unix 异步落盘导致 rmSync 撞 ENOTEMPTY */
+export async function stopChildProcess(child: ChildProcess, timeoutMs = 3000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill();
+  await new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve();
+    }, timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 /** 起一个真实的 dist 进程；面板与 MCP 各占一个空闲端口 */
 export async function startServer(options: StartOptions = {}): Promise<RunningServer> {
   const port = await freePort();
@@ -142,27 +166,7 @@ export async function startServer(options: StartOptions = {}): Promise<RunningSe
   });
 
   const stopChildAndClean = async (): Promise<void> => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill();
-      await new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolve();
-          return;
-        }
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          resolve();
-        }, 3000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+    await stopChildProcess(child);
     rmSync(configDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   };
 
