@@ -57,17 +57,24 @@ const hits = [];
 for (const f of files) {
   const lines = fs.readFileSync(f, "utf8").split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    if (!/\bkill\s*\(\s*\)/.test(lines[i])) continue;
-    for (let j = i + 1; j <= Math.min(i + 2, lines.length - 1); j++) {
-      if (/\brmSync\s*\(/.test(lines[j])) {
-        hits.push(`${f}:${i + 1}-${j + 1}: ${lines[i].trim()} -> ${lines[j].trim()}`);
+    const line = lines[i].trim();
+    if (!line || line.startsWith("//") || line.startsWith("*")) continue;
+    if (!/\bkill\s*\([^)]*\)/.test(line)) continue;
+    for (let j = i + 1; j <= Math.min(i + 3, lines.length - 1); j++) {
+      const next = lines[j].trim();
+      if (!next || next.startsWith("//") || next.startsWith("*")) continue;
+      if (/\brmSync\s*\(/.test(next)) {
+        hits.push(`${f}:${i + 1}-${j + 1}: ${line} -> ${next}`);
       }
-      if (/\bawait\b/.test(lines[j])) break;
+      if (/\bawait\b/.test(next) && /\b(exit|close|stop|Promise)\b/.test(next)) break;
     }
   }
 }
 if (hits.length) process.stdout.write(hits.join("\n"));
-' tests/*.test.ts tests/support/*.ts || true)
+' tests/*.test.ts tests/support/*.ts) || {
+  echo "pre-commit: 跨平台测试静态检查脚本执行失败" >&2
+  exit 1
+}
 if [ -n "$kill_then_rm" ]; then
   echo "pre-commit: 禁止在 child.kill() 后未等 exit 就立刻 rmSync（macOS 会撞 ENOTEMPTY）：" >&2
   printf '%s\n' "$kill_then_rm" | sed 's/^/  /' >&2

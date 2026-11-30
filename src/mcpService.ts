@@ -375,12 +375,21 @@ function loadPersistedSessions(storePath: string): Map<string, number> {
   return map;
 }
 
-function savePersistedSessions(storePath: string, map: Map<string, number>): void {
+function savePersistedSessions(
+  storePath: string,
+  map: Map<string, number>,
+  onEvict?: (sid: string) => void,
+): void {
   if (map.size > MAX_PERSISTED_SESSIONS) {
-    const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_PERSISTED_SESSIONS);
+    const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]);
+    const kept = sorted.slice(0, MAX_PERSISTED_SESSIONS);
+    const evicted = sorted.slice(MAX_PERSISTED_SESSIONS);
     map.clear();
-    for (const [sid, ts] of sorted) {
+    for (const [sid, ts] of kept) {
       map.set(sid, ts);
+    }
+    for (const [sid] of evicted) {
+      onEvict?.(sid);
     }
   }
   const tmp = `${storePath}.tmp.${process.pid}.${Date.now()}`;
@@ -440,17 +449,30 @@ export function createMcpService(config: AppConfig): McpService {
   const invalidTokenHits = new Map<string, number[]>();
   const invalidTokenLockedUntil = new Map<string, number>();
   const persistedSessions = loadPersistedSessions(sessionsStorePath);
+  const lastPersistedAt = new Map<string, number>(persistedSessions);
   const resumedLogged = new Set<string>();
 
+  function persistSessionsNow(): void {
+    savePersistedSessions(sessionsStorePath, persistedSessions, (evictedSid) => {
+      resumedLogged.delete(evictedSid);
+      lastPersistedAt.delete(evictedSid);
+    });
+    for (const [sid, ts] of persistedSessions) {
+      lastPersistedAt.set(sid, ts);
+    }
+  }
+
   function rememberSession(id: string): void {
-    persistedSessions.set(id, Date.now());
-    savePersistedSessions(sessionsStorePath, persistedSessions);
+    const now = Date.now();
+    persistedSessions.set(id, now);
+    persistSessionsNow();
   }
 
   function forgetSession(id: string): void {
     resumedLogged.delete(id);
+    lastPersistedAt.delete(id);
     if (persistedSessions.delete(id)) {
-      savePersistedSessions(sessionsStorePath, persistedSessions);
+      persistSessionsNow();
     }
   }
 
@@ -465,10 +487,10 @@ export function createMcpService(config: AppConfig): McpService {
   }
 
   function touchPersistedSession(id: string, now: number): void {
-    const prev = persistedSessions.get(id);
     persistedSessions.set(id, now);
-    if (prev === undefined || now - prev >= SESSION_TOUCH_PERSIST_MS) {
-      savePersistedSessions(sessionsStorePath, persistedSessions);
+    const lastSaved = lastPersistedAt.get(id);
+    if (lastSaved === undefined || now - lastSaved >= SESSION_TOUCH_PERSIST_MS) {
+      persistSessionsNow();
     }
   }
 
@@ -499,11 +521,12 @@ export function createMcpService(config: AppConfig): McpService {
     for (const [sid, ts] of [...persistedSessions]) {
       if (now - ts > PERSISTED_SESSION_TTL_MS) {
         persistedSessions.delete(sid);
+        lastPersistedAt.delete(sid);
         resumedLogged.delete(sid);
         changed = true;
       }
     }
-    if (changed) savePersistedSessions(sessionsStorePath, persistedSessions);
+    if (changed) persistSessionsNow();
   }
 
   async function handleResumedPost(
@@ -1006,9 +1029,10 @@ export function createMcpService(config: AppConfig): McpService {
     sessions.clear();
     if (!preserveSessions) {
       persistedSessions.clear();
+      lastPersistedAt.clear();
       resumedLogged.clear();
     }
-    savePersistedSessions(sessionsStorePath, persistedSessions);
+    persistSessionsNow();
     await closeExecutor();
 
     if (current) logInfo("service.stop", { url: url() });
@@ -1022,8 +1046,9 @@ export function createMcpService(config: AppConfig): McpService {
     }
     sessions.clear();
     persistedSessions.clear();
+    lastPersistedAt.clear();
     resumedLogged.clear();
-    savePersistedSessions(sessionsStorePath, persistedSessions);
+    persistSessionsNow();
     const result = { ...oauthResult, closedSessions: activeSessions.length };
     logWarn("oauth.revoke_all", result);
     return result;
