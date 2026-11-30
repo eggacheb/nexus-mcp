@@ -68,7 +68,23 @@ fn post_control(port: u16, token: &str, path: &str, body: &str) -> (u16, String)
     let mut raw = Vec::new();
     match stream.read_to_end(&mut raw) {
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+            let preview = String::from_utf8_lossy(&raw);
+            let complete = preview.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                let expected = head.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                expected.is_none_or(|len| body.len() >= len)
+            });
+            if !complete {
+                panic!("读取托盘控制响应在正文收齐前被重置: {err}");
+            }
+        }
         Err(err) => panic!("读取托盘控制响应失败: {err}"),
     }
     let text = String::from_utf8_lossy(&raw).to_string();

@@ -473,7 +473,7 @@ describe("job_start / job_output 工具", () => {
         await new Promise((r) => setTimeout(r, 300));
         const closeStarted = Date.now();
         await orphanSession.close();
-        // 门禁：防止 executor 关停死锁回退到 2500ms 强杀超时（Windows Job Object 会掩盖该死锁）
+        // 门禁：防止 executor 关停死锁回退到 2500ms 强制终止超时（Windows Job Object 会掩盖该死锁）
         expect(Date.now() - closeStarted).toBeLessThan(2_200);
         await blockingBash;
         await waitFor(async () => sentryProcessCount() === baseline, 8_000, 200);

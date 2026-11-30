@@ -510,7 +510,23 @@ describe("HTTP 传输（没有配置令牌）", () => {
         });
         expect(forged.status).toBe(404);
       } finally {
-        nextChild.kill();
+        if (nextChild.exitCode === null && nextChild.signalCode === null) {
+          nextChild.kill();
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              try {
+                nextChild.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              resolve();
+            }, 3000);
+            nextChild.once("exit", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
         await client.close().catch(() => undefined);
       }
     },
@@ -522,7 +538,7 @@ describe("HTTP 传输（没有配置令牌）", () => {
     async () => {
       const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
       const { spawn } = await import("node:child_process");
-      const { projectRoot } = await import("./support/server.js");
+      const { freePort, projectRoot } = await import("./support/server.js");
       const idleTwoHoursSid = "idle-2h-valid-session-00000001";
       const expiredEightDaysSid = "expired-8d-session-00000002";
       const now = Date.now();
@@ -542,8 +558,9 @@ describe("HTTP 传输（没有配置令牌）", () => {
 
       // 起一个独立目录与端口的新进程验证加载 sessions-store.json 后的恢复与过期边界
       const altConfigPath = path.join(storeDir, "config.json");
-      const altPort = server.port + 17;
-      const altPanelPort = server.panelPort + 17;
+      const altPort = await freePort();
+      let altPanelPort = await freePort();
+      if (altPanelPort === altPort) altPanelPort = await freePort();
       writeFileSync(
         altConfigPath,
         JSON.stringify({ root: projectRoot, port: altPort, panelPort: altPanelPort }, null, 2),
@@ -551,7 +568,12 @@ describe("HTTP 传输（没有配置令牌）", () => {
       );
       const child = spawn(process.execPath, [path.join(projectRoot, "dist", "index.js")], {
         cwd: projectRoot,
-        env: { ...process.env, NEXUS_MCP_CONFIG: altConfigPath, NEXUS_TUNNEL_EXTERNAL: "off" },
+        env: {
+          ...process.env,
+          NEXUS_MCP_CONFIG: altConfigPath,
+          NEXUS_TUNNEL_EXTERNAL: "off",
+          NEXUS_GOOGLE_CIDR_URL: "off",
+        },
         stdio: "ignore",
       });
       try {
@@ -598,7 +620,14 @@ describe("HTTP 传输（没有配置令牌）", () => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill();
           await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 3000);
+            const timer = setTimeout(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              resolve();
+            }, 3000);
             child.once("exit", () => {
               clearTimeout(timer);
               resolve();

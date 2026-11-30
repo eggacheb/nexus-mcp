@@ -275,6 +275,9 @@ function main() {
     ...(publish ? [] : ["--draft"]),
   ];
 
+  const uploadArgs = ["release", "upload", tag, setupPath, zipPath, sumsPath, "--clobber"];
+  const editArgs = ["release", "edit", tag, "--draft=false", "--target", "main"];
+
   if (!isGhReady(root)) {
     console.log(`\n本地发布产物已就绪（未检测到已登录的 gh CLI，已跳过自动上传）：`);
     console.log(`- 安装包: ${setupPath}`);
@@ -282,9 +285,9 @@ function main() {
     console.log(`- 校验和: ${sumsPath}`);
     console.log(`\n安装并登录 GitHub CLI 后，可手动执行：`);
     if (updateDraft) {
-      console.log(`  gh release upload ${tag} "${setupPath}" "${zipPath}" "${sumsPath}" --clobber`);
+      console.log(`  gh ${uploadArgs.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`);
       if (publish) {
-        console.log(`  gh release edit ${tag} --draft=false --target main`);
+        console.log(`  gh ${editArgs.join(" ")}`);
       }
     } else {
       console.log(
@@ -295,15 +298,17 @@ function main() {
   }
 
   if (updateDraft) {
+    step(`校验目标 Release ${tag} 处于 Draft 状态`);
+    const isDraft = runGh(["release", "view", tag, "--json", "isDraft", "--jq", ".isDraft"], root).trim();
+    if (isDraft !== "true") {
+      fail(`目标 Release ${tag} 不是 Draft（isDraft=${isDraft || "unknown"}），拒绝覆盖已发布版本。`);
+    }
     step(`覆盖上传 Windows 产物到 Draft Release ${tag}`);
-    const uploadOut = runGh(
-      ["release", "upload", tag, setupPath, zipPath, sumsPath, "--clobber"],
-      root,
-    );
+    const uploadOut = runGh(uploadArgs, root);
     if (uploadOut.trim()) console.log(uploadOut.trim());
     if (publish) {
       step(`将 Draft Release ${tag} 转为正式发布（target=main）`);
-      const pubOut = runGh(["release", "edit", tag, "--draft=false", "--target", "main"], root);
+      const pubOut = runGh(editArgs, root);
       if (pubOut.trim()) console.log(pubOut.trim());
     }
     console.log(`\n完成：${tag}（${publish ? "已更新 Windows 产物并正式发布" : "已更新 Draft Release 中的 Windows 产物"}）`);
