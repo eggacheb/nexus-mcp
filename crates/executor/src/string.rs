@@ -5,6 +5,39 @@
 //! `truncated_prefix` / `aligned_tail` 是执行器渲染输出时处理「头尾预算切在
 //! 多字节字符中间」的配套函数。
 
+/// 报错文本的统一字节上限（4 KB）：保留首尾并在 UTF-8 字符边界做中间截断，
+/// 既防止冗长 OS/栈信息刷屏，又不截伤常规 edit miss_hint 与多匹配预览。
+pub(crate) const MAX_ERROR_BYTES: usize = 4_096;
+
+/// UTF-8 字符边界安全的中间截断：超出 `max_bytes` 时保留首尾并插入中文省略标记 `... 已省略 N 字节 ...`，
+/// 保证最终字节数严格 `<= max_bytes` 且绝不切碎多字节字符。
+pub(crate) fn truncate_middle_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let max_marker_len = format!("\n... 已省略 {} 字节 ...\n", s.len()).len();
+    let Some(content_budget) = max_bytes.checked_sub(max_marker_len) else {
+        return take_bytes_at_char_boundary(s, max_bytes).to_string();
+    };
+    let left_budget = content_budget / 2;
+    let right_budget = content_budget - left_budget;
+    let prefix_end = s.floor_char_boundary(left_budget);
+    let mut suffix_start = s.ceil_char_boundary(s.len().saturating_sub(right_budget));
+    if suffix_start < prefix_end {
+        suffix_start = prefix_end;
+    }
+    let omitted = suffix_start - prefix_end;
+    if omitted == 0 {
+        return s.to_string();
+    }
+    let marker = format!("\n... 已省略 {omitted} 字节 ...\n");
+    let mut out = String::with_capacity(prefix_end + marker.len() + (s.len() - suffix_start));
+    out.push_str(&s[..prefix_end]);
+    out.push_str(&marker);
+    out.push_str(&s[suffix_start..]);
+    out
+}
+
 /// Truncate a &str to a byte budget at a char boundary (prefix).
 #[inline]
 pub fn take_bytes_at_char_boundary(s: &str, maxb: usize) -> &str {
@@ -138,9 +171,29 @@ pub fn aligned_tail(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        aligned_tail, decode_lossy_stream, take_bytes_at_char_boundary, truncated_prefix,
-        utf8_straddle_skip,
+        MAX_ERROR_BYTES, aligned_tail, decode_lossy_stream, take_bytes_at_char_boundary,
+        truncate_middle_utf8, truncated_prefix, utf8_straddle_skip,
     };
+
+    #[test]
+    fn truncate_middle_utf8_preserves_head_tail_and_multibyte_boundaries() {
+        assert_eq!(truncate_middle_utf8("short", MAX_ERROR_BYTES), "short");
+
+        // 多字节中文长文本：结果 <= max_bytes，保留首尾且无 U+FFFD
+        let long_cn = format!("开头：{}{}", "汉".repeat(2000), "：结尾");
+        let truncated = truncate_middle_utf8(&long_cn, MAX_ERROR_BYTES);
+        assert!(truncated.len() <= MAX_ERROR_BYTES);
+        assert!(truncated.starts_with("开头：汉"));
+        assert!(truncated.ends_with("汉：结尾"));
+        assert!(truncated.contains("... 已省略 "));
+        assert!(truncated.contains(" 字节 ..."));
+        assert!(!truncated.contains('\u{FFFD}'));
+
+        // 预算小于省略标记本身时安全退化为前缀截断
+        let tiny = truncate_middle_utf8("汉字测试内容", 6);
+        assert_eq!(tiny, "汉字");
+        assert!(tiny.len() <= 6);
+    }
 
     #[test]
     fn take_bytes_keeps_whole_chars_only() {

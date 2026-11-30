@@ -170,6 +170,21 @@ describe("glob/grep 工具", () => {
       const missing = await callGlob(session.client, { pattern: "*.md", path: "no-such-dir" });
       expect(missing.isError).toBe(true);
       expect(textOf(missing)).toContain("目录");
+      expect(textOf(missing)).not.toContain(root);
+
+      // glob 缺失目录给出 Did you mean 建议与相对路径
+      const typoGlob = await callGlob(session.client, { pattern: "*.md", path: "docss" });
+      expect(typoGlob.isError).toBe(true);
+      expect(textOf(typoGlob)).toContain("Did you mean");
+      expect(textOf(typoGlob)).toContain("docs/");
+      expect(textOf(typoGlob)).not.toContain(root);
+
+      // glob 可选 path 传字面量 "null" / "undefined" 静默回退到沙箱根
+      const nullGlob = await callGlob(session.client, { pattern: "*.md", path: "  NULL  " });
+      expectOk(nullGlob);
+      const undefGlob = await callGlob(session.client, { pattern: "**/*.md", path: "undefined" });
+      expectOk(undefGlob);
+      expect(pathLines(undefGlob)).toContain("docs/readme.md");
     },
   );
 
@@ -243,6 +258,25 @@ describe("glob/grep 工具", () => {
       });
       expect(missing.isError).toBe(true);
       expect(textOf(missing)).toContain("不存在");
+      expect(textOf(missing)).not.toContain(root);
+
+      // grep 缺失路径给出 Did you mean 建议
+      const typoGrep = await callGrep(session.client, {
+        pattern: "hello",
+        path: "src/appp.ts",
+      });
+      expect(typoGrep.isError).toBe(true);
+      expect(textOf(typoGrep)).toContain("Did you mean");
+      expect(textOf(typoGrep)).toContain("src/app.ts");
+      expect(textOf(typoGrep)).not.toContain(root);
+
+      // grep 可选 path 传字面量 "null" / "undefined" 静默回退到沙箱根
+      const nullGrep = await callGrep(session.client, { pattern: "world", path: "null" });
+      expectOk(nullGrep);
+      expect(textOf(nullGrep)).toContain("src/app.ts");
+      const undefGrep = await callGrep(session.client, { pattern: "world", path: " Undefined " });
+      expectOk(undefGrep);
+      expect(textOf(undefGrep)).toContain("src/app.ts");
 
       const escaped = await callGrep(session.client, {
         pattern: "hello",
@@ -399,7 +433,7 @@ describe("glob/grep 工具", () => {
       });
       expectOk(r1);
       const t1 = textOf(r1);
-      expect(t1).toContain("1: (2 matches, showing the first) ...");
+      expect(t1).toContain("1:（本行共 2 处匹配，仅展示首处） ...");
       expect(t1).toContain("NEEDLE_AT_5200");
       expect(t1.length).toBeLessThan(2600);
 
@@ -408,7 +442,7 @@ describe("glob/grep 工具", () => {
         pattern: "TOK",
       });
       expectOk(r2);
-      expect(textOf(r2)).toContain("2: (100+ matches, showing the first) ...");
+      expect(textOf(r2)).toContain("2:（本行共 100+ 处匹配，仅展示首处） ...");
     },
   );
 
@@ -480,6 +514,95 @@ describe("glob/grep 工具", () => {
       expect(t2).not.toContain(".env.sample");
       expect(t2).not.toContain(".secret-dir/inside.txt");
       expect(t2).not.toContain(".git/");
+    },
+  );
+
+  it(
+    "glob/grep 支持 limit、grep 支持 output_mode/hidden/汇总计数，以及两者 0 匹配自纠错提示",
+    { timeout: 25_000 },
+    async () => {
+      // 1) glob limit 生效
+      const globLim = await callGlob(session.client, { pattern: "*.txt", path: "many", limit: 5 });
+      expectOk(globLim);
+      expect(pathLines(globLim)).toHaveLength(5);
+      expect(textOf(globLim)).toContain("还有更多");
+
+      // 2) grep limit 生效
+      const grepLim = await callGrep(session.client, { pattern: "needle", path: "grepbig.txt", limit: 3 });
+      expectOk(grepLim);
+      const limLines = textOf(grepLim).split("\n").filter((l) => l.includes("needle"));
+      expect(limLines).toHaveLength(3);
+      expect(textOf(grepLim)).toContain("还有更多");
+
+      // 3) grep content 非截断带汇总计数
+      const contentSum = await callGrep(session.client, { pattern: "hello" });
+      expectOk(contentSum);
+      expect(textOf(contentSum)).toMatch(/共 \d+ 处匹配，分布于 \d+ 个文件/);
+
+      // 4) grep output_mode: files_with_matches（受 limit 限制）
+      const filesAll = await callGrep(session.client, {
+        pattern: "hello",
+        output_mode: "files_with_matches",
+      });
+      expectOk(filesAll);
+      expect(textOf(filesAll)).toContain("src/app.ts");
+      expect(textOf(filesAll)).toContain("docs/readme.md");
+      expect(textOf(filesAll)).not.toContain("const hello");
+
+      const filesLim = await callGrep(session.client, {
+        pattern: "hello",
+        output_mode: "files_with_matches",
+        limit: 1,
+      });
+      expectOk(filesLim);
+      expect(textOf(filesLim)).toContain("还有更多");
+
+      // 5) grep output_mode: count（受 limit 限制）
+      const countRes = await callGrep(session.client, {
+        pattern: "hello",
+        output_mode: "count",
+      });
+      expectOk(countRes);
+      expect(textOf(countRes)).toContain("src/app.ts: 1");
+      expect(textOf(countRes)).toMatch(/共 \d+ 处匹配，分布于 \d+ 个文件/);
+
+      const countLim = await callGrep(session.client, {
+        pattern: "hello",
+        output_mode: "count",
+        limit: 1,
+      });
+      expectOk(countLim);
+      expect(textOf(countLim)).toContain("还有更多");
+
+      // 6) grep hidden: false 排除隐藏文件与目录（默认 true 包含）
+      const grepWithHidden = await callGrep(session.client, { pattern: "K=1" });
+      expectOk(grepWithHidden);
+      expect(textOf(grepWithHidden)).toContain(".env.sample");
+
+      const grepNoHidden = await callGrep(session.client, { pattern: "K=1", hidden: false });
+      expectOk(grepNoHidden);
+      expect(textOf(grepNoHidden)).toContain("没有匹配");
+
+      const grepHiddenDir = await callGrep(session.client, { pattern: "^h$", path: "." });
+      expectOk(grepHiddenDir);
+      expect(textOf(grepHiddenDir)).toContain(".secret-dir/inside.txt");
+
+      const grepNoHiddenDir = await callGrep(session.client, {
+        pattern: "^h$",
+        path: ".",
+        hidden: false,
+      });
+      expectOk(grepNoHiddenDir);
+      expect(textOf(grepNoHiddenDir)).not.toContain(".secret-dir/inside.txt");
+
+      // 7) 0 匹配自纠错提示：grep 正则元字符提示 literal: true；glob 裸 *.ts 提示 **/*.ts
+      const grepRegexMiss = await callGrep(session.client, { pattern: "no_such_func(foo)" });
+      expectOk(grepRegexMiss);
+      expect(textOf(grepRegexMiss)).toContain("literal: true");
+
+      const globTopMiss = await callGlob(session.client, { pattern: "*.nomatch-ext" });
+      expectOk(globTopMiss);
+      expect(textOf(globTopMiss)).toContain("**/*.nomatch-ext");
     },
   );
 

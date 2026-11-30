@@ -29,11 +29,14 @@ export function resolveRequiredFileTarget(
 
 /**
  * 可选目录参数（bash/job_start 的 cwd、glob/grep 的搜索起点 path）：
- * 未传或纯空白一律回退到沙箱根，非空先拦盘符相对路径再转为绝对坐标交执行层双道验根。
+ * 未传、纯空白或字面量 "null"/"undefined"（忽略首尾空白与大小写）一律回退到沙箱根，
+ * 其余非空先拦盘符相对路径再转为绝对坐标交执行层双道验根。
  */
 export function resolveOptionalDir(root: string, dirInput: string | undefined): string {
   const trimmed = dirInput?.trim();
   if (!trimmed) return root;
+  const lowered = trimmed.toLowerCase();
+  if (lowered === "null" || lowered === "undefined") return root;
   assertNotDriveRelative(trimmed);
   return path.resolve(root, trimmed);
 }

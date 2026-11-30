@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { projectRoot } from "./support/server.js";
@@ -209,10 +209,11 @@ describe("job_start / job_output 工具", () => {
       expect(jobIdOf(textOf(warm))).toMatch(/^job-\d+$/);
       expect(warmElapsed).toBeLessThan(warmLimitMs);
 
-      // 立刻查询：命令明明要跑 3 秒，此刻必须还在运行
-      const probe = await callTool(session.client, "job_output", { job_id: jobId });
+      // 立刻查询（显式 wait_ms: 0 秒回）：命令明明要跑 3 秒，此刻必须还在运行
+      const probe = await callTool(session.client, "job_output", { job_id: jobId, wait_ms: 0 });
       expectOk(probe);
       expect(statusOf(textOf(probe))).toBe("running");
+      expect(textOf(probe)).toContain("wait_ms");
     },
   );
 
@@ -350,6 +351,25 @@ describe("job_start / job_output 工具", () => {
         });
         expect(escaped.isError).toBe(true);
         expect(textOf(escaped)).toContain("路径越界");
+
+        // job_start 可选 cwd 字面量 "null" / "undefined" 静默回退到沙箱根
+        const nullJob = await callTool(isolated.client, "job_start", {
+          command: "echo job-null-ok",
+          cwd: "null",
+        });
+        expectOk(nullJob);
+
+        // job_start 缺失 cwd 给出相对路径与 Did you mean 建议
+        mkdirSync(path.join(sandboxRoot, "sub"), { recursive: true });
+        const typoJob = await callTool(isolated.client, "job_start", {
+          command: "pwd",
+          cwd: "subb",
+        });
+        expect(typoJob.isError).toBe(true);
+        expect(textOf(typoJob)).not.toContain(sandboxRoot);
+        expect(textOf(typoJob)).toContain("subb");
+        expect(textOf(typoJob)).toContain("Did you mean");
+        expect(textOf(typoJob)).toContain("sub/");
       } finally {
         await isolated.close();
         rmSync(linkPath, { recursive: true, force: true });
@@ -742,8 +762,70 @@ describe("job_kill 工具", () => {
       expect(statusOf(textOf(batchOut))).toBe("exited");
       expect(exitCodeOf(textOf(batchOut))).toBe(0);
       expect(textOf(batchOut)).toMatch(/^elapsed: \d+(?:\.\d)?(?:ms|s)$/m);
+      expect(textOf(batchOut)).toMatch(/^total_bytes: \d+$/m);
       expect(bodyOf(textOf(batchOut))).toContain("step-a=1");
       expect(bodyOf(textOf(batchOut))).toContain("step-b");
+
+      // 已退出且有输出的任务，按 total_bytes 末尾偏移续读时不误报（无输出）
+      const batchTotalMatch = textOf(batchOut).match(/^total_bytes:\s*(\d+)$/m);
+      expect(batchTotalMatch).not.toBeNull();
+      const batchEof = await callTool(session.client, "job_output", {
+        job_id: batchId,
+        offset: Number(batchTotalMatch![1]),
+      });
+      expectOk(batchEof);
+      expect(textOf(batchEof)).toContain("（已读至输出末尾）");
+      expect(textOf(batchEof)).not.toContain("（无输出）");
+
+      // 5) 省略 job_id 返回活跃与近期任务概览（含脱敏命令摘要、运行中排前），且省略 wait_ms 默认温和等待 5s（~300ms 短任务一次拿完）
+      const shortStart = await callTool(session.client, "job_start", {
+        command: "sleep 0.3; echo default-wait-ok",
+      });
+      expectOk(shortStart);
+      const shortId = jobIdOf(textOf(shortStart));
+      // 省略 wait_ms，应默认等待并一次性收到退出态与输出
+      const defaultWaitOut = await callTool(session.client, "job_output", { job_id: shortId });
+      expectOk(defaultWaitOut);
+      expect(statusOf(textOf(defaultWaitOut))).toBe("exited");
+      expect(bodyOf(textOf(defaultWaitOut))).toContain("default-wait-ok");
+
+      // 空输出任务退出后显式展示（无输出）
+      const emptyJobStart = await callTool(session.client, "job_start", { command: "true" });
+      expectOk(emptyJobStart);
+      const emptyJobId = jobIdOf(textOf(emptyJobStart));
+      const emptyJobOut = await callTool(session.client, "job_output", {
+        job_id: emptyJobId,
+        wait_for_exit: true,
+      });
+      expectOk(emptyJobOut);
+      expect(statusOf(textOf(emptyJobOut))).toBe("exited");
+      expect(textOf(emptyJobOut)).toContain("（无输出）");
+
+      // 省略 job_id 查概览：运行中任务优先排在已完成任务之前，且不泄露 TOKEN= 秘密
+      const secretJob = await callTool(session.client, "job_start", {
+        command: "TOKEN=overview_secret_999 sleep 10",
+      });
+      expectOk(secretJob);
+      const secretJobId = jobIdOf(textOf(secretJob));
+      try {
+        const runningProbe = await callTool(session.client, "job_output", {
+          job_id: secretJobId,
+          wait_ms: 0,
+        });
+        expectOk(runningProbe);
+        expect(textOf(runningProbe)).toMatch(/已读 \d+ \/ \d+ 字节，剩余约 \d+ 字节/);
+
+        const overview = await callTool(session.client, "job_output", {});
+        expectOk(overview);
+        const ovText = textOf(overview);
+        expect(ovText).toContain(secretJobId);
+        expect(ovText).toContain(shortId);
+        expect(ovText).toContain("running");
+        expect(ovText.indexOf(secretJobId)).toBeLessThan(ovText.indexOf(shortId));
+        expect(ovText).not.toContain("overview_secret_999");
+      } finally {
+        await callTool(session.client, "job_kill", { job_id: secretJobId });
+      }
     },
   );
 });

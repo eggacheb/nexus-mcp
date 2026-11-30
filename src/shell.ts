@@ -181,3 +181,10 @@ export function configuredShellLabel(
   const resolved = resolveUnixAutoShell(env, exists);
   return resolved ? resolved.kind : "zsh";
 }
+
+/** 面向模型的宿主操作系统展示名称 */
+export function hostOsLabel(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return "Windows";
+  if (platform === "darwin") return "macOS";
+  return platform;
+}

@@ -113,8 +113,8 @@ describe("本地控制面板", () => {
 
     const { client, transport } = await connectClient(server.mcpUrl);
     const listed = await client.listTools();
-    expect(listed.tools.map((tool) => tool.name).sort()).toEqual(
-      TOOL_SUMMARY.map((tool) => tool.name).sort(),
+    expect(listed.tools.map((tool) => tool.name)).toEqual(
+      TOOL_SUMMARY.map((tool) => tool.name),
     );
     await transport.terminateSession();
     await client.close();
@@ -302,7 +302,7 @@ describe("本地控制面板", () => {
       const second = await connectClient(server.mcpUrl);
       const stillRunning = (await second.client.callTool({
         name: "job_output",
-        arguments: { job_id: jobId },
+        arguments: { job_id: jobId, wait_ms: 0 },
       })) as { content: Array<{ type: string; text: string }>; isError?: boolean };
       expectOk(stillRunning);
       expect(stillRunning.content[0]?.text ?? "").toContain("status: running");

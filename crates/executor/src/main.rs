@@ -38,7 +38,9 @@ use shell_ops::{
 };
 
 pub(crate) fn error_response(id: Option<u64>, message: impl Into<String>) -> Value {
-    json!({ "id": id, "ok": false, "error": message.into() })
+    let raw = message.into();
+    let bounded = string::truncate_middle_utf8(&raw, string::MAX_ERROR_BYTES);
+    json!({ "id": id, "ok": false, "error": bounded })
 }
 
 /// glob/grep 单次返回条目上限的默认值。

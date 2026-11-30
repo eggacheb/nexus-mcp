@@ -134,7 +134,7 @@ impl HeadTailBuffer {
 
 /// Render the byte omission notice used by callers of the buffer.
 pub fn format_output_omission_marker(omitted_bytes: usize) -> String {
-    format!("... {omitted_bytes} bytes omitted ...")
+    format!("... 已省略 {omitted_bytes} 字节 ...")
 }
 
 #[cfg(test)]

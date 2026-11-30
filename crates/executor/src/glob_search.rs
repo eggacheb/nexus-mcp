@@ -8,8 +8,9 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use globset::Glob;
 use ignore::{WalkBuilder, WalkState};
@@ -18,6 +19,9 @@ use serde_json::{Value, json};
 
 use super::sandbox::{Containment, classify, display_rel_prefix, resolve_search_dir};
 use super::{default_max_results, error_response};
+
+/// glob 独立搜索超时（30 秒），与结果截断严格区分
+const DEFAULT_GLOB_TIMEOUT_MS: u64 = 30_000;
 
 fn default_glob_hidden() -> bool {
     true
@@ -33,6 +37,8 @@ pub struct GlobRequest {
     max_results: u64,
     #[serde(default = "default_glob_hidden")]
     hidden: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 pub fn run_glob(request: &GlobRequest) -> Value {
@@ -135,11 +141,15 @@ pub fn run_glob(request: &GlobRequest) -> Value {
         total: 0,
         newest: BinaryHeap::new(),
     }));
+    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_GLOB_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let timed_out = Arc::new(AtomicBool::new(false));
 
     builder.build_parallel().run(|| {
         let search_dir = Arc::clone(&search_dir);
         let matcher = Arc::clone(&matcher);
         let prefix = Arc::clone(&prefix);
+        let timed_out = Arc::clone(&timed_out);
         let mut local = LocalAcc {
             total: 0,
             newest: BinaryHeap::new(),
@@ -147,6 +157,10 @@ pub fn run_glob(request: &GlobRequest) -> Value {
             shared: Arc::clone(&shared),
         };
         Box::new(move |entry| {
+            if timed_out.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                timed_out.store(true, Ordering::Release);
+                return WalkState::Quit;
+            }
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
@@ -175,6 +189,15 @@ pub fn run_glob(request: &GlobRequest) -> Value {
         })
     });
 
+    if timed_out.load(Ordering::Acquire) {
+        return error_response(
+            id,
+            format!(
+                "glob 搜索超过 {timeout_ms}ms 超时，已中止；请指定更小的 path 子目录或换更精确的 pattern 后重试"
+            ),
+        );
+    }
+
     let acc = shared.lock().expect("glob 聚合锁不应中毒");
     let total = acc.total;
     let mut newest_first: Vec<(SystemTime, String)> =
@@ -189,4 +212,27 @@ pub fn run_glob(request: &GlobRequest) -> Value {
         "total_matches": total,
         "truncated": truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_timeout_returns_explicit_error_not_empty_result() {
+        let req = GlobRequest {
+            id: 1,
+            root: env!("CARGO_MANIFEST_DIR").to_string(),
+            path: None,
+            pattern: "**/*".to_string(),
+            max_results: 100,
+            hidden: true,
+            timeout_ms: Some(0),
+        };
+        let resp = run_glob(&req);
+        assert_eq!(resp["ok"], json!(false));
+        let err = resp["error"].as_str().unwrap();
+        assert!(err.contains("超时"), "实际: {err}");
+        assert!(err.contains("path"), "实际: {err}");
+    }
 }

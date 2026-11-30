@@ -19,6 +19,24 @@ pub struct Match {
     pub end: usize,
 }
 
+/// 三级匹配实际命中的层级：精确、Unicode 归一化、行尾空白容忍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchTier {
+    Exact,
+    UnicodeNormalized,
+    TrailingWhitespace,
+}
+
+impl MatchTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchTier::Exact => "exact",
+            MatchTier::UnicodeNormalized => "unicode_normalized",
+            MatchTier::TrailingWhitespace => "trailing_whitespace",
+        }
+    }
+}
+
 pub const CRLF: &str = "\r\n";
 
 /// 单字符的 Unicode 归一化（1:1，与 opencode 一致）。
@@ -337,9 +355,9 @@ pub fn with_region_endings(region: &str, replacement: &str, fallback: &str) -> S
     out
 }
 
-/// 在 LF 视图上完成三级降级匹配，再把命中区间映射回原文字节偏移：
+/// 在 LF 视图上完成三级降级匹配，再把命中区间映射回原文字节偏移，并回报命中的层级：
 /// CRLF 与混合行尾既不妨碍匹配，也不会泄漏进未触碰的区域。
-pub fn match_view(source: &str, old_string: &str) -> Vec<Match> {
+pub fn match_view_with_tier(source: &str, old_string: &str) -> (Vec<Match>, MatchTier) {
     let has_crlf = source.contains(CRLF);
     let view: Cow<'_, str> = if has_crlf {
         Cow::Owned(source.replace(CRLF, "\n"))
@@ -363,15 +381,17 @@ pub fn match_view(source: &str, old_string: &str) -> Vec<Match> {
     } else {
         Vec::new()
     };
-    let chosen = if !exact.is_empty() {
-        exact
+    let (chosen, tier) = if !exact.is_empty() {
+        (exact, MatchTier::Exact)
     } else if !unicode.is_empty() {
-        unicode
+        (unicode, MatchTier::UnicodeNormalized)
+    } else if !trailing.is_empty() {
+        (trailing, MatchTier::TrailingWhitespace)
     } else {
-        trailing
+        (Vec::new(), MatchTier::Exact)
     };
     if !has_crlf || chosen.is_empty() {
-        return chosen;
+        return (chosen, tier);
     }
     // removed[k] = 第 k 个 \r\n 在 LF 视图里缩掉的字节数；视图偏移加上
     // 严格小于它的 removed 个数，就映射回原文偏移
@@ -380,13 +400,19 @@ pub fn match_view(source: &str, old_string: &str) -> Vec<Match> {
         .enumerate()
         .map(|(k, (index, _))| index - k)
         .collect();
-    chosen
+    let mapped = chosen
         .into_iter()
         .map(|m| Match {
             start: m.start + count_before(&removed, m.start),
             end: m.end + count_before(&removed, m.end),
         })
-        .collect()
+        .collect();
+    (mapped, tier)
+}
+
+#[cfg(test)]
+pub fn match_view(source: &str, old_string: &str) -> Vec<Match> {
+    match_view_with_tier(source, old_string).0
 }
 
 /// 视图 → 原文偏移换算：统计严格小于 offset 的已移除位置数。
@@ -656,6 +682,18 @@ mod tests {
         let hint = hint.expect("缩进不对但内容接近，应给出提示");
         assert!(hint.contains("3: fn main() {"), "实际: {hint}");
         assert!(hint.contains("let x = compute(1);"), "实际: {hint}");
+    }
+
+    #[test]
+    fn match_view_with_tier_reports_exact_unicode_and_trailing_tiers() {
+        let (_, t1) = match_view_with_tier("let a = 1;\n", "let a = 1;");
+        assert_eq!(t1, MatchTier::Exact);
+
+        let (_, t2) = match_view_with_tier("const s = \u{201C}hi\u{201D};\n", "const s = \"hi\";");
+        assert_eq!(t2, MatchTier::UnicodeNormalized);
+
+        let (_, t3) = match_view_with_tier("let a = 1;   \nlet b = 2;\n", "let a = 1;\nlet b = 2;");
+        assert_eq!(t3, MatchTier::TrailingWhitespace);
     }
 
     #[test]
