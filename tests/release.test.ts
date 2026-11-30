@@ -212,6 +212,44 @@ describe("本地一键 Release 脚本（scripts/release.mjs）", () => {
     } finally {
       repo.cleanup();
     }
+  }, 30_000);
+
+  it("--update-draft 覆盖上传 Windows 产物，叠加 --publish 时转为正式发布", async () => {
+    const repo = createFakeRepo("0.4.0");
+    try {
+      writeFakeArtifacts(repo.dir, "0.4.0");
+      const ghLog = path.join(repo.dir, "gh-update.log");
+      const ghStub = writeGhStub(repo.dir, ghLog);
+
+      await execFileAsync(
+        process.execPath,
+        [RELEASE_SCRIPT, "--update-draft", "--publish", "--skip-check"],
+        {
+          cwd: repo.dir,
+          env: {
+            ...process.env,
+            NEXUS_RELEASE_ROOT: repo.dir,
+            NEXUS_GH_STUB: ghStub,
+          },
+          timeout: 15_000,
+        },
+      );
+
+      const calls = readFileSync(ghLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      const uploadCall = calls.find((args) => args[0] === "release" && args[1] === "upload");
+      expect(uploadCall).toBeTruthy();
+      expect(uploadCall).toContain("v0.4.0");
+      expect(uploadCall).toContain("--clobber");
+      expect(uploadCall?.some((a) => a.endsWith("SHA256SUMS.txt"))).toBe(true);
+
+      const editCall = calls.find((args) => args[0] === "release" && args[1] === "edit");
+      expect(editCall).toEqual(["release", "edit", "v0.4.0", "--draft=false", "--target", "main"]);
+    } finally {
+      repo.cleanup();
+    }
   }, 20_000);
 
   it("Release Notes 模板包含 macOS curl|sh 安装命令与 xattr 放行说明", async () => {
