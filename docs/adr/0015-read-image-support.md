@@ -1,6 +1,6 @@
 # `read` 工具扩展位图读取与执行层有界缩放
 
-Status: deferred
+Status: superseded by ADR-0016
 
 > **归档说明（2026-11-30）**：01 号票最小透传切片经 TDD、双轴审查与本机热切换后，在 Gemini 网页版**连接器**实测（`示例图片2.png` 920 KiB、`示例图片.png` 1.6 MiB 与 `70 B` 1×1 PNG）确认 Gemini 网页版无条件静默丢弃 MCP `ImageContent`（仅将 `TextContent` 压平传给模型）；进一步一手调研（见 `docs/research/gemini-web-mcp-image-content.md`）确认属 Google Connected Apps Platform 平台级限制且无协议级绕过方案。01 号票代码已回滚至基线并重新热切换，本 ADR 与 `.scratch/read-image-support/` 规格与任务票一并归档，待 Google Connected Apps 正式支持 `ImageContent` 后再重启。
 
