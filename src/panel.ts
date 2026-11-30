@@ -5,7 +5,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { AppConfig, IngressMode, TunnelMode } from "./config.js";
 import {
-  effectiveTunnelMode,
   loadConfig,
   normalizeCommandPolicy,
   normalizeIngressMode,
@@ -17,7 +16,7 @@ import {
   saveConfig,
   validateShell,
 } from "./config.js";
-import { readBody, sendJson as sendJsonRaw } from "./httpHelpers.js";
+import { errorMessage, readBody, sendJson as sendJsonRaw } from "./httpHelpers.js";
 import { supportedShellsForPlatform } from "./shell.js";
 import type { LogLevel } from "./log.js";
 import {
@@ -31,19 +30,16 @@ import {
   setLogLevel,
 } from "./log.js";
 import type { McpService } from "./mcpService.js";
-import { QuickTunnelManager } from "./quickTunnel.js";
-import type { TailscaleInfo } from "./tailscale.js";
-import { detectTailscale, disableTailscaleFunnel, enableTailscaleFunnel } from "./tailscale.js";
 import type { ComponentStatus, LastHotswapInfo, TunnelStatus } from "./status.js";
 import {
   executorStatus,
   getRuntimeIdentity,
   probePublicTunnel,
   readLastHotswap,
-  tunnelStatus,
 } from "./status.js";
 import { PANEL_PAGE } from "./panelPage.js";
-import { TunnelManager, resolveTunnelOptions } from "./tunnel.js";
+import { isTunnelBadRequestError } from "./tunnelCoordinator.js";
+import type { TunnelCoordinator } from "./tunnelCoordinator.js";
 
 const LISTEN_HOST = "127.0.0.1";
 const MAX_BODY_BYTES = 64 * 1024;
@@ -274,54 +270,15 @@ async function pickFolder(initial: string): Promise<string> {
 export async function startPanel(
   config: AppConfig,
   service: McpService,
-  tunnel?: TunnelManager,
+  tunnelCoordinator: TunnelCoordinator,
   onShutdown?: (options: { includeTunnel: boolean }) => Promise<void> | void,
 ): Promise<PanelHandle> {
   let panelPort = config.panelPort;
-  let currentTunnel: TunnelManager | undefined = tunnel;
-  const quickTunnel = new QuickTunnelManager();
-  let lastTailscale: TailscaleInfo | undefined;
-  let lastTailscaleAt = 0;
-
-  function activePublicUrl(): string {
-    const mode = effectiveTunnelMode(config);
-    if (mode === "quick") return quickTunnel.currentUrl() ?? "";
-    if (mode === "tailscale") return lastTailscale?.url ?? config.tailscaleUrl?.trim() ?? "";
-    return config.tunnelUrl?.trim() ?? "";
-  }
-
-  function syncDynamicPublicUrls(): void {
-    const urls: string[] = [];
-    const quickUrl = quickTunnel.currentUrl();
-    if (quickUrl) urls.push(quickUrl);
-    if (lastTailscale?.url) urls.push(lastTailscale.url);
-    service.setDynamicPublicUrls(urls);
-  }
-
-  async function syncTunnelManager(nextConfig: AppConfig): Promise<void> {
-    const options = resolveTunnelOptions(nextConfig);
-    if (!options) {
-      if (currentTunnel) {
-        await currentTunnel.stopManaged();
-        currentTunnel = undefined;
-      }
-      return;
-    }
-    if (currentTunnel) {
-      await currentTunnel.syncOptions(options);
-    } else {
-      currentTunnel = new TunnelManager(options);
-    }
-  }
+  let tunnelShutdownPromise: Promise<void> | undefined;
+  let tunnelShutdownIncluded = false;
 
   async function statusPayload(): Promise<PanelStatus> {
     const running = service.isRunning();
-    const mode = effectiveTunnelMode(config);
-    if (mode === "tailscale" && !lastTailscale?.approvalUrl && Date.now() - lastTailscaleAt > 3_000) {
-      lastTailscale = await detectTailscale(service.port());
-      lastTailscaleAt = Date.now();
-    }
-    syncDynamicPublicUrls();
     const identity = getRuntimeIdentity();
     const pairing = service.pairingStatus();
     return {
@@ -333,7 +290,7 @@ export async function startPanel(
         sessions: service.sessionCount(),
       },
       executor: await executorStatus(),
-      tunnel: await tunnelStatus(config, currentTunnel, quickTunnel, mode === "tailscale" ? lastTailscale : undefined),
+      tunnel: await tunnelCoordinator.status(),
       root: config.root,
       panelPort,
       version: identity.version,
@@ -360,15 +317,15 @@ export async function startPanel(
     ephemeral: boolean;
     oauth: { url: string; available: boolean };
   } {
-    const mode = effectiveTunnelMode(config);
-    const activeUrl = activePublicUrl();
+    const mode = tunnelCoordinator.activeMode();
+    const activeUrl = tunnelCoordinator.activePublicUrl();
     const publicUrl = activeUrl ? `${activeUrl.replace(/\/+$/, "")}/mcp` : "";
     return {
       url: service.url(),
       publicUrl,
       token: config.token,
       tunnelMode: mode,
-      ephemeral: mode === "quick",
+      ephemeral: tunnelCoordinator.isEphemeral(),
       oauth: service.oauthInfo(),
     };
   }
@@ -579,27 +536,27 @@ export async function startPanel(
 
       try {
         if (action === "stop") {
-          await service.stop({ preserveSessions: true });
+          await service.stop();
           logInfo("panel.service", { action: "stop" });
         } else if (action === "start") {
           await service.start();
           logInfo("panel.service", { action: "start" });
         } else if (action === "restart") {
-          // 重启端点与执行器，保留持久化会话索引以防云端对话撞 404 锁死；要吊销会话请走「吊销全部授权」
-          await service.stop({ preserveSessions: true });
+          // 重启端点与执行器，stop() 默认保留持久化会话索引；要吊销会话请走「吊销全部授权」
+          await service.stop();
           await service.start();
           logInfo("panel.service", { action: "restart" });
         } else if (action === "reload") {
           const next = loadConfig();
           replaceConfigInPlace(config, next);
           setLogLevel(config.logLevel);
-          await syncTunnelManager(config);
+          await tunnelCoordinator.reloadConfig(config);
           logInfo("panel.service", { action: "reload", root: config.root, logLevel: config.logLevel });
           if (next.panelPort !== panelPort) {
             logWarn("panel.reload_port_pending", { panelPort: next.panelPort });
           }
           if (service.isRunning()) {
-            await service.stop({ preserveSessions: true });
+            await service.stop();
             await service.start();
           }
         } else {
@@ -620,7 +577,6 @@ export async function startPanel(
       const body = await readWriteBody(req, res, panelPort);
       if (!body) return;
       const action = typeof body.action === "string" ? body.action : "";
-      const activeMode = effectiveTunnelMode(config);
 
       try {
         if (action === "mode") {
@@ -628,102 +584,40 @@ export async function startPanel(
           try {
             nextMode = normalizeTunnelMode(body.mode);
           } catch (error) {
-            sendJson(res, 400, { error: (error as Error).message });
+            sendJson(res, 400, { error: errorMessage(error) });
             return;
           }
           if (!nextMode) {
             sendJson(res, 400, { error: "缺少合法的 mode 参数（none / quick / tailscale / named）" });
             return;
           }
-          if (nextMode === "named" && !currentTunnel) {
-            sendJson(res, 400, { error: "未启用命名隧道（config.json 里没有 tunnel 段）" });
-            return;
-          }
-          // 单通道互斥：切往新渠道前先停旧渠道
-          if (activeMode !== nextMode) {
-            if (quickTunnel.isRunning()) await quickTunnel.stop();
-            if (activeMode === "named" && currentTunnel) await currentTunnel.stop();
-            if (activeMode === "tailscale") {
-              await disableTailscaleFunnel();
-              lastTailscale = undefined;
-              lastTailscaleAt = 0;
-            }
-          }
-
-          if (nextMode === "quick") {
-            await quickTunnel.start(service.port(), config);
-          } else if (nextMode === "tailscale") {
-            const ts = await enableTailscaleFunnel(service.port());
-            lastTailscale = ts;
-            lastTailscaleAt = Date.now();
-            if (ts.funnelActive && ts.url) {
-              config.tailscaleUrl = ts.url;
-            }
-          } else if (nextMode === "named" && currentTunnel) {
-            await currentTunnel.start();
-          }
-
-          config.tunnelMode = nextMode;
-          saveConfig(config);
-          logInfo("panel.tunnel", { action: "mode", from: activeMode, to: nextMode });
+          const { from, to } = await tunnelCoordinator.switchMode(nextMode);
+          logInfo("panel.tunnel", { action: "mode", from, to });
         } else if (action === "detect-tailscale") {
-          lastTailscale = await detectTailscale(service.port());
-          lastTailscaleAt = Date.now();
-          sendJson(res, 200, { tailscale: lastTailscale, status: await statusPayload() });
+          const tailscale = await tunnelCoordinator.detectTailscale();
+          sendJson(res, 200, { tailscale, status: await statusPayload() });
           return;
         } else if (action === "start") {
-          if (activeMode === "quick") {
-            await quickTunnel.start(service.port(), config);
-            logInfo("panel.tunnel", { action: "start", mode: "quick" });
-          } else if (activeMode === "tailscale") {
-            const ts = await enableTailscaleFunnel(service.port());
-            lastTailscale = ts;
-            lastTailscaleAt = Date.now();
-            if (ts.funnelActive && ts.url) {
-              config.tailscaleUrl = ts.url;
-              saveConfig(config);
-            }
-            logInfo("panel.tunnel", { action: "start", mode: "tailscale", active: ts.funnelActive });
-          } else if (activeMode === "named") {
-            if (!currentTunnel) {
-              sendJson(res, 400, { error: "未启用隧道管理（config.json 里没有 tunnel 段）" });
-              return;
-            }
-            const result = await currentTunnel.start();
-            logInfo("panel.tunnel", {
-              action: "start",
-              started: result.started,
-              pid: result.pid,
-              reason: result.reason,
-            });
-          } else {
-            sendJson(res, 400, { error: "当前未启用隧道管理（请先选择一种隧道渠道）" });
-            return;
-          }
+          const result = await tunnelCoordinator.start();
+          logInfo("panel.tunnel", {
+            action: "start",
+            mode: tunnelCoordinator.activeMode(),
+            started: result.started,
+            pid: result.pid,
+            reason: result.reason,
+            active: result.active,
+          });
         } else if (action === "stop") {
-          if (activeMode === "quick") {
-            await quickTunnel.stop();
-            logInfo("panel.tunnel", { action: "stop", mode: "quick" });
-          } else if (activeMode === "tailscale") {
-            await disableTailscaleFunnel();
-            lastTailscale = await detectTailscale(service.port());
-            lastTailscaleAt = Date.now();
-            logInfo("panel.tunnel", { action: "stop", mode: "tailscale" });
-          } else if (activeMode === "named") {
-            if (!currentTunnel) {
-              sendJson(res, 400, { error: "未启用隧道管理（config.json 里没有 tunnel 段）" });
-              return;
-            }
-            await currentTunnel.stop();
-            logInfo("panel.tunnel", { action: "stop" });
-          } else {
-            sendJson(res, 400, { error: "当前未启用隧道管理（config.json 里没有 tunnel 段）" });
-            return;
-          }
+          await tunnelCoordinator.stop();
+          logInfo("panel.tunnel", { action: "stop", mode: tunnelCoordinator.activeMode() });
         } else if (action === "probe") {
           // 手动探测：真的往外打一次，把状态码和往返耗时报给面板。
-          // 状态灯已经不靠它了（见 status.ts 的 tunnelStatus），这里只是链路体检。
-          const probe = await probePublicTunnel(config, activePublicUrl() || undefined, service.probeToken());
+          // 状态灯已经不靠它了（见 TunnelCoordinator），这里只是链路体检。
+          const probe = await probePublicTunnel(
+            config,
+            tunnelCoordinator.activePublicUrl() || undefined,
+            service.probeToken(),
+          );
           if (probe.ok) {
             logInfo("tunnel.probe", { ok: true, status: probe.status, ms: probe.ms });
           } else {
@@ -736,12 +630,16 @@ export async function startPanel(
           return;
         }
       } catch (error) {
-        logError("panel.tunnel_error", { action, err: (error as Error).message });
-        sendJson(res, 500, { error: `操作失败: ${(error as Error).message}` });
+        if (isTunnelBadRequestError(error)) {
+          sendJson(res, 400, { error: errorMessage(error) });
+          return;
+        }
+        const msg = errorMessage(error);
+        logError("panel.tunnel_error", { action, err: msg });
+        sendJson(res, 500, { error: `操作失败: ${msg}` });
         return;
       }
 
-      syncDynamicPublicUrls();
       sendJson(res, 200, await statusPayload());
       return;
     }
@@ -780,23 +678,35 @@ export async function startPanel(
       const includeTunnel = body.includeTunnel !== false;
       logInfo("panel.shutdown", { includeTunnel });
       sendJson(res, 200, { ok: true, includeTunnel });
-      setImmediate(() => {
-        void (async () => {
-          if (includeTunnel) {
-            await quickTunnel.stop().catch((error: unknown) => {
-              logWarn("panel.shutdown_quick_tunnel_error", { err: (error as Error).message });
-            });
-            if (currentTunnel) {
-              await currentTunnel.stop().catch((error: unknown) => {
-                logWarn("panel.shutdown_tunnel_error", { err: (error as Error).message });
-              });
-            }
-          } else if (currentTunnel) {
-            currentTunnel.cancelPendingRestart();
-          }
-          await onShutdown?.({ includeTunnel });
-        })();
-      });
+      if (!tunnelShutdownPromise) {
+        tunnelShutdownIncluded = includeTunnel;
+        tunnelShutdownPromise = new Promise<void>((resolve) => {
+          setImmediate(() => {
+            void (async () => {
+              try {
+                await tunnelCoordinator.shutdown(includeTunnel);
+              } catch (error) {
+                logError("panel.shutdown_error", { err: errorMessage(error) });
+              } finally {
+                resolve();
+              }
+              try {
+                await onShutdown?.({ includeTunnel });
+              } catch (error) {
+                logError("panel.shutdown_error", { err: errorMessage(error) });
+              }
+            })();
+          });
+        });
+      } else if (includeTunnel && !tunnelShutdownIncluded) {
+        // 先收到 includeTunnel=false 后又升级为 includeTunnel=true：在原关停之后追加停隧道，不静默忽略
+        tunnelShutdownIncluded = true;
+        tunnelShutdownPromise = tunnelShutdownPromise.then(() =>
+          tunnelCoordinator.shutdown(true).catch((error: unknown) => {
+            logError("panel.shutdown_error", { err: errorMessage(error) });
+          }),
+        );
+      }
       return;
     }
 
@@ -838,8 +748,10 @@ export async function startPanel(
     port: panelPort,
     url: `http://${LISTEN_HOST}:${panelPort}`,
     async close() {
-      currentTunnel?.cancelPendingRestart();
-      await quickTunnel.stop().catch(() => undefined);
+      if (!tunnelShutdownPromise) {
+        tunnelShutdownPromise = tunnelCoordinator.shutdown(false);
+      }
+      await tunnelShutdownPromise;
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();

@@ -4,9 +4,12 @@ use super::*;
 use crate::jobs::tests::spawn_lock;
 use serde_json::json;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn test_shell() -> Option<(&'static str, String)> {
     #[cfg(windows)]
@@ -190,12 +193,50 @@ fn ping_replies_pong_with_id() {
 
 #[test]
 fn render_output_fixes_utf8_boundaries_at_cut_points() {
-    let mut buffer = HeadTailBuffer::new(8);
+    let mut sink = crate::output_store::OutputSink::new(8, None);
     // "中文输出" 共 12 字节（每个汉字 3 字节），预算 8：头部 4 字节切在 "文" 中间，
     // 尾部 4 字节切在 "输" 中间；渲染时两端各丢掉碎字节，不留替换字符
-    buffer.push_chunk("中文输出".as_bytes());
-    let rendered = render_output(&mut buffer);
+    sink.push_chunk("中文输出".as_bytes());
+    let rendered = sink.render_preview();
     assert_eq!(rendered, "中\n... 4 bytes omitted ...\n出");
+}
+
+#[test]
+fn bash_request_wakes_and_terminates_immediately_on_cancel() {
+    let _guard = spawn_lock();
+    let root = temp_root("bash-cancel");
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let cancel_trigger = std::sync::Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+
+    let line = json!({
+        "id": 77,
+        "op": "bash",
+        "command": "sleep 10",
+        "root": root,
+        "cwd": root,
+        "timeout_ms": 10_000,
+        "max_output_bytes": 4096,
+        "shell": test_shell_json(),
+    })
+    .to_string();
+
+    let started = std::time::Instant::now();
+    let resp = handle_request_with_cancel(&line, &cancel);
+    let elapsed = started.elapsed();
+    trigger.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(resp["id"], json!(77));
+    assert_eq!(resp["ok"], json!(true), "bash 取消路径应返回 ok=true，实际响应: {resp}");
+    assert_eq!(resp["terminated_reason"], json!("executor_restarted"));
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "cancel 置位后 bash 应立即树杀退出而不等到 10 秒超时，实际耗时 {elapsed:?}"
+    );
 }
 
 // ---------- read / write op 测试 ----------

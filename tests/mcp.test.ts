@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExecutorClient } from "../src/executor.js";
-import type { JobKillResponse, JobOutputResponse, JobStartResponse } from "../src/executor.js";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -181,63 +180,105 @@ describe("执行层多路并发与按文件写锁", () => {
     },
   );
 
+  async function withExecutor<T>(
+    fn: (exec: ExecutorClient) => Promise<T>,
+    extraOptions?: { resolveShell?: () => never },
+  ): Promise<T> {
+    const exec = new ExecutorClient({
+      outputDir: path.join(configDir, "outputs"),
+      ...extraOptions,
+    });
+    try {
+      return await fn(exec);
+    } finally {
+      await exec.close();
+    }
+  }
+
   it(
     "单请求超时仅 reject 当前请求，不误杀同执行器内的后台任务",
     { timeout: 20_000 },
     async () => {
-      const { resolveShellForPlatform } = await import("../src/shell.js");
-      const shellSpec = resolveShellForPlatform("auto");
-      const exec = new ExecutorClient();
-      try {
-        const started = await exec.request<JobStartResponse>({
-          op: "job_start",
+      await withExecutor(async (exec) => {
+        const started = await exec.jobStart({
           command: "sleep 10",
           root: projectRoot,
           cwd: projectRoot,
-          max_output_bytes: 4096,
-          shell: shellSpec,
+          maxOutputBytes: 4096,
+          shell: "auto",
         });
-        expect(started.ok).toBe(true);
-        if (!started.ok) return;
+        expect(started.job_id).toMatch(/^job-\d+$/);
 
         // 故意给一个短 IPC deadline，让这条慢 bash 在客户端超时 reject
-        let errMessage = "";
-        try {
-          await exec.request(
+        await expect(
+          exec.bash(
             {
-              op: "bash",
               command: "sleep 1.2",
               root: projectRoot,
               cwd: projectRoot,
-              timeout_ms: 5000,
-              max_output_bytes: 4096,
-              shell: shellSpec,
+              timeoutMs: 5000,
+              maxOutputBytes: 4096,
+              shell: "auto",
             },
             { deadlineMs: 250 },
-          );
-        } catch (err) {
-          errMessage = (err as Error).message;
-        }
-        expect(errMessage).toContain("没有响应请求");
+          ),
+        ).rejects.toThrow("没有响应请求");
 
         // 执行器仍存活且先前启动的后台任务未被误杀
-        const out = await exec.request<JobOutputResponse>({
-          op: "job_output",
-          job_id: started.job_id,
+        const out = await exec.jobOutput({
+          jobId: started.job_id,
           offset: 0,
-          max_output_bytes: 4096,
+          maxOutputBytes: 4096,
         });
-        expect(out.ok).toBe(true);
-        if (out.ok) expect(out.status).toBe("running");
+        expect(out.status).toBe("running");
 
-        const killed = await exec.request<JobKillResponse>({
-          op: "job_kill",
-          job_id: started.job_id,
-        });
-        expect(killed.ok).toBe(true);
-      } finally {
-        await exec.close();
-      }
+        const killed = await exec.jobKill({ jobId: started.job_id });
+        expect(killed.killed).toBe(true);
+      });
     },
   );
+
+  it("执行层返回 ok: false 时由 ExecutorClient 统一抛出 Error", { timeout: 20_000 }, async () => {
+    await withExecutor(async (exec) => {
+      await expect(
+        exec.jobOutput({
+          jobId: "job-999999",
+          offset: 0,
+          maxOutputBytes: 4096,
+        }),
+      ).rejects.toThrow(/不存在/);
+    });
+  });
+
+  it("bash / jobStart 在 Shell 解析失败时返回 rejected Promise 而非同步抛出异常", { timeout: 20_000 }, async () => {
+    await withExecutor(
+      async (exec) => {
+        const bashPromise = exec.bash({
+          command: "echo hi",
+          root: projectRoot,
+          cwd: projectRoot,
+          timeoutMs: 1000,
+          maxOutputBytes: 4096,
+          shell: "git-bash",
+        });
+        expect(typeof bashPromise.then).toBe("function");
+        await expect(bashPromise).rejects.toThrow(/Git Bash|git-bash/i);
+
+        const jobStartPromise = exec.jobStart({
+          command: "echo hi",
+          root: projectRoot,
+          cwd: projectRoot,
+          maxOutputBytes: 4096,
+          shell: "git-bash",
+        });
+        expect(typeof jobStartPromise.then).toBe("function");
+        await expect(jobStartPromise).rejects.toThrow(/Git Bash|git-bash/i);
+      },
+      {
+        resolveShell: () => {
+          throw new Error("找不到 Git Bash（测试注入桩）");
+        },
+      },
+    );
+  });
 });
