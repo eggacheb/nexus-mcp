@@ -2,7 +2,7 @@
 //! 与全局注册表（handle_request 路径）互不干扰；需要 Git Bash。
 
 use crate::jobs::{JobKillRequest, JobOutputRequest, JobRegistry, JobStartRequest};
-use crate::ShellSpec;
+use crate::shell_ops::ShellSpec;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -506,5 +506,52 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
         reread["elapsed_ms"].as_u64(),
         Some(elapsed3),
         "退出后 elapsed_ms 应冻结，不随时间继续增长"
+    );
+}
+
+#[test]
+fn wait_for_job_progress_wakes_immediately_on_cancel() {
+    struct KillOnDrop(String);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = super::handle_kill(&kill_request(&self.0));
+        }
+    }
+
+    let _guard = spawn_lock();
+    let started = super::handle_start(&start_request("sleep 10", 4096));
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    let _cleanup = KillOnDrop(job_id.clone());
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = std::sync::Arc::clone(&cancel);
+    let trigger = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        cancel_trigger.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let started_wait = Instant::now();
+    let resp = super::handle_output(
+        &JobOutputRequest {
+            id: 99,
+            job_id: job_id.clone(),
+            offset: Some(0),
+            max_output_bytes: 4096,
+            wait_ms: Some(5_000),
+            wait_for_exit: true,
+        },
+        &cancel,
+    );
+    let elapsed = started_wait.elapsed();
+    trigger.join().unwrap();
+
+    assert_eq!(resp["ok"], true);
+    assert_eq!(
+        resp["status"], "running",
+        "应由 cancel 令牌唤醒返回仍在运行状态，而非子进程异常提前退出"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "cancel 置位后 wait_for_job_progress 应立即唤醒而不死等 5 秒，实际耗时 {elapsed:?}"
     );
 }

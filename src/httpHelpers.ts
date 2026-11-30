@@ -1,4 +1,16 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { summarizeText } from "./log.js";
+
+/** 跨 realm 安全提取错误消息，避免直接强制断言 (error as Error).message */
+export function errorMessage(error: unknown): string {
+  return String((error as { message?: unknown })?.message ?? error);
+}
+
+/** 路径、请求头或可控文本字段脱敏并截断，严禁残留 "authorization" 字样 */
+export function redactLogField(text: string, secret: string, maxLen = 120): string {
+  const safe = text.replace(/authorization/gi, "auth");
+  return summarizeText(safe, maxLen, secret);
+}
 
 /** 8787 端口所有 JSON / HTML / 404 响应统一附带的安全响应头 */
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -89,9 +101,24 @@ export function sendHtml(
   res.end(html);
 }
 
+/** 为无协议前缀的隧道域名补全 https:// */
+export function ensureHttpUrl(raw: string): string {
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+
 /** 公网全路径与未匹配路由统一的极简隐身 404，不泄露任何端点线索 */
 export function sendStealthNotFound(res: ServerResponse): void {
   sendJson(res, 404, { error: "Not Found" });
+}
+
+export function sendRpcError(
+  res: ServerResponse,
+  status: number,
+  code: number,
+  message: string,
+  headers: Record<string, string> = {},
+): void {
+  sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null }, headers);
 }
 
 /**
@@ -107,13 +134,16 @@ export function readBody(req: IncomingMessage, maxBytes: number): Promise<string
       size += chunk.length;
       if (size > maxBytes) {
         tooLarge = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
       if (tooLarge) {
-        reject(new Error(`请求体超过 ${maxBytes} 字节`));
+        const err = new Error(`请求体超过 ${maxBytes} 字节`) as Error & { payloadTooLarge?: true };
+        err.payloadTooLarge = true;
+        reject(err);
         return;
       }
       resolve(Buffer.concat(chunks).toString("utf8"));

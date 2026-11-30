@@ -49,7 +49,7 @@ pub struct JobStartRequest {
     #[serde(default)]
     pub cwd: String,
     pub max_output_bytes: u64,
-    pub shell: crate::ShellSpec,
+    pub shell: crate::shell_ops::ShellSpec,
     #[serde(default)]
     pub policy: Option<crate::command_policy::CommandPolicySpec>,
 }
@@ -96,38 +96,22 @@ struct Job {
     state: Mutex<JobState>,
     /// 是否由 job_kill 主动树杀（用于在无退出码或树杀时明确标注 terminated_reason: "killed"）
     killed: AtomicBool,
-    /// Windows kill-on-close job：执行器进程怎么死，OS 都会把整棵树带走
-    #[cfg(windows)]
-    job_object: Option<crate::win_job::JobObject>,
-    /// Unix 独立进程组：终止时按 `-pgid` 两阶段树杀（SIGTERM -> SIGKILL）
-    #[cfg(unix)]
-    process_group: Option<crate::unix_job::UnixProcessGroup>,
-    /// 其他平台的占位，让构造逻辑不分支
-    #[cfg(not(any(windows, unix)))]
-    _job_guard: JobGuard,
+    /// 平台受管进程树句柄（Windows JobObject / Unix 进程组 / 其他平台空占位）
+    job_guard: JobGuard,
 }
 
 impl Job {
     /// 杀掉整棵进程树：Windows 优先走 TerminateJobObject；Unix 走独立进程组 killpg；
     /// 仅当句柄未建立或失败时才退回 kill_process_tree 兜底。
     fn terminate_tree(&self) {
-        #[cfg(windows)]
-        if let Some(job_object) = &self.job_object
-            && job_object.terminate()
-        {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(pg) = &self.process_group
-            && pg.terminate()
-        {
+        if terminate_job_guard(&self.job_guard) {
             return;
         }
         let Ok(mut guard) = self.child.lock() else {
             return;
         };
         if let Some(child) = guard.as_mut() {
-            crate::kill_process_tree(child);
+            crate::shell_ops::kill_process_tree(child);
         }
     }
 }
@@ -154,6 +138,21 @@ pub(crate) fn spawn_job_child(mut command: Command) -> std::io::Result<(Child, J
     Ok((command.spawn()?, ()))
 }
 
+#[cfg(windows)]
+pub(crate) fn terminate_job_guard(guard: &JobGuard) -> bool {
+    guard.as_ref().is_some_and(|job| job.terminate())
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_job_guard(guard: &JobGuard) -> bool {
+    guard.as_ref().is_some_and(|pg| pg.terminate())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn terminate_job_guard(_guard: &JobGuard) -> bool {
+    false
+}
+
 /// 读取运行中后台任务并发上限；测试可通过 `NEXUS_MAX_RUNNING_JOBS` 覆写以快速验证上限降级分支。
 fn configured_max_running_jobs() -> usize {
     std::env::var("NEXUS_MAX_RUNNING_JOBS")
@@ -163,7 +162,7 @@ fn configured_max_running_jobs() -> usize {
         .unwrap_or(MAX_RUNNING_JOBS)
 }
 
-/// 任务注册表。单线程访问（主循环串行处理请求 + 退出清理），内部只放轻同步。
+/// 任务注册表：由 `JOB_REGISTRY` 互斥锁保护，支持双车道并发访问与退出清理。
 pub struct JobRegistry {
     next_id: u64,
     max_running_jobs: usize,
@@ -204,92 +203,55 @@ impl JobRegistry {
             .count()
     }
 
-    /// 启动后台任务：命令闸门校验 + spawn + 挂监控线程，立刻返回 job_id，不等待命令。
+    /// 启动后台任务（测试直调独立注册表时使用；生产入口请走锁外 spawn 的 `handle_start`）。
+    #[cfg(test)]
     pub fn start(&mut self, request: &JobStartRequest) -> Value {
-        let id = Some(request.id);
-        // 命令闸门：与 bash 同一套判定，拒绝发生在 spawn 之前
-        if let Some(response) = crate::command_policy::gate(
-            request.policy.as_ref(),
-            &request.command,
-            &request.shell.kind,
-            id,
-        ) {
-            return response;
-        }
-        let work_dir = match crate::sandbox::resolve_work_dir(&request.root, &request.cwd, id) {
-            Ok(dir) => dir,
+        let command = match prepare_job_command(request) {
+            Ok(cmd) => cmd,
             Err(response) => return response,
         };
-        let command = match crate::build_shell_command(
-            &request.shell.kind,
-            &request.shell.program,
-            &request.command,
-            &work_dir,
-        ) {
-            Ok(command) => command,
-            Err(message) => return crate::error_response(id, message),
+        if let Err(response) = self.check_running_capacity(Some(request.id)) {
+            return response;
+        }
+        let spawned = match spawn_job_process(command, request, self.output_dir.as_deref()) {
+            Ok(spawned) => spawned,
+            Err(response) => return response,
         };
+        self.register_spawned_job(request.id, spawned)
+    }
+
+    fn check_running_capacity(&mut self, id: Option<u64>) -> Result<(), Value> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
-            return crate::error_response(
+            return Err(crate::error_response(
                 id,
                 format!(
                     "运行中后台任务已达并发上限（{}），请先等待或用 job_kill 终止旧任务",
                     self.max_running_jobs
                 ),
-            );
+            ));
         }
+        Ok(())
+    }
 
-        let mut command = command;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let (mut child, job_guard) = match spawn_job_child(command) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return crate::error_response(
-                    id,
-                    format!("启动 {} 失败: {err}", request.shell.program),
-                );
-            }
-        };
-        let pid = child.id();
-
+    fn register_spawned_job(&mut self, req_id: u64, spawned: SpawnedJob) -> Value {
         self.next_id += 1;
         let job_id = self.next_id;
-        let sink = Arc::new(Mutex::new(OutputSink::new(
-            request.max_output_bytes.max(1) as usize,
-            self.output_dir.as_deref(),
-        )));
-
-        // stdout/stderr 各起一个输出泵并入统一输出汇聚器，完成时发信号
-        let stdout_stream = child.stdout.take().expect("stdout 已声明为 piped");
-        let stderr_stream = child.stderr.take().expect("stderr 已声明为 piped");
-        let (stdout_tx, stdout_rx) = mpsc::channel();
-        let (stderr_tx, stderr_rx) = mpsc::channel();
-        crate::drain_stream(stdout_stream, Arc::clone(&sink), Some(stdout_tx));
-        crate::drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
-
+        let pid = spawned.pid;
         let job = Arc::new(Job {
             started_at: Instant::now(),
-            sink,
-            child: Mutex::new(Some(child)),
-            reader_done: Mutex::new(vec![stdout_rx, stderr_rx]),
+            sink: spawned.sink,
+            child: Mutex::new(Some(spawned.child)),
+            reader_done: Mutex::new(spawned.reader_done),
             state: Mutex::new(JobState::Running),
             killed: AtomicBool::new(false),
-            #[cfg(windows)]
-            job_object: job_guard,
-            #[cfg(unix)]
-            process_group: job_guard,
-            #[cfg(not(any(windows, unix)))]
-            _job_guard: job_guard,
+            job_guard: spawned.job_guard,
         });
         self.jobs.insert(job_id, Arc::clone(&job));
         thread::spawn(move || monitor(job));
 
         json!({
-            "id": request.id, "ok": true,
+            "id": req_id, "ok": true,
             "job_id": format!("job-{job_id}"),
             "pid": pid,
         })
@@ -317,12 +279,7 @@ impl JobRegistry {
             reader_done: Mutex::new(reader_done),
             state: Mutex::new(JobState::Running),
             killed: AtomicBool::new(false),
-            #[cfg(windows)]
-            job_object: job_guard,
-            #[cfg(unix)]
-            process_group: job_guard,
-            #[cfg(not(any(windows, unix)))]
-            _job_guard: job_guard,
+            job_guard,
         });
         self.jobs.insert(job_id, Arc::clone(&job));
         thread::spawn(move || monitor(job));
@@ -351,12 +308,7 @@ impl JobRegistry {
                 elapsed_ms,
             }),
             killed: AtomicBool::new(false),
-            #[cfg(windows)]
-            job_object: None,
-            #[cfg(unix)]
-            process_group: None,
-            #[cfg(not(any(windows, unix)))]
-            _job_guard: (),
+            job_guard: Default::default(),
         });
         self.jobs.insert(job_id, job);
         self.finished.push_back(job_id);
@@ -372,58 +324,35 @@ impl JobRegistry {
             Ok(job) => job,
             Err(response) => return response,
         };
-        wait_for_job_progress(&job, request);
+        let cancel = AtomicBool::new(false);
+        wait_for_job_progress(&job, request, &cancel);
         snapshot_job_output(&job, request)
     }
 
-    /// 终止单个后台任务：回执式——立即返回 killed 回执，不等进程退出。
-    /// 退出确认由监控线程收敛（10ms 轮询 try_wait），模型随后用 job_output 轮询。
-    /// 已结束的任务幂等返回 killed=false + 已记录退出码，让模型能区分
-    /// 「我杀了它」和「它本来结束了」；被杀任务复用 exited，不设第三态。
+    /// 终止单个后台任务（测试直调独立注册表时使用；生产入口请走锁外树杀的 `handle_kill`）。
+    #[cfg(test)]
     pub fn kill(&mut self, request: &JobKillRequest) -> Value {
-        let id = Some(request.id);
-        let job = match self.resolve_job(id, &request.job_id) {
+        let job = match self.resolve_job(Some(request.id), &request.job_id) {
             Ok(job) => job,
             Err(response) => return response,
         };
-        let state = *job.state.lock().expect("任务状态锁不应中毒");
-        if let JobState::Exited {
-            exit_code,
-            terminated_reason,
-            ..
-        } = state
-        {
-            return json!({
-                "id": request.id, "ok": true,
-                "job_id": request.job_id,
-                "killed": false,
-                "status": "exited",
-                "exit_code": exit_code,
-                "terminated_reason": terminated_reason,
-            });
-        }
-        job.killed.store(true, Ordering::Release);
-        job.terminate_tree();
-        json!({
-            "id": request.id, "ok": true,
-            "job_id": request.job_id,
-            "killed": true,
-            "status": "running",
-            "exit_code": null,
-            "terminated_reason": "killed",
-        })
+        terminate_single_job(&job, request)
+    }
+
+    /// 只读快照当前仍在运行的任务列表，供关停路径释放注册表锁后再执行同步树杀。
+    fn snapshot_running_jobs(&self) -> Vec<Arc<Job>> {
+        self.jobs
+            .values()
+            .filter(|job| matches!(*job.state.lock().expect("任务状态锁不应中毒"), JobState::Running))
+            .cloned()
+            .collect()
     }
 
     /// 服务退出清理：终止所有还在跑的后台任务，不留孤儿进程。
     /// Windows 下即便这一步没跑到（执行器被硬杀），job 句柄随进程关闭也会杀树。
+    #[cfg(test)]
     pub fn kill_all_running(&mut self) {
-        let running: Vec<Arc<Job>> = self
-            .jobs
-            .values()
-            .filter(|job| matches!(*job.state.lock().expect("任务状态锁不应中毒"), JobState::Running))
-            .cloned()
-            .collect();
-        for job in running {
+        for job in self.snapshot_running_jobs() {
             job.terminate_tree();
         }
     }
@@ -478,16 +407,61 @@ impl Default for JobRegistry {
     }
 }
 
-/// 进程级唯一注册表：主循环串行处理请求，job op 全走这一把锁。
+/// 进程级唯一注册表：由双车道并发访问，仅在查询/登记状态时短暂持锁。
 static JOB_REGISTRY: OnceLock<Mutex<JobRegistry>> = OnceLock::new();
 
 pub fn registry() -> &'static Mutex<JobRegistry> {
     JOB_REGISTRY.get_or_init(|| Mutex::new(JobRegistry::new()))
 }
 
-/// 并发安全的 job_output 入口：仅在查找任务时短暂持有注册表锁，等待阶段释放锁，
-/// 避免带 `wait_ms` 的查询阻塞 `job_start` / `job_kill` / 无等待 `job_output`。
-pub fn handle_output(request: &JobOutputRequest) -> Value {
+/// 关停期无锁树杀：仅在快照运行中任务列表时短暂持有注册表锁，释放锁后再逐个执行同步树杀，
+/// 避免 Unix 200ms SIGTERM 宽限期或 Windows taskkill 阻塞正在收尾的 bash / job_kill。
+pub fn kill_all_running_jobs() {
+    let running = registry()
+        .lock()
+        .expect("任务注册表锁不应中毒")
+        .snapshot_running_jobs();
+    for job in running {
+        job.terminate_tree();
+    }
+}
+
+/// 并发安全的 job_start 入口：闸门校验、目录解析、Shell 构建（含登录 PATH 探测）与子进程 spawn 全部在锁外完成，
+/// 仅在检查并发上限与登记任务表时短暂持有 `JOB_REGISTRY` 锁，避免阻塞 `control` 车道（ADR-0011）。
+pub fn handle_start(request: &JobStartRequest) -> Value {
+    let command = match prepare_job_command(request) {
+        Ok(cmd) => cmd,
+        Err(response) => return response,
+    };
+    let output_dir = {
+        let mut reg = registry().lock().expect("任务注册表锁不应中毒");
+        if let Err(response) = reg.check_running_capacity(Some(request.id)) {
+            return response;
+        }
+        reg.output_dir.clone()
+    };
+    let mut spawned = match spawn_job_process(command, request, output_dir.as_deref()) {
+        Ok(spawned) => spawned,
+        Err(response) => return response,
+    };
+    let mut reg = registry().lock().expect("任务注册表锁不应中毒");
+    if let Err(response) = reg.check_running_capacity(Some(request.id)) {
+        drop(reg);
+        if !terminate_job_guard(&spawned.job_guard) {
+            crate::shell_ops::kill_process_tree(&mut spawned.child);
+        }
+        let _ = spawned.child.wait();
+        if let Ok(mut sink) = spawned.sink.lock() {
+            sink.remove_spill_file();
+        }
+        return response;
+    }
+    reg.register_spawned_job(request.id, spawned)
+}
+
+/// 并发安全的 job_kill 入口：仅在查找任务句柄时短暂持有注册表锁，释放锁后再执行同步进程树树杀，
+/// 避免 Unix SIGTERM 200ms 宽限期或 Windows taskkill 阻塞其他车道请求（ADR-0011）。
+pub fn handle_kill(request: &JobKillRequest) -> Value {
     let job = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
         match reg.resolve_job(Some(request.id), &request.job_id) {
@@ -495,14 +469,117 @@ pub fn handle_output(request: &JobOutputRequest) -> Value {
             Err(response) => return response,
         }
     };
-    wait_for_job_progress(&job, request);
+    terminate_single_job(&job, request)
+}
+
+struct SpawnedJob {
+    pid: u32,
+    sink: Arc<Mutex<OutputSink>>,
+    child: Child,
+    reader_done: Vec<mpsc::Receiver<()>>,
+    job_guard: JobGuard,
+}
+
+fn prepare_job_command(request: &JobStartRequest) -> Result<Command, Value> {
+    let id = Some(request.id);
+    if let Some(response) = crate::command_policy::gate(
+        request.policy.as_ref(),
+        &request.command,
+        &request.shell.kind,
+        id,
+    ) {
+        return Err(response);
+    }
+    let work_dir = crate::sandbox::resolve_work_dir(&request.root, &request.cwd, id)?;
+    let mut command = crate::shell_ops::build_shell_command(
+        &request.shell.kind,
+        &request.shell.program,
+        &request.command,
+        &work_dir,
+    )
+    .map_err(|message| crate::error_response(id, message))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+fn spawn_job_process(
+    command: Command,
+    request: &JobStartRequest,
+    output_dir: Option<&std::path::Path>,
+) -> Result<SpawnedJob, Value> {
+    let id = Some(request.id);
+    let (mut child, job_guard) = spawn_job_child(command)
+        .map_err(|err| crate::error_response(id, format!("启动 {} 失败: {err}", request.shell.program)))?;
+    let pid = child.id();
+    let sink = Arc::new(Mutex::new(OutputSink::new(
+        request.max_output_bytes.max(1) as usize,
+        output_dir,
+    )));
+    let stdout_stream = child.stdout.take().expect("stdout 已声明为 piped");
+    let stderr_stream = child.stderr.take().expect("stderr 已声明为 piped");
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    crate::shell_ops::drain_stream(stdout_stream, Arc::clone(&sink), Some(stdout_tx));
+    crate::shell_ops::drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
+    Ok(SpawnedJob {
+        pid,
+        sink,
+        child,
+        reader_done: vec![stdout_rx, stderr_rx],
+        job_guard,
+    })
+}
+
+fn terminate_single_job(job: &Job, request: &JobKillRequest) -> Value {
+    let state = *job.state.lock().expect("任务状态锁不应中毒");
+    if let JobState::Exited {
+        exit_code,
+        terminated_reason,
+        ..
+    } = state
+    {
+        return json!({
+            "id": request.id, "ok": true,
+            "job_id": request.job_id,
+            "killed": false,
+            "status": "exited",
+            "exit_code": exit_code,
+            "terminated_reason": terminated_reason,
+        });
+    }
+    job.killed.store(true, Ordering::Release);
+    job.terminate_tree();
+    json!({
+        "id": request.id, "ok": true,
+        "job_id": request.job_id,
+        "killed": true,
+        "status": "running",
+        "exit_code": null,
+        "terminated_reason": "killed",
+    })
+}
+
+/// 并发安全的 job_output 入口：仅在查找任务时短暂持有注册表锁，等待阶段释放锁，
+/// 避免带 `wait_ms` 的查询阻塞 `job_start` / `job_kill` / 无等待 `job_output`。
+pub fn handle_output(request: &JobOutputRequest, cancel: &AtomicBool) -> Value {
+    let job = {
+        let mut reg = registry().lock().expect("任务注册表锁不应中毒");
+        match reg.resolve_job(Some(request.id), &request.job_id) {
+            Ok(job) => job,
+            Err(response) => return response,
+        }
+    };
+    wait_for_job_progress(&job, request, cancel);
     snapshot_job_output(&job, request)
 }
 
 /// 当 `wait_ms > 0` 且任务仍在运行时短等待：
 /// - 默认（`wait_for_exit = false`）：请求偏移处已有新字节立刻返回；否则等待新输出（约 200ms 合并防抖）或退出；
-/// - `wait_for_exit = true`：忽略中途零碎输出，一直等到任务退出、stdin 关闭或 `wait_ms` 到期再返回。
-fn wait_for_job_progress(job: &Job, request: &JobOutputRequest) {
+/// - `wait_for_exit = true`：忽略中途零碎输出，一直等到任务退出、取消令牌置位或 `wait_ms` 到期再返回。
+fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cancel: &AtomicBool) {
     let wait_ms = request.wait_ms.unwrap_or(0).min(MAX_JOB_WAIT_MS);
     if wait_ms == 0 {
         return;
@@ -518,7 +595,7 @@ fn wait_for_job_progress(job: &Job, request: &JobOutputRequest) {
     let mut debounce_until: Option<Instant> = None;
 
     loop {
-        if crate::STDIN_CLOSED.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             break;
         }
         let exited = {
@@ -602,7 +679,7 @@ fn parse_job_id(raw: &str) -> Option<u64> {
 /// 任务监控线程：轮询子进程退出 → 宽限内等输出泵收尾 → 标记最终状态。
 fn monitor(job: Arc<Job>) {
     let raw_exit_code = loop {
-        thread::sleep(Duration::from_millis(crate::POLL_INTERVAL_MS));
+        thread::sleep(Duration::from_millis(crate::shell_ops::POLL_INTERVAL_MS));
         let Ok(mut guard) = job.child.lock() else {
             // 锁中毒说明注册表侧已经放弃这个任务，监控线程直接退出
             return;
@@ -624,7 +701,7 @@ fn monitor(job: Arc<Job>) {
         .lock()
         .map(|mut guard| guard.drain(..).collect())
         .unwrap_or_default();
-    crate::wait_readers_with_grace(done, READER_GRACE_MS);
+    crate::shell_ops::wait_readers_with_grace(done, READER_GRACE_MS);
 
     let killed = job.killed.load(Ordering::Acquire);
     let terminated_reason = if killed {

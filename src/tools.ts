@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
-import { getExecutor, resolveShell } from "./executor.js";
+import { getExecutor } from "./executor.js";
 import { configuredShellLabel } from "./shell.js";
 import { logDebug, logEvent, logWarn, summarizeText } from "./log.js";
 import type { LogFieldValue, LogLevel } from "./log.js";
@@ -10,25 +10,7 @@ import {
   resolveOptionalDir,
   resolveRequiredFileTarget,
 } from "./sandboxPath.js";
-import type {
-  BashResponse,
-  EditResponse,
-  GlobResponse,
-  GrepResponse,
-  JobKillResponse,
-  JobOutputResponse,
-  JobStartResponse,
-  ReadResponse,
-  WriteResponse,
-} from "./executor.js";
 
-/** glob/grep 单次返回条数上限；工具 schema 没有 limit 参数，上限在协议层固定 */
-const MAX_SEARCH_RESULTS = 100;
-/**
- * grep 的协议超时：rg 不在 PATH 时执行器会现场下载 pinned 版本（分钟级），
- * 搜索本身毫秒级，预算全部留给下载兜底。
- */
-const GREP_TIMEOUT_MS = 300_000;
 /** glob/grep 的 pattern 日志截断上限 */
 const MAX_PATTERN_LOG_CHARS = 80;
 /** bash/job_start 的命令日志截断上限 */
@@ -182,15 +164,13 @@ export function registerTools(
       });
       try {
         const target = resolveRequiredFileTarget(config.root, filePath);
-        const payload: Record<string, unknown> = {
-          op: "read",
-          ...target,
-          max_output_bytes: config.maxOutputBytes,
-        };
-        if (offset !== undefined) payload.offset = offset;
-        if (limit !== undefined) payload.limit = limit;
-        const response = await getExecutor().request<ReadResponse>(payload);
-        if (!response.ok) return trace.fail(response.error);
+        const response = await getExecutor().read({
+          root: target.root,
+          path: target.path,
+          offset,
+          limit,
+          maxOutputBytes: config.maxOutputBytes,
+        });
         const relPath = displayPath(config.root, target.path);
         if (response.kind === "directory") {
           const reqOffset = offset ?? 1;
@@ -283,12 +263,11 @@ export function registerTools(
       });
       try {
         const target = resolveRequiredFileTarget(config.root, filePath);
-        const response = await getExecutor().request<WriteResponse>({
-          op: "write",
-          ...target,
+        const response = await getExecutor().write({
+          root: target.root,
+          path: target.path,
           content,
         });
-        if (!response.ok) return trace.fail(response.error);
         const action = response.created ? "已新建" : "已覆盖";
         return trace.ok(
           `${action} ${displayPath(config.root, target.path)}（${response.bytes_written} 字节）`,
@@ -321,14 +300,13 @@ export function registerTools(
       });
       try {
         const target = resolveRequiredFileTarget(config.root, filePath);
-        const response = await getExecutor().request<EditResponse>({
-          op: "edit",
-          ...target,
-          old_string,
-          new_string,
-          replace_all: replace_all ?? false,
+        const response = await getExecutor().edit({
+          root: target.root,
+          path: target.path,
+          oldString: old_string,
+          newString: new_string,
+          replaceAll: replace_all,
         });
-        if (!response.ok) return trace.fail(response.error);
         const where =
           response.start_line === response.end_line
             ? `第 ${response.start_line} 行`
@@ -370,20 +348,18 @@ export function registerTools(
       try {
         const dir = resolveOptionalDir(config.root, cwd);
         const timeout = timeout_ms ?? config.defaultTimeoutMs;
-        const response = await getExecutor().request<BashResponse>({
-          op: "bash",
+        const response = await getExecutor().bash({
           command,
           root: config.root,
           cwd: dir,
-          timeout_ms: timeout,
-          max_output_bytes: config.maxOutputBytes,
-          kill_on_timeout: kill_on_timeout ?? false,
-          shell: resolveShell(config),
+          timeoutMs: timeout,
+          maxOutputBytes: config.maxOutputBytes,
+          killOnTimeout: kill_on_timeout,
+          shell: config.shell,
           policy: config.commandPolicy,
         });
-        if (!response.ok) return trace.fail(response.error);
         const body = response.output ? `\n\n${response.output}` : "";
-        if ("promoted_to_job" in response && response.promoted_to_job) {
+        if (response.promoted_to_job) {
           const head = [
             `status: ${response.status}`,
             "promoted_to_job: true",
@@ -471,15 +447,12 @@ export function registerTools(
       });
       try {
         const dir = resolveOptionalDir(config.root, searchPath);
-        const response = await getExecutor().request<GlobResponse>({
-          op: "glob",
+        const response = await getExecutor().glob({
           root: config.root,
           path: dir,
           pattern,
-          hidden: hidden ?? true,
-          max_results: MAX_SEARCH_RESULTS,
+          hidden,
         });
-        if (!response.ok) return trace.fail(response.error);
         if (response.paths.length === 0) {
           return trace.ok(`没有匹配「${pattern}」的文件（已遵守 .gitignore）。`, { matches: 0 });
         }
@@ -529,19 +502,15 @@ export function registerTools(
       });
       try {
         const dir = resolveOptionalDir(config.root, searchPath);
-        const response = await getExecutor().request<GrepResponse>({
-          op: "grep",
+        const response = await getExecutor().grep({
           root: config.root,
           path: dir,
           pattern,
           glob,
-          ignore_case: ignore_case ?? false,
-          literal: literal ?? false,
-          context: context ?? 0,
-          max_results: MAX_SEARCH_RESULTS,
-          timeout_ms: GREP_TIMEOUT_MS,
+          ignoreCase: ignore_case,
+          literal,
+          context,
         });
-        if (!response.ok) return trace.fail(response.error);
         if (response.matches.length === 0) {
           return trace.ok(
             `没有匹配「${pattern}」的内容（已遵守 .gitignore；可尝试 ignore_case 或放宽 pattern）。`,
@@ -604,16 +573,14 @@ export function registerTools(
       });
       try {
         const dir = resolveOptionalDir(config.root, cwd);
-        const response = await getExecutor().request<JobStartResponse>({
-          op: "job_start",
+        const response = await getExecutor().jobStart({
           command,
           root: config.root,
           cwd: dir,
-          max_output_bytes: config.maxOutputBytes,
-          shell: resolveShell(config),
+          maxOutputBytes: config.maxOutputBytes,
+          shell: config.shell,
           policy: config.commandPolicy,
         });
-        if (!response.ok) return trace.fail(response.error);
         return trace.ok(
           `已启动后台任务 ${response.job_id}（pid ${response.pid}）。用 job_output 查看输出与状态。`,
           { job_id: response.job_id, pid: response.pid },
@@ -656,18 +623,13 @@ export function registerTools(
         wait_for_exit: wait_for_exit || undefined,
       });
       try {
-        const response = await getExecutor().request<JobOutputResponse>(
-          {
-            op: "job_output",
-            job_id,
-            offset: offset ?? 0,
-            wait_ms: effectiveWait,
-            wait_for_exit: wait_for_exit ?? false,
-            max_output_bytes: config.maxOutputBytes,
-          },
-          { deadlineMs: Math.max(120_000, effectiveWait + 15_000) },
-        );
-        if (!response.ok) return trace.fail(response.error);
+        const response = await getExecutor().jobOutput({
+          jobId: job_id,
+          offset,
+          waitMs: effectiveWait,
+          waitForExit: wait_for_exit,
+          maxOutputBytes: config.maxOutputBytes,
+        });
         const head = [`status: ${response.status}`, `job_id: ${response.job_id}`];
         if (response.exit_code !== null) head.push(`exit_code: ${response.exit_code}`);
         if (response.terminated_reason) {
@@ -717,11 +679,7 @@ export function registerTools(
     async ({ job_id }, extra) => {
       const trace = beginTool("job_kill", extra, { job_id });
       try {
-        const response = await getExecutor().request<JobKillResponse>({
-          op: "job_kill",
-          job_id,
-        });
-        if (!response.ok) return trace.fail(response.error);
+        const response = await getExecutor().jobKill({ jobId: job_id });
         const head = [`killed: ${response.killed}`, `status: ${response.status}`, `job_id: ${response.job_id}`];
         if (response.exit_code !== null) {
           head.push(`exit_code: ${response.exit_code}`);

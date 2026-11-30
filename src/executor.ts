@@ -6,9 +6,7 @@ import { configFilePath } from "./config.js";
 import type { AppConfig } from "./config.js";
 import { logDebug, logError } from "./log.js";
 import { appRoot, isPackaged } from "./paths.js";
-import { resolveShellForPlatform, type ShellSpec } from "./shell.js";
-
-export type { ShellSpec } from "./shell.js";
+import { resolveShellForPlatform } from "./shell.js";
 
 export interface BashSuccess {
   ok: true;
@@ -29,6 +27,7 @@ export interface BashSuccess {
 export interface BashPromoted {
   ok: true;
   promoted_to_job: true;
+  timed_out?: false;
   job_id: string;
   status: "running";
   exit_code: null;
@@ -40,17 +39,11 @@ export interface BashTimeout {
   ok: true;
   exit_code: null;
   timed_out: true;
+  promoted_to_job?: false;
   terminated_reason?: string | null;
   elapsed_ms?: number;
   output: string;
 }
-
-export interface BashFailure {
-  ok: false;
-  error: string;
-}
-
-export type BashResponse = BashSuccess | BashPromoted | BashTimeout | BashFailure;
 
 export interface ReadSuccess {
   ok: true;
@@ -109,11 +102,6 @@ export interface EditSuccess {
   total_lines: number;
 }
 
-export interface ExecutorFailure {
-  ok: false;
-  error: string;
-}
-
 export interface GlobSuccess {
   ok: true;
   /** 匹配的文件路径（相对沙箱根，正斜杠），按修改时间从新到旧 */
@@ -147,12 +135,6 @@ export interface GrepSuccess {
   /** 因触及 50 KB 字节上限而截断 */
   truncated_by_bytes?: boolean;
 }
-
-export type ReadResponse = ReadSuccess | ReadDirectorySuccess | ExecutorFailure;
-export type WriteResponse = WriteSuccess | ExecutorFailure;
-export type EditResponse = EditSuccess | ExecutorFailure;
-export type GlobResponse = GlobSuccess | ExecutorFailure;
-export type GrepResponse = GrepSuccess | ExecutorFailure;
 
 export interface JobStartSuccess {
   ok: true;
@@ -198,9 +180,89 @@ export interface JobKillSuccess {
   terminated_reason?: string | null;
 }
 
-export type JobStartResponse = JobStartSuccess | ExecutorFailure;
-export type JobOutputResponse = JobOutputSuccess | ExecutorFailure;
-export type JobKillResponse = JobKillSuccess | ExecutorFailure;
+export type ReadResult = ReadSuccess | ReadDirectorySuccess;
+export type BashResult = BashSuccess | BashPromoted | BashTimeout;
+
+export interface RequestOptions {
+  deadlineMs?: number;
+}
+
+export interface ReadParams {
+  root: string;
+  path: string;
+  offset?: number;
+  limit?: number;
+  maxOutputBytes: number;
+}
+
+export interface WriteParams {
+  root: string;
+  path: string;
+  content: string;
+}
+
+export interface EditParams {
+  root: string;
+  path: string;
+  oldString: string;
+  newString: string;
+  replaceAll?: boolean;
+}
+
+export interface GlobParams {
+  root: string;
+  path: string;
+  pattern: string;
+  hidden?: boolean;
+  maxResults?: number;
+}
+
+export interface GrepParams {
+  root: string;
+  path: string;
+  pattern: string;
+  glob?: string;
+  ignoreCase?: boolean;
+  literal?: boolean;
+  context?: number;
+  maxResults?: number;
+}
+
+export interface JobStartParams {
+  command: string;
+  root: string;
+  cwd: string;
+  maxOutputBytes: number;
+  /** 配置中的 shell 名称，每次调用动态解析 */
+  shell: AppConfig["shell"];
+  policy?: AppConfig["commandPolicy"];
+}
+
+export interface BashParams extends JobStartParams {
+  timeoutMs: number;
+  killOnTimeout?: boolean;
+}
+
+export interface JobOutputParams {
+  jobId: string;
+  offset?: number;
+  waitMs?: number;
+  waitForExit?: boolean;
+  maxOutputBytes: number;
+}
+
+export interface JobKillParams {
+  jobId: string;
+}
+
+/**
+ * grep 的协议超时：rg 不在 PATH 时执行器会现场下载 pinned 版本（分钟级），
+ * 搜索本身毫秒级，预算全部留给下载兜底。
+ */
+const GREP_TIMEOUT_MS = 300_000;
+const DEFAULT_MAX_SEARCH_RESULTS = 100;
+const DEFAULT_IPC_TIMEOUT_MS = 120_000;
+const IPC_DEADLINE_BUFFER_MS = 15_000;
 
 /** 执行器二进制路径；NEXUS_MCP_EXECUTOR 可覆盖（测试用来注入假执行器） */
 export function executorBinaryPath(): string {
@@ -243,17 +305,30 @@ export function missingExecutorMessage(
   return `执行器不存在: ${binary}。执行器应和 ${hostBin} 在同一目录，${reinstallHint}`;
 }
 
-/** shell 配置 → 具体执行程序。powershell(5.1) 在 loadConfig 启动校验时就被拒绝 */
-export function resolveShell(config: AppConfig): ShellSpec {
-  return resolveShellForPlatform(config.shell);
-}
-
 interface Pending {
-  op: string;
+  op: ExecutorOp;
   startedAt: number;
-  resolve(value: unknown): void;
+  resolve(value: Record<string, unknown>): void;
   reject(error: Error): void;
   timer: NodeJS.Timeout;
+}
+
+type ExecutorOp =
+  | "read"
+  | "write"
+  | "edit"
+  | "glob"
+  | "grep"
+  | "bash"
+  | "job_start"
+  | "job_output"
+  | "job_kill";
+
+export interface ExecutorClientOptions {
+  /** 可选覆盖大输出落盘目录（主要用于测试隔离，避免触及本机默认 logs/outputs） */
+  outputDir?: string;
+  /** 可选覆写 Shell 解析函数（主要用于测试隔离，避免修改进程全局 process.env） */
+  resolveShell?: typeof resolveShellForPlatform;
 }
 
 /** 执行器协议客户端：单行 JSON over stdio，按自增 id 多路复用并发请求 */
@@ -263,20 +338,158 @@ export class ExecutorClient {
   private stderrTail = "";
   private pending = new Map<number, Pending>();
   private nextId = 1;
+  private readonly outputDir?: string;
+  private readonly resolveShellFn: typeof resolveShellForPlatform;
 
-  /** 按自增 id 直接派发，响应由 pending 表按 id 路由，避免慢请求阻塞其他工具 */
-  request<T>(
-    payload: Record<string, unknown>,
-    options?: { deadlineMs?: number },
+  constructor(options: ExecutorClientOptions = {}) {
+    this.outputDir = options.outputDir;
+    this.resolveShellFn = options.resolveShell ?? resolveShellForPlatform;
+  }
+
+  read(params: ReadParams, options?: RequestOptions): Promise<ReadResult> {
+    return this.request<ReadResult>(
+      {
+        op: "read",
+        root: params.root,
+        path: params.path,
+        max_output_bytes: params.maxOutputBytes,
+        offset: params.offset,
+        limit: params.limit,
+      },
+      options,
+    );
+  }
+
+  write(params: WriteParams, options?: RequestOptions): Promise<WriteSuccess> {
+    return this.request<WriteSuccess>(
+      {
+        op: "write",
+        root: params.root,
+        path: params.path,
+        content: params.content,
+      },
+      options,
+    );
+  }
+
+  edit(params: EditParams, options?: RequestOptions): Promise<EditSuccess> {
+    return this.request<EditSuccess>(
+      {
+        op: "edit",
+        root: params.root,
+        path: params.path,
+        old_string: params.oldString,
+        new_string: params.newString,
+        replace_all: params.replaceAll ?? false,
+      },
+      options,
+    );
+  }
+
+  glob(params: GlobParams, options?: RequestOptions): Promise<GlobSuccess> {
+    return this.request<GlobSuccess>(
+      {
+        op: "glob",
+        root: params.root,
+        path: params.path,
+        pattern: params.pattern,
+        hidden: params.hidden ?? true,
+        max_results: params.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS,
+      },
+      options,
+    );
+  }
+
+  grep(params: GrepParams, options?: RequestOptions): Promise<GrepSuccess> {
+    return this.request<GrepSuccess>(
+      {
+        op: "grep",
+        root: params.root,
+        path: params.path,
+        pattern: params.pattern,
+        glob: params.glob,
+        ignore_case: params.ignoreCase ?? false,
+        literal: params.literal ?? false,
+        context: params.context ?? 0,
+        max_results: params.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS,
+      },
+      { deadlineMs: options?.deadlineMs ?? GREP_TIMEOUT_MS + IPC_DEADLINE_BUFFER_MS },
+    );
+  }
+
+  async bash(params: BashParams, options?: RequestOptions): Promise<BashResult> {
+    const shell = this.resolveShellFn(params.shell);
+    return this.request<BashResult>(
+      {
+        op: "bash",
+        command: params.command,
+        root: params.root,
+        cwd: params.cwd,
+        timeout_ms: params.timeoutMs,
+        max_output_bytes: params.maxOutputBytes,
+        kill_on_timeout: params.killOnTimeout ?? false,
+        shell,
+        policy: params.policy,
+      },
+      { deadlineMs: options?.deadlineMs ?? params.timeoutMs + IPC_DEADLINE_BUFFER_MS },
+    );
+  }
+
+  async jobStart(params: JobStartParams, options?: RequestOptions): Promise<JobStartSuccess> {
+    const shell = this.resolveShellFn(params.shell);
+    return this.request<JobStartSuccess>(
+      {
+        op: "job_start",
+        command: params.command,
+        root: params.root,
+        cwd: params.cwd,
+        max_output_bytes: params.maxOutputBytes,
+        shell,
+        policy: params.policy,
+      },
+      options,
+    );
+  }
+
+  jobOutput(params: JobOutputParams, options?: RequestOptions): Promise<JobOutputSuccess> {
+    const effectiveWait = params.waitMs ?? 0;
+    return this.request<JobOutputSuccess>(
+      {
+        op: "job_output",
+        job_id: params.jobId,
+        offset: params.offset ?? 0,
+        wait_ms: effectiveWait,
+        wait_for_exit: params.waitForExit ?? false,
+        max_output_bytes: params.maxOutputBytes,
+      },
+      {
+        deadlineMs:
+          options?.deadlineMs ?? Math.max(DEFAULT_IPC_TIMEOUT_MS, effectiveWait) + IPC_DEADLINE_BUFFER_MS,
+      },
+    );
+  }
+
+  jobKill(params: JobKillParams, options?: RequestOptions): Promise<JobKillSuccess> {
+    return this.request<JobKillSuccess>(
+      {
+        op: "job_kill",
+        job_id: params.jobId,
+      },
+      options,
+    );
+  }
+
+  /** 按自增 id 直接派发，响应由 pending 表按 id 路由，避免慢请求阻塞其他工具；ok: false 统一抛 Error */
+  private async request<T extends { ok: true }>(
+    payload: { op: ExecutorOp; [key: string]: unknown },
+    options?: RequestOptions,
   ): Promise<T> {
     const child = this.ensureProcess();
     const id = this.nextId++;
-    const op = typeof payload.op === "string" ? payload.op : "unknown";
+    const { op } = payload;
     const startedAt = Date.now();
-    const timeoutMs =
-      typeof payload.timeout_ms === "number" ? payload.timeout_ms : 120_000;
-    const deadlineMs = options?.deadlineMs ?? timeoutMs + 15_000;
-    return new Promise<T>((resolve, reject) => {
+    const deadlineMs = options?.deadlineMs ?? DEFAULT_IPC_TIMEOUT_MS + IPC_DEADLINE_BUFFER_MS;
+    const raw = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         logError("ipc.timeout", { id, op, timeout_ms: deadlineMs });
@@ -285,7 +498,7 @@ export class ExecutorClient {
       this.pending.set(id, {
         op,
         startedAt,
-        resolve: resolve as (value: unknown) => void,
+        resolve,
         reject,
         timer,
       });
@@ -298,6 +511,11 @@ export class ExecutorClient {
         reject(new Error(`执行器进程意外退出（写入请求失败: ${(err as Error).message}）`));
       }
     });
+    if (raw.ok !== true) {
+      const msg = typeof raw.error === "string" && raw.error ? raw.error : "执行器返回失败";
+      throw new Error(msg);
+    }
+    return raw as unknown as T;
   }
 
   private ensureProcess(): ChildProcess {
@@ -310,7 +528,7 @@ export class ExecutorClient {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
-      env: { ...process.env, NEXUS_OUTPUT_DIR: executorOutputDir() },
+      env: { ...process.env, NEXUS_OUTPUT_DIR: this.outputDir ?? executorOutputDir() },
     });
     this.child = child;
     this.lineBuffer = "";

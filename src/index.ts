@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { effectiveTunnelMode, loadConfig } from "./config.js";
+import { loadConfig } from "./config.js";
 import { closeExecutor } from "./executor.js";
 import { configureLogger, logError, logInfo, logWarn, resolveLogDir } from "./log.js";
 import { createMcpService } from "./mcpService.js";
 import { startPanel } from "./panel.js";
 import { applyMacOsSystemProxy } from "./proxy.js";
 import { createServer } from "./server.js";
-import { resolveTunnelManager } from "./tunnel.js";
+import { TunnelCoordinator } from "./tunnelCoordinator.js";
 import { VERSION } from "./version.js";
 
 // 本机网络经 HTTP 代理出网（HTTPS_PROXY/ALL_PROXY），Node 24 的 fetch 默认不理会这些
@@ -69,8 +69,12 @@ async function main(): Promise<void> {
   const service = createMcpService(config);
   await service.start();
 
-  const tunnel = resolveTunnelManager(config);
-  if (tunnel) logInfo("tunnel.enabled");
+  const tunnelCoordinator = new TunnelCoordinator({
+    config,
+    getLocalPort: () => service.port(),
+    onPublicUrlsChange: (urls) => service.setDynamicPublicUrls(urls),
+  });
+  if (config.tunnel) logInfo("tunnel.enabled");
 
   let stopping = false;
   let panel!: Awaited<ReturnType<typeof startPanel>>;
@@ -78,21 +82,13 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     await panel?.close();
-    // 进程退出/热切换时保留活跃会话索引，供新进程重启后透明恢复，避免云端连接器连环撞 404
-    await service.stop({ preserveSessions: true });
+    // 进程退出/热切换时 stop() 默认保留持久化会话索引，供新进程重启后透明恢复
+    await service.stop();
     process.exit(0);
   };
 
-  panel = await startPanel(config, service, tunnel, () => shutdown());
-
-  if (tunnel && effectiveTunnelMode(config) === "named" && config.tunnel?.autoStart !== false) {
-    try {
-      const result = await tunnel.start();
-      logInfo("tunnel.autostart", { started: result.started, pid: result.pid, reason: result.reason });
-    } catch (error) {
-      logWarn("tunnel.autostart_failed", { err: (error as Error).message });
-    }
-  }
+  panel = await startPanel(config, service, tunnelCoordinator, () => shutdown());
+  await tunnelCoordinator.autoStartIfConfigured();
 
   logInfo("service.ready", { version: VERSION, panel: panel.url });
   if (process.argv.includes("--open-panel")) openPanelInBrowser(panel.url);

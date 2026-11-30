@@ -2,14 +2,13 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { effectiveTunnelMode } from "./config.js";
 import type { AppConfig, TunnelMode } from "./config.js";
 import { probeExecutorHandshake } from "./executor.js";
 import { redactText } from "./log.js";
 import { appRoot, isPackaged } from "./paths.js";
-import type { QuickTunnelInfo, QuickTunnelManager } from "./quickTunnel.js";
+import type { QuickTunnelInfo } from "./quickTunnel.js";
 import type { TailscaleInfo } from "./tailscale.js";
-import type { TunnelManager, TunnelProcessInfo } from "./tunnel.js";
+import type { TunnelProcessInfo } from "./tunnel.js";
 import { VERSION } from "./version.js";
 
 export interface RuntimeIdentity {
@@ -150,7 +149,7 @@ async function probeEndpoint(
 /** cloudflared 默认就监听这个端口，不用改启动参数 */
 export const DEFAULT_METRICS_PORT = 20241;
 
-interface MetricsProbe {
+export interface MetricsProbe {
   ok: boolean;
   readyConnections?: number;
   error?: string;
@@ -161,7 +160,7 @@ interface MetricsProbe {
  * 这是隧道连通性的主信号——`readyConnections > 0` 表示边缘连接真的在。
  * 用 node:http 而不是 fetch，是为了绕开 NODE_USE_ENV_PROXY（本地不该走代理）。
  */
-function probeMetrics(port: number): Promise<MetricsProbe> {
+export function probeMetrics(port: number): Promise<MetricsProbe> {
   return new Promise((resolve) => {
     const request = http.get(
       { host: "127.0.0.1", port, path: "/ready", timeout: 800 },
@@ -201,189 +200,4 @@ export async function probePublicTunnel(
   const target = (overrideUrl ?? config.tunnelUrl)?.trim();
   if (!target) return { ok: false, error: "当前没有可用的公网隧道地址" };
   return probeEndpoint(target, "/health", 8000, probeToken);
-}
-
-/**
- * 隧道状态：按当前激活的单通道模式分别判定，保证状态灯与渠道一致。
- * 命名隧道继续以 cloudflared 本地 metrics 的就绪连接为主信号（见 docs/tunnel.md 注 2）。
- */
-export async function tunnelStatus(
-  config: AppConfig,
-  tunnel?: TunnelManager,
-  quickTunnel?: QuickTunnelManager,
-  tailscaleInfo?: TailscaleInfo,
-): Promise<TunnelStatus> {
-  const mode = effectiveTunnelMode(config);
-  const namedUrl = config.tunnelUrl?.trim() || undefined;
-  const quickInfo = quickTunnel?.status();
-
-  if (mode === "none") {
-    return {
-      mode,
-      ...(namedUrl ? { url: namedUrl } : {}),
-      ...(quickInfo ? { quick: quickInfo } : {}),
-      ...(tailscaleInfo ? { tailscale: tailscaleInfo } : {}),
-      state: "unconfigured",
-      label: namedUrl ? "未启用管理" : "未开启",
-      detail: namedUrl
-        ? "config.json 加 tunnel 段或切换上方渠道，面板才能管理并验证隧道连通性"
-        : "当前仅本机可访问，可在下方选择一种公网隧道渠道一键开启",
-    };
-  }
-
-  if (mode === "tailscale") {
-    const ts = tailscaleInfo;
-    const tsUrl = ts?.url ?? config.tailscaleUrl?.trim() ?? undefined;
-    if (ts?.approvalUrl) {
-      return {
-        mode,
-        ...(tsUrl ? { url: tsUrl } : {}),
-        tailscale: ts,
-        state: "connecting",
-        label: "待授权",
-        detail: "请先在 Tailscale 后台点一下启用 Funnel，再点「启动隧道」",
-      };
-    }
-    if (ts && !ts.installed) {
-      return {
-        mode,
-        tailscale: ts,
-        state: "unavailable",
-        label: "未安装",
-        detail: "未检测到 Tailscale，请先安装并登录客户端",
-      };
-    }
-    if (ts && !ts.loggedIn) {
-      return {
-        mode,
-        tailscale: ts,
-        state: "unavailable",
-        label: "未登录",
-        detail: ts.error ?? "Tailscale 客户端尚未登录",
-      };
-    }
-    if (ts?.funnelActive && tsUrl) {
-      return {
-        mode,
-        url: tsUrl,
-        tailscale: ts,
-        state: "up",
-        label: "Funnel 在线",
-        detail: "Tailscale Funnel 固定域名",
-      };
-    }
-    return {
-      mode,
-      ...(tsUrl ? { url: tsUrl } : {}),
-      ...(ts ? { tailscale: ts } : {}),
-      state: "down",
-      label: "未开启",
-      detail: ts?.error ?? "Tailscale Funnel 未开启，点「启动隧道」一键启用",
-    };
-  }
-
-  if (mode === "quick") {
-    const q = quickInfo ?? { running: false, downloading: false };
-    if (q.downloading) {
-      return {
-        mode,
-        ephemeral: true,
-        quick: q,
-        state: "connecting",
-        label: "下载中",
-        detail: "正在按需下载并校验 cloudflared…",
-      };
-    }
-    if (q.running && q.url) {
-      return {
-        mode,
-        ephemeral: true,
-        url: q.url,
-        quick: q,
-        state: "up",
-        label: "临时在线",
-        detail: "临时域名，重启后会变更",
-      };
-    }
-    if (q.running) {
-      return {
-        mode,
-        ephemeral: true,
-        quick: q,
-        state: "connecting",
-        label: "连接中",
-        detail: "正在向 Cloudflare 申请临时域名…",
-      };
-    }
-    return {
-      mode,
-      ephemeral: true,
-      quick: q,
-      state: "down",
-      label: "已停止",
-      detail: q.error ?? "临时隧道未运行",
-    };
-  }
-
-  const base = namedUrl ? { url: namedUrl } : {};
-
-  if (!tunnel) {
-    // 没有 tunnel 段就拿不到本地就绪连接，只能承认「验不了」。
-    // 不退回公网往返：那条路绕代理、会抖，拿来点灯就是假红。
-    return {
-      mode,
-      ...base,
-      ...(quickInfo ? { quick: quickInfo } : {}),
-      state: "unconfigured",
-      label: "未启用管理",
-      detail: "config.json 加 tunnel 段，面板才能在这里验证隧道连通性",
-    };
-  }
-
-  const proc = await tunnel.status();
-  const withProcess = { mode, ...base, process: proc, ...(quickInfo ? { quick: quickInfo } : {}) };
-
-  // 配置错误先说清楚：路径失效时即便端口上有服务，用户点「启动隧道」也一定会失败
-  if (proc.exeMissing) {
-    return { ...withProcess, state: "unavailable", label: "不可用", detail: `找不到 cloudflared：${proc.cloudflaredPath}` };
-  }
-  if (proc.configMissing) {
-    return { ...withProcess, state: "unavailable", label: "不可用", detail: `找不到隧道配置：${proc.configPath}` };
-  }
-
-  const metricsPort = config.tunnel?.metricsPort ?? DEFAULT_METRICS_PORT;
-  const metrics = await probeMetrics(metricsPort);
-
-  if (metrics.ok) {
-    const connections = metrics.readyConnections ?? 0;
-    if (connections > 0) {
-      return {
-        ...withProcess,
-        state: "up",
-        label: "在线",
-        detail: `${connections} 条就绪连接`,
-      };
-    }
-    return {
-      ...withProcess,
-      state: "connecting",
-      label: "连接中",
-      detail: `cloudflared 在跑，还没连上 Cloudflare 边缘（metrics :${metricsPort}）`,
-    };
-  }
-
-  if (!proc.running) {
-    const parts = ["未运行"];
-    if (proc.exitCode !== undefined) parts.push(`退出码 ${proc.exitCode}`);
-    if (proc.autoRestarting) parts.push("稍后自动重启");
-    return { ...withProcess, state: "down", label: "离线", detail: parts.join("，") };
-  }
-  // 进程在跑但 metrics 探不到：外部拉起没开 metrics，或端口被改过。
-  // 探不到不等于不通，给黄灯「运行中」，别报红。
-  return {
-    ...withProcess,
-    state: "connecting",
-    label: "运行中",
-    detail: `进程在跑（metrics :${metricsPort} 不通，未验证边缘连接）`,
-  };
 }
