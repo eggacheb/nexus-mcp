@@ -57,19 +57,19 @@ open "$HOME/Applications/Nexus MCP.app"
 
 ## 9 个工具与并发能力
 
-执行器采用**双车道多路复用 IPC**（慢 `bash` / 长等待不阻塞并发 `read`、`job_kill` 与健康检查）与**按文件写锁**（同文件并发 `write`/`edit` 串行不丢改动）；全部 9 个工具统一启用严格入参校验（`additionalProperties: false`），拼错参数名直接回显未知键名且不泄露字段值；所有路径工具均经词法与真实路径双道验根并拦截 Windows 盘符相对路径（如 `C:sub`）：
+执行器采用**双车道多路复用 IPC**（慢 `bash` / 长等待不阻塞并发 `read`、`job_kill` 与健康检查）与**按文件写锁**（同文件并发 `write`/`edit` 串行不丢改动）；全部 9 个工具统一启用严格入参校验（`additionalProperties: false`），拼错参数名直接回显未知键名且不泄露字段值；所有路径工具均经词法与真实路径双道验根、拦截 Windows 盘符相对路径（如 `C:sub`），报错统一输出相对沙箱根路径（附多级缺失父目录定位与最多 3 条 `Did you mean` 建议），并在 MCP `initialize` 握手与关键工具描述中动态注入沙箱根、系统与 Shell 信息：
 
 | 工具 | 能力亮点 |
 |---|---|
-| `read` | 读文本文件（带行号、`offset`/`limit`、负 `offset` 尾读）或传目录自动分页列直属子项（目录优先带 `/` + 字母序，默认 200 项，过滤越界/悬空链接，列根目录传 `"."`）；自动剥离单前导 UTF-8 BOM、拦截 NUL 二进制、越界 `offset` 自动回退末尾最多 100 行；普通长行完整返回，单行超 `maxOutputBytes` 时按 2,000 字符与剩余字节双上限摘录并引导续读；全部状态元数据置顶第 1 行；路径不存在时附最多 3 条 `Did you mean` 建议 |
-| `write` | 整文件覆盖写入，自动创建沙箱内缺失的父目录，区分「已新建 / 已覆盖」回执；保留传入换行风格，覆写带 UTF-8 BOM 文件时自动保留单个 BOM |
-| `edit` | 三级匹配降级（精确 → Unicode 排版归一化 → 行尾空白容错）、混合 CRLF/LF 行尾保真与 LF 大文件零拷贝匹配；UTF-8 BOM 读写闭环（剥离单前导 BOM 匹配，写回规范为至多一个 BOM）、NUL 二进制拦截；多处命中报前 10 处行号，未命中给出 `miss_hint` 附近行提示（>1 MiB 大文件自动跳过扫描提示改用 `grep`），缺失文件附 `Did you mean` 建议 |
-| `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回；支持可选 `hidden` 开关（默认 `true` 包含隐藏文件，传 `false` 跳过隐藏文件与目录；`.git` 始终排除） |
-| `grep` | 基于 ripgrep，支持目录或单文件 `path`、`glob` 过滤、`ignore_case`、`literal: true` 字面量搜索与 `context`（0–10 行上下文）；按文件分组输出，超长行提供 2,000 字符居中窗口与同行多匹配计数（含 `100+`），叠加 50 KB 整条边界字节上限 |
-| `bash` | 默认 Git Bash（不硬编码 `MSYS_NO_PATHCONV`，跨盘符 `npm`/`npx`/`pnpm` 开箱即用；`pwsh` 透传原生退出码），统一注入 `NO_COLOR=1`、`PAGER=cat`、`TERM=dumb`；默认 **45 秒**超时自动转入后台任务并返回 `job_id`（抢在云端 60 秒断线前优雅交权；传 `kill_on_timeout: true` 可改为立即树杀）；超大输出自动落盘至沙箱外 `logs/outputs/`（10 MB 上限）并附只读 `job_id` 供 `job_output` 分段回查，退出后 1 秒管道宽限防孙进程卡死 |
-| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object / Unix 进程组托管，工具描述动态显示当前配置的 Shell |
-| `job_output` | 按字节偏移增量读取沙箱外落盘/内存有界输出（单任务 10 MB 上限，启动自动清理旧文件），支持 `wait_ms`（最长 30 秒）、`wait_for_exit`（屏蔽中途零碎输出）、多字节 UTF-8 跨页对齐与 `elapsed` 耗时回报 |
-| `job_kill` | 经 `TerminateJobObject`（Windows）或 `killpg` 两阶段信号（macOS/Unix）原子终止整棵进程树（含 detached 孙进程），已结束任务幂等返回退出码与终止原因 |
+| `read` | 读文本文件（带行号、`offset`/`limit`、负 `offset` 尾读）或传目录自动分页列直属子项（目录优先带 `/` + 字母序，默认 200 项，标注包含隐藏与 gitignore 条目，过滤越界/悬空链接）；自动剥离单前导 UTF-8 BOM 并于首行标注 `UTF-8 BOM` / `CRLF`；支持同目录唯一形态静默恢复（Unicode NFC / NBSP / 窄空格 / 弯单引号）；拦截 NUL 二进制并附字节数与 `bash` 排查引导；越界 `offset` 自动回退末尾最多 100 行，单行超 `maxOutputBytes` 时按 2,000 字符与剩余字节双上限摘录 |
+| `write` | 整文件覆盖写入，自动创建沙箱内缺失的父目录，区分「已新建 / 已覆盖」回执并汇报字节数与总行数；保留传入换行风格，覆写带 UTF-8 BOM 文件时自动保留单个 BOM |
+| `edit` | 三级匹配降级（精确 → Unicode 排版归一化 → 行尾空白容错）、混合 CRLF/LF 行尾保真与 LF 大文件零拷贝匹配；单处替换成功返回改动后行号区间与前后 2 行上下文（降级匹配附原因标注）；UTF-8 BOM 读写闭环、NUL 二进制拦截；多处命中报行号与前 5 处匹配行预览，未命中给出 `miss_hint` 附近行提示（>1 MiB 大文件跳过扫描并提示改用 `grep`） |
+| `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回；支持 `limit`（1–1000，默认 100）与 `hidden`（默认 `true`，`.git` 始终排除）；自动清洗 `"null"` / `"undefined"` 等伪目录参数，顶层模式 0 匹配时引导改用 `**/...` |
+| `grep` | 基于 ripgrep，支持 `output_mode`（`content` / `files_with_matches` / `count`）、`limit`（1–1000，默认 100）、`hidden`（默认 `true`）、`glob`、`ignore_case`、`literal: true` 与 `context`（0–10 行）；按文件分组输出并附匹配数/文件数汇总，含正则元字符 0 匹配时引导传 `literal: true`；超长行提供 2,000 字符居中窗口与同行多匹配计数，叠加 50 KB 整条边界字节上限 |
+| `bash` | 默认 Git Bash（不硬编码 `MSYS_NO_PATHCONV`，跨盘符 `npm`/`npx`/`pnpm` 开箱即用；`pwsh` 透传原生退出码），统一注入 `NO_COLOR=1`、`PAGER=cat`、`TERM=dumb`、`GIT_TERMINAL_PROMPT=0`（不设 `CI`）；空输出明确标注 `（无输出）`；默认 **120 秒**超时自动转入后台任务并返回 `job_id` 与续读 `offset`（传 `kill_on_timeout: true` 可改为立即树杀）；超大输出头尾预览并自动落盘至沙箱外 `logs/outputs/`（10 MB 上限）附只读 `job_id` 供 `job_output` 分段回查，退出后 1 秒管道宽限防孙进程卡死 |
+| `job_start` | 后台启动构建/测试/监听任务并立即返回 `job_id` 与 `pid`，进程树纳入 Windows Job Object / Unix 进程组托管，工具描述动态显示沙箱根、系统与 Shell |
+| `job_output` | 传入 `job_id` 按字节偏移增量读取有界输出（单任务 10 MB 上限，省略 `wait_ms` 默认等待 `5000ms`，支持 `wait_for_exit`、多字节 UTF-8 跨页对齐、`elapsed` 耗时、剩余字节进度与 `（无输出）`/`（已读至输出末尾）` 区分，运行中 `wait_ms=0` 提示避免空轮询）；省略 `job_id` 返回运行中优先的任务概览，命令预览自动脱敏密钥与 URL 凭据 |
+| `job_kill` | 经 `TerminateJobObject`（Windows）或 `killpg` 两阶段信号（macOS/Unix）原子终止整棵进程树（含 detached 孙进程），立刻返回回执，已结束任务幂等返回退出码与终止原因 |
 
 ## 公网安全与鉴权
 
@@ -133,7 +133,7 @@ open "$HOME/Applications/Nexus MCP.app"
 | `tailscaleUrl` | — | Tailscale Funnel 固定公网地址（由面板开启时自动写入） |
 | `tunnel` | — | Cloudflare 命名隧道管理段（路径 / 配置 / `autoStart` / `autoRestart` / `metricsPort`） |
 | `logLevel` | `info` | 服务日志等级：`debug` / `info` / `warn` / `error`（面板支持免重启热切换，日志按日滚动且严守脱敏边界） |
-| `maxOutputBytes` / `defaultTimeoutMs` | 64KB / 45s | 单工具输出上限 / `bash` 默认超时（超时默认自动转后台任务） |
+| `maxOutputBytes` / `defaultTimeoutMs` | 64KB / 120s | 单工具输出上限 / `bash` 默认超时（超时默认自动转后台任务） |
 
 字段全表与校验规则见 `src/config.ts`。
 
