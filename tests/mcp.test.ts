@@ -39,39 +39,114 @@ afterAll(async () => {
 });
 
 describe("工具清单", () => {
-  it("暴露全部 9 个工具", async () => {
+  it("暴露全部 9 个工具（固定确定性顺序且不导出 outputSchema）", async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual([
-      "bash",
-      "edit",
-      "glob",
-      "grep",
-      "job_kill",
-      "job_output",
-      "job_start",
+    expect(tools.map((t) => t.name)).toEqual([
       "read",
       "write",
+      "edit",
+      "bash",
+      "glob",
+      "grep",
+      "job_start",
+      "job_output",
+      "job_kill",
     ]);
-  });
-
-  it("每个工具都有非空描述", async () => {
-    const { tools } = await client.listTools();
     for (const tool of tools) {
-      expect(tool.description?.trim().length ?? 0).toBeGreaterThan(0);
+      expect(tool.outputSchema).toBeUndefined();
     }
   });
 
-  it("纯只读工具携带标准 MCP readOnlyHint 注解，变更与执行类工具不标记为只读", async () => {
+  it("initialize 返回非空 instructions，首行 <= 200 字符且含沙箱根、系统与 Shell", () => {
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions.trim().length).toBeGreaterThan(0);
+    const lines = instructions.split("\n");
+    const firstLine = lines[0] ?? "";
+    expect(firstLine.length).toBeLessThanOrEqual(200);
+    expect(firstLine).toContain(projectRoot);
+    expect(firstLine).toContain(process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : process.platform);
+    expect(firstLine).toMatch(/Shell：/);
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("工具描述核心句不含裸 ASCII 句点且动态带出沙箱根、系统与 Shell，无「工作目录」禁词", async () => {
     const { tools } = await client.listTools();
-    const readOnlyNames = new Set(["read", "glob", "grep", "job_output"]);
     for (const tool of tools) {
-      if (readOnlyNames.has(tool.name)) {
-        expect(tool.annotations?.readOnlyHint).toBe(true);
-        expect(tool.annotations?.destructiveHint).toBe(false);
-      } else {
-        expect(tool.annotations?.readOnlyHint).not.toBe(true);
-      }
+      const desc = tool.description ?? "";
+      expect(desc.trim().length).toBeGreaterThan(0);
+      expect(desc).not.toContain("工作目录");
+      // 截去后半句动态沙箱根坐标后，核心描述不得含裸 ASCII `.`（防止 Gemini 延迟清单截断）
+      const corePart = desc.split("（沙箱根：")[0] ?? desc;
+      expect(corePart, `${tool.name} 描述核心句含裸 ASCII 句点: ${corePart}`).not.toContain(".");
     }
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    for (const name of ["read", "bash", "job_start"]) {
+      const desc = byName.get(name)?.description ?? "";
+      expect(desc).toContain(`沙箱根：${projectRoot}`);
+      expect(desc).toMatch(/Shell：/);
+    }
+    expect(byName.get("read")?.description).toContain("行号前缀非文件内容");
+    expect(byName.get("read")?.description).toContain("包含隐藏与 gitignore 条目");
+    expect(byName.get("edit")?.description).toContain("isError: true");
+    expect(byName.get("bash")?.description).toContain("45 秒");
+  });
+
+  it("全部 9 个工具均具备显式且准确的 ToolAnnotations", async () => {
+    const { tools } = await client.listTools();
+    const expected: Record<
+      string,
+      { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
+    > = {
+      read: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      glob: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      grep: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      job_output: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      write: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      edit: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      bash: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      job_start: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      job_kill: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    };
+    for (const tool of tools) {
+      expect(tool.annotations, `${tool.name} annotations`).toEqual(expected[tool.name]);
+    }
+  });
+
+  it("Zod 参数校验错误经 createToolError 收口为最多 5 条紧凑字段问题并附修正重试提示（防 SDK 升级回归）", async () => {
+    const secretVal = "TOP_SECRET_VAL_XYZ";
+    // 1) 未知键回显键名、绝不回显字段值，且附修正重试提示
+    const unknownKeyRes = (await client.callTool({
+      name: "read",
+      arguments: { path: "package.json", extra_unknown_key: secretVal },
+    })) as { content: Array<{ type: string; text: string }>; isError?: boolean };
+    expect(unknownKeyRes.isError).toBe(true);
+    const unknownText = unknownKeyRes.content[0]?.text ?? "";
+    expect(unknownText).toContain("extra_unknown_key");
+    expect(unknownText).not.toContain(secretVal);
+    expect(unknownText).toContain("请修正参数后重试");
+
+    // 2) 超过 5 项参数错误时收敛至最多 5 条并省略其余项
+    const badRes = (await client.callTool({
+      name: "grep",
+      arguments: {
+        pattern: 123,
+        path: 456,
+        glob: 789,
+        ignore_case: "yes",
+        literal: "no",
+        context: 99,
+        extra_key_1: secretVal,
+      },
+    })) as { content: Array<{ type: string; text: string }>; isError?: boolean };
+    expect(badRes.isError).toBe(true);
+    const errText = badRes.content[0]?.text ?? "";
+    expect(errText).toContain("请修正参数后重试");
+    expect(errText).toContain("已省略");
+    expect(errText).not.toContain(secretVal);
+    expect(Buffer.byteLength(errText, "utf8")).toBeLessThanOrEqual(4_096);
+    const bulletLines = errText.split("\n").filter((l) => l.startsWith("- "));
+    expect(bulletLines.length).toBeLessThanOrEqual(5);
+    expect(bulletLines.length).toBeGreaterThanOrEqual(1);
   });
 
   it("initialize 返回的 serverInfo 携带标准 icons", () => {
@@ -230,6 +305,8 @@ describe("执行层多路并发与按文件写锁", () => {
           offset: 0,
           maxOutputBytes: 4096,
         });
+        expect("mode" in out).toBe(false);
+        if ("mode" in out) throw new Error("unexpected overview");
         expect(out.status).toBe("running");
 
         const killed = await exec.jobKill({ jobId: started.job_id });

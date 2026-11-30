@@ -61,7 +61,7 @@ fn start_request(command: &str, max_output_bytes: u64) -> JobStartRequest {
 fn output_request(job_id: &str, offset: Option<u64>, max_output_bytes: u64) -> JobOutputRequest {
     JobOutputRequest {
         id: 2,
-        job_id: job_id.into(),
+        job_id: Some(job_id.into()),
         offset,
         max_output_bytes,
         wait_ms: None,
@@ -235,10 +235,10 @@ fn bounded_output_keeps_head_and_tail_with_marker() {
     let pages = read_to_end(&mut registry, &job_id, 4096);
     // 第一页是头部：完整数字序列的开头，不带省略标注
     assert!(pages[0].starts_with("1\n"), "头部应从第 1 行开始");
-    assert!(!pages[0].contains("bytes omitted"));
+    assert!(!pages[0].contains("已省略"));
     // 中间某页给出省略标注，最后一页是尾部
     assert!(
-        pages.iter().any(|page| page.contains("bytes omitted")),
+        pages.iter().any(|page| page.contains("已省略")),
         "必须有省略标注: {pages:?}"
     );
     assert!(pages.last().unwrap().contains("20000"), "尾部要保留最后输出");
@@ -450,7 +450,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
     let t0 = Instant::now();
     let immediate = registry.output(&JobOutputRequest {
         id: 10,
-        job_id: id1.clone(),
+        job_id: Some(id1.clone()),
         offset: Some(0),
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
@@ -470,7 +470,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
     let t1 = Instant::now();
     let woke = registry.output(&JobOutputRequest {
         id: 11,
-        job_id: id2,
+        job_id: Some(id2),
         offset: Some(0),
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
@@ -486,7 +486,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
     let id3 = start3["job_id"].as_str().unwrap().to_string();
     let waited = registry.output(&JobOutputRequest {
         id: 12,
-        job_id: id3.clone(),
+        job_id: Some(id3.clone()),
         offset: Some(0),
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
@@ -534,7 +534,7 @@ fn wait_for_job_progress_wakes_immediately_on_cancel() {
     let resp = super::handle_output(
         &JobOutputRequest {
             id: 99,
-            job_id: job_id.clone(),
+            job_id: Some(job_id.clone()),
             offset: Some(0),
             max_output_bytes: 4096,
             wait_ms: Some(5_000),
@@ -554,4 +554,35 @@ fn wait_for_job_progress_wakes_immediately_on_cancel() {
         elapsed < Duration::from_secs(1),
         "cancel 置位后 wait_for_job_progress 应立即唤醒而不死等 5 秒，实际耗时 {elapsed:?}"
     );
+}
+
+#[test]
+fn redact_command_summary_masks_secrets_and_authorization() {
+    let s1 = super::redact_command_summary("TOKEN=super-secret-value   sleep\n3");
+    assert!(!s1.contains("super-secret-value"));
+    assert!(s1.contains("TOKEN=[REDACTED]"));
+    assert!(s1.contains("sleep 3"));
+
+    let s2 = super::redact_command_summary("curl -H 'Authorization: Bearer tok_xyz_999' https://example.com");
+    assert!(!s2.to_ascii_lowercase().contains("authorization"));
+    assert!(!s2.contains("tok_xyz_999"));
+    assert!(s2.contains("[REDACTED]"));
+
+    let s_flags = super::redact_command_summary("cli --token sec_flag_1 --password sec_pwd_2 -u admin:pass3");
+    assert!(!s_flags.contains("sec_flag_1"));
+    assert!(!s_flags.contains("sec_pwd_2"));
+    assert!(!s_flags.contains("admin:pass3"));
+
+    let s_url = super::redact_command_summary("curl https://alice:secret4@example.com/api");
+    assert!(!s_url.contains("alice:secret4"));
+    assert!(s_url.contains("https://[REDACTED]@example.com/api"));
+
+    // 路径中的 @ 不属于 authority 凭证段，不应被误脱敏
+    let s_url_path_at = super::redact_command_summary("curl https://example.com/u/a@b");
+    assert_eq!(s_url_path_at, "curl https://example.com/u/a@b");
+
+    let long_cmd = "echo ".to_string() + &"a".repeat(120);
+    let s3 = super::redact_command_summary(&long_cmd);
+    assert!(s3.ends_with("..."));
+    assert!(s3.chars().count() <= 83);
 }

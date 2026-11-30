@@ -83,8 +83,40 @@ describe("edit 工具", () => {
         new_string: "BETA",
       });
       expectOk(result);
-      expect(textOf(result)).toContain("第 2 行");
+      const text = textOf(result);
+      expect(text.split("\n")[0]).toBe("已编辑 unique.txt（第 2 行，共 3 行）");
+      expect(text).toMatch(/1\talpha/);
+      expect(text).toMatch(/2\tBETA/);
+      expect(text).toMatch(/3\tgamma/);
       expect(readRaw("unique.txt")).toBe("alpha\nBETA\ngamma\n");
+    },
+  );
+
+  it(
+    "单处 edit 增删行后按替换后内容重算行号区间并附前后各 2 行片段（超长行截断至 200 字符）",
+    { timeout: 15_000 },
+    async () => {
+      const longLine = "L" + "汉".repeat(250);
+      write("expand.txt", `line1\nline2\nline3\nTARGET\nline5\n${longLine}\nline7\n`);
+      const res = await callEdit(session.client, {
+        path: "expand.txt",
+        old_string: "TARGET",
+        new_string: "NEW_A\nNEW_B\nNEW_C",
+      });
+      expectOk(res);
+      const text = textOf(res);
+      const lines = text.split("\n");
+      // 替换后 NEW_A..NEW_C 位于第 4-6 行，共 9 行；前后各 2 行即第 2-8 行
+      expect(lines[0]).toBe("已编辑 expand.txt（第 4-6 行，共 9 行）");
+      expect(text).toMatch(/2\tline2/);
+      expect(text).toMatch(/4\tNEW_A/);
+      expect(text).toMatch(/6\tNEW_C/);
+      expect(text).toMatch(/8\tL汉/);
+      expect(text).not.toMatch(/1\tline1/);
+      expect(text).not.toMatch(/9\tline7/);
+      const longSnippetLine = lines.find((l) => l.includes("8\tL汉")) ?? "";
+      expect(longSnippetLine.endsWith("...")).toBe(true);
+      expect(longSnippetLine.length).toBeLessThan(230);
     },
   );
 
@@ -105,18 +137,35 @@ describe("edit 工具", () => {
   );
 
   it(
-    "多处匹配且未指定 replace_all 时失败并报「匹配到 N 处」，文件不动",
+    "多处匹配且未指定 replace_all 时失败并报「匹配到 N 处」且附前 5 处单行预览（单行截断 120 字符），文件不动",
     { timeout: 15_000 },
     async () => {
-      write("multi.txt", "x\nx\nx\n");
+      const longTail = "Z".repeat(160);
+      const body = [
+        `row1 x ${longTail}`,
+        "row2 x",
+        "row3 x",
+        "row4 x",
+        "row5 x",
+        "row6 x",
+      ].join("\n") + "\n";
+      write("multi.txt", body);
       const result = await callEdit(session.client, {
         path: "multi.txt",
         old_string: "x",
         new_string: "y",
       });
       expect(result.isError).toBe(true);
-      expect(textOf(result)).toContain("匹配到 3 处");
-      expect(readRaw("multi.txt")).toBe("x\nx\nx\n");
+      const err = textOf(result);
+      expect(err).toContain("匹配到 6 处");
+      expect(err).toContain("1、2、3、4、5、6");
+      expect(err).toContain("1: row1 x");
+      expect(err).toContain("5: row5 x");
+      expect(err).not.toContain("6: row6 x");
+      const previewLine1 = err.split("\n").find((l) => l.includes("1: row1 x")) ?? "";
+      expect(previewLine1.endsWith("...")).toBe(true);
+      expect(previewLine1.length).toBeLessThan(145);
+      expect(readRaw("multi.txt")).toBe(body);
     },
   );
 
@@ -168,12 +217,15 @@ describe("edit 工具", () => {
       });
       expectOk(result);
       expect(textOf(result)).toContain("替换 3 处");
+      expect(textOf(result)).toContain("共 3 行");
+      // replace_all 多处替换仅返回摘要，不展开代码片段
+      expect(textOf(result).split("\n")).toHaveLength(1);
       expect(readRaw("all.txt")).toBe("y\ny\ny\n");
     },
   );
 
   it(
-    "行尾空白有轻微差异时仍能定位（第三级模糊匹配）",
+    "行尾空白有轻微差异时仍能定位（第三级模糊匹配）并在首行标注匹配层级，Tier 2 亦标注",
     { timeout: 15_000 },
     async () => {
       write("fuzzy.txt", "let a = 1;   \nlet b = 2;\t\n");
@@ -183,7 +235,17 @@ describe("edit 工具", () => {
         new_string: "let a = 10;\nlet b = 20;",
       });
       expectOk(result);
+      expect(textOf(result).split("\n")[0]).toContain("行尾空白容忍");
       expect(readRaw("fuzzy.txt")).toBe("let a = 10;\nlet b = 20;\n");
+
+      write("unicode-tier2.txt", "const msg = \u201Chello\u201D;\n");
+      const t2 = await callEdit(session.client, {
+        path: "unicode-tier2.txt",
+        old_string: 'const msg = "hello";',
+        new_string: 'const msg = "world";',
+      });
+      expectOk(t2);
+      expect(textOf(t2).split("\n")[0]).toContain("Unicode 归一化");
     },
   );
 

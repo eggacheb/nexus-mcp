@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::edit_match::{
-    CRLF, Match, find_occurrences, match_view, miss_hint, region_replacement,
+    CRLF, Match, MatchTier, find_occurrences, match_view_with_tier, miss_hint, region_replacement,
 };
 use crate::error_response;
 use crate::file_lock;
@@ -34,6 +34,13 @@ const DEFAULT_READ_MAX_OUTPUT_BYTES: u64 = 64 * 1024;
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 /// edit 未命中时执行 miss_hint 全文扫描的原始文件字节上限（1 MiB）
 const EDIT_MISS_HINT_MAX_BYTES: usize = 1_048_576;
+/// 单处 edit 成功后附带改动区间前后各 2 行的上下文行数
+const EDIT_SNIPPET_CONTEXT_LINES: u64 = 2;
+/// edit 成功片段单行最大字符数（按 UTF-8 字符边界截断防刷屏）
+const EDIT_SNIPPET_MAX_LINE_CHARS: usize = 200;
+/// edit 多匹配失败时附带预览的最多处数与单行最大字符数
+const EDIT_MULTIMATCH_PREVIEW_LIMIT: usize = 5;
+const EDIT_MULTIMATCH_PREVIEW_CHARS: usize = 120;
 
 /// read 请求体。path 由协议层解析成根目录内的绝对路径，root 是沙箱根；
 /// 执行器仍做权威校验（词法 + 真实路径两道），不信任协议层的解析结果。
@@ -100,9 +107,12 @@ fn read_utf8_text_file(
         Err(err) => return Err(error_response(id, format!("读取文件失败: {display_path} ({err})"))),
     };
     if bytes.contains(&0) {
+        let size = bytes.len();
         return Err(error_response(
             id,
-            format!("文件包含 NUL 字节，疑似二进制文件，{tool_name} 只支持 UTF-8 文本: {display_path}"),
+            format!(
+                "文件包含 NUL 字节，疑似二进制文件（{size} 字节），{tool_name} 只支持 UTF-8 文本: {display_path}；如需查看文件类型或元信息，请用 bash（如 file / ls -lh）排查"
+            ),
         ));
     }
     let raw = match String::from_utf8(bytes) {
@@ -121,16 +131,26 @@ fn read_utf8_text_file(
 pub(crate) fn run_read(request: &ReadRequest) -> Value {
     let id = Some(request.id);
     match open_read_target(&request.root, &request.path, id) {
-        Ok(ReadTarget::File(canonical)) => run_read_file(request, &canonical),
+        Ok(ReadTarget::File {
+            canonical,
+            rel_path,
+            auto_matched,
+        }) => run_read_file(request, &canonical, &rel_path, auto_matched),
         Ok(ReadTarget::Dir {
             root_canonical,
             dir_canonical,
-        }) => run_read_dir(request, &root_canonical, &dir_canonical),
+            rel_path,
+        }) => run_read_dir(request, &root_canonical, &dir_canonical, &rel_path),
         Err(response) => response,
     }
 }
 
-fn run_read_dir(request: &ReadRequest, root_canonical: &Path, dir_canonical: &Path) -> Value {
+fn run_read_dir(
+    request: &ReadRequest,
+    root_canonical: &Path,
+    dir_canonical: &Path,
+    rel_path: &str,
+) -> Value {
     let id = Some(request.id);
     let raw_offset = request.offset.unwrap_or(1);
     if raw_offset == 0 {
@@ -141,7 +161,7 @@ fn run_read_dir(request: &ReadRequest, root_canonical: &Path, dir_canonical: &Pa
     }
     let raw_entries = match list_sandbox_dir_entries(root_canonical, dir_canonical) {
         Ok(entries) => entries,
-        Err(err) => return error_response(id, format!("读取目录失败: {} ({err})", request.path)),
+        Err(err) => return error_response(id, format!("读取目录失败: {rel_path} ({err})")),
     };
     struct DirEntryItem {
         is_dir: bool,
@@ -223,14 +243,20 @@ fn run_read_dir(request: &ReadRequest, root_canonical: &Path, dir_canonical: &Pa
     })
 }
 
-fn run_read_file(request: &ReadRequest, canonical: &Path) -> Value {
+fn run_read_file(
+    request: &ReadRequest,
+    canonical: &Path,
+    rel_path: &str,
+    auto_matched: bool,
+) -> Value {
     let id = Some(request.id);
-    let file = match read_utf8_text_file(canonical, &request.path, "read", id) {
+    let file = match read_utf8_text_file(canonical, rel_path, "read", id) {
         Ok(f) => f,
         Err(response) => return response,
     };
     // 仅剥离文件开头单个前导 UTF-8 BOM（与 edit 保持一致），正文行内 \uFEFF 保留
     let text = file.text();
+    let has_crlf = text.contains("\r\n");
 
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len() as u64;
@@ -239,13 +265,25 @@ fn run_read_file(request: &ReadRequest, canonical: &Path) -> Value {
         return error_response(id, "offset 不能为 0（正数从 1 开始，负数表示从文件末尾倒数）");
     }
     if total == 0 {
-        return json!({
-            "id": request.id, "ok": true,
-            "content": "", "total_lines": 0,
-            "start_line": 0, "end_line": 0,
-            "omitted_lines": 0,
-            "truncated_line_bytes": 0
-        });
+        let mut resp = serde_json::Map::new();
+        resp.insert("id".into(), json!(request.id));
+        resp.insert("ok".into(), json!(true));
+        resp.insert("content".into(), json!(""));
+        resp.insert("total_lines".into(), json!(0));
+        resp.insert("start_line".into(), json!(0));
+        resp.insert("end_line".into(), json!(0));
+        resp.insert("omitted_lines".into(), json!(0));
+        resp.insert("truncated_line_bytes".into(), json!(0));
+        if file.had_bom {
+            resp.insert("has_bom".into(), json!(true));
+        }
+        if has_crlf {
+            resp.insert("has_crlf".into(), json!(true));
+        }
+        if auto_matched {
+            resp.insert("auto_matched_path".into(), json!(rel_path));
+        }
+        return Value::Object(resp);
     }
 
     let limit = request.limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
@@ -322,6 +360,15 @@ fn run_read_file(request: &ReadRequest, canonical: &Path) -> Value {
     if let Some(next_line) = oversized_next_line {
         resp.insert("oversized_next_line".into(), json!(next_line));
     }
+    if file.had_bom {
+        resp.insert("has_bom".into(), json!(true));
+    }
+    if has_crlf {
+        resp.insert("has_crlf".into(), json!(true));
+    }
+    if auto_matched {
+        resp.insert("auto_matched_path".into(), json!(rel_path));
+    }
     Value::Object(resp)
 }
 
@@ -331,12 +378,12 @@ pub(crate) fn run_write(request: &WriteRequest) -> Value {
         Err(response) => return response,
     };
     let _guard = file_lock::acquire(&target.lock_path);
-    write_bytes(request, &target.write_path)
+    write_bytes(request, &target.write_path, &target.rel_path)
 }
 
 /// 整文件覆盖写：内容原样字节落盘，UTF-8 编码，换行风格保持传入形态；
 /// 若覆盖的已有文件带 UTF-8 BOM 则自动保留单个 BOM，并回报新建/覆盖状态。
-fn write_bytes(request: &WriteRequest, path: &Path) -> Value {
+fn write_bytes(request: &WriteRequest, path: &Path, rel_path: &str) -> Value {
     let (existed, preserve_bom) = match fs::File::open(path) {
         Ok(mut f) => {
             let mut head = [0u8; 3];
@@ -356,17 +403,57 @@ fn write_bytes(request: &WriteRequest, path: &Path) -> Value {
     } else {
         (content_bytes.len(), fs::write(path, content_bytes))
     };
+    // 与 read 保持一致：仅剥离单个前导 UTF-8 BOM 统计行数
+    let lines_written = request
+        .content
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&request.content)
+        .lines()
+        .count() as u64;
     match result {
         Ok(()) => json!({
             "id": request.id, "ok": true,
             "created": !existed,
-            "bytes_written": bytes_written
+            "bytes_written": bytes_written,
+            "lines_written": lines_written
         }),
-        Err(err) => error_response(
-            Some(request.id),
-            format!("写入文件失败: {} ({err})", request.path),
-        ),
+        Err(err) => error_response(Some(request.id), format!("写入文件失败: {rel_path} ({err})")),
     }
+}
+
+/// 按 UTF-8 字符数截断单行文本；超过上限时保留前 `max_chars` 字符并附 `...`。
+fn truncate_line_chars(line: &str, max_chars: usize) -> String {
+    match line.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}...", &line[..byte_idx]),
+        None => line.to_string(),
+    }
+}
+
+/// 提取 `source` 中字节偏移 `offset` 所在整行（不含行尾 `\r`/`\n`）。
+fn line_slice_at(source: &str, offset: usize) -> &str {
+    let start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |i| offset + i);
+    source[start..end].trim_end_matches('\r')
+}
+
+/// 渲染单处 `edit` 改动区间及前后各 2 行的带新行号紧凑片段（与 `read` 行号风格一致）。
+fn build_edit_snippet(body: &str, start_line: u64, end_line: u64) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let total = lines.len() as u64;
+    if total == 0 || start_line == 0 {
+        return None;
+    }
+    let ctx_start = start_line.saturating_sub(EDIT_SNIPPET_CONTEXT_LINES).max(1) as usize;
+    let ctx_end = (end_line + EDIT_SNIPPET_CONTEXT_LINES).min(total) as usize;
+    let mut rendered = Vec::with_capacity(ctx_end.saturating_sub(ctx_start - 1));
+    for (offset, line) in lines[(ctx_start - 1)..ctx_end].iter().enumerate() {
+        let number = ctx_start + offset;
+        let text = truncate_line_chars(line, EDIT_SNIPPET_MAX_LINE_CHARS);
+        rendered.push(format!("{number:>6}\t{text}"));
+    }
+    Some(rendered.join("\n"))
 }
 
 /// edit op：old_string → new_string 精确替换。只在唯一匹配（或 replace_all）时
@@ -379,12 +466,12 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
     if request.old_string == request.new_string {
         return error_response(id, "old_string 与 new_string 相同，没有可应用的改动");
     }
-    let canonical = match open_within_sandbox(&request.root, &request.path, id) {
-        Ok(p) => p,
+    let (canonical, rel_path) = match open_within_sandbox(&request.root, &request.path, id) {
+        Ok(pair) => pair,
         Err(response) => return response,
     };
     let _guard = file_lock::acquire(&canonical);
-    let file = match read_utf8_text_file(&canonical, &request.path, "edit", id) {
+    let file = match read_utf8_text_file(&canonical, &rel_path, "edit", id) {
         Ok(f) => f,
         Err(response) => return response,
     };
@@ -395,16 +482,15 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
     // 只差 \r 的请求是在改行尾本身，按原样字节处理；其余都走 LF 视图匹配
     let endings_only =
         request.old_string.replace('\r', "") == request.new_string.replace('\r', "");
-    let matches: Vec<Match> = if endings_only {
-        find_occurrences(source, &request.old_string)
+    let (matches, match_tier): (Vec<Match>, MatchTier) = if endings_only {
+        (find_occurrences(source, &request.old_string), MatchTier::Exact)
     } else {
-        match_view(source, &request.old_string)
+        match_view_with_tier(source, &request.old_string)
     };
     let replacements = matches.len();
     if replacements == 0 {
         let mut message = format!(
-            "在 {} 中找不到 old_string，可能是缩进或空白差异（old_string 必须与文件内容完全一致，包括缩进）。",
-            request.path
+            "在 {rel_path} 中找不到 old_string，可能是缩进或空白差异（old_string 必须与文件内容完全一致，包括缩进）。"
         );
         if raw_byte_len > EDIT_MISS_HINT_MAX_BYTES {
             message.push_str("\n\n文件较大已跳过近似行扫描，请用 grep 定位后重试。");
@@ -420,11 +506,23 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
             .map(|m| line_number_at(source, m.start).to_string())
             .collect();
         let suffix = if replacements > 10 { " 等" } else { "" };
+        let previews: Vec<String> = matches
+            .iter()
+            .take(EDIT_MULTIMATCH_PREVIEW_LIMIT)
+            .map(|m| {
+                let line_no = line_number_at(source, m.start);
+                let preview =
+                    truncate_line_chars(line_slice_at(source, m.start), EDIT_MULTIMATCH_PREVIEW_CHARS);
+                format!("  {line_no}: {preview}")
+            })
+            .collect();
         return error_response(
             id,
             format!(
-                "old_string 匹配到 {replacements} 处（第 {} 行{suffix}），要求唯一。请补充上下文让它只匹配一处，或把 replace_all 设为 true 替换全部。",
-                shown.join("、")
+                "old_string 匹配到 {replacements} 处（第 {} 行{suffix}），要求唯一。请补充上下文让它只匹配一处，或把 replace_all 设为 true 替换全部。\n\n前 {} 处匹配行预览：\n{}",
+                shown.join("、"),
+                previews.len(),
+                previews.join("\n")
             ),
         );
     }
@@ -435,13 +533,17 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
     } else {
         &matches[..1]
     };
-    // 倒序替换，前面的偏移不受影响
-    for matched in selected.iter().rev() {
+    // 倒序替换，前面的偏移不受影响；记录首处替换后的字节长度用于基于新 body 重算行号区间
+    let mut first_replacement_len = 0usize;
+    for (idx, matched) in selected.iter().enumerate().rev() {
         let text = if endings_only {
             request.new_string.clone()
         } else {
             region_replacement(source, matched, &replacement_lf)
         };
+        if idx == 0 {
+            first_replacement_len = text.len();
+        }
         replaced.replace_range(matched.start..matched.end, &text);
     }
     // 写回时规范为至多一个前导 UTF-8 BOM（折叠多个连续前导 \uFEFF，且非首行 \uFEFF 不误给文件头加 BOM），
@@ -458,31 +560,51 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
         return error_response(
             id,
             if endings_only {
-                format!("没有可应用的改动: {} 已经是这些行尾了。", request.path)
+                format!("没有可应用的改动: {rel_path} 已经是这些行尾了。")
             } else {
                 format!(
-                    "没有可应用的改动: 这次编辑不会改变 {} 的内容。行尾跟随原文件；要改行尾本身，请在 old_string 或 new_string 里显式写 \\r。",
-                    request.path
+                    "没有可应用的改动: 这次编辑不会改变 {rel_path} 的内容。行尾跟随原文件；要改行尾本身，请在 old_string 或 new_string 里显式写 \\r。"
                 )
             },
         );
     }
     if let Err(err) = fs::write(&canonical, &final_bytes) {
-        return error_response(id, format!("写入文件失败: {} ({err})", request.path));
+        return error_response(id, format!("写入文件失败: {rel_path} ({err})"));
     }
-    // 改动位置：首处匹配在原文件里的行号（与 read 的行号一致）
+    // 基于替换后的 body 计算首处改动的新行号区间，保证增删行后首行区间与新片段严格一致
+    let total_lines = body.lines().count() as u64;
+    let stripped_bom_bytes = replaced.len() - body.len();
     let first = &matches[0];
-    let mut end_line = line_number_at(source, first.end);
-    if source[first.start..first.end].ends_with('\n') {
-        end_line -= 1;
+    let (start_line, end_line) = if total_lines == 0 {
+        (0, 0)
+    } else {
+        let new_start = first.start.saturating_sub(stripped_bom_bytes).min(body.len());
+        let new_end = (first.start + first_replacement_len)
+            .saturating_sub(stripped_bom_bytes)
+            .min(body.len());
+        let s = line_number_at(body, new_start).min(total_lines);
+        let mut e = line_number_at(body, new_end);
+        if new_end > new_start && body[new_start..new_end].ends_with('\n') {
+            e = e.saturating_sub(1);
+        }
+        (s, e.min(total_lines).max(s))
+    };
+    let mut resp = serde_json::Map::new();
+    resp.insert("id".into(), json!(request.id));
+    resp.insert("ok".into(), json!(true));
+    resp.insert("replacements".into(), json!(replacements));
+    resp.insert("start_line".into(), json!(start_line));
+    resp.insert("end_line".into(), json!(end_line));
+    resp.insert("total_lines".into(), json!(total_lines));
+    if match_tier != MatchTier::Exact {
+        resp.insert("match_tier".into(), json!(match_tier.as_str()));
     }
-    json!({
-        "id": request.id, "ok": true,
-        "replacements": replacements,
-        "start_line": line_number_at(source, first.start),
-        "end_line": end_line,
-        "total_lines": body.lines().count()
-    })
+    if replacements == 1
+        && let Some(snippet) = build_edit_snippet(body, start_line, end_line)
+    {
+        resp.insert("snippet".into(), json!(snippet));
+    }
+    Value::Object(resp)
 }
 
 /// 字节偏移所在的行号（1 起）。offset 必须落在字符边界上（匹配区间保证如此）。
@@ -492,4 +614,37 @@ fn line_number_at(text: &str, offset: usize) -> u64 {
         .filter(|&&b| b == b'\n')
         .count() as u64
         + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_snippet_truncation_and_write_lines_count_handle_boundaries() {
+        let long_cn = "汉".repeat(250);
+        let body = format!("l1\nl2\nl3\n{long_cn}\nl5\nl6\n");
+        let snippet = build_edit_snippet(&body, 3, 4).expect("非空文件应产出片段");
+        assert!(snippet.contains("     1\tl1"));
+        assert!(snippet.contains("     6\tl6"));
+        let line4 = snippet.lines().find(|l| l.starts_with("     4\t")).unwrap();
+        assert!(line4.ends_with("..."));
+        assert!(!line4.contains('\u{FFFD}'));
+        assert!(build_edit_snippet("", 0, 0).is_none());
+
+        // write 仅剥离单个前导 BOM 计行，与 read 口径一致
+        let base = std::env::temp_dir().join(format!("nexus-fsops-t4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("bom2.txt");
+        let w = run_write(&WriteRequest {
+            id: 1,
+            root: base.to_string_lossy().into_owned(),
+            path: file.to_string_lossy().into_owned(),
+            content: "\u{FEFF}\u{FEFF}".into(),
+        });
+        assert_eq!(w["ok"], json!(true));
+        assert_eq!(w["lines_written"], json!(1));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

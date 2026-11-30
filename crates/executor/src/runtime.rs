@@ -14,16 +14,18 @@ use serde_json::Value;
 const DEFAULT_LANE_MAX_WORKERS: usize = 16;
 
 /// 仅提取路由所需的最小字段，避免在单线程读循环里为大请求体（如数 MB write）完整构建 serde_json::Value。
-/// `op` 使用 `Cow<str>` 兼容含 Unicode 转义的合法 JSON；`wait_ms` 仅在 `job_output` 时读取，避免非 u64 干扰其他 op 路由。
+/// `op` 使用 `Cow<str>` 兼容含 Unicode 转义的合法 JSON；`job_id`/`wait_ms` 仅在 `job_output` 时读取，避免非预期类型干扰其他 op 路由。
 #[derive(Deserialize)]
 struct LaneProbe<'a> {
     #[serde(borrow)]
     op: Option<Cow<'a, str>>,
+    job_id: Option<Value>,
     wait_ms: Option<Value>,
 }
 
-/// 判断请求是否归入 control 车道：ping、job_kill 以及无等待的 job_output，
-/// 独立于 ordinary 车道，确保慢请求打满槽位时不会饿死控制与健康指令。
+/// 判断请求是否归入 control 车道：ping、job_kill、省略 job_id 的 job_output 概览，
+/// 以及显式 `wait_ms: 0` 的 job_output；独立于 ordinary 车道，确保慢请求打满槽位时不会饿死控制与健康指令。
+/// 带 job_id 且缺省 wait_ms 或 wait_ms > 0 的 job_output 一律走 ordinary 车道（ADR-0011）。
 pub(crate) fn is_control_request(line: &str) -> bool {
     let Ok(probe) = serde_json::from_str::<LaneProbe<'_>>(line) else {
         return true;
@@ -31,12 +33,16 @@ pub(crate) fn is_control_request(line: &str) -> bool {
     match probe.op.as_deref() {
         Some("ping") | Some("job_kill") => true,
         Some("job_output") => {
-            probe
-                .wait_ms
+            let has_job_id = probe
+                .job_id
                 .as_ref()
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_job_id {
+                true
+            } else {
+                probe.wait_ms.as_ref().and_then(Value::as_u64) == Some(0)
+            }
         }
         _ => false,
     }
@@ -791,7 +797,11 @@ mod tests {
         assert!(!is_control_request(r#"{"id":2,"op":"bash","wait_ms":"bad"}"#));
         // 合法 control 请求仍命中
         assert!(is_control_request(r#"{"id":3,"op":"\u0070ing"}"#));
-        assert!(is_control_request(r#"{"id":4,"op":"job_output","wait_ms":0}"#));
-        assert!(!is_control_request(r#"{"id":5,"op":"job_output","wait_ms":500}"#));
+        assert!(is_control_request(r#"{"id":4,"op":"job_output"}"#));
+        assert!(is_control_request(r#"{"id":5,"op":"job_output","job_id":"job-1","wait_ms":0}"#));
+        // 带 job_id 且省略 wait_ms 或 wait_ms > 0 走 ordinary 车道（ADR-0011）
+        assert!(!is_control_request(r#"{"id":6,"op":"job_output","job_id":"job-1"}"#));
+        assert!(!is_control_request(r#"{"id":7,"op":"job_output","job_id":"job-1","wait_ms":500}"#));
+        assert!(!is_control_request(r#"{"id":8,"op":"job_output","job_id":"job-1","wait_ms":"bad"}"#));
     }
 }

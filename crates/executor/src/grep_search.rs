@@ -5,9 +5,13 @@
 //! 「读到上限 +1 条就终止进程」的做法。不自己实现文件遍历。
 //! 二进制文件由 rg 自身的 NUL 字节检测跳过，不会把乱码塞进结果。
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -23,6 +27,21 @@ const MAX_LINE_CHARS: usize = 2_000;
 const MAX_GREP_OUTPUT_BYTES: usize = 50 * 1024;
 /// 单行子匹配展示上限（达到时标注 `100+`）
 const MAX_LINE_SUBMATCHES: usize = 100;
+/// grep 独立搜索超时（30 秒），在 `resolve_rg()` 返回后启动计时
+const DEFAULT_GREP_TIMEOUT_MS: u64 = 30_000;
+
+fn default_grep_hidden() -> bool {
+    true
+}
+
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GrepOutputMode {
+    #[default]
+    Content,
+    FilesWithMatches,
+    Count,
+}
 
 #[derive(Deserialize)]
 pub struct GrepRequest {
@@ -35,10 +54,16 @@ pub struct GrepRequest {
     ignore_case: bool,
     #[serde(default)]
     literal: bool,
+    #[serde(default = "default_grep_hidden")]
+    hidden: bool,
+    #[serde(default)]
+    output_mode: GrepOutputMode,
     #[serde(default)]
     context: u64,
     #[serde(default = "default_max_results")]
     max_results: u64,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 pub fn run_grep(request: &GrepRequest) -> Value {
@@ -76,16 +101,18 @@ pub fn run_grep(request: &GrepRequest) -> Value {
     let mut args: Vec<String> = vec![
         "--no-config".into(),
         "--json".into(),
-        "--hidden".into(),
         "--no-messages".into(),
     ];
+    if request.hidden {
+        args.push("--hidden".into());
+    }
     if request.ignore_case {
         args.push("--ignore-case".into());
     }
     if request.literal {
         args.push("--fixed-strings".into());
     }
-    if context > 0 {
+    if request.output_mode == GrepOutputMode::Content && context > 0 {
         args.push(format!("--context={context}"));
     }
     if let Some(glob) = request.glob.as_deref().map(str::trim).filter(|glob| !glob.is_empty()) {
@@ -109,6 +136,28 @@ pub fn run_grep(request: &GrepRequest) -> Value {
     };
     let stdout = child.stdout.take().expect("stdout 已声明为 piped");
     let stderr_stream = child.stderr.take().expect("stderr 已声明为 piped");
+    let child_arc = Arc::new(Mutex::new(child));
+    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_GREP_TIMEOUT_MS);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watchdog_child = Arc::clone(&child_arc);
+    let watchdog_timed_out = Arc::clone(&timed_out);
+    let watchdog_handle = thread::spawn(move || {
+        let expired = if timeout_ms == 0 {
+            true
+        } else {
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(timeout_ms)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        };
+        if expired {
+            watchdog_timed_out.store(true, Ordering::Release);
+            if let Ok(mut c) = watchdog_child.lock() {
+                let _ = c.kill();
+            }
+        }
+    });
     let stderr_handle = thread::spawn(move || {
         let mut text = String::new();
         let mut reader = BufReader::new(stderr_stream);
@@ -116,8 +165,19 @@ pub fn run_grep(request: &GrepRequest) -> Value {
         text
     });
 
+    let kill_child = || {
+        if let Ok(mut c) = child_arc.lock() {
+            let _ = c.kill();
+        }
+    };
+
     let prefix = display_rel_prefix(&root_canonical, &search_dir);
     let mut matches: Vec<Value> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut counts: Vec<(String, u64)> = Vec::new();
+    let mut count_index: HashMap<String, usize> = HashMap::new();
+    let mut total_count_matches: u64 = 0;
     let mut match_count: u64 = 0;
     let mut used_bytes: usize = 0;
     let mut last_path = String::new();
@@ -126,6 +186,9 @@ pub fn run_grep(request: &GrepRequest) -> Value {
     let mut reader = BufReader::new(stdout);
     let mut raw: Vec<u8> = Vec::new();
     loop {
+        if timed_out.load(Ordering::Acquire) {
+            break;
+        }
         raw.clear();
         match reader.read_until(b'\n', &mut raw) {
             Ok(0) | Err(_) => break,
@@ -136,50 +199,105 @@ pub fn run_grep(request: &GrepRequest) -> Value {
             continue;
         };
         let event_type = event.get("type").and_then(Value::as_str);
-        let is_context = match event_type {
-            Some("match") => false,
-            Some("context") if context > 0 => true,
-            _ => continue,
-        };
-        if !is_context && match_count >= max_results {
-            truncated = true;
-            let _ = child.kill();
-            break;
-        }
-        if let Some(data) = event.get("data")
-            && let Some(row) = parse_match_row(data, &prefix, is_context)
-        {
-            let row_path = row.get("path").and_then(Value::as_str).unwrap_or("");
-            let row_text = row.get("text").and_then(Value::as_str).unwrap_or("");
-            let header_cost = if row_path != last_path {
-                row_path.len() + 2
-            } else {
-                0
-            };
-            // 估算分组渲染后的该行字节数（含缩进、行号、可能的多匹配标注与换行）
-            let row_bytes = header_cost + row_text.len() + 48;
-            // 仅在已采集到至少 1 条真实匹配后才触发 50 KB 字节预算截断，防止 context>0 时前置长上下文导致 0 匹配
-            if match_count > 0 && used_bytes + row_bytes > MAX_GREP_OUTPUT_BYTES {
-                truncated = true;
-                truncated_by_bytes = true;
-                let _ = child.kill();
-                break;
+        match request.output_mode {
+            GrepOutputMode::FilesWithMatches => {
+                if event_type != Some("match") {
+                    continue;
+                }
+                if let Some(data) = event.get("data")
+                    && let Some(display) = extract_display_path(data, &prefix)
+                    && !seen_files.contains(&display)
+                {
+                    if files.len() as u64 >= max_results {
+                        truncated = true;
+                        kill_child();
+                        break;
+                    }
+                    seen_files.insert(display.clone());
+                    files.push(display);
+                }
             }
-            if row_path != last_path {
-                last_path = row_path.to_string();
+            GrepOutputMode::Count => {
+                if event_type != Some("match") {
+                    continue;
+                }
+                if let Some(data) = event.get("data")
+                    && let Some(display) = extract_display_path(data, &prefix)
+                {
+                    if let Some(&idx) = count_index.get(&display) {
+                        counts[idx].1 += 1;
+                        total_count_matches += 1;
+                    } else {
+                        if counts.len() as u64 >= max_results {
+                            truncated = true;
+                            kill_child();
+                            break;
+                        }
+                        let idx = counts.len();
+                        count_index.insert(display.clone(), idx);
+                        counts.push((display, 1));
+                        total_count_matches += 1;
+                    }
+                }
             }
-            used_bytes += row_bytes;
-            if !is_context {
-                match_count += 1;
+            GrepOutputMode::Content => {
+                let is_context = match event_type {
+                    Some("match") => false,
+                    Some("context") if context > 0 => true,
+                    _ => continue,
+                };
+                if !is_context && match_count >= max_results {
+                    truncated = true;
+                    kill_child();
+                    break;
+                }
+                if let Some(data) = event.get("data")
+                    && let Some(row) = parse_match_row(data, &prefix, is_context)
+                {
+                    let row_path = row.get("path").and_then(Value::as_str).unwrap_or("");
+                    let row_text = row.get("text").and_then(Value::as_str).unwrap_or("");
+                    let header_cost = if row_path != last_path {
+                        row_path.len() + 2
+                    } else {
+                        0
+                    };
+                    // 估算分组渲染后的该行字节数（含缩进、行号、可能的多匹配标注与换行）
+                    let row_bytes = header_cost + row_text.len() + 48;
+                    // 仅在已采集到至少 1 条真实匹配后才触发 50 KB 字节预算截断，防止 context>0 时前置长上下文导致 0 匹配
+                    if match_count > 0 && used_bytes + row_bytes > MAX_GREP_OUTPUT_BYTES {
+                        truncated = true;
+                        truncated_by_bytes = true;
+                        kill_child();
+                        break;
+                    }
+                    if row_path != last_path {
+                        last_path = row_path.to_string();
+                    }
+                    used_bytes += row_bytes;
+                    if !is_context {
+                        match_count += 1;
+                    }
+                    matches.push(row);
+                }
             }
-            matches.push(row);
         }
     }
+    drop(done_tx);
+    let _ = watchdog_handle.join();
     let stderr_text = stderr_handle.join().unwrap_or_default();
-    if truncated {
-        let _ = child.wait();
-    } else {
-        match child.wait() {
+    let wait_res = child_arc.lock().expect("rg 子进程锁不应中毒").wait();
+
+    if timed_out.load(Ordering::Acquire) {
+        return error_response(
+            id,
+            format!(
+                "grep 搜索超过 {timeout_ms}ms 超时，已中止；请指定更小的 path、加 glob 过滤或换更精确的 pattern 后重试"
+            ),
+        );
+    }
+
+    if !truncated {
+        match wait_res {
             // rg 退出码约定：0 有匹配，1 无匹配，2 出错。个别文件的遍历错误
             // （权限、悬空链接等）也让 rg 以 2 收场——`--no-messages` 会吞掉
             // 这些 stderr。只有参数本身被拒（正则/glob 语法）才把整次搜索
@@ -194,11 +312,49 @@ pub fn run_grep(request: &GrepRequest) -> Value {
         }
     }
 
-    json!({
-        "id": request.id, "ok": true,
-        "matches": matches,
-        "truncated": truncated,
-        "truncated_by_bytes": truncated_by_bytes,
+    match request.output_mode {
+        GrepOutputMode::FilesWithMatches => json!({
+            "id": request.id, "ok": true,
+            "output_mode": "files_with_matches",
+            "matches": [],
+            "files": files,
+            "truncated": truncated,
+        }),
+        GrepOutputMode::Count => {
+            let items: Vec<Value> = counts
+                .into_iter()
+                .map(|(path, count)| json!({ "path": path, "count": count }))
+                .collect();
+            json!({
+                "id": request.id, "ok": true,
+                "output_mode": "count",
+                "matches": [],
+                "counts": items,
+                "total_matches": total_count_matches,
+                "truncated": truncated,
+            })
+        }
+        GrepOutputMode::Content => json!({
+            "id": request.id, "ok": true,
+            "output_mode": "content",
+            "matches": matches,
+            "truncated": truncated,
+            "truncated_by_bytes": truncated_by_bytes,
+        }),
+    }
+}
+
+fn extract_display_path(data: &Value, prefix: &str) -> Option<String> {
+    let raw_path = decode_payload(data.get("path")?)?;
+    let rel = raw_path
+        .strip_prefix("./")
+        .or_else(|| raw_path.strip_prefix(".\\"))
+        .unwrap_or(&raw_path)
+        .replace('\\', "/");
+    Some(if prefix.is_empty() {
+        rel
+    } else {
+        format!("{prefix}/{rel}")
     })
 }
 
@@ -217,15 +373,9 @@ fn decode_payload(value: &Value) -> Option<String> {
 /// match/context 事件 → { path, line, text, is_context?, line_matches?, line_truncated? }。
 /// 路径统一成相对沙箱根、正斜杠，rg 以 `.` 为搜索路径时输出带 `./`（Windows 下 `.\`）前缀，一并剥掉。
 fn parse_match_row(data: &Value, prefix: &str, is_context: bool) -> Option<Value> {
-    let raw_path = decode_payload(data.get("path")?)?;
+    let display = extract_display_path(data, prefix)?;
     let line_number = data.get("line_number")?.as_u64()?;
     let raw_line = decode_payload(data.get("lines")?)?;
-    let rel = raw_path
-        .strip_prefix("./")
-        .or_else(|| raw_path.strip_prefix(".\\"))
-        .unwrap_or(&raw_path)
-        .replace('\\', "/");
-    let display = if prefix.is_empty() { rel } else { format!("{prefix}/{rel}") };
     if is_context {
         let (text, line_truncated) = clamp_line_centered(&raw_line, None);
         let mut row = json!({
@@ -369,5 +519,28 @@ mod tests {
         assert!(!start_win.starts_with("..."));
         assert!(start_win.ends_with("..."));
         assert!(start_win.starts_with("首标"));
+    }
+
+    #[test]
+    fn grep_timeout_returns_explicit_error_not_empty_result() {
+        let req = GrepRequest {
+            id: 1,
+            root: env!("CARGO_MANIFEST_DIR").to_string(),
+            path: None,
+            pattern: "fn".to_string(),
+            glob: None,
+            ignore_case: false,
+            literal: false,
+            hidden: true,
+            output_mode: GrepOutputMode::Content,
+            context: 0,
+            max_results: 100,
+            timeout_ms: Some(0),
+        };
+        let resp = run_grep(&req);
+        assert_eq!(resp["ok"], json!(false));
+        let err = resp["error"].as_str().unwrap();
+        assert!(err.contains("超时"), "实际: {err}");
+        assert!(err.contains("path"), "实际: {err}");
     }
 }

@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error_response;
 
@@ -150,6 +151,49 @@ pub(crate) fn display_path(path: &Path) -> String {
     s.into_owned()
 }
 
+/// 将沙箱内路径转为相对沙箱根的正斜杠路径（根自身返回 `.`）。
+/// 按路径组件逐段比对，兼容 Windows / macOS 大小写折叠与 `\\?\` verbatim 前缀，
+/// 避免直接字符串切片在非 ASCII 大小写折叠下越界。
+fn strip_root_prefix(root: &Path, target: &Path, fold_case: bool) -> Option<String> {
+    let root_clean = display_path(root);
+    let target_clean = display_path(target);
+    let r_comps: Vec<Component> = Path::new(&root_clean).components().collect();
+    let t_comps: Vec<Component> = Path::new(&target_clean).components().collect();
+    if t_comps.len() < r_comps.len() {
+        return None;
+    }
+    for (r_c, t_c) in r_comps.iter().zip(t_comps.iter()) {
+        let same = if fold_case {
+            r_c.as_os_str().to_string_lossy().to_lowercase()
+                == t_c.as_os_str().to_string_lossy().to_lowercase()
+        } else {
+            r_c == t_c
+        };
+        if !same {
+            return None;
+        }
+    }
+    let tail = &t_comps[r_comps.len()..];
+    if tail.is_empty() {
+        return Some(".".to_string());
+    }
+    let joined = tail
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(if joined.is_empty() { ".".to_string() } else { joined })
+}
+
+/// 面向模型的沙箱内相对正斜杠路径：依次尝试相对 canonical 根与 lexical 根剥离，
+/// 兜底回退到剥除 `\\?\` 的展示路径。
+fn rel_display(root: &SandboxRoot, target: &Path) -> String {
+    let fold_case = root_is_case_insensitive(&root.canonical);
+    strip_root_prefix(&root.canonical, target, fold_case)
+        .or_else(|| strip_root_prefix(&root.lexical, target, fold_case))
+        .unwrap_or_else(|| display_path(target))
+}
+
 /// 越界拒绝的统一话术：带上被拒绝的原始输入、真实指向与根目录。
 fn escape_error(input: &str, real: &Path, root: &Path) -> String {
     format!(
@@ -204,14 +248,8 @@ fn resolve_root(root: &str, id: Option<u64>) -> Result<SandboxRoot, Value> {
 }
 
 /// 根目录本身不可写的统一话术。
-fn root_not_writable_error(id: Option<u64>, root: &Path) -> Value {
-    error_response(
-        id,
-        format!(
-            "根目录本身不可写，write 只能写根目录内的文件: {}",
-            display_path(root)
-        ),
-    )
+fn root_not_writable_error(id: Option<u64>) -> Value {
+    error_response(id, "根目录本身不可写，write 只能写根目录内的文件: .")
 }
 
 enum SandboxEntryKind {
@@ -288,6 +326,12 @@ pub(crate) fn list_sandbox_dir_entries(
     Ok(entries)
 }
 
+struct MissingPathHint {
+    suggestions: Vec<String>,
+    /// 直接父目录不存在时，记录 `(首个缺失目录相对路径, 最近存在父目录相对路径)`
+    missing_parent: Option<(String, String)>,
+}
+
 /// 目标在沙箱词法范围内但不存在时，定位首个缺失父目录并给出最多 3 条相似路径建议。
 /// 上溯严格硬停在沙箱根；在 read_dir 之前先对最近存在祖先做 canonicalize 验根，
 /// 若祖先指向沙箱外（如目录符号链接逃逸）直接返回越界错误，绝不枚举。
@@ -295,10 +339,14 @@ fn suggest_for_missing(
     root: &SandboxRoot,
     input: &str,
     normalized: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<MissingPathHint, String> {
+    let empty = || MissingPathHint {
+        suggestions: Vec::new(),
+        missing_parent: None,
+    };
     // 悬空符号链接或沙箱根自身直接跳过建议
     if fs::symlink_metadata(normalized).is_ok() {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
     let is_root = |p: &Path| {
         classify(&root.lexical, p) == Containment::RootItself
@@ -309,75 +357,144 @@ fn suggest_for_missing(
             && classify(&root.canonical, p) == Containment::Outside
     };
     if is_root(normalized) {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
 
     let mut cursor = normalized;
     let mut missing_name: Option<OsString> = None;
+    let mut ascended_parent = false;
     loop {
         if is_root(cursor) {
             break;
         }
         let Some(name) = cursor.file_name() else {
-            return Ok(Vec::new());
+            return Ok(empty());
         };
         let Some(parent) = cursor.parent() else {
-            return Ok(Vec::new());
+            return Ok(empty());
         };
         if is_outside_both(parent) {
-            return Ok(Vec::new());
+            return Ok(empty());
         }
         if fs::symlink_metadata(parent).is_ok() {
             missing_name = Some(name.to_os_string());
             cursor = parent;
             break;
         }
+        ascended_parent = true;
         cursor = parent;
     }
 
     let Some(target_name) = missing_name else {
-        return Ok(Vec::new());
+        return Ok(empty());
     };
     let target_name_str = target_name.to_string_lossy();
     if target_name_str.is_empty() {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
 
     // 关键安全边界：在 read_dir 之前先对最近存在祖先做 canonicalize 验根
     let ancestor_canonical = match fs::canonicalize(cursor) {
         Ok(p) => p,
-        Err(_) => return Ok(Vec::new()),
+        Err(_) => return Ok(empty()),
     };
     if let Containment::Outside = classify(&root.canonical, &ancestor_canonical) {
         return Err(escape_error(input, &ancestor_canonical, &root.canonical));
     }
     let Ok(meta) = fs::metadata(&ancestor_canonical) else {
-        return Ok(Vec::new());
+        return Ok(empty());
     };
     if !meta.is_dir() {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
 
+    let missing_parent = if ascended_parent {
+        let first_missing = rel_display(root, &ancestor_canonical.join(&target_name));
+        let nearest_parent = rel_display(root, &ancestor_canonical);
+        Some((first_missing, nearest_parent))
+    } else {
+        None
+    };
+
     let Ok(candidates) = list_sandbox_dir_entries(&root.canonical, &ancestor_canonical) else {
-        return Ok(Vec::new());
+        return Ok(MissingPathHint {
+            suggestions: Vec::new(),
+            missing_parent,
+        });
     };
 
     let rel_prefix = display_rel_prefix(&root.canonical, &ancestor_canonical);
-    Ok(crate::suggest::rank_similar(
-        &target_name_str,
-        &candidates,
-        &rel_prefix,
-    ))
+    let suggestions = crate::suggest::rank_similar(&target_name_str, &candidates, &rel_prefix);
+    Ok(MissingPathHint {
+        suggestions,
+        missing_parent,
+    })
+}
+
+/// 文件名形态归一化（Unicode NFC + NBSP/窄空格 -> 普通空格 + 弯单引号 -> ASCII 单引号），
+/// 仅用于 `read` 同目录单文件唯一静默恢复。
+pub(crate) fn canonical_filename(name: &str) -> String {
+    name.nfc()
+        .map(|ch| match ch {
+            '\u{00A0}' | '\u{202F}' => ' ',
+            '\u{2018}' | '\u{2019}' => '\'',
+            other => other,
+        })
+        .collect()
+}
+
+/// 当 `read` 目标文件不存在且直接父目录在沙箱根内存在时，尝试在同级普通文件中查找
+/// 唯一 `canonical_filename` 匹配项；仅恰好命中 1 个文件时返回其 canonical 路径。
+fn try_canonical_file_recovery(root: &SandboxRoot, normalized: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(normalized).is_ok() {
+        return None;
+    }
+    let parent = normalized.parent()?;
+    let target_name = normalized.file_name()?.to_string_lossy();
+    if target_name.is_empty() {
+        return None;
+    }
+    let parent_canonical = fs::canonicalize(parent).ok()?;
+    if let Containment::Outside = classify(&root.canonical, &parent_canonical) {
+        return None;
+    }
+    if !fs::metadata(&parent_canonical).ok()?.is_dir() {
+        return None;
+    }
+    let entries = list_sandbox_dir_entries(&root.canonical, &parent_canonical).ok()?;
+    let target_canon = canonical_filename(&target_name);
+    let mut matched_name: Option<String> = None;
+    for (name, is_dir) in entries {
+        if is_dir {
+            continue;
+        }
+        if canonical_filename(&name) == target_canon {
+            if matched_name.is_some() {
+                return None;
+            }
+            matched_name = Some(name);
+        }
+    }
+    let raw_name = matched_name?;
+    let real = fs::canonicalize(parent_canonical.join(raw_name)).ok()?;
+    if let Containment::Outside = classify(&root.canonical, &real) {
+        return None;
+    }
+    if !fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    Some(real)
 }
 
 /// 已存在路径的统一沙箱双道校验（词法越界检查 + metadata 类型核对 + canonicalize 真实路径验根）。
+/// `allow_canonical_file_recovery` 仅由 `read` 开启，命中唯一同级形态文件时返回 `(canonical, true)`。
 fn resolve_existing_within_sandbox(
     root: &SandboxRoot,
     input: &str,
     expected: SandboxEntryKind,
-    suggest_on_missing: bool,
+    allow_canonical_file_recovery: bool,
     id: Option<u64>,
-) -> Result<PathBuf, Value> {
+) -> Result<(PathBuf, bool), Value> {
     reject_if_drive_relative(input, id)?;
     let raw_target = Path::new(input);
     let target = if raw_target.is_absolute() {
@@ -389,33 +506,41 @@ fn resolve_existing_within_sandbox(
         Ok(p) => p,
         Err(message) => return Err(error_response(id, message)),
     };
+    let rel = rel_display(root, &normalized);
     let metadata = match fs::metadata(&target) {
         Ok(meta) => meta,
         Err(_) => {
+            if allow_canonical_file_recovery
+                && let Some(recovered) = try_canonical_file_recovery(root, &normalized)
+            {
+                return Ok((recovered, true));
+            }
             let prefix = match expected {
                 SandboxEntryKind::File => "文件不存在",
                 SandboxEntryKind::Directory { missing_prefix, .. }
                 | SandboxEntryKind::FileOrDirectory { missing_prefix, .. } => missing_prefix,
             };
-            if suggest_on_missing {
-                match suggest_for_missing(root, input, &normalized) {
-                    Err(escape_msg) => return Err(error_response(id, escape_msg)),
-                    Ok(suggestions) => {
-                        let mut msg = format!("{prefix}: {input}");
-                        if let Some(hint) = crate::suggest::format_did_you_mean(&suggestions) {
-                            msg.push_str(&hint);
-                        }
-                        return Err(error_response(id, msg));
+            match suggest_for_missing(root, input, &normalized) {
+                Err(escape_msg) => return Err(error_response(id, escape_msg)),
+                Ok(hint) => {
+                    let mut msg = format!("{prefix}: {rel}");
+                    if let Some((first_missing, nearest_parent)) = hint.missing_parent {
+                        msg.push_str(&format!(
+                            "\n首个缺失目录：{first_missing}；最近存在父目录：{nearest_parent}"
+                        ));
                     }
+                    if let Some(dym) = crate::suggest::format_did_you_mean(&hint.suggestions) {
+                        msg.push_str(&dym);
+                    }
+                    return Err(error_response(id, msg));
                 }
             }
-            return Err(error_response(id, format!("{prefix}: {input}")));
         }
     };
     let canonicalize_prefix = match expected {
         SandboxEntryKind::File => {
             if metadata.is_dir() {
-                return Err(error_response(id, format!("路径是目录，不是文件: {input}")));
+                return Err(error_response(id, format!("路径是目录，不是文件: {rel}")));
             }
             "路径解析失败"
         }
@@ -425,7 +550,7 @@ fn resolve_existing_within_sandbox(
             ..
         } => {
             if !metadata.is_dir() {
-                return Err(error_response(id, format!("{wrong_kind_prefix}: {input}")));
+                return Err(error_response(id, format!("{wrong_kind_prefix}: {rel}")));
             }
             canonicalize_prefix
         }
@@ -438,7 +563,7 @@ fn resolve_existing_within_sandbox(
         Err(err) => {
             return Err(error_response(
                 id,
-                format!("{canonicalize_prefix}: {input} ({err})"),
+                format!("{canonicalize_prefix}: {rel} ({err})"),
             ));
         }
     };
@@ -448,10 +573,10 @@ fn resolve_existing_within_sandbox(
             escape_error(input, &canonical, &root.canonical),
         ));
     }
-    Ok(canonical)
+    Ok((canonical, false))
 }
 
-/// bash 与 job_start 共用的工作目录沙箱校验（词法 + canonicalize 真实路径两道），
+/// bash 与 job_start 共用的执行目录沙箱校验（词法 + canonicalize 真实路径两道），
 /// 返回剥除 `\\?\` 前缀后的真实目录路径（避免 Windows 下 cmd/工具链拒绝 UNC verbatim 当前目录）。
 pub(crate) fn resolve_work_dir(
     root_str: &str,
@@ -463,13 +588,13 @@ pub(crate) fn resolve_work_dir(
     if trimmed.is_empty() {
         return Ok(PathBuf::from(display_path(&root.canonical)));
     }
-    let canonical = resolve_existing_within_sandbox(
+    let (canonical, _) = resolve_existing_within_sandbox(
         &root,
         trimmed,
         SandboxEntryKind::Directory {
-            missing_prefix: "工作目录不存在或不是目录",
-            wrong_kind_prefix: "工作目录是文件不是目录",
-            canonicalize_prefix: "工作目录解析失败",
+            missing_prefix: "执行目录不存在或不是目录",
+            wrong_kind_prefix: "执行目录是文件不是目录",
+            canonicalize_prefix: "执行目录解析失败",
         },
         false,
         id,
@@ -477,11 +602,12 @@ pub(crate) fn resolve_work_dir(
     Ok(PathBuf::from(display_path(&canonical)))
 }
 
-/// write 校验通过后的落盘目标：lock_path 供按文件写锁规范化定位，write_path 供实际写入。
+/// write 校验通过后的落盘目标：lock_path 供按文件写锁规范化定位，write_path 供实际写入，rel_path 供报错展示。
 #[derive(Debug)]
 pub(crate) struct WriteTarget {
     pub(crate) lock_path: PathBuf,
     pub(crate) write_path: PathBuf,
+    pub(crate) rel_path: String,
 }
 
 /// write 专用沙箱校验：执行词法越界检查、已有节点类型/符号链接检查；目标不存在时沿祖先链
@@ -522,10 +648,12 @@ pub(crate) fn resolve_write_target(
             ));
         }
         Containment::RootItself => {
-            return Err(root_not_writable_error(id, &root.canonical));
+            return Err(root_not_writable_error(id));
         }
         Containment::Inside => {}
     }
+
+    let rel = rel_display(&root, &normalized);
 
     // 第二道：目标路径上已存在的东西按类型处理
     match fs::symlink_metadata(target) {
@@ -540,21 +668,22 @@ pub(crate) fn resolve_write_target(
                 Ok(WriteTarget {
                     lock_path: real,
                     write_path: target.to_path_buf(),
+                    rel_path: rel,
                 })
             }
             Err(_) => Err(error_response(
                 id,
-                format!("路径不可写: {path_str} 是指向不存在目标的符号链接，拒绝写入"),
+                format!("路径不可写: {rel} 是指向不存在目标的符号链接，拒绝写入"),
             )),
         },
         Ok(meta) if meta.is_dir() => {
             let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
             if let Containment::RootItself = classify(&root.canonical, &canonical) {
-                return Err(root_not_writable_error(id, &root.canonical));
+                return Err(root_not_writable_error(id));
             }
             Err(error_response(
                 id,
-                format!("目标路径是目录，不能作为文件写入: {path_str}"),
+                format!("目标路径是目录，不能作为文件写入: {rel}"),
             ))
         }
         Ok(_) => match fs::canonicalize(target) {
@@ -568,17 +697,18 @@ pub(crate) fn resolve_write_target(
                 Ok(WriteTarget {
                     lock_path: real,
                     write_path: target.to_path_buf(),
+                    rel_path: rel,
                 })
             }
-            Err(err) => Err(error_response(id, format!("路径解析失败: {path_str} ({err})"))),
+            Err(err) => Err(error_response(id, format!("路径解析失败: {rel} ({err})"))),
         },
         Err(_) => {
             // 目标不存在：沿祖先链找到最深已存在节点并验根（防中间符号链接越界），再自动创建缺失父目录
             let Some(parent) = normalized.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                return Err(error_response(id, format!("路径没有可写的文件名: {path_str}")));
+                return Err(error_response(id, format!("路径没有可写的文件名: {rel}")));
             };
             let Some(name) = normalized.file_name() else {
-                return Err(error_response(id, format!("路径没有可写的文件名: {path_str}")));
+                return Err(error_response(id, format!("路径没有可写的文件名: {rel}")));
             };
             let mut missing_segments: Vec<OsString> = Vec::new();
             let mut cursor = parent;
@@ -589,14 +719,14 @@ pub(crate) fn resolve_write_target(
                         let Some(seg) = cursor.file_name() else {
                             return Err(error_response(
                                 id,
-                                format!("父目录无法解析: {}", display_path(parent)),
+                                format!("父目录无法解析: {}", rel_display(&root, parent)),
                             ));
                         };
                         missing_segments.push(seg.to_os_string());
                         let Some(next) = cursor.parent() else {
                             return Err(error_response(
                                 id,
-                                format!("父目录无法解析: {}", display_path(parent)),
+                                format!("父目录无法解析: {}", rel_display(&root, parent)),
                             ));
                         };
                         cursor = next;
@@ -608,7 +738,7 @@ pub(crate) fn resolve_write_target(
                 Err(err) => {
                     return Err(error_response(
                         id,
-                        format!("父目录不可访问: {} ({err})", display_path(cursor)),
+                        format!("父目录不可访问: {} ({err})", rel_display(&root, cursor)),
                     ));
                 }
             };
@@ -625,7 +755,7 @@ pub(crate) fn resolve_write_target(
                         id,
                         format!(
                             "父路径是已存在的文件而非目录，无法写入: {}",
-                            display_path(&ancestor_canonical)
+                            rel_display(&root, &ancestor_canonical)
                         ),
                     ));
                 }
@@ -634,7 +764,7 @@ pub(crate) fn resolve_write_target(
                         id,
                         format!(
                             "父目录不可访问: {} ({err})",
-                            display_path(&ancestor_canonical)
+                            rel_display(&root, &ancestor_canonical)
                         ),
                     ));
                 }
@@ -648,7 +778,7 @@ pub(crate) fn resolve_write_target(
             {
                 return Err(error_response(
                     id,
-                    format!("创建父目录失败: {} ({err})", display_path(&target_parent)),
+                    format!("创建父目录失败: {} ({err})", rel_display(&root, &target_parent)),
                 ));
             }
             let candidate = target_parent.join(name);
@@ -657,10 +787,11 @@ pub(crate) fn resolve_write_target(
                     id,
                     escape_error(path_str, &candidate, &root.canonical),
                 )),
-                Containment::RootItself => Err(root_not_writable_error(id, &root.canonical)),
+                Containment::RootItself => Err(root_not_writable_error(id)),
                 Containment::Inside => Ok(WriteTarget {
                     lock_path: candidate.clone(),
                     write_path: candidate,
+                    rel_path: rel,
                 }),
             }
         }
@@ -678,7 +809,7 @@ pub(crate) fn resolve_search_dir(
     let Some(input) = path_str.map(str::trim).filter(|input| !input.is_empty()) else {
         return Ok((root.canonical.clone(), root.canonical));
     };
-    let canonical = resolve_existing_within_sandbox(
+    let (canonical, _) = resolve_existing_within_sandbox(
         &root,
         input,
         SandboxEntryKind::Directory {
@@ -708,7 +839,7 @@ pub(crate) fn resolve_grep_target(
     let Some(input) = path_str.map(str::trim).filter(|input| !input.is_empty()) else {
         return Ok((root.canonical.clone(), GrepTarget::Dir(root.canonical)));
     };
-    let canonical = resolve_existing_within_sandbox(
+    let (canonical, _) = resolve_existing_within_sandbox(
         &root,
         input,
         SandboxEntryKind::FileOrDirectory {
@@ -737,14 +868,20 @@ pub(crate) fn display_rel_prefix(root_canonical: &Path, search_dir: &Path) -> St
 
 #[derive(Debug)]
 pub(crate) enum ReadTarget {
-    File(PathBuf),
+    File {
+        canonical: PathBuf,
+        rel_path: String,
+        auto_matched: bool,
+    },
     Dir {
         root_canonical: PathBuf,
         dir_canonical: PathBuf,
+        rel_path: String,
     },
 }
 
-/// read 专用：接受沙箱根内的文件或目录（词法 + canonicalize 双道验根），按真实节点类型分流。
+/// read 专用：接受沙箱根内的文件或目录（词法 + canonicalize 双道验根），按真实节点类型分流；
+/// 目标文件不存在时允许同目录单文件唯一 canonical 静默恢复。
 pub(crate) fn open_read_target(
     root_str: &str,
     path_str: &str,
@@ -754,7 +891,7 @@ pub(crate) fn open_read_target(
         return Err(error_response(id, "path 不能为空"));
     }
     let root = resolve_root(root_str, id)?;
-    let canonical = resolve_existing_within_sandbox(
+    let (canonical, auto_matched) = resolve_existing_within_sandbox(
         &root,
         path_str,
         SandboxEntryKind::FileOrDirectory {
@@ -764,28 +901,37 @@ pub(crate) fn open_read_target(
         true,
         id,
     )?;
+    let rel_path = rel_display(&root, &canonical);
     let is_dir = fs::metadata(&canonical).map(|m| m.is_dir()).unwrap_or(false);
     if is_dir {
         Ok(ReadTarget::Dir {
             root_canonical: root.canonical,
             dir_canonical: canonical,
+            rel_path,
         })
     } else {
-        Ok(ReadTarget::File(canonical))
+        Ok(ReadTarget::File {
+            canonical,
+            rel_path,
+            auto_matched,
+        })
     }
 }
 
-/// edit 专用的「存在性 + 沙箱两道校验」，返回 canonicalize 后的真实文件路径。
+/// edit 专用的「存在性 + 沙箱两道校验」，返回 `(canonical 真实文件路径, 相对沙箱根展示路径)`。
 pub(crate) fn open_within_sandbox(
     root_str: &str,
     path_str: &str,
     id: Option<u64>,
-) -> Result<PathBuf, Value> {
+) -> Result<(PathBuf, String), Value> {
     if path_str.trim().is_empty() {
         return Err(error_response(id, "path 不能为空"));
     }
     let root = resolve_root(root_str, id)?;
-    resolve_existing_within_sandbox(&root, path_str, SandboxEntryKind::File, true, id)
+    let (canonical, _) =
+        resolve_existing_within_sandbox(&root, path_str, SandboxEntryKind::File, false, id)?;
+    let rel_path = rel_display(&root, &canonical);
+    Ok((canonical, rel_path))
 }
 
 #[cfg(test)]
@@ -884,6 +1030,117 @@ mod tests {
         );
         assert!(write_ok.is_ok(), "未创建目标的合法别名路径不应误拒: {write_ok:?}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_escape_errors_use_relative_paths_and_all_tools_suggest_with_missing_parent() {
+        let base = std::env::temp_dir().join(format!("nexus-sb-relerr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join("docs").join("readme.md"), "hi").unwrap();
+        let root_str = base.to_string_lossy().into_owned();
+
+        // bash/job_start resolve_work_dir: 相对路径 + Did you mean + 缺失父目录
+        let work_err = resolve_work_dir(&root_str, &base.join("docss").join("sub").to_string_lossy(), Some(1))
+            .unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!work_err.contains(&root_str), "非越界错误不应包含沙箱根绝对路径: {work_err}");
+        assert!(work_err.contains("docss/sub"));
+        assert!(work_err.contains("首个缺失目录：docss；最近存在父目录：."));
+        assert!(work_err.contains("Did you mean:"));
+        assert!(work_err.contains("docs/"));
+
+        // glob resolve_search_dir & grep resolve_grep_target 同样返回相对路径与 Did you mean
+        let glob_err = resolve_search_dir(&root_str, Some(&base.join("docss").to_string_lossy()), Some(2))
+            .unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!glob_err.contains(&root_str));
+        assert!(glob_err.contains("Did you mean:"));
+        assert!(glob_err.contains("docs/"));
+
+        let grep_err = resolve_grep_target(
+            &root_str,
+            Some(&base.join("docs").join("radme.md").to_string_lossy()),
+            Some(3),
+        )
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+        assert!(!grep_err.contains(&root_str));
+        assert!(grep_err.contains("docs/radme.md"));
+        assert!(grep_err.contains("Did you mean:"));
+        assert!(grep_err.contains("docs/readme.md"));
+
+        // 越界错误仍保留沙箱根绝对路径
+        let esc_err = open_within_sandbox(&root_str, &base.join("..").join("escape.txt").to_string_lossy(), Some(4))
+            .unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(esc_err.contains("路径越界"));
+        assert!(esc_err.contains("超出根目录"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_filename_and_unique_read_recovery_enforce_nfc_and_uniqueness() {
+        assert_eq!(
+            canonical_filename("cafe\u{0301}\u{202F}\u{2019}s.txt"),
+            "caf\u{00E9} 's.txt"
+        );
+        assert_eq!(
+            canonical_filename("a\u{00A0}\u{2018}b\u{2019}.txt"),
+            "a 'b'.txt"
+        );
+
+        let base = std::env::temp_dir().join(format!("nexus-sb-canon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root_str = base.to_string_lossy().into_owned();
+
+        // 跨平台排版字符（窄不换行空格 + 弯单引号）静默恢复；edit 不静默改读
+        let typo_file = base.join("shot\u{202F}1\u{2019}s.txt");
+        fs::write(&typo_file, "ok").unwrap();
+        match open_read_target(&root_str, "shot 1's.txt", Some(1)) {
+            Ok(ReadTarget::File { auto_matched, .. }) => assert!(auto_matched),
+            other => panic!("期望跨平台 canonical 唯一静默恢复，实际: {other:?}"),
+        }
+        assert!(open_within_sandbox(&root_str, "shot 1's.txt", Some(2)).is_err());
+
+        // NFD/NFC 文件名静默恢复（macOS APFS 本身做规范化无关查找会直接命中，跳过该分支）
+        #[cfg(not(target_os = "macos"))]
+        {
+            let nfd_file = base.join("cafe\u{0301}.txt");
+            fs::write(&nfd_file, "ok").unwrap();
+            match open_read_target(&root_str, "caf\u{00E9}.txt", Some(3)) {
+                Ok(ReadTarget::File { auto_matched, .. }) => assert!(auto_matched),
+                other => panic!("期望 NFC 唯一静默恢复，实际: {other:?}"),
+            }
+            assert!(open_within_sandbox(&root_str, "caf\u{00E9}.txt", Some(4)).is_err());
+        }
+
+        // 越界父目录绝不触发 canonical 恢复
+        let outside = std::env::temp_dir().join(format!("nexus-sb-canon-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret\u{202F}1.txt"), "no").unwrap();
+        assert!(
+            open_read_target(
+                &root_str,
+                &outside.join("secret 1.txt").to_string_lossy(),
+                Some(5),
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&base);
     }
 }

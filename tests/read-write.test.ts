@@ -287,20 +287,40 @@ describe("read/write 工具", () => {
       const bomRes = await callRead(session.client, { path: "with-bom.txt" });
       expectOk(bomRes);
       const bomLines = textOf(bomRes).split("\n");
+      expect(bomLines[0]).toContain("UTF-8 BOM");
+      expect(bomLines[0]).not.toContain("CRLF");
       expect(bomLines[1]).toBe("     1\t首行");
       expect(bomLines[2]).toBe("     2\t\uFEFF次行");
+
+      // CRLF 文件按需标注 CRLF，普通无 BOM 的 LF 文件不加额外噪声
+      const crlfFile = path.join(root, "with-crlf.txt");
+      writeFileSync(crlfFile, "line1\r\nline2\r\n", "utf8");
+      const crlfRes = await callRead(session.client, { path: "with-crlf.txt" });
+      expectOk(crlfRes);
+      expect(textOf(crlfRes).split("\n")[0]).toContain("CRLF");
+      expect(textOf(crlfRes).split("\n")[0]).not.toContain("UTF-8 BOM");
+
+      const plainLf = path.join(root, "plain-lf.txt");
+      writeFileSync(plainLf, "a\nb\n", "utf8");
+      const plainLfRes = await callRead(session.client, { path: "plain-lf.txt" });
+      expectOk(plainLfRes);
+      expect(textOf(plainLfRes).split("\n")[0]).toBe("[文件 plain-lf.txt | 第 1-2 行，共 2 行]");
 
       const onlyBom = path.join(root, "only-bom.txt");
       writeFileSync(onlyBom, Buffer.from([0xef, 0xbb, 0xbf]));
       const onlyBomRes = await callRead(session.client, { path: "only-bom.txt" });
       expectOk(onlyBomRes);
       expect(textOf(onlyBomRes)).toContain("空文件");
+      expect(textOf(onlyBomRes)).toContain("UTF-8 BOM");
 
       const nulFile = path.join(root, "nul-binary.dat");
-      writeFileSync(nulFile, Buffer.from("valid-utf8\0tail", "utf8"));
+      const nulPayload = Buffer.from("valid-utf8\0tail", "utf8");
+      writeFileSync(nulFile, nulPayload);
       const nulRes = await callRead(session.client, { path: "nul-binary.dat" });
       expect(nulRes.isError).toBe(true);
       expect(textOf(nulRes)).toMatch(/二进制|NUL/);
+      expect(textOf(nulRes)).toContain(`${nulPayload.length} 字节`);
+      expect(textOf(nulRes)).toContain("bash");
 
       const nonUtf8 = path.join(root, "non-utf8.dat");
       writeFileSync(nonUtf8, Buffer.from([0xff, 0xfe, 0x41, 0x9a]));
@@ -336,11 +356,11 @@ describe("read/write 工具", () => {
       expect(textOf(rootList).split("\n")[0]).toMatch(/^\[目录 \. \| 第 1-/);
       expect(textOf(rootList)).toContain("list-demo/");
 
-      // 子目录排序与非递归
+      // 子目录排序与非递归（目录头注明包含隐藏与 gitignore 条目）
       const subList = await callRead(session.client, { path: "list-demo" });
       expectOk(subList);
       const lines = textOf(subList).split("\n");
-      expect(lines[0]).toBe("[目录 list-demo | 第 1-6 项，共 6 项]");
+      expect(lines[0]).toBe("[目录 list-demo | 第 1-6 项，共 6 项（包含隐藏与 gitignore 条目）]");
       expect(lines.slice(1)).toEqual([
         ".hidden-dir/",
         "adir/",
@@ -378,11 +398,59 @@ describe("read/write 工具", () => {
       const p1 = await callRead(session.client, { path: "paged-205" });
       expectOk(p1);
       expect(textOf(p1).split("\n")[0]).toBe(
-        "[目录 paged-205 | 第 1-200 项，共 205 项；用 offset=201 继续]",
+        "[目录 paged-205 | 第 1-200 项，共 205 项（包含隐藏与 gitignore 条目）；用 offset=201 继续]",
       );
       const p2 = await callRead(session.client, { path: "paged-205", offset: 201 });
       expectOk(p2);
-      expect(textOf(p2).split("\n")[0]).toBe("[目录 paged-205 | 第 201-205 项，共 205 项]");
+      expect(textOf(p2).split("\n")[0]).toBe(
+        "[目录 paged-205 | 第 201-205 项，共 205 项（包含隐藏与 gitignore 条目）]",
+      );
+    },
+  );
+
+  it(
+    "read 同目录单文件唯一 canonical（弯引号/NBSP）静默恢复并在首行注明真实路径；多候选或目录不静默改读，edit 不静默改读",
+    { timeout: 15_000 },
+    async () => {
+      const dir = path.join(root, "canon-demo");
+      mkdirSync(dir, { recursive: true });
+      // 含窄不换行空格 \u202F 与弯单引号 \u2019 的文件
+      const realName = "Screenshot\u202F2026\u2019s.txt";
+      writeFileSync(path.join(dir, realName), "canonical-hit\n", "utf8");
+
+      const okRes = await callRead(session.client, { path: "canon-demo/Screenshot 2026's.txt" });
+      expectOk(okRes);
+      const okLines = textOf(okRes).split("\n");
+      expect(okLines[0]).toContain(`canon-demo/${realName}`);
+      expect(okLines[0]).toContain("自动匹配");
+      expect(okLines[1]).toContain("canonical-hit");
+
+      // edit 不做静默改读
+      const editMiss = (await session.client.callTool({
+        name: "edit",
+        arguments: {
+          path: "canon-demo/Screenshot 2026's.txt",
+          old_string: "canonical-hit",
+          new_string: "changed",
+        },
+      })) as ToolResult;
+      expect(editMiss.isError).toBe(true);
+      expect(textOf(editMiss)).toContain("不存在");
+
+      // 同目录存在 >=2 个 canonical 命中时不静默改读
+      const ambDir = path.join(root, "canon-ambig");
+      mkdirSync(ambDir, { recursive: true });
+      writeFileSync(path.join(ambDir, "note\u00A01.txt"), "a\n", "utf8");
+      writeFileSync(path.join(ambDir, "note\u202F1.txt"), "b\n", "utf8");
+      const ambRes = await callRead(session.client, { path: "canon-ambig/note 1.txt" });
+      expect(ambRes.isError).toBe(true);
+      expect(textOf(ambRes)).toContain("不存在");
+
+      // 命中目标为目录时不静默改读
+      mkdirSync(path.join(ambDir, "dir\u202Fname"), { recursive: true });
+      const dirRes = await callRead(session.client, { path: "canon-ambig/dir name" });
+      expect(dirRes.isError).toBe(true);
+      expect(textOf(dirRes)).toContain("不存在");
     },
   );
 
@@ -409,11 +477,48 @@ describe("read/write 工具", () => {
       expect(suggestions.length).toBeGreaterThanOrEqual(1);
       expect(suggestions.length).toBeLessThanOrEqual(3);
 
-      // 拼错子目录名
+      // 拼错子目录名：同时提示首个缺失目录与最近存在父目录
       const typoDir = await callRead(session.client, { path: "dym-scr/config.ts" });
       expect(typoDir.isError).toBe(true);
-      expect(textOf(typoDir)).toContain("Did you mean");
-      expect(textOf(typoDir)).toContain("dym-src/");
+      const typoDirText = textOf(typoDir);
+      expect(typoDirText).toContain("Did you mean");
+      expect(typoDirText).toContain("dym-src/");
+      expect(typoDirText).toContain("首个缺失目录：dym-scr");
+      expect(typoDirText).toContain("最近存在父目录：.");
+      // 非越界报错统一使用相对正斜杠路径，不回显沙箱根绝对路径
+      expect(typoDirText).not.toContain(root);
+      expect(typoDirText).toContain("dym-scr/config.ts");
+
+      // 多级缺失父目录：点明首个缺失目录与最近存在父目录
+      const deepMissing = await callRead(session.client, { path: "dym-src/no-sub/deep/file.ts" });
+      expect(deepMissing.isError).toBe(true);
+      const deepText = textOf(deepMissing);
+      expect(deepText).toContain("首个缺失目录：dym-src/no-sub");
+      expect(deepText).toContain("最近存在父目录：dym-src");
+      expect(deepText).not.toContain(root);
+
+      // 必填 path 传字面量 "null" / "undefined" 不静默回退到沙箱根
+      const literalNull = await callRead(session.client, { path: "null" });
+      expect(literalNull.isError).toBe(true);
+      expect(textOf(literalNull)).toContain("null");
+
+      // 报错文本超过 4 KB 时做 UTF-8 安全中间截断，绝不切碎中文
+      const { truncateMiddleUtf8, MAX_ERROR_BYTES } = await import("../src/errorFormat.js");
+      const longCn = `开头：${"汉".repeat(2000)}：结尾`;
+      const trunc = truncateMiddleUtf8(longCn, MAX_ERROR_BYTES);
+      expect(Buffer.byteLength(trunc, "utf8")).toBeLessThanOrEqual(MAX_ERROR_BYTES);
+      expect(trunc).toContain("... 已省略 ");
+      expect(trunc).toContain(" 字节 ...");
+      expect(trunc.startsWith("开头：汉")).toBe(true);
+      expect(trunc.endsWith("汉：结尾")).toBe(true);
+      expect(trunc).not.toContain("\uFFFD");
+
+      // 协议层超长盘符相对路径报错经 4 KB 截断
+      const hugeDriveBad = `C:${"汉".repeat(2000)}`;
+      const driveTrunc = await callRead(session.client, { path: hugeDriveBad });
+      expect(driveTrunc.isError).toBe(true);
+      expect(Buffer.byteLength(textOf(driveTrunc), "utf8")).toBeLessThanOrEqual(MAX_ERROR_BYTES);
+      expect(textOf(driveTrunc)).toContain("... 已省略 ");
     },
   );
 
@@ -569,14 +674,20 @@ describe("read/write 工具", () => {
       expect(textOf(created)).toContain("已新建");
       expect(textOf(created)).toContain(target);
       expect(textOf(created)).toContain("2 字节");
+      expect(textOf(created)).toContain("共 1 行");
       // 新建文件不额外加 BOM
       expect(readFileSync(path.join(root, target))).toEqual(Buffer.from("v1", "utf8"));
 
-      const overwritten = await callWrite(session.client, { path: target, content: "v2-updated" });
+      const overwritten = await callWrite(session.client, { path: target, content: "v2\nline2\n" });
       expectOk(overwritten);
       expect(textOf(overwritten)).toContain("已覆盖");
       expect(textOf(overwritten)).toContain(target);
-      expect(textOf(overwritten)).toContain("10 字节");
+      expect(textOf(overwritten)).toContain("9 字节");
+      expect(textOf(overwritten)).toContain("共 2 行");
+
+      const emptyWrite = await callWrite(session.client, { path: "empty-write.txt", content: "" });
+      expectOk(emptyWrite);
+      expect(textOf(emptyWrite)).toContain("共 0 行");
 
       // 带 UTF-8 BOM 的已有文件：覆写无 BOM 内容时保留单个 BOM
       const bomFile = path.join(root, "with-bom.txt");

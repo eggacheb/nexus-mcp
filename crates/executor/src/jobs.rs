@@ -54,10 +54,111 @@ pub struct JobStartRequest {
     pub policy: Option<crate::command_policy::CommandPolicySpec>,
 }
 
+/// 任务概览与上限报错中单条命令摘要的最大字符数
+const MAX_COMMAND_SUMMARY_CHARS: usize = 80;
+
+/// 按 AGENTS.md 脱敏规则清洗命令摘要：折叠空白、遮蔽敏感环境变量/参数值/Bearer/URL 内嵌凭证/Authorization，并截断到 80 字符。
+pub(crate) fn redact_command_summary(command: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+
+    for raw in command.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("authorization") {
+            tokens.push("[REDACTED]".to_string());
+            redact_next = true;
+            continue;
+        }
+        let stripped = lower.trim_matches(|c: char| matches!(c, '"' | '\'' | ':' | ';'));
+        if stripped == "bearer" {
+            tokens.push(if redact_next {
+                "[REDACTED]".to_string()
+            } else {
+                "Bearer".to_string()
+            });
+            redact_next = true;
+            continue;
+        }
+        if redact_next {
+            tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if matches!(
+            stripped,
+            "--token"
+                | "--password"
+                | "--passwd"
+                | "--secret"
+                | "--api-key"
+                | "--apikey"
+                | "--access-token"
+                | "--auth"
+                | "--user"
+                | "-u"
+                | "-p"
+        ) {
+            tokens.push(raw.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some(scheme_pos) = raw.find("://") {
+            let after_scheme = &raw[scheme_pos + 3..];
+            let authority_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
+            if let Some(at_pos) = after_scheme[..authority_end].find('@') {
+                let prefix = &raw[..scheme_pos + 3];
+                let host_rest = &after_scheme[at_pos + 1..];
+                tokens.push(format!("{prefix}[REDACTED]@{host_rest}"));
+                continue;
+            }
+        }
+        if let Some(eq) = raw.find('=') {
+            let key = &raw[..eq];
+            let key_lower = key.to_ascii_lowercase();
+            let is_sensitive_key = [
+                "token",
+                "password",
+                "passwd",
+                "secret",
+                "key",
+                "auth",
+                "credential",
+                "cookie",
+            ]
+            .iter()
+            .any(|kw| key_lower.contains(kw));
+            if is_sensitive_key {
+                tokens.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        tokens.push(raw.to_string());
+    }
+
+    let joined = tokens.join(" ");
+    let mut chars = joined.chars();
+    let mut summary: String = chars.by_ref().take(MAX_COMMAND_SUMMARY_CHARS).collect();
+    if chars.next().is_some() {
+        summary.push_str("...");
+    }
+    summary
+}
+
+fn format_elapsed_brief(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    }
+}
+
 #[derive(Deserialize)]
 pub struct JobOutputRequest {
     pub id: u64,
-    pub job_id: String,
+    #[serde(default)]
+    pub job_id: Option<String>,
     pub offset: Option<u64>,
     #[serde(default = "default_job_max_output_bytes")]
     pub max_output_bytes: u64,
@@ -75,12 +176,12 @@ pub struct JobKillRequest {
 }
 
 /// 任务状态。Running 期间子进程由监控线程盯着；Exited 后只留输出汇聚器、退出码与终止原因。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum JobState {
     Running,
     Exited {
         exit_code: Option<i32>,
-        terminated_reason: Option<&'static str>,
+        terminated_reason: Option<String>,
         elapsed_ms: u64,
     },
 }
@@ -88,6 +189,7 @@ enum JobState {
 /// 任务记录。Arc 共享：注册表管生死，监控线程写状态，output() 读输出汇聚器。
 struct Job {
     started_at: Instant,
+    command_summary: String,
     sink: Arc<Mutex<OutputSink>>,
     /// 运行中的子进程；只读已完成归档（如 bash 大输出落盘）为 None
     child: Mutex<Option<Child>>,
@@ -220,13 +322,51 @@ impl JobRegistry {
         self.register_spawned_job(request.id, spawned)
     }
 
+    /// 格式化当前运行中任务清单（供并发上限报错附带，便于模型立刻 job_kill）。
+    fn format_running_jobs_list(&self) -> String {
+        let mut running: Vec<(u64, u64, String)> = self
+            .jobs
+            .iter()
+            .filter_map(|(&id, job)| {
+                let state = job.state.lock().expect("任务状态锁不应中毒");
+                if matches!(*state, JobState::Running) {
+                    Some((
+                        id,
+                        job.started_at.elapsed().as_millis() as u64,
+                        job.command_summary.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        running.sort_by_key(|(id, _, _)| *id);
+        running
+            .into_iter()
+            .map(|(id, elapsed_ms, summary)| {
+                format!(
+                    "- job-{id}（已运行 {}）{}",
+                    format_elapsed_brief(elapsed_ms),
+                    summary
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn check_running_capacity(&mut self, id: Option<u64>) -> Result<(), Value> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
+            let active_list = self.format_running_jobs_list();
+            let detail = if active_list.is_empty() {
+                String::new()
+            } else {
+                format!("\n当前运行中任务：\n{active_list}")
+            };
             return Err(crate::error_response(
                 id,
                 format!(
-                    "运行中后台任务已达并发上限（{}），请先等待或用 job_kill 终止旧任务",
+                    "运行中后台任务已达并发上限（{}），请先等待或用 job_kill 终止旧任务{detail}",
                     self.max_running_jobs
                 ),
             ));
@@ -240,6 +380,7 @@ impl JobRegistry {
         let pid = spawned.pid;
         let job = Arc::new(Job {
             started_at: Instant::now(),
+            command_summary: spawned.command_summary,
             sink: spawned.sink,
             child: Mutex::new(Some(spawned.child)),
             reader_done: Mutex::new(spawned.reader_done),
@@ -257,7 +398,7 @@ impl JobRegistry {
         })
     }
 
-    /// 将超时未结束的前景 `bash` 无缝移交为运行中的后台任务；若已达并发上限则原样退回句柄供调用方降级树杀。
+    /// 将超时未结束的前景 `bash` 无缝移交为运行中的后台任务；若已达并发上限则原样退回句柄与运行中任务清单供调用方降级树杀。
     pub(crate) fn promote_running_bash(
         &mut self,
         started_at: Instant,
@@ -265,15 +406,18 @@ impl JobRegistry {
         child: Child,
         reader_done: Vec<mpsc::Receiver<()>>,
         job_guard: JobGuard,
-    ) -> Result<String, (Child, JobGuard)> {
+        command_summary: String,
+    ) -> Result<String, (Child, JobGuard, String)> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
-            return Err((child, job_guard));
+            let running_summary = self.format_running_jobs_list();
+            return Err((child, job_guard, running_summary));
         }
         self.next_id += 1;
         let job_id = self.next_id;
         let job = Arc::new(Job {
             started_at,
+            command_summary,
             sink,
             child: Mutex::new(Some(child)),
             reader_done: Mutex::new(reader_done),
@@ -291,14 +435,16 @@ impl JobRegistry {
         &mut self,
         sink: Arc<Mutex<OutputSink>>,
         exit_code: Option<i32>,
-        terminated_reason: Option<&'static str>,
+        terminated_reason: Option<String>,
         elapsed_ms: u64,
+        command_summary: String,
     ) -> String {
         self.reconcile_finished();
         self.next_id += 1;
         let job_id = self.next_id;
         let job = Arc::new(Job {
             started_at: Instant::now(),
+            command_summary,
             sink,
             child: Mutex::new(None),
             reader_done: Mutex::new(Vec::new()),
@@ -316,17 +462,80 @@ impl JobRegistry {
         format!("job-{job_id}")
     }
 
+    /// 生成当前运行中与近期已完成任务的精简概览（运行中排前，同类按 id 倒序）。
+    pub(crate) fn snapshot_overview(&mut self, req_id: u64) -> Value {
+        self.reconcile_finished();
+        let mut items: Vec<(bool, u64, Value)> = self
+            .jobs
+            .iter()
+            .map(|(&id, job)| {
+                let state = job.state.lock().expect("任务状态锁不应中毒").clone();
+                let total_bytes = job
+                    .sink
+                    .lock()
+                    .expect("输出缓冲锁不应中毒")
+                    .total_bytes();
+                let (is_running, status, exit_code, terminated_reason, elapsed_ms) = match state {
+                    JobState::Running => (
+                        true,
+                        "running",
+                        None,
+                        None,
+                        job.started_at.elapsed().as_millis() as u64,
+                    ),
+                    JobState::Exited {
+                        exit_code,
+                        terminated_reason,
+                        elapsed_ms,
+                    } => (false, "exited", exit_code, terminated_reason, elapsed_ms),
+                };
+                (
+                    is_running,
+                    id,
+                    json!({
+                        "job_id": format!("job-{id}"),
+                        "status": status,
+                        "exit_code": exit_code,
+                        "terminated_reason": terminated_reason,
+                        "elapsed_ms": elapsed_ms,
+                        "total_bytes": total_bytes,
+                        "command_summary": job.command_summary,
+                    }),
+                )
+            })
+            .collect();
+        // 运行中排前，同类按 id 倒序（最新任务在前）
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let running_count = items.iter().filter(|(is_running, _, _)| *is_running).count();
+        let jobs_json: Vec<Value> = items.into_iter().map(|(_, _, v)| v).collect();
+        json!({
+            "id": req_id,
+            "ok": true,
+            "mode": "overview",
+            "running_count": running_count,
+            "jobs": jobs_json,
+        })
+    }
+
     /// 读取任务输出（测试便捷入口；生产路径走 `handle_output` 在等待前释放注册表锁）。
     #[cfg(test)]
     pub fn output(&mut self, request: &JobOutputRequest) -> Value {
+        let Some(raw_job_id) = request
+            .job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return self.snapshot_overview(request.id);
+        };
         let id = Some(request.id);
-        let job = match self.resolve_job(id, &request.job_id) {
+        let job = match self.resolve_job(id, raw_job_id) {
             Ok(job) => job,
             Err(response) => return response,
         };
         let cancel = AtomicBool::new(false);
         wait_for_job_progress(&job, request, &cancel);
-        snapshot_job_output(&job, request)
+        snapshot_job_output(&job, request, raw_job_id)
     }
 
     /// 终止单个后台任务（测试直调独立注册表时使用；生产入口请走锁外树杀的 `handle_kill`）。
@@ -474,6 +683,7 @@ pub fn handle_kill(request: &JobKillRequest) -> Value {
 
 struct SpawnedJob {
     pid: u32,
+    command_summary: String,
     sink: Arc<Mutex<OutputSink>>,
     child: Child,
     reader_done: Vec<mpsc::Receiver<()>>,
@@ -526,6 +736,7 @@ fn spawn_job_process(
     crate::shell_ops::drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
     Ok(SpawnedJob {
         pid,
+        command_summary: redact_command_summary(&request.command),
         sink,
         child,
         reader_done: vec![stdout_rx, stderr_rx],
@@ -534,7 +745,7 @@ fn spawn_job_process(
 }
 
 fn terminate_single_job(job: &Job, request: &JobKillRequest) -> Value {
-    let state = *job.state.lock().expect("任务状态锁不应中毒");
+    let state = job.state.lock().expect("任务状态锁不应中毒").clone();
     if let JobState::Exited {
         exit_code,
         terminated_reason,
@@ -562,18 +773,33 @@ fn terminate_single_job(job: &Job, request: &JobKillRequest) -> Value {
     })
 }
 
-/// 并发安全的 job_output 入口：仅在查找任务时短暂持有注册表锁，等待阶段释放锁，
+/// 独立概览子函数：省略 job_id 时走 control 车道立刻返回当前运行中与近期已完成任务的精简概览。
+fn list_jobs_overview(req_id: u64) -> Value {
+    let mut reg = registry().lock().expect("任务注册表锁不应中毒");
+    reg.snapshot_overview(req_id)
+}
+
+/// 并发安全的 job_output 入口：省略 job_id 时直接分流至独立概览子函数；
+/// 传入 job_id 时仅在查找任务时短暂持有注册表锁，等待阶段释放锁，
 /// 避免带 `wait_ms` 的查询阻塞 `job_start` / `job_kill` / 无等待 `job_output`。
 pub fn handle_output(request: &JobOutputRequest, cancel: &AtomicBool) -> Value {
+    let Some(raw_job_id) = request
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return list_jobs_overview(request.id);
+    };
     let job = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-        match reg.resolve_job(Some(request.id), &request.job_id) {
+        match reg.resolve_job(Some(request.id), raw_job_id) {
             Ok(job) => job,
             Err(response) => return response,
         }
     };
     wait_for_job_progress(&job, request, cancel);
-    snapshot_job_output(&job, request)
+    snapshot_job_output(&job, request, raw_job_id)
 }
 
 /// 当 `wait_ms > 0` 且任务仍在运行时短等待：
@@ -626,11 +852,11 @@ fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cancel: &AtomicB
     }
 }
 
-fn snapshot_job_output(job: &Job, request: &JobOutputRequest) -> Value {
+fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_str: &str) -> Value {
     // 先读任务状态再拍输出快照：若已 Exited 则输出已最终落定，末尾残缺 UTF-8 序列不再挂起等待
     let (is_running, status, exit_code, terminated_reason, elapsed_ms) = {
-        let state = job.state.lock().expect("任务状态锁不应中毒");
-        match *state {
+        let state = job.state.lock().expect("任务状态锁不应中毒").clone();
+        match state {
             JobState::Running => (
                 true,
                 "running",
@@ -656,7 +882,7 @@ fn snapshot_job_output(job: &Job, request: &JobOutputRequest) -> Value {
 
     json!({
         "id": request.id, "ok": true,
-        "job_id": request.job_id,
+        "job_id": job_id_str,
         "status": status,
         "exit_code": exit_code,
         "terminated_reason": terminated_reason,
@@ -678,7 +904,7 @@ fn parse_job_id(raw: &str) -> Option<u64> {
 
 /// 任务监控线程：轮询子进程退出 → 宽限内等输出泵收尾 → 标记最终状态。
 fn monitor(job: Arc<Job>) {
-    let raw_exit_code = loop {
+    let raw_status = loop {
         thread::sleep(Duration::from_millis(crate::shell_ops::POLL_INTERVAL_MS));
         let Ok(mut guard) = job.child.lock() else {
             // 锁中毒说明注册表侧已经放弃这个任务，监控线程直接退出
@@ -688,7 +914,7 @@ fn monitor(job: Arc<Job>) {
             return;
         };
         match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(_) => break None,
         }
@@ -703,13 +929,14 @@ fn monitor(job: Arc<Job>) {
         .unwrap_or_default();
     crate::shell_ops::wait_readers_with_grace(done, READER_GRACE_MS);
 
+    let raw_exit_code = raw_status.as_ref().and_then(|s| s.code());
     let killed = job.killed.load(Ordering::Acquire);
     let terminated_reason = if killed {
-        Some("killed")
-    } else if raw_exit_code.is_none() {
-        Some("terminated")
+        Some("killed".to_string())
+    } else if let Some(ref status) = raw_status {
+        crate::shell_ops::format_exit_termination(status)
     } else {
-        None
+        Some("terminated".to_string())
     };
     let elapsed_ms = job.started_at.elapsed().as_millis() as u64;
     if let Ok(mut state) = job.state.lock() {

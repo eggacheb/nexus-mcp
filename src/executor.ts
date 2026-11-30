@@ -20,6 +20,8 @@ export interface BashSuccess {
   job_id?: string;
   /** 命令产生的总字节数（含被预览省略的中间段） */
   total_bytes?: number;
+  /** 命令产生的总行数（流式计数，零额外读盘） */
+  total_lines?: number;
   /** 是否触发 10 MB 落盘硬上限 */
   spill_capped?: boolean;
 }
@@ -33,6 +35,14 @@ export interface BashPromoted {
   exit_code: null;
   elapsed_ms?: number;
   output: string;
+  /** 下一次 job_output 应传的精确续读偏移（预览未截断时为 total_bytes，已截断时为 0） */
+  next_offset?: number;
+  /** 转后台时刻的预览是否已发生截断 */
+  preview_truncated?: boolean;
+  /** 转后台时刻已捕获的总字节数 */
+  total_bytes?: number;
+  /** 转后台时刻已捕获的总行数 */
+  total_lines?: number;
 }
 
 export interface BashTimeout {
@@ -43,6 +53,8 @@ export interface BashTimeout {
   terminated_reason?: string | null;
   elapsed_ms?: number;
   output: string;
+  /** 触及并发上限降级树杀时附带的运行中任务清单 */
+  active_jobs_text?: string;
 }
 
 export interface ReadSuccess {
@@ -66,6 +78,12 @@ export interface ReadSuccess {
   oversized_next_line?: number;
   /** 正 offset 超出文件末尾触发自动回退时，记录原始请求的 offset */
   offset_fallback_from?: number;
+  /** 文件包含前导 UTF-8 BOM（仅存在时为 true） */
+  has_bom?: boolean;
+  /** 文件包含 CRLF 行尾（仅存在时为 true） */
+  has_crlf?: boolean;
+  /** 同目录唯一 canonical 形态静默恢复后的实际相对路径 */
+  auto_matched_path?: string;
 }
 
 export interface ReadDirectorySuccess {
@@ -89,17 +107,23 @@ export interface WriteSuccess {
   created?: boolean;
   /** 实际落盘字节数（UTF-8） */
   bytes_written: number;
+  /** 实际写入行数（空文件为 0） */
+  lines_written?: number;
 }
 
 export interface EditSuccess {
   ok: true;
   /** 实际替换的处数（replace_all 时为全部匹配数） */
   replacements: number;
-  /** 首处替换在原文件中的行号范围（1 起，含端点，与 read 行号一致） */
+  /** 首处替换在编辑后文件中的行号范围（1 起，含端点；文件清空时为 0） */
   start_line: number;
   end_line: number;
   /** 编辑后的文件总行数 */
   total_lines: number;
+  /** 降级匹配层级（仅 Tier 2/3 时返回） */
+  match_tier?: "exact" | "unicode_normalized" | "trailing_whitespace";
+  /** 单处替换后的改动区间及前后各 2 行带新行号片段 */
+  snippet?: string;
 }
 
 export interface GlobSuccess {
@@ -127,10 +151,24 @@ export interface GrepMatch {
   line_truncated?: boolean;
 }
 
+export type GrepOutputMode = "content" | "files_with_matches" | "count";
+
+export interface GrepFileCount {
+  path: string;
+  count: number;
+}
+
 export interface GrepSuccess {
   ok: true;
+  output_mode?: GrepOutputMode;
   matches: GrepMatch[];
-  /** 匹配数或字节数超过上限被截断 */
+  /** output_mode="files_with_matches" 时的匹配文件相对路径列表 */
+  files?: string[];
+  /** output_mode="count" 时的按文件匹配计数列表 */
+  counts?: GrepFileCount[];
+  /** output_mode="count" 时的总匹配数 */
+  total_matches?: number;
+  /** 匹配数、文件数或字节数超过上限被截断 */
   truncated: boolean;
   /** 因触及 50 KB 字节上限而截断 */
   truncated_by_bytes?: boolean;
@@ -166,6 +204,25 @@ export interface JobOutputSuccess {
   /** 是否触发 10 MB 落盘硬上限 */
   spill_capped?: boolean;
 }
+
+export interface JobOverviewItem {
+  job_id: string;
+  status: "running" | "exited";
+  exit_code: number | null;
+  terminated_reason?: string | null;
+  elapsed_ms: number;
+  total_bytes: number;
+  command_summary: string;
+}
+
+export interface JobOutputOverview {
+  ok: true;
+  mode: "overview";
+  running_count: number;
+  jobs: JobOverviewItem[];
+}
+
+export type JobOutputResult = JobOutputSuccess | JobOutputOverview;
 
 export interface JobKillSuccess {
   ok: true;
@@ -224,6 +281,8 @@ export interface GrepParams {
   glob?: string;
   ignoreCase?: boolean;
   literal?: boolean;
+  hidden?: boolean;
+  outputMode?: GrepOutputMode;
   context?: number;
   maxResults?: number;
 }
@@ -244,7 +303,7 @@ export interface BashParams extends JobStartParams {
 }
 
 export interface JobOutputParams {
-  jobId: string;
+  jobId?: string;
   offset?: number;
   waitMs?: number;
   waitForExit?: boolean;
@@ -410,6 +469,8 @@ export class ExecutorClient {
         glob: params.glob,
         ignore_case: params.ignoreCase ?? false,
         literal: params.literal ?? false,
+        hidden: params.hidden ?? true,
+        output_mode: params.outputMode ?? "content",
         context: params.context ?? 0,
         max_results: params.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS,
       },
@@ -451,12 +512,21 @@ export class ExecutorClient {
     );
   }
 
-  jobOutput(params: JobOutputParams, options?: RequestOptions): Promise<JobOutputSuccess> {
+  jobOutput(params: JobOutputParams, options?: RequestOptions): Promise<JobOutputResult> {
+    const trimmedJobId = params.jobId?.trim();
+    if (!trimmedJobId) {
+      return this.request<JobOutputOverview>(
+        {
+          op: "job_output",
+        },
+        options,
+      );
+    }
     const effectiveWait = params.waitMs ?? 0;
     return this.request<JobOutputSuccess>(
       {
         op: "job_output",
-        job_id: params.jobId,
+        job_id: trimmedJobId,
         offset: params.offset ?? 0,
         wait_ms: effectiveWait,
         wait_for_exit: params.waitForExit ?? false,
@@ -513,7 +583,9 @@ export class ExecutorClient {
     });
     if (raw.ok !== true) {
       const msg = typeof raw.error === "string" && raw.error ? raw.error : "执行器返回失败";
-      throw new Error(msg);
+      const err = new Error(msg) as Error & { fromExecutor?: boolean };
+      err.fromExecutor = true;
+      throw err;
     }
     return raw as unknown as T;
   }

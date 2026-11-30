@@ -160,10 +160,33 @@ describe("bash 工具", () => {
           expectOk(valid);
         }
 
-        // 纯空白 cwd 应与空串一致回退到沙箱根，不得误报 "path 不能为空"
+        // 纯空白 cwd 及字面量 "null" / "undefined" 应静默回退到沙箱根
         const blankCwd = await callBash(isolated.client, { command: "echo blank-cwd-ok", cwd: "   " });
         expectOk(blankCwd);
         expect(textOf(blankCwd)).toContain("blank-cwd-ok");
+
+        const nullCwd = await callBash(isolated.client, { command: "echo null-cwd-ok", cwd: "null" });
+        expectOk(nullCwd);
+        expect(textOf(nullCwd)).toContain("null-cwd-ok");
+
+        const undefCwd = await callBash(isolated.client, { command: "echo undef-cwd-ok", cwd: " UNDEFINED " });
+        expectOk(undefCwd);
+        expect(textOf(undefCwd)).toContain("undef-cwd-ok");
+
+        // bash 缺失 cwd 给出相对路径、Did you mean 与缺失父目录提示
+        const typoCwd = await callBash(isolated.client, { command: "pwd", cwd: "subb" });
+        expect(typoCwd.isError).toBe(true);
+        expect(textOf(typoCwd)).toContain("Did you mean");
+        expect(textOf(typoCwd)).toContain("sub/");
+        expect(textOf(typoCwd)).not.toContain(sandboxRoot);
+
+        // 逃逸目录链接下缺失子目录直接报越界，绝不枚举
+        const escapeMissing = await callBash(isolated.client, {
+          command: "pwd",
+          cwd: "escape-link/missing-child",
+        });
+        expect(escapeMissing.isError).toBe(true);
+        expect(textOf(escapeMissing)).toContain("越界");
       } finally {
         await isolated.close();
         rmSync(linkPath, { recursive: true, force: true });
@@ -200,22 +223,27 @@ describe("bash 工具", () => {
   );
 
   it(
-    "Shell 环境变量按约定设置：注入防分页器与终端变量，Windows 不注 MSYS_NO_PATHCONV，macOS 不注 LC_ALL=C.UTF-8",
+    "Shell 环境变量按约定设置：注入防分页器、防交互 GIT_TERMINAL_PROMPT=0 与终端变量，不注入 CI=1",
     { timeout: 15_000 },
     async () => {
       const result = await callBash(session.client, {
         command:
-          'echo "$LANG|$LC_ALL|${MSYS_NO_PATHCONV:-UNSET}|$PAGER|$GIT_PAGER|$GH_PAGER|$TERM|${COLORTERM-UNSET}"',
+          'echo "$LANG|$LC_ALL|${MSYS_NO_PATHCONV:-UNSET}|$PAGER|$GIT_PAGER|$GH_PAGER|$TERM|${COLORTERM-UNSET}|$GIT_TERMINAL_PROMPT|${CI:-UNSET}"',
       });
       expectOk(result);
       const text = textOf(result);
       if (process.platform === "win32") {
-        expect(text).toContain("zh_CN.UTF-8|C.UTF-8|UNSET|cat|cat|cat|dumb|");
+        expect(text).toContain("zh_CN.UTF-8|C.UTF-8|UNSET|cat|cat|cat|dumb||0|");
       } else {
-        expect(text).toContain("|cat|cat|cat|dumb|");
+        expect(text).toContain("|cat|cat|cat|dumb||0|");
         expect(text).not.toContain("|C.UTF-8|");
       }
       expect(text).not.toContain("dumb|UNSET");
+
+      // 空输出命令显式展示（无输出）而非留白
+      const emptyRes = await callBash(session.client, { command: "true" });
+      expectOk(emptyRes);
+      expect(textOf(emptyRes)).toContain("（无输出）");
     },
   );
 
@@ -256,14 +284,29 @@ describe("bash 工具", () => {
       const match = text.match(/job_id:\s*(job-\d+)/);
       expect(match).not.toBeNull();
       const jobId = match![1]!;
-      // 元数据置顶于输出正文之前
+      // 元数据置顶于输出正文之前，包含精确 next_offset (>0) 与防重复启动提示
       expect(text.indexOf("promoted_to_job: true")).toBeLessThan(text.indexOf("before-promote"));
       expect(text).toContain("before-promote");
+      expect(text).toContain("切勿在任务仍在运行时重复启动同一命令");
+      expect(text).toContain("wait_for_exit");
+      const nextOffMatch = text.match(/offset=(\d+)/);
+      expect(nextOffMatch).not.toBeNull();
+      const promotedNextOff = Number(nextOffMatch![1]);
+      expect(promotedNextOff).toBeGreaterThan(0);
 
-      // 用 job_output 确认任务仍在运行并保留已采集输出
+      // 用 job_output(offset=promotedNextOff, wait_ms=0) 续读不重复 before-promote
+      const cont = (await session.client.callTool({
+        name: "job_output",
+        arguments: { job_id: jobId, offset: promotedNextOff, wait_ms: 0 },
+      })) as ToolResult;
+      expectOk(cont);
+      expect(textOf(cont)).toContain("status: running");
+      expect(textOf(cont)).not.toContain("before-promote");
+
+      // 用 job_output(offset=0, wait_ms=0) 仍可从头回看已采集输出
       const out = (await session.client.callTool({
         name: "job_output",
-        arguments: { job_id: jobId, offset: 0 },
+        arguments: { job_id: jobId, offset: 0, wait_ms: 0 },
       })) as ToolResult;
       expectOk(out);
       expect(textOf(out)).toContain("status: running");
@@ -298,11 +341,28 @@ describe("bash 工具", () => {
         NEXUS_MAX_RUNNING_JOBS: "1",
       });
       try {
+        // 无任务时省略 job_id 查概览应返回清晰空提示
+        const emptyOverview = (await isolated.client.callTool({
+          name: "job_output",
+          arguments: {},
+        })) as ToolResult;
+        expectOk(emptyOverview);
+        expect(textOf(emptyOverview)).toContain("当前没有运行中或近期已完成的后台任务");
+
         const bg = (await isolated.client.callTool({
           name: "job_start",
           arguments: { command: "sleep 15" },
         })) as ToolResult;
         expectOk(bg);
+
+        // job_start 触及并发上限时，报错直接列出运行中 job_id
+        const overLimitStart = (await isolated.client.callTool({
+          name: "job_start",
+          arguments: { command: "sleep 15" },
+        })) as ToolResult;
+        expect(overLimitStart.isError).toBe(true);
+        expect(textOf(overLimitStart)).toContain("并发上限");
+        expect(textOf(overLimitStart)).toMatch(/job-\d+/);
 
         const started = Date.now();
         const res = await callBash(isolated.client, {
@@ -315,6 +375,38 @@ describe("bash 工具", () => {
         const text = textOf(res);
         expect(text).toContain("timed_out");
         expect(text).toContain("terminated_reason: timeout_job_limit");
+        // 触及并发上限时直接列出运行中 job_id 便于模型立刻 job_kill
+        expect(text).toMatch(/job-\d+/);
+      } finally {
+        await isolated.close();
+        rmSync(cfg.dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "bash 转后台时若预览已截断，next_offset 回退为 0 并明示已截断",
+    { timeout: 25_000 },
+    async () => {
+      const cfg = writeTempConfig({ maxOutputBytes: 512 });
+      const isolated = await connectStdio({ NEXUS_MCP_CONFIG: cfg.path });
+      try {
+        const res = await callBash(isolated.client, {
+          command: "seq 1 500; sleep 10",
+          timeout_ms: 1000,
+        });
+        expectOk(res);
+        const text = textOf(res);
+        expect(text).toContain("promoted_to_job: true");
+        expect(text).toContain("当前预览已截断");
+        expect(text).toContain("offset=0");
+        expect(text).toContain("切勿在任务仍在运行时重复启动同一命令");
+        const jobMatch = text.match(/job_id:\s*(job-\d+)/);
+        expect(jobMatch).not.toBeNull();
+        await isolated.client.callTool({
+          name: "job_kill",
+          arguments: { job_id: jobMatch![1]! },
+        });
       } finally {
         await isolated.close();
         rmSync(cfg.dir, { recursive: true, force: true });
@@ -329,7 +421,9 @@ describe("bash 工具", () => {
       const result = await callBash(session.client, { command: "seq 1 20000" });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("bytes omitted");
+      expect(text).toContain("... 已省略 ");
+      expect(text).toContain(" 字节 ...");
+      expect(text).toContain("共 20000 行");
       expect(text).toContain("1\n2");
       expect(text).toContain("20000");
     },
@@ -344,7 +438,7 @@ describe("bash 工具", () => {
       });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("bytes omitted");
+      expect(text).toContain("... 已省略 ");
       expect(text).not.toContain("\uFFFD");
     },
   );
@@ -358,7 +452,7 @@ describe("bash 工具", () => {
       });
       expectOk(result);
       const text = textOf(result);
-      expect(text).toContain("bytes omitted");
+      expect(text).toContain("... 已省略 ");
       expect(text).toContain("HEAD_BEFORE");
       expect(text).toContain("HEAD_AFTER");
     },
@@ -396,7 +490,8 @@ describe("bash 工具", () => {
         expectOk(result);
         const text = textOf(result);
         expect(text).toContain("exit_code: 0");
-        expect(text).toContain("bytes omitted");
+        expect(text).toContain("... 已省略 ");
+        expect(text).toContain("共 1200 行");
         expect(text).toContain("LINE_1_MARKER_0123456789");
         expect(text).toContain("LINE_1200_MARKER_0123456789");
         expect(text).not.toContain("LINE_600_MARKER_0123456789");

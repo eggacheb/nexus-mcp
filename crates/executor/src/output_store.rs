@@ -163,6 +163,9 @@ pub struct ReadSlice {
 pub struct OutputSink {
     preview: HeadTailBuffer,
     spill: Option<SpillWriter>,
+    newline_count: u64,
+    has_any_bytes: bool,
+    last_byte_was_newline: bool,
 }
 
 impl OutputSink {
@@ -179,13 +182,34 @@ impl OutputSink {
         Self {
             preview: HeadTailBuffer::new(preview_max_bytes.max(1)),
             spill,
+            newline_count: 0,
+            has_any_bytes: false,
+            last_byte_was_newline: false,
         }
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) {
+        if !chunk.is_empty() {
+            self.has_any_bytes = true;
+            self.newline_count = self
+                .newline_count
+                .saturating_add(chunk.iter().filter(|&&b| b == b'\n').count() as u64);
+            self.last_byte_was_newline = chunk.last() == Some(&b'\n');
+        }
         self.preview.push_chunk(chunk);
         if let Some(ref mut spill) = self.spill {
             spill.push(chunk);
+        }
+    }
+
+    /// 流式统计的总行数（零额外读盘；空输出为 0，末尾无换行时计入末行）。
+    pub fn total_lines(&self) -> u64 {
+        if !self.has_any_bytes {
+            0
+        } else if self.last_byte_was_newline {
+            self.newline_count
+        } else {
+            self.newline_count.saturating_add(1)
         }
     }
 
@@ -557,5 +581,27 @@ mod tests {
         let slice = sink.read_slice(0, 100, false);
         assert_eq!(slice.output, "01234567");
         assert!(!slice.spill_capped);
+    }
+
+    #[test]
+    fn streaming_total_lines_counts_without_rereading_disk() {
+        let mut empty = OutputSink::new(64, None);
+        assert_eq!(empty.total_lines(), 0);
+        empty.push_chunk(b"");
+        assert_eq!(empty.total_lines(), 0);
+
+        let mut no_trailing = OutputSink::new(64, None);
+        no_trailing.push_chunk(b"line1");
+        assert_eq!(no_trailing.total_lines(), 1);
+        no_trailing.push_chunk(b"\nline2");
+        assert_eq!(no_trailing.total_lines(), 2);
+        no_trailing.push_chunk(b"\n");
+        assert_eq!(no_trailing.total_lines(), 2);
+
+        let mut split_chunks = OutputSink::new(16, None);
+        for i in 1..=100 {
+            split_chunks.push_chunk(format!("L{i}\r\n").as_bytes());
+        }
+        assert_eq!(split_chunks.total_lines(), 100);
     }
 }

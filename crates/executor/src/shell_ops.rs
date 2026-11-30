@@ -394,18 +394,58 @@ pub(crate) fn build_shell_command(
         }
         other => return Err(format!("不支持的 shell kind: {other}")),
     }
-    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义与交互分页器，减少噪声与假死；
-    // 同时剥离执行器内部环境变量，避免泄漏进子命令（如嵌套测试）
+    // 面向模型消费的非 TTY 管道默认关闭 ANSI 彩色转义、交互分页器与 Git 凭证提示，减少噪声与假死；
+    // 不注入 CI=1，避免改变测试框架或工具的行为；同时剥离执行器内部环境变量，避免泄漏进子命令
     command
         .env("NO_COLOR", "1")
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GH_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("TERM", "dumb")
         .env("COLORTERM", "")
         .env_remove(output_store::OUTPUT_DIR_ENV);
     command.current_dir(cwd);
     Ok(command)
+}
+
+/// 将 Unix 信号编号格式化为 `128 + sig (SIGNAME)` 形态，便于模型直接判断 OOM/SIGKILL/SIGTERM 等异常退出。
+#[cfg(any(unix, test))]
+pub(crate) fn format_signal_reason(sig: i32) -> String {
+    let name = match sig {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        _ => None,
+    };
+    let code = 128i32.saturating_add(sig);
+    match name {
+        Some(name) => format!("{code} ({name})"),
+        None => format!("{code} (SIG{sig})"),
+    }
+}
+
+/// 当子进程无正常退出码（被信号终止）时生成终止原因；Unix 平台透出 `128 + sig (SIGNAME)`。
+pub(crate) fn format_exit_termination(status: &std::process::ExitStatus) -> Option<String> {
+    if status.code().is_some() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Some(format_signal_reason(sig));
+        }
+    }
+    Some("terminated".to_string())
 }
 
 pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
@@ -463,9 +503,11 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
     drain_stream(stdout_stream, Arc::clone(&sink), Some(stdout_tx));
     drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
 
+    let command_summary = jobs::redact_command_summary(&request.command);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
-    let mut terminated_reason: Option<&'static str> = None;
+    let mut terminated_reason: Option<String> = None;
+    let mut active_jobs_text: Option<String> = None;
     let mut active_child = Some((child, job_guard));
     let mut reader_done = Some(vec![stdout_rx, stderr_rx]);
 
@@ -479,7 +521,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
             Ok(Some(_)) => break,
             Ok(None) => {
                 if cancel.load(Ordering::Acquire) {
-                    terminated_reason = Some("executor_restarted");
+                    terminated_reason = Some("executor_restarted".to_string());
                     if let Some((ref mut c, ref g)) = active_child {
                         terminate_bash_child(c, g);
                     }
@@ -489,16 +531,31 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                     if !request.kill_on_timeout {
                         let (c, g) = active_child.take().expect("active_child checked Some");
                         let done = reader_done.take().expect("reader_done checked Some");
-                        match jobs::registry()
+                        // 先绑定结果以立刻释放 JOB_REGISTRY 互斥锁，避免持锁期间执行 sink.lock() 或树杀（ADR-0011）
+                        let promoted = jobs::registry()
                             .lock()
                             .expect("任务注册表锁不应中毒")
-                            .promote_running_bash(started_at, Arc::clone(&sink), c, done, g)
-                        {
+                            .promote_running_bash(
+                                started_at,
+                                Arc::clone(&sink),
+                                c,
+                                done,
+                                g,
+                                command_summary.clone(),
+                            );
+                        match promoted {
                             Ok(job_id) => {
-                                let preview = sink
-                                    .lock()
-                                    .expect("输出缓冲锁不应中毒")
-                                    .render_preview();
+                                // 在单次 sink.lock() 内原子拍取预览截断状态、预览正文、总字节数与总行数，
+                                // 保证 next_offset 与返回正文严格一致，零重复续读
+                                let (preview, preview_truncated, total_bytes, total_lines, next_offset) = {
+                                    let mut guard = sink.lock().expect("输出缓冲锁不应中毒");
+                                    let truncated = guard.is_preview_truncated();
+                                    let preview = guard.render_preview();
+                                    let total_bytes = guard.total_bytes();
+                                    let total_lines = guard.total_lines();
+                                    let next_offset = if truncated { 0 } else { total_bytes };
+                                    (preview, truncated, total_bytes, total_lines, next_offset)
+                                };
                                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
                                 return json!({
                                     "id": request.id,
@@ -509,11 +566,16 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                                     "exit_code": Value::Null,
                                     "elapsed_ms": elapsed_ms,
                                     "output": preview,
+                                    "next_offset": next_offset,
+                                    "preview_truncated": preview_truncated,
+                                    "total_bytes": total_bytes,
+                                    "total_lines": total_lines,
                                 });
                             }
-                            Err((mut c, g)) => {
+                            Err((mut c, g, running_summary)) => {
                                 timed_out = true;
-                                terminated_reason = Some("timeout_job_limit");
+                                terminated_reason = Some("timeout_job_limit".to_string());
+                                active_jobs_text = Some(running_summary);
                                 terminate_bash_child(&mut c, &g);
                                 active_child = Some((c, g));
                                 break;
@@ -521,7 +583,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                         }
                     }
                     timed_out = true;
-                    terminated_reason = Some("timeout");
+                    terminated_reason = Some("timeout".to_string());
                     if let Some((ref mut c, ref g)) = active_child {
                         terminate_bash_child(c, g);
                     }
@@ -545,19 +607,20 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
 
     let elapsed_ms = started_at.elapsed().as_millis() as u64;
     let aborted = timed_out || terminated_reason.is_some();
-    let (output, should_archive, total_bytes, spill_capped) = {
+    let (output, should_archive, total_bytes, total_lines, spill_capped) = {
         let mut guard = sink.lock().expect("输出缓冲锁不应中毒");
         let preview = guard.render_preview();
         let archive = !aborted && guard.is_preview_truncated() && guard.has_spill_file();
         let total = guard.total_observed_bytes();
+        let lines = guard.total_lines();
         let capped = guard.cap_reached();
         if !archive {
             guard.remove_spill_file();
         }
-        (preview, archive, total, capped)
+        (preview, archive, total, lines, capped)
     };
     if let Some(reason) = terminated_reason {
-        json!({
+        let mut payload = json!({
             "id": request.id,
             "ok": true,
             "timed_out": timed_out,
@@ -565,15 +628,25 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
             "exit_code": Value::Null,
             "elapsed_ms": elapsed_ms,
             "output": output,
-        })
+        });
+        if let Some(active) = active_jobs_text {
+            payload["active_jobs_text"] = Value::String(active);
+        }
+        payload
     } else {
         let exit_code = status.code();
-        let exit_reason = exit_code.is_none().then_some("terminated");
+        let exit_reason = format_exit_termination(&status);
         if should_archive {
             let job_id = jobs::registry()
                 .lock()
                 .expect("任务注册表锁不应中毒")
-                .register_readonly_archive(sink, exit_code, exit_reason, elapsed_ms);
+                .register_readonly_archive(
+                    sink,
+                    exit_code,
+                    exit_reason.clone(),
+                    elapsed_ms,
+                    command_summary,
+                );
             json!({
                 "id": request.id,
                 "ok": true,
@@ -583,6 +656,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                 "output": output,
                 "job_id": job_id,
                 "total_bytes": total_bytes,
+                "total_lines": total_lines,
                 "spill_capped": spill_capped,
             })
         } else {

@@ -348,10 +348,10 @@ describe("端到端服务日志与工具调用全链路摘要", () => {
         const jobId = /job-\d+/.exec(textOf(started))?.[0];
         expect(jobId).toBeTruthy();
 
-        // 立即空轮询（status=running 且 0 字节输出 -> 应降级为 DEBUG，info 下不出现）
+        // 立即空轮询（显式 wait_ms: 0，status=running 且 0 字节输出 -> 应降级为 DEBUG，info 下不出现）
         const emptyPoll = await client.callTool({
           name: "job_output",
-          arguments: { job_id: jobId!, offset: 0 },
+          arguments: { job_id: jobId!, offset: 0, wait_ms: 0 },
         });
         expectOk(emptyPoll);
 
@@ -442,7 +442,12 @@ describe("端到端服务日志与工具调用全链路摘要", () => {
         const jobId = /job-\d+/.exec(textOf(started))?.[0];
         expect(jobId).toBeTruthy();
 
-        expectOk(await client.callTool({ name: "job_output", arguments: { job_id: jobId!, offset: 0 } }));
+        expectOk(
+          await client.callTool({
+            name: "job_output",
+            arguments: { job_id: jobId!, offset: 0, wait_ms: 0 },
+          }),
+        );
         expectOk(await client.callTool({ name: "job_kill", arguments: { job_id: jobId! } }));
 
         const diskText = readDiskLogText(server.configPath);

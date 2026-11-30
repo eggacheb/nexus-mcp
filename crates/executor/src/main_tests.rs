@@ -128,7 +128,7 @@ fn oversized_output_gets_omission_marker() {
     let _guard = spawn_lock();
     let response = handle_request(&bash_line("seq 1 5000", 10_000, 1000));
     assert_eq!(response["ok"], json!(true));
-    assert!(response["output"].as_str().unwrap().contains("bytes omitted"));
+    assert!(response["output"].as_str().unwrap().contains("已省略"));
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn missing_cwd_is_a_clean_error() {
     .to_string();
     let response = handle_request(&line);
     assert_eq!(response["ok"], json!(false));
-    assert!(response["error"].as_str().unwrap().contains("工作目录"));
+    assert!(response["error"].as_str().unwrap().contains("执行目录"));
 
     let outside_cwd = if cfg!(windows) {
         r"X:\越界目录"
@@ -179,7 +179,7 @@ fn oversized_chinese_output_stays_valid_utf8() {
         2048,
     ));
     let output = response["output"].as_str().unwrap();
-    assert!(output.contains("bytes omitted"));
+    assert!(output.contains("已省略"));
     assert!(!output.contains('\u{FFFD}'));
 }
 
@@ -198,7 +198,7 @@ fn render_output_fixes_utf8_boundaries_at_cut_points() {
     // 尾部 4 字节切在 "输" 中间；渲染时两端各丢掉碎字节，不留替换字符
     sink.push_chunk("中文输出".as_bytes());
     let rendered = sink.render_preview();
-    assert_eq!(rendered, "中\n... 4 bytes omitted ...\n出");
+    assert_eq!(rendered, "中\n... 已省略 4 字节 ...\n出");
 }
 
 #[test]
@@ -1300,11 +1300,20 @@ fn concurrent_edits_same_file_do_not_lose_updates() {
 fn lane_classification_routes_control_ops_separately_from_ordinary() {
     assert!(is_control_request(r#"{"id":1,"op":"ping"}"#));
     assert!(is_control_request(r#"{"id":2,"op":"job_kill","job_id":"job-1"}"#));
-    assert!(is_control_request(r#"{"id":3,"op":"job_output","job_id":"job-1"}"#));
+    assert!(is_control_request(r#"{"id":3,"op":"job_output"}"#));
+    assert!(!is_control_request(r#"{"id":31,"op":"job_output","job_id":"job-1"}"#));
     assert!(is_control_request(r#"{"id":4,"op":"job_output","job_id":"job-1","wait_ms":0}"#));
     assert!(!is_control_request(r#"{"id":5,"op":"job_output","job_id":"job-1","wait_ms":5000}"#));
     assert!(!is_control_request(r#"{"id":6,"op":"bash","command":"echo hi"}"#));
     assert!(!is_control_request(r#"{"id":7,"op":"read","path":"a.txt"}"#));
+}
+
+#[test]
+fn format_signal_reason_formats_known_and_unknown_unix_signals() {
+    assert_eq!(crate::shell_ops::format_signal_reason(9), "137 (SIGKILL)");
+    assert_eq!(crate::shell_ops::format_signal_reason(15), "143 (SIGTERM)");
+    assert_eq!(crate::shell_ops::format_signal_reason(2), "130 (SIGINT)");
+    assert_eq!(crate::shell_ops::format_signal_reason(99), "227 (SIG99)");
 }
 
 #[test]
