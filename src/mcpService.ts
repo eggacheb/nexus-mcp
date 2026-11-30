@@ -379,7 +379,7 @@ function savePersistedSessions(
   storePath: string,
   map: Map<string, number>,
   onEvict?: (sid: string) => void,
-): void {
+): boolean {
   if (map.size > MAX_PERSISTED_SESSIONS) {
     const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]);
     const kept = sorted.slice(0, MAX_PERSISTED_SESSIONS);
@@ -408,6 +408,7 @@ function savePersistedSessions(
       }
     }
     renameSync(tmp, storePath);
+    return true;
   } catch {
     try {
       rmSync(tmp, { force: true });
@@ -415,6 +416,7 @@ function savePersistedSessions(
       // ignore
     }
     // 落盘失败不阻断正常请求
+    return false;
   }
 }
 
@@ -453,12 +455,14 @@ export function createMcpService(config: AppConfig): McpService {
   const resumedLogged = new Set<string>();
 
   function persistSessionsNow(): void {
-    savePersistedSessions(sessionsStorePath, persistedSessions, (evictedSid) => {
+    const saved = savePersistedSessions(sessionsStorePath, persistedSessions, (evictedSid) => {
       resumedLogged.delete(evictedSid);
       lastPersistedAt.delete(evictedSid);
     });
-    for (const [sid, ts] of persistedSessions) {
-      lastPersistedAt.set(sid, ts);
+    if (saved) {
+      for (const [sid, ts] of persistedSessions) {
+        lastPersistedAt.set(sid, ts);
+      }
     }
   }
 

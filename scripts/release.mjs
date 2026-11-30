@@ -299,7 +299,13 @@ function main() {
 
   if (updateDraft) {
     step(`校验目标 Release ${tag} 处于 Draft 状态`);
-    const isDraft = runGh(["release", "view", tag, "--json", "isDraft", "--jq", ".isDraft"], root).trim();
+    let isDraft = "";
+    try {
+      isDraft = runGh(["release", "view", tag, "--json", "isDraft", "--jq", ".isDraft"], root).trim();
+    } catch (error) {
+      const stderr = String(error?.stderr ?? "").trim();
+      fail(`查询 Release ${tag} 状态失败：${stderr || error?.message || String(error)}`);
+    }
     if (isDraft !== "true") {
       fail(`目标 Release ${tag} 不是 Draft（isDraft=${isDraft || "unknown"}），拒绝覆盖已发布版本。`);
     }
