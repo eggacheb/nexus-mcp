@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import type { AppConfig } from "../src/config.js";
 import { IngressGuard } from "../src/ingressGuard.js";
+import { MAX_MEDIA_LINKS, MEDIA_LINK_TTL_MS, MediaLinkStore } from "../src/mediaLinks.js";
 import { createMockReq, createMockRes, makeTestConfig } from "./support/httpMock.js";
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -603,5 +604,146 @@ describe("IngressGuard 纯内存单测", () => {
         okLocal.res,
       ),
     ).toBe(true);
+  });
+
+  it("临时媒体链 /media/<token> 入口门禁矩阵（分支 B：google 模式校验 Google-Agent UA，非法路径走 path_not_allowed，any 与本机直连放行）", () => {
+    const { guard } = makeGuard({ isGoogleIp: () => false });
+
+    // 1) google 模式：合规 Google-Agent UA + 非 Google IP 放行（分支 B）
+    const okGoogleUa = createMockRes();
+    expect(
+      guard.enforceIngressGate(
+        createMockReq({
+          headers: {
+            "cf-connecting-ip": "198.51.100.77",
+            "user-agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/)",
+          },
+        }),
+        okGoogleUa.res,
+        "/media/ValidToken_123-abc",
+      ),
+    ).toBe(true);
+    expect(guard.blockedCount()).toBe(0);
+
+    // 2) google 模式：非合规 UA（或缺失 UA）隐身 404
+    const badUa = createMockRes();
+    expect(
+      guard.enforceIngressGate(
+        createMockReq({
+          headers: { "cf-connecting-ip": "198.51.100.77", "user-agent": "curl/8.5.0" },
+        }),
+        badUa.res,
+        "/media/ValidToken_123-abc",
+      ),
+    ).toBe(false);
+    expect(badUa.statusCode).toBe(404);
+    expect(JSON.parse(badUa.body)).toEqual({ error: "Not Found" });
+
+    // 3) google 模式：非法空路径 /media/ 与多段路径 /media/a/b 走 path_not_allowed 返回隐身 404
+    for (const illegalPath of ["/media/", "/media/a/b"]) {
+      const badPath = createMockRes();
+      expect(
+        guard.enforceIngressGate(
+          createMockReq({
+            headers: {
+              "cf-connecting-ip": "198.51.100.77",
+              "user-agent": "Mozilla/5.0 (compatible; Google-Agent)",
+            },
+          }),
+          badPath.res,
+          illegalPath,
+        ),
+      ).toBe(false);
+      expect(badPath.statusCode).toBe(404);
+      expect(JSON.parse(badPath.body)).toEqual({ error: "Not Found" });
+    }
+    expect(guard.blockedCount()).toBe(3);
+
+    // 4) ingressMode: "any" 无 UA 放行
+    const { guard: anyGuard } = makeGuard({ config: makeConfig({ ingressMode: "any" }) });
+    const okAny = createMockRes();
+    expect(
+      anyGuard.enforceIngressGate(
+        createMockReq({ headers: { "cf-connecting-ip": "198.51.100.77" } }),
+        okAny.res,
+        "/media/ValidToken_123-abc",
+      ),
+    ).toBe(true);
+
+    // 5) 无代理头本机回环直连放行
+    const okLoopback = createMockRes();
+    expect(
+      guard.enforceIngressGate(
+        createMockReq({ remoteAddress: "127.0.0.1", headers: {} }),
+        okLoopback.res,
+        "/media/ValidToken_123-abc",
+      ),
+    ).toBe(true);
+  });
+
+  it("MediaLinkStore 精确校验 180 秒 TTL 边界、消费后跨 TTL 不中断、64 条容量淘汰与 clear()", () => {
+    let clock = 1_700_000_000_000;
+    const store = new MediaLinkStore({ now: () => clock });
+    const sample = {
+      targetPath: "/sandbox/a.png",
+      relPath: "a.png",
+      mimeType: "image/png",
+      expectedBytes: 128,
+    };
+
+    // 1) 180 秒精确边界：t + 179_999 有效，t + 180_000 过期失效
+    const nearExpiry = store.issue(sample);
+    clock += MEDIA_LINK_TTL_MS - 1;
+    const consumed = store.consume(nearExpiry.token);
+    expect(consumed).not.toBeNull();
+    expect(consumed?.targetPath).toBe("/sandbox/a.png");
+
+    // 消费后继续推进时钟越过 expiresAt，已取出的记录仍完整可用（传输不被 TTL 中断）
+    clock += 60_000;
+    expect(consumed?.targetPath).toBe("/sandbox/a.png");
+    expect(consumed?.mimeType).toBe("image/png");
+    expect(store.consume(nearExpiry.token)).toBeNull();
+
+    // 恰好到达 expiresAt 立即失效
+    const exactExpiry = store.issue(sample);
+    clock += MEDIA_LINK_TTL_MS;
+    expect(store.consume(exactExpiry.token)).toBeNull();
+
+    // 2) 容量上限（64 条）：满额时优先清过期项而不误杀活跃项
+    store.clear();
+    const expiredBatch: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      expiredBatch.push(store.issue({ ...sample, relPath: `old-${i}.png` }).token);
+    }
+    clock += MEDIA_LINK_TTL_MS; // 前 10 条已过期
+    const liveBatch: string[] = [];
+    for (let i = 0; i < MAX_MEDIA_LINKS - 10; i += 1) {
+      liveBatch.push(store.issue({ ...sample, relPath: `live-${i}.png` }).token);
+    }
+    expect(store.size()).toBe(MAX_MEDIA_LINKS);
+    // 再签发 1 条：应优先清掉 10 条过期项，保留所有 liveBatch
+    const afterPrune = store.issue({ ...sample, relPath: "after-prune.png" });
+    expect(store.size()).toBe(MAX_MEDIA_LINKS - 10 + 1);
+    expect(store.consume(liveBatch[0]!)).not.toBeNull();
+    expect(store.consume(afterPrune.token)).not.toBeNull();
+
+    // 3) 全部为活跃项达到 64 条满额时，再签发淘汰最旧项
+    store.clear();
+    const fullLive: string[] = [];
+    for (let i = 0; i < MAX_MEDIA_LINKS; i += 1) {
+      fullLive.push(store.issue({ ...sample, relPath: `f-${i}.png` }).token);
+    }
+    expect(store.size()).toBe(MAX_MEDIA_LINKS);
+    const overflow = store.issue({ ...sample, relPath: "overflow.png" });
+    expect(store.size()).toBe(MAX_MEDIA_LINKS);
+    expect(store.consume(fullLive[0]!)).toBeNull();
+    expect(store.consume(fullLive[1]!)).not.toBeNull();
+    expect(store.consume(overflow.token)).not.toBeNull();
+
+    // 4) clear() 立即清空所有未消费令牌
+    const pending = store.issue(sample);
+    store.clear();
+    expect(store.size()).toBe(0);
+    expect(store.consume(pending.token)).toBeNull();
   });
 });

@@ -15,6 +15,7 @@ use crate::edit_match::{
 };
 use crate::error_response;
 use crate::file_lock;
+use crate::media_ops::{MediaProbe, probe_open_file};
 use crate::sandbox::{
     ReadTarget, list_sandbox_dir_entries, open_read_target, open_within_sandbox,
     resolve_write_target,
@@ -96,16 +97,12 @@ impl Utf8FileText {
     }
 }
 
-fn read_utf8_text_file(
-    canonical: &Path,
+fn decode_utf8_text_bytes(
+    bytes: Vec<u8>,
     display_path: &str,
     tool_name: &str,
     id: Option<u64>,
 ) -> Result<Utf8FileText, Value> {
-    let bytes = match fs::read(canonical) {
-        Ok(b) => b,
-        Err(err) => return Err(error_response(id, format!("读取文件失败: {display_path} ({err})"))),
-    };
     if bytes.contains(&0) {
         let size = bytes.len();
         return Err(error_response(
@@ -126,6 +123,39 @@ fn read_utf8_text_file(
     };
     let had_bom = raw.starts_with('\u{FEFF}');
     Ok(Utf8FileText { raw, had_bom })
+}
+
+fn read_utf8_text_file(
+    canonical: &Path,
+    display_path: &str,
+    tool_name: &str,
+    id: Option<u64>,
+) -> Result<Utf8FileText, Value> {
+    let bytes = match fs::read(canonical) {
+        Ok(b) => b,
+        Err(err) => return Err(error_response(id, format!("读取文件失败: {display_path} ({err})"))),
+    };
+    decode_utf8_text_bytes(bytes, display_path, tool_name, id)
+}
+
+fn read_utf8_text_from_open_file(
+    mut file: fs::File,
+    mut bytes: Vec<u8>,
+    display_path: &str,
+    tool_name: &str,
+    id: Option<u64>,
+) -> Result<Utf8FileText, Value> {
+    if let Ok(meta) = file.metadata() {
+        let remaining = (meta.len() as usize).saturating_sub(bytes.len());
+        let _ = bytes.try_reserve(remaining);
+    }
+    if let Err(err) = file.read_to_end(&mut bytes) {
+        return Err(error_response(
+            id,
+            format!("读取文件失败: {display_path} ({err})"),
+        ));
+    }
+    decode_utf8_text_bytes(bytes, display_path, tool_name, id)
 }
 
 pub(crate) fn run_read(request: &ReadRequest) -> Value {
@@ -250,8 +280,28 @@ fn run_read_file(
     auto_matched: bool,
 ) -> Value {
     let id = Some(request.id);
-    let file = match read_utf8_text_file(canonical, rel_path, "read", id) {
-        Ok(f) => f,
+    if request.offset == Some(0) {
+        return error_response(id, "offset 不能为 0（正数从 1 开始，负数表示从文件末尾倒数）");
+    }
+    let file = match probe_open_file(canonical, rel_path, id) {
+        Ok(MediaProbe::Media { mime_type, bytes }) => {
+            let mut resp = serde_json::Map::new();
+            resp.insert("id".into(), json!(request.id));
+            resp.insert("ok".into(), json!(true));
+            resp.insert("kind".into(), json!("media"));
+            resp.insert("mime_type".into(), json!(mime_type));
+            resp.insert("bytes".into(), json!(bytes));
+            if auto_matched {
+                resp.insert("auto_matched_path".into(), json!(rel_path));
+            }
+            return Value::Object(resp);
+        }
+        Ok(MediaProbe::NotMedia { file, prefix }) => {
+            match read_utf8_text_from_open_file(file, prefix, rel_path, "read", id) {
+                Ok(f) => f,
+                Err(response) => return response,
+            }
+        }
         Err(response) => return response,
     };
     // 仅剥离文件开头单个前导 UTF-8 BOM（与 edit 保持一致），正文行内 \uFEFF 保留
@@ -261,9 +311,6 @@ fn run_read_file(
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len() as u64;
     let raw_offset = request.offset.unwrap_or(1);
-    if raw_offset == 0 {
-        return error_response(id, "offset 不能为 0（正数从 1 开始，负数表示从文件末尾倒数）");
-    }
     if total == 0 {
         let mut resp = serde_json::Map::new();
         resp.insert("id".into(), json!(request.id));

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
@@ -5,6 +6,8 @@ import { getExecutor } from "./executor.js";
 import { configuredShellLabel, hostOsLabel } from "./shell.js";
 import { logDebug, logEvent, logWarn, summarizeText } from "./log.js";
 import type { LogFieldValue, LogLevel } from "./log.js";
+import { MEDIA_LINK_TTL_SECONDS } from "./mediaLinks.js";
+import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { truncateMiddleUtf8 } from "./errorFormat.js";
 import {
   displayPath,
@@ -68,6 +71,8 @@ export interface RegisterToolsOptions {
   sessionId?: () => string | undefined;
   /** 对外公网地址（隧道地址优先），用于拼 serverInfo.icons 的可访问 URL */
   baseUrl?: string;
+  /** 实时签发临时媒体链的回调（仅 HTTP 传输注入；无活跃公网隧道或 stdio 模式下返回 null） */
+  issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
 }
 
 /**
@@ -75,7 +80,7 @@ export interface RegisterToolsOptions {
  * tests/panel.test.ts 会拿它跟 MCP 客户端列出来的清单比对，防止两处漂移。
  */
 export const TOOL_SUMMARY: ReadonlyArray<{ name: string; summary: string }> = [
-  { name: "read", summary: "读文件或列目录，支持分页" },
+  { name: "read", summary: "读文本、位图/PDF 或列目录" },
   { name: "write", summary: "覆盖写文件，自动建父目录" },
   { name: "edit", summary: "按上下文替换文件片段" },
   { name: "bash", summary: "在沙箱里跑命令" },
@@ -135,6 +140,20 @@ function formatElapsedMs(ms: number): string {
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** 二进制体积格式化（B / KiB / MiB），正确处理 1023.5–1024 KiB 进位边界避免输出 1024 KiB */
+function formatBinaryBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kib = bytes / 1024;
+  if (kib < 1024) {
+    const roundedKib = kib < 10 ? Number(kib.toFixed(1)) : Math.round(kib);
+    if (roundedKib < 1024) {
+      return kib < 10 ? `${roundedKib.toFixed(1)} KiB` : `${roundedKib} KiB`;
+    }
+  }
+  const mib = bytes / (1024 * 1024);
+  return `${mib.toFixed(mib < 10 ? 2 : 1)} MiB`;
+}
+
 /** 全部 9 个工具统一启用严格对象校验：导出 additionalProperties: false，并在传错键名时直接回显未知键名（不回显值） */
 function strictInputSchema<T extends z.ZodRawShape>(shape: T) {
   return z.object(shape).strict();
@@ -186,7 +205,7 @@ export function registerTools(
     "read",
     {
       title: "Read file or directory",
-      description: `读取文本文件（带行号，行号前缀非文件内容）或列出目录直属子项（目录优先带 /，包含隐藏与 gitignore 条目）；大文件建议先用 grep 定位，支持 offset 与 limit 分页，列沙箱根传当前目录${envSuffix}。`,
+      description: `读取文本文件（带行号，行号前缀非文件内容）、常见位图或 PDF（PNG / JPEG / WebP / GIF / PDF，通过临时媒体链下载）或列出目录直属子项（目录优先带 /，包含隐藏与 gitignore 条目）；大文件建议先用 grep 定位，支持 offset 与 limit 分页，列沙箱根传当前目录${envSuffix}。`,
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: strictInputSchema({
         path: z.string().describe("文件或目录路径，可传相对沙箱根路径或绝对路径（列沙箱根传 \".\"）"),
@@ -253,6 +272,53 @@ export function registerTools(
             response.entries.length > 0 ? `${header}\n${response.entries.join("\n")}` : header;
           return trace.ok(text, {
             entries: `${response.start_entry}-${response.end_entry}/${response.total_entries}`,
+          });
+        }
+        if (response.kind === "media") {
+          const displayRel = response.auto_matched_path ?? relPath;
+          const mediaTargetPath = response.auto_matched_path
+            ? path.resolve(config.root, response.auto_matched_path)
+            : target.path;
+          const sizeLabel = formatBinaryBytes(response.bytes);
+          const extraNotes: string[] = [];
+          if (response.auto_matched_path) {
+            extraNotes.push("已按相似文件名自动匹配");
+          }
+          if (offset !== undefined || limit !== undefined) {
+            extraNotes.push("已忽略 offset/limit");
+          }
+          const issued =
+            options?.issueMediaLink?.({
+              targetPath: mediaTargetPath,
+              relPath: displayRel,
+              mimeType: response.mime_type,
+              expectedBytes: response.bytes,
+            }) ?? null;
+          if (!issued) {
+            const header =
+              extraNotes.length > 0
+                ? `[媒体 ${displayRel} | ${response.mime_type} | ${sizeLabel}；${extraNotes.join("；")}]`
+                : `[媒体 ${displayRel} | ${response.mime_type} | ${sizeLabel}]`;
+            const hint =
+              "当前未启用公网隧道，无法生成临时媒体链；请先在面板启用公网隧道后重试。";
+            return trace.ok(`${header}\n${hint}`, {
+              kind: "media",
+              mime: response.mime_type,
+              bytes: response.bytes,
+              no_tunnel: true,
+            });
+          }
+          const notes = [`临时媒体链 ${MEDIA_LINK_TTL_SECONDS} 秒内有效，单次拉取即焚`, ...extraNotes];
+          const header = `[媒体 ${displayRel} | ${response.mime_type} | ${sizeLabel}；${notes.join("；")}]`;
+          const body = [
+            `临时媒体链：${issued.url}`,
+            "请使用合规 User-Agent（包含 Google-Agent）直接下载查看；查看完毕后请立即删除远程临时副本，后续有需要时再重新调用 read 拉取。",
+          ].join("\n");
+          return trace.ok(`${header}\n${body}`, {
+            kind: "media",
+            mime: response.mime_type,
+            bytes: response.bytes,
+            ttl_s: MEDIA_LINK_TTL_SECONDS,
           });
         }
         const displayRel = response.auto_matched_path ?? relPath;

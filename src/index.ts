@@ -74,6 +74,7 @@ async function main(): Promise<void> {
     getLocalPort: () => service.port(),
     onPublicUrlsChange: (urls) => service.setDynamicPublicUrls(urls),
   });
+  service.setActivePublicUrlProvider(() => tunnelCoordinator.activeMediaUrl());
   if (config.tunnel) logInfo("tunnel.enabled");
 
   let stopping = false;

@@ -33,6 +33,8 @@ export interface TunnelAdapter {
   stop(): Promise<void>;
   status(localPort: number, config: AppConfig): Promise<TunnelStatus>;
   currentUrl(config: AppConfig): string | undefined;
+  /** 仅在当前渠道确实处于公网可访问活跃态时返回地址（如 Tailscale 仅在 funnelActive=true 时返回） */
+  activeMediaUrl?(config: AppConfig): string | undefined;
   dynamicUrls(): string[];
   reloadConfig?(config: AppConfig): Promise<void>;
   shutdown(includeTunnel: boolean): Promise<void>;
@@ -355,6 +357,11 @@ export class TailscaleTunnelAdapter implements TailscaleAdapterContract {
     return this.cached?.url || config.tailscaleUrl?.trim() || undefined;
   }
 
+  activeMediaUrl(config: AppConfig): string | undefined {
+    if (!this.cached?.funnelActive) return undefined;
+    return this.cached.url || config.tailscaleUrl?.trim() || undefined;
+  }
+
   dynamicUrls(): string[] {
     return this.cached?.url ? [this.cached.url] : [];
   }
@@ -472,6 +479,19 @@ export class TunnelCoordinator {
     const mode = effectiveTunnelMode(this.config);
     if (mode === "none") return this.config.tunnelUrl?.trim() ?? "";
     return this.adapters[mode].currentUrl(this.config) ?? "";
+  }
+
+  /** 单一活跃公网隧道地址（供临时媒体链签发使用，与 Host 白名单集合解耦；严禁写服务日志） */
+  activeMediaUrl(): string | undefined {
+    const mode = effectiveTunnelMode(this.config);
+    if (mode === "none") {
+      return this.config.tunnelUrl?.trim() || undefined;
+    }
+    const adapter = this.adapters[mode];
+    if (adapter.activeMediaUrl) {
+      return adapter.activeMediaUrl(this.config);
+    }
+    return adapter.currentUrl(this.config);
   }
 
   private syncPublicUrls(): void {

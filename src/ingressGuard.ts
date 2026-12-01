@@ -16,6 +16,7 @@ import {
 import { isIconPath } from "./icon.js";
 import { logDebug, logWarn } from "./log.js";
 import type { LogFieldValue } from "./log.js";
+import { isMediaLinkPath } from "./mediaLinks.js";
 import { safeEqual } from "./oauth.js";
 
 const MCP_PATH = "/mcp";
@@ -193,6 +194,10 @@ export class IngressGuard {
     return this.blocked;
   }
 
+  matchesGoogleCidr(ip: string | undefined): boolean {
+    return this.googleCidr.matches(ip);
+  }
+
   setDynamicPublicUrls(urls: string[]): void {
     this.dynamicPublicUrls = urls.filter((u) => typeof u === "string" && u.trim() !== "");
   }
@@ -232,6 +237,19 @@ export class IngressGuard {
 
     // /oauth/authorize 交由阶段 ② 配对锁判定（开放态豁免 Google IP 与浏览器 Origin: null，锁定态回极简 404）
     if (pathname === "/oauth/authorize") {
+      return true;
+    }
+
+    // 临时媒体链：仅匹配合法单段 /media/<token>。
+    // 2026-12-01 经 Cloudflare 命名隧道实机拉取位图与 35.2 MiB PDF 核实，云端远程计算机出口 IP
+    // 落在 Google 官方 goog.json CIDR 列表之外（google_cidr=false），因此 google 模式按 ADR-0016
+    // 固化为「Google-Agent UA + 256-bit 一次性短时令牌 + 隐身 404」，不叠加 Google IP 拦截。
+    if (isMediaLinkPath(pathname)) {
+      const ua = headerString(req, "user-agent");
+      if (!ua || !ua.includes("Google-Agent")) {
+        this.blockIngress(req, res, pathname, "ua_mismatch");
+        return false;
+      }
       return true;
     }
 

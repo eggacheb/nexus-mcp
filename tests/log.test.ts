@@ -551,4 +551,83 @@ describe("端到端服务日志与工具调用全链路摘要", () => {
     expect(matched).toHaveLength(1);
     expect(matched[0]).toContain("NeedleCase");
   });
+
+  it("redactText 脱敏 /media/<token> 但不误伤沙箱内普通路径 docs/media/diagram.png", () => {
+    expect(logMod.redactText("path=/media/SecretTok_123-abc status=200")).toBe(
+      "path=/media/*** status=200",
+    );
+    expect(logMod.redactText("url=https://demo.trycloudflare.com/media/SecretTok_123-abc ok")).toBe(
+      "url=https://demo.trycloudflare.com/media/*** ok",
+    );
+    expect(logMod.redactText("/media/SecretTok_123-abc")).toBe("/media/***");
+    expect(logMod.redactText("(/media/SecretTok_123-abc) path:/media/SecretTok_123-abc")).toBe(
+      "(/media/***) path:/media/***",
+    );
+    expect(logMod.redactText("tool=read path=docs/media/diagram.png bytes=42")).toBe(
+      "tool=read path=docs/media/diagram.png bytes=42",
+    );
+  });
+
+  it(
+    "临时媒体链在 INFO 与 DEBUG 级别下三路日志均零令牌原文与零 base64，且记录 media.served",
+    async () => {
+      const sandboxDir = makeTempDir("nexus-log-media-");
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x11, 0x22, 0x33, 0x44,
+      ]);
+      const pngBase64 = pngBytes.toString("base64");
+      writeFileSync(path.join(sandboxDir, "sample.png"), pngBytes);
+
+      for (const level of ["info", "debug"] as const) {
+        const server = await startServer({
+          root: sandboxDir,
+          logLevel: level,
+          tunnelUrl: "https://log-media.example.com",
+        });
+        const transport = new StreamableHTTPClientTransport(server.mcpUrl);
+        const client = new Client({ name: `vitest-log-media-${level}`, version: "0.1.0" });
+        try {
+          await client.connect(transport);
+          const readRes = await client.callTool({ name: "read", arguments: { path: "sample.png" } });
+          expectOk(readRes);
+          const match = /\/media\/([A-Za-z0-9_-]+)/.exec(textOf(readRes));
+          expect(match).toBeTruthy();
+          const token = match![1]!;
+
+          const dl = await fetch(`http://127.0.0.1:${server.port}/media/${token}`, {
+            headers: {
+              "CF-Connecting-IP": "198.51.100.42",
+              "User-Agent": "Mozilla/5.0 (compatible; Google-Agent)",
+            },
+          });
+          expect(dl.status).toBe(200);
+          await dl.arrayBuffer();
+
+          const panelRes = await fetch(`${server.panelUrl}/api/logs?limit=200`);
+          expect(panelRes.status).toBe(200);
+          const panelBody = (await panelRes.json()) as { lines: string[] };
+          const panelText = panelBody.lines.join("\n");
+          const diskText = readDiskLogText(server.configPath);
+          const stderrText = server.stderrText();
+
+          for (const text of [panelText, diskText, stderrText]) {
+            expect(text).not.toContain(token);
+            expect(text).not.toContain(pngBase64);
+            expect(text).toContain("[INFO] [media.served]");
+            expect(text).toContain("path=/media/***");
+            expect(text).toContain("google_cidr=false");
+          }
+          if (level === "debug") {
+            expect(diskText).toContain("[DEBUG] [http.req]");
+          }
+        } finally {
+          await transport.terminateSession().catch(() => {});
+          await client.close().catch(() => {});
+          await server.stop();
+        }
+      }
+    },
+    30_000,
+  );
 });

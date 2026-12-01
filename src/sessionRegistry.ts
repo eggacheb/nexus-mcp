@@ -7,6 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
 import { headerString, readBody, redactLogField, SECURITY_HEADERS, sendRpcError } from "./httpHelpers.js";
 import { logDebug, logInfo, logWarn } from "./log.js";
+import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { createServer } from "./server.js";
 
 /** 请求体上限，与传输层默认值一致；超出直接 413，不进入解析 */
@@ -38,6 +39,7 @@ export interface SessionRegistryOptions {
   config: AppConfig;
   storePath: string;
   publicBaseUrl: () => string;
+  issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
   now?: () => number;
 }
 
@@ -140,6 +142,7 @@ export class SessionRegistry {
   private readonly config: AppConfig;
   private readonly storePath: string;
   private readonly publicBaseUrl: () => string;
+  private readonly issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
   private readonly now: () => number;
 
   private readonly sessions = new Map<string, Session>();
@@ -152,6 +155,7 @@ export class SessionRegistry {
     this.config = options.config;
     this.storePath = options.storePath;
     this.publicBaseUrl = options.publicBaseUrl;
+    this.issueMediaLink = options.issueMediaLink;
     this.now = options.now ?? Date.now;
     this.persistedSessions = loadPersistedSessions(this.storePath, this.now());
     this.lastPersistedAt = new Map<string, number>(this.persistedSessions);
@@ -496,7 +500,11 @@ export class SessionRegistry {
       });
     };
     session = {
-      server: createServer(this.config, { sessionId: () => session.id, baseUrl: this.publicBaseUrl() }),
+      server: createServer(this.config, {
+        sessionId: () => session.id,
+        baseUrl: this.publicBaseUrl(),
+        issueMediaLink: this.issueMediaLink,
+      }),
       transport,
       closed: false,
       lastSeen: this.now(),
@@ -517,7 +525,11 @@ export class SessionRegistry {
     }
     this.logRpcMethods(sessionId.slice(0, 8), parsed);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    const server = createServer(this.config, { sessionId: () => sessionId, baseUrl: this.publicBaseUrl() });
+    const server = createServer(this.config, {
+      sessionId: () => sessionId,
+      baseUrl: this.publicBaseUrl(),
+      issueMediaLink: this.issueMediaLink,
+    });
     try {
       await server.connect(transport);
       res.setHeader(SESSION_HEADER, sessionId);
