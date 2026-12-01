@@ -312,7 +312,7 @@ export function registerTools(
           const header = `[媒体 ${displayRel} | ${response.mime_type} | ${sizeLabel}；${notes.join("；")}]`;
           const body = [
             `临时媒体链：${issued.url}`,
-            "请使用合规 User-Agent（包含 Google-Agent）直接下载查看；查看完毕后请立即删除远程临时副本，后续有需要时再重新调用 read 拉取。",
+            "请使用合规 User-Agent（包含 Google-Agent）直接下载，下载后可直接原生查看图片/PDF；查看完毕后请立即删除远程临时副本，后续有需要时再重新调用 read 拉取。",
           ].join("\n");
           return trace.ok(`${header}\n${body}`, {
             kind: "media",

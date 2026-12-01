@@ -21,11 +21,11 @@
 - 本地一键发布：`npm run release [-- <semver>] [--update-draft] [--publish] [--force-check]`（同步版本号 → `check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过）→ `scripts/package.ts` + `package:smoke` → `release/SHA256SUMS.txt` → 本机 `gh release create` / `--update-draft` 覆盖上传，默认 Draft，不触碰 GitHub Actions）
 - 本机一键热切换：`node scripts/deploy-local.mjs`（最小打包 → 临时端口 `package:smoke` → 托盘内换核或脱离切换，保隧道不断、10 秒 `/health` 失败自动回滚，零改动 `config.json` / `oauth-store.json`；刚跑完 `package` + `package:smoke` 未改源码时加 `--reuse-stage` 跳过重复构建与冒烟，约 15 秒完成）
 - 运行指纹与自检：`GET http://127.0.0.1:8787/health` / `GET http://127.0.0.1:8788/api/status` 返回 `{ version, buildId, startedAt, pid }`；`GET http://127.0.0.1:8788/api/hotswap` 返回最近一次热切换脱敏结果（`logs/last-hotswap.json`）；`GET http://127.0.0.1:8788/api/logs` 支持 `?level=&limit=&q=` 过滤最近 1000 行服务日志（默认返回末尾 200 行）
-- 测试：`npm run test`（vitest，跨组件验收一律走 MCP 客户端入口）；Rust 侧单独跑 `npm run test:rs`
+- 测试：`npm run test`（vitest，跨组件验收一律走 MCP 客户端入口）；Rust 侧单独跑 `npm run test:rs`；macOS 交叉 clippy 跑 `npm run lint:rs:macos`
 - 自检：`npm run smoke`（起服务、列出工具、调一次 `read`）
-- 本地 CI：`npm run check`（`build` + `lint:rs` + `test:vitest` + `test:rs` + `smoke`，全绿且工作区干净时写入 `.git/last-check-ok`）
+- 本地 CI：`npm run check`（`build` + `typecheck` + `lint:rs` + `test:vitest` + `test:rs` + `smoke`，全绿且工作区干净时写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（克隆后执行一次）。`pre-commit` 拦构建产物与常见测试陷阱 + 快速检查（`typecheck` + `lint:rs`）；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过；准备推送时先 `git commit` 再由 `pre-push` 跑一次，避免提交前后重复跑全量检查），别用 `--no-verify` 绕过。
-- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；构建/全量测试走 `job_start` + `job_output(wait_for_exit: true)`（参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~25-55s、`--reuse-stage` ~15s）；定向跑单个测试文件用 `./node_modules/.bin/vitest run --pool=vmThreads <file>`。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；构建/全量测试/`git push` 走 `job_start` + `job_output(wait_for_exit: true)`（参考耗时：`check` ~55s、`package` ~60s、`deploy-local` ~25-55s、`--reuse-stage` ~15s）；定向跑单个测试文件用 `./node_modules/.bin/vitest run --pool=vmThreads <file>`。
 
 ## 不能碰
 
@@ -50,5 +50,5 @@
 
 ## Agent skills
 
-- **Issue tracker**：Issues 与 spec 以本地 Markdown 存放在 `.scratch/nexus-mcp/`，详见 `docs/agents/issue-tracker.md`。
+- **Issue tracker**：Issues 与 spec 以本地 Markdown 存放在 `.scratch/<feature-slug>/`，详见 `docs/agents/issue-tracker.md`。
 - **Domain docs**：单上下文，根目录 `GLOSSARY.md` + `docs/adr/`，详见 `docs/agents/domain.md`。

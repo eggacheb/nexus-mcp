@@ -61,7 +61,7 @@ open "$HOME/Applications/Nexus MCP.app"
 
 | 工具 | 能力亮点 |
 |---|---|
-| `read` | 读文本文件（带行号、`offset`/`limit`、负 `offset` 尾读）或传目录自动分页列直属子项（目录优先带 `/` + 字母序，默认 200 项，标注包含隐藏与 gitignore 条目，过滤越界/悬空链接）；自动剥离单前导 UTF-8 BOM 并于首行标注 `UTF-8 BOM` / `CRLF`；支持同目录唯一形态静默恢复（Unicode NFC / NBSP / 窄空格 / 弯单引号）；拦截 NUL 二进制并附字节数与 `bash` 排查引导；越界 `offset` 自动回退末尾最多 100 行，单行超 `maxOutputBytes` 时按 2,000 字符与剩余字节双上限摘录 |
+| `read` | 读文本文件（带行号、`offset`/`limit`、负 `offset` 尾读）、常见位图与 PDF（PNG / JPEG / WebP / GIF / PDF，前 16 字节纯魔数识别、硬上限 40 MiB，通过跟随当前活跃公网隧道的一次性**临时媒体链** `/media/<token>` 下载，180 秒有效、单次拉取即焚；无公网隧道或 `stdio` 模式返回可读提示）或传目录自动分页列直属子项（目录优先带 `/` + 字母序，默认 200 项，标注包含隐藏与 gitignore 条目，过滤越界/悬空链接）；自动剥离单前导 UTF-8 BOM 并于首行标注 `UTF-8 BOM` / `CRLF`；支持同目录唯一形态静默恢复（Unicode NFC / NBSP / 窄空格 / 弯单引号）；其他二进制拦截 NUL 并附字节数与 `bash` 排查引导；越界 `offset` 自动回退末尾最多 100 行，单行超 `maxOutputBytes` 时按 2,000 字符与剩余字节双上限摘录 |
 | `write` | 整文件覆盖写入，自动创建沙箱内缺失的父目录，区分「已新建 / 已覆盖」回执并汇报字节数与总行数；保留传入换行风格，覆写带 UTF-8 BOM 文件时自动保留单个 BOM |
 | `edit` | 三级匹配降级（精确 → Unicode 排版归一化 → 行尾空白容错）、混合 CRLF/LF 行尾保真与 LF 大文件零拷贝匹配；单处替换成功返回改动后行号区间与前后 2 行上下文（降级匹配附原因标注）；UTF-8 BOM 读写闭环、NUL 二进制拦截；多处命中报行号与前 5 处匹配行预览，未命中给出 `miss_hint` 附近行提示（>1 MiB 大文件跳过扫描并提示改用 `grep`） |
 | `glob` | 多线程并行遍历 + `.gitignore` 感知 + 符号链接越界剪枝，按修改时间倒序返回；支持 `limit`（1–1000，默认 100）与 `hidden`（默认 `true`，`.git` 始终排除）；自动清洗 `"null"` / `"undefined"` 等伪目录参数，顶层模式 0 匹配时引导改用 `**/...` |
@@ -76,6 +76,7 @@ open "$HOME/Applications/Nexus MCP.app"
 `token` 非空时静态 Bearer 与 OAuth 2.1 并存，并默认开启多层公网防护（`token` 为空时仅限本机调试，切勿配合公网隧道使用）：
 
 - **公网入口门禁（`ingressMode`）**：默认 `google` 模式仅放行 Google 官方 CIDR + 精确 UA 与本机回环，未匹配来源与未匹配路径一律返回极简 404 隐身拒绝；需要接入 ChatGPT 等非 Google 客户端时，可在面板免重启热切换为 `any`。
+- **临时媒体链（`/media/<token>`）**：`read` 命中白名单位图/PDF 时签发 256-bit 一次性短时令牌（180 秒过期、容量上限 64 条、单次 `GET` 原子消费即焚，停服或吊销授权时同步清空）；`google` 模式下要求合规 `Google-Agent` UA，`any` 模式下凭令牌放行，非 `GET` 方法、失效令牌或文件越界/篡改均返回极简隐身 404，服务日志三路自动脱敏为 `/media/***`（详见 `docs/adr/0016-temporary-media-link.md`）。
 - **配对锁（Pairing Lock）**：首次 0 连接器自动放行注册与授权，签发首个 OAuth 令牌后自动上锁（锁定态 `/oauth/register` 与 `/oauth/authorize` 隐身 404，已配对连接器刷新令牌不受影响）；后续配对新设备可在面板开启 5 分钟限时配对窗口或手动立即上锁，并支持「一键吊销全部授权」（`POST /api/oauth/revoke-all`）。
 - **OAuth 2.1 与防爆破**：动态注册客户端与 refresh token 哈希落盘在 `config.json` 旁的 `oauth-store.json`；`/oauth/register` 按 IP 每分钟 10 次限速并保护已授权活跃连接器不被淘汰；`/mcp` 对令牌失败独立按 IP 滑动窗口限速，并强制校验 `Host` / `Origin` 与全局安全响应头（兼容 Gemini 无凭据 `DELETE /mcp` 清理真实会话）。
 - **静态 Bearer**：能自定义请求头的客户端直接携带 `Authorization: Bearer <令牌>` 即可。
@@ -163,10 +164,11 @@ open "$HOME/Applications/Nexus MCP.app"
 npm run build         # cargo build --release（执行器 + 托盘宿主），再 tsc
 npm run typecheck     # tsc 校验源码与测试类型（含未使用变量严格检查）
 npm run lint:rs       # cargo clippy --all-targets -- -D warnings（零告警门禁）
+npm run lint:rs:macos # macOS (aarch64-apple-darwin) 交叉 clippy 零告警门禁
 npm run test          # vitest（--pool=vmThreads），跨组件验收一律走 MCP 客户端入口
 npm run test:rs       # Rust 侧单测与集成测试（nexus-executor + nexus-tray）
 npm run smoke         # 起服务、列出工具、调一次 read
-npm run check         # build + lint:rs + test:vitest + test:rs + smoke，全绿且工作区干净时写 .git/last-check-ok
+npm run check         # build + typecheck + lint:rs + test:vitest + test:rs + smoke，全绿且工作区干净时写 .git/last-check-ok
 npm run package:stage # 仅产 build/package/ 最小三件套（供本机热切换）
 npm run package       # 产 release/ 下的 NSIS 安装包与绿色 zip
 npm run package:smoke # 在最小环境下验证打包产物（stdio + HTTP）
