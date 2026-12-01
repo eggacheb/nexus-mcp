@@ -122,7 +122,7 @@ export function getLogLevel(): LogLevel {
   return currentLevel;
 }
 
-/** 抹除文本中的配置令牌以及 TOKEN= / PASSWORD= / SECRET= / KEY= / Bearer 形态 */
+/** 抹除文本中的配置令牌、临时媒体链令牌以及 TOKEN= / PASSWORD= / SECRET= / KEY= / Bearer 形态 */
 export function redactText(text: string, secret?: string): string {
   let result = text;
   const effectiveSecret = secret ?? currentGetSecret();
@@ -133,6 +133,11 @@ export function redactText(text: string, secret?: string): string {
   result = result.replace(
     /\b([A-Za-z0-9_]*?(?:TOKEN|PASSWORD|SECRET|KEY))\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi,
     "$1=***",
+  );
+  // 仅在行首、空白、引号、等号、冒号、左括号或完整 origin 后脱敏 /media/<token>，避免误伤 docs/media/diagram.png 等沙箱相对路径
+  result = result.replace(
+    /(^|[\s"'=(:]|https?:\/\/[^/\s]+)\/media\/[A-Za-z0-9_-]+/g,
+    "$1/media/***",
   );
   return result;
 }

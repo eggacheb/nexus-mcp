@@ -102,6 +102,6 @@ Status: ready-for-agent
 
 ## Further Notes
 
-- **待实现期核实的运行态事实**：云端远程计算机经公网发起 HTTP 请求时的出口 IP 是否稳定落在 Google 官方 `goog.json` CIDR 列表内，需在首次接入公网隧道实测时确认（若在则 `google` 模式叠加 IP 校验，否则以 `Google-Agent` UA + 256-bit 一次性短时令牌兜底），并在对应任务票 `## Comments` 与 `ADR-0016` 注明实测结论。
+- **已核实的运行态事实（2026-12-01 Cloudflare 隧道实测）**：经 Cloudflare 命名隧道实机拉取位图与 35.2 MiB PDF 核实，云端远程计算机出口地址位于 Google 官方 `goog.json` CIDR 列表之外（`google_cidr=false`，属非 `goog.json` 的云端出口网段），因此 `ingressMode: "google"` 下 `/media/<token>` 正式固化为「`Google-Agent` UA + 256-bit 一次性短时令牌 + 隐身 `404`」（不叠加 IP 拦截），结论已同步回写 `ADR-0016` 与 01 号票 `## Comments`。
 - **动态隧道地址同步**：在 `src/index.ts` 为 `McpService` 绑定拉取式单一活跃公网 origin 提供器（指向 `TunnelCoordinator`，`new URL(ensureHttpUrl(raw)).origin` 归一，与 `setDynamicPublicUrls` 的 Host 白名单集合解耦：`mode === "none"` 时若配了外部自管 `config.tunnelUrl` 则用其 origin 否则返回 `undefined`，`mode === "tailscale"` 仅在 `funnelActive === true` 时视为活跃），签发**临时媒体链**通过实时动态回调拉取当前活跃公网 origin，避免静态 `baseUrl` 快照过期、启动漏推、未开启的 Tailscale 域名劫持或残留旧配置抢占。
 - **跨平台构建门禁**：全部改动须继续通过 Windows 本地 `npm run check` 与 macOS 交叉检查门禁（`cargo clippy --manifest-path crates/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings`）。

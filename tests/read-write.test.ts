@@ -765,4 +765,22 @@ describe("read/write 工具", () => {
       }
     },
   );
+
+  it(
+    "stdio 模式未注入公网地址回调时读取位图返回可读无隧道提示",
+    { timeout: 15_000 },
+    async () => {
+      const imgPath = path.join(root, "stdio-sample.png");
+      writeFileSync(
+        imgPath,
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+      );
+      const res = await callRead(session.client, { path: "stdio-sample.png" });
+      expectOk(res);
+      const text = textOf(res);
+      expect(text).toContain("[媒体 stdio-sample.png | image/png |");
+      expect(text).toContain("未启用公网隧道");
+      expect(text).not.toContain("/media/");
+    },
+  );
 });

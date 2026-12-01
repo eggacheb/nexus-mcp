@@ -11,6 +11,7 @@ mod glob_search;
 mod grep_search;
 mod head_tail_buffer;
 mod jobs;
+mod media_ops;
 mod output_store;
 mod ripgrep;
 mod runtime;
@@ -75,6 +76,12 @@ fn handle_request_with_cancel(line: &str, cancel: &AtomicBool) -> Value {
             shell_ops::run_bash(req, cancel)
         }),
         Some("read") => dispatch_typed::<fs_ops::ReadRequest>(parsed, id, "read", fs_ops::run_read),
+        Some("read_media_bytes") => dispatch_typed::<media_ops::ReadMediaBytesRequest>(
+            parsed,
+            id,
+            "read_media_bytes",
+            media_ops::run_read_media_bytes,
+        ),
         Some("write") => {
             dispatch_typed::<fs_ops::WriteRequest>(parsed, id, "write", fs_ops::run_write)
         }

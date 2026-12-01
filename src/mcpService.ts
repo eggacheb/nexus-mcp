@@ -3,13 +3,25 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import path from "node:path";
 import type { AppConfig } from "./config.js";
 import { configFilePath } from "./config.js";
-import { closeExecutor } from "./executor.js";
+import { closeExecutor, getExecutor } from "./executor.js";
 import { GoogleCidrMatcher } from "./googleCidr.js";
-import { ensureHttpUrl, errorMessage, headerString, redactLogField, sendJson, sendRpcError, sendStealthNotFound } from "./httpHelpers.js";
+import {
+  ensureHttpUrl,
+  errorMessage,
+  extractClientIp,
+  headerString,
+  redactLogField,
+  SECURITY_HEADERS,
+  sendJson,
+  sendRpcError,
+  sendStealthNotFound,
+} from "./httpHelpers.js";
 import { handleIconRequest } from "./icon.js";
 import { extractRequestMeta, IngressGuard, PROBE_HEADER_NAME } from "./ingressGuard.js";
 import { logDebug, logError, logInfo, logWarn, redactText, summarizeText } from "./log.js";
 import type { LogFieldValue } from "./log.js";
+import { MediaLinkStore, parseMediaLinkToken } from "./mediaLinks.js";
+import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { OAuthProvider } from "./oauth.js";
 import type { PairingStatus, RevokeAllResult } from "./oauth.js";
 import { sessionIdOf, SessionRegistry } from "./sessionRegistry.js";
@@ -44,6 +56,8 @@ export interface McpService {
   revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }>;
   /** 同步当前活跃动态公网 URL（临时隧道 / 动态 Tailscale），供 /mcp Host/Origin 校验使用 */
   setDynamicPublicUrls(urls: string[]): void;
+  /** 绑定单一活跃公网地址提供器（供临时媒体链实时签发使用，与 Host 白名单集合解耦） */
+  setActivePublicUrlProvider(provider: () => string | undefined): void;
 }
 
 /** debug 级别全量请求诊断字段：保留完整路径、头名清单与凭据形态，零凭据原文泄露 */
@@ -83,6 +97,8 @@ export function createMcpService(config: AppConfig): McpService {
   let listener: Server | undefined;
   let actualPort = config.port;
   let ready = false;
+  let activePublicUrlProvider: (() => string | undefined) | undefined;
+  const mediaLinks = new MediaLinkStore();
 
   /** 对外公布的 base：配了隧道用隧道地址，否则本机地址；OAuth 元数据与授权入口都从这里拼 */
   function publicBaseUrl(): string {
@@ -91,6 +107,25 @@ export function createMcpService(config: AppConfig): McpService {
       return ensureHttpUrl(tunnel).replace(/\/+$/, "");
     }
     return `http://127.0.0.1:${actualPort}`;
+  }
+
+  /** 单一活跃公网 origin：经 provider 实时拉取（未绑定时回退 config.tunnelUrl），归一为纯 origin */
+  function activePublicOrigin(): string | undefined {
+    const raw = activePublicUrlProvider ? activePublicUrlProvider() : config.tunnelUrl;
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    try {
+      return new URL(ensureHttpUrl(trimmed)).origin;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function issueMediaLink(input: IssueMediaLinkInput): { url: string; expiresAt: number } | null {
+    const origin = activePublicOrigin();
+    if (!origin) return null;
+    const { token, expiresAt } = mediaLinks.issue(input);
+    return { url: `${origin}/media/${token}`, expiresAt };
   }
 
   // OAuth 与活跃会话索引均与 config.json 放同一目录，热切换重启后可透明恢复未关闭的历史会话
@@ -119,7 +154,58 @@ export function createMcpService(config: AppConfig): McpService {
     config,
     storePath: sessionsStorePath,
     publicBaseUrl,
+    issueMediaLink,
   });
+
+  /** 临时媒体链下载路由：方法校验先于消费、局部异常隐身兜底、大文件放宽超时、严守 ADR-0001 经执行层取字节 */
+  async function handleMediaRequest(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
+    try {
+      if ((req.method ?? "GET").toUpperCase() !== "GET") {
+        sendStealthNotFound(res);
+        return;
+      }
+      const record = mediaLinks.consume(token);
+      if (!record) {
+        sendStealthNotFound(res);
+        return;
+      }
+      req.setTimeout(0);
+      res.setTimeout(0);
+      const result = await getExecutor().readMediaBytes({
+        root: config.root,
+        path: record.targetPath,
+      });
+      if (res.destroyed || res.writableEnded) {
+        return;
+      }
+      const body = Buffer.from(result.data, "base64");
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": result.mime_type,
+        "Content-Length": body.length,
+        Connection: "close",
+      });
+      res.end(body);
+      const clientIp = extractClientIp(req);
+      logInfo("media.served", {
+        path: "/media/***",
+        mime: result.mime_type,
+        bytes: body.length,
+        ip: clientIp ? redactLogField(clientIp, config.token, 64) : undefined,
+        google_cidr: guard.matchesGoogleCidr(clientIp),
+      });
+    } catch (error) {
+      logWarn("media.serve_failed", {
+        path: "/media/***",
+        err: redactLogField(errorMessage(error), config.token, 160),
+      });
+      if (!res.headersSent) {
+        sendStealthNotFound(res);
+      } else {
+        res.destroy();
+      }
+    }
+  }
 
   function url(): string {
     return `http://${LISTEN_HOST}:${actualPort}${MCP_PATH}`;
@@ -164,6 +250,13 @@ export function createMcpService(config: AppConfig): McpService {
 
     // ⑤ 静态图标在鉴权之前：供云端连接器与浏览器抓取 /favicon.ico 等路径，不刷日志
     if (handleIconRequest(req, res, requestUrl.pathname)) {
+      return;
+    }
+
+    // ⑤b 临时媒体链下载：由阶段 ① 入口门禁 + 256-bit 一次性短时令牌双重保护
+    const mediaToken = parseMediaLinkToken(requestUrl.pathname);
+    if (mediaToken !== null) {
+      await handleMediaRequest(req, res, mediaToken);
       return;
     }
 
@@ -230,6 +323,7 @@ export function createMcpService(config: AppConfig): McpService {
     const current = listener;
     listener = undefined;
     ready = false;
+    mediaLinks.clear();
     guard.stop();
 
     if (current) {
@@ -246,6 +340,7 @@ export function createMcpService(config: AppConfig): McpService {
   }
 
   async function revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }> {
+    mediaLinks.clear();
     const oauthResult = oauth.revokeAll();
     const closedSessions = await sessions.revokeAll();
     const result = { ...oauthResult, closedSessions };
@@ -268,5 +363,8 @@ export function createMcpService(config: AppConfig): McpService {
     lockPairing: () => oauth.lockPairing(),
     revokeAllAuth,
     setDynamicPublicUrls: (urls: string[]) => guard.setDynamicPublicUrls(urls),
+    setActivePublicUrlProvider: (provider: () => string | undefined) => {
+      activePublicUrlProvider = provider;
+    },
   };
 }

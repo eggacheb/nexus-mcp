@@ -101,6 +101,22 @@ export interface ReadDirectorySuccess {
   omitted_entries: number;
 }
 
+export interface ReadMediaSuccess {
+  ok: true;
+  kind: "media";
+  mime_type: string;
+  bytes: number;
+  /** 同目录唯一 canonical 形态静默恢复后的实际相对路径 */
+  auto_matched_path?: string;
+}
+
+export interface ReadMediaBytesSuccess {
+  ok: true;
+  mime_type: string;
+  bytes: number;
+  data: string;
+}
+
 export interface WriteSuccess {
   ok: true;
   /** true 表示新建文件，false 表示覆盖已有文件 */
@@ -237,7 +253,7 @@ export interface JobKillSuccess {
   terminated_reason?: string | null;
 }
 
-export type ReadResult = ReadSuccess | ReadDirectorySuccess;
+export type ReadResult = ReadSuccess | ReadDirectorySuccess | ReadMediaSuccess;
 export type BashResult = BashSuccess | BashPromoted | BashTimeout;
 
 export interface RequestOptions {
@@ -250,6 +266,11 @@ export interface ReadParams {
   offset?: number;
   limit?: number;
   maxOutputBytes: number;
+}
+
+export interface ReadMediaBytesParams {
+  root: string;
+  path: string;
 }
 
 export interface WriteParams {
@@ -374,6 +395,7 @@ interface Pending {
 
 type ExecutorOp =
   | "read"
+  | "read_media_bytes"
   | "write"
   | "edit"
   | "glob"
@@ -393,7 +415,7 @@ export interface ExecutorClientOptions {
 /** 执行器协议客户端：单行 JSON over stdio，按自增 id 多路复用并发请求 */
 export class ExecutorClient {
   private child: ChildProcess | null = null;
-  private lineBuffer = "";
+  private lineChunks: string[] = [];
   private stderrTail = "";
   private pending = new Map<number, Pending>();
   private nextId = 1;
@@ -414,6 +436,17 @@ export class ExecutorClient {
         max_output_bytes: params.maxOutputBytes,
         offset: params.offset,
         limit: params.limit,
+      },
+      options,
+    );
+  }
+
+  readMediaBytes(params: ReadMediaBytesParams, options?: RequestOptions): Promise<ReadMediaBytesSuccess> {
+    return this.request<ReadMediaBytesSuccess>(
+      {
+        op: "read_media_bytes",
+        root: params.root,
+        path: params.path,
       },
       options,
     );
@@ -603,7 +636,7 @@ export class ExecutorClient {
       env: { ...process.env, NEXUS_OUTPUT_DIR: this.outputDir ?? executorOutputDir() },
     });
     this.child = child;
-    this.lineBuffer = "";
+    this.lineChunks = [];
     this.stderrTail = "";
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => this.onStdout(chunk));
@@ -634,32 +667,49 @@ export class ExecutorClient {
   }
 
   private onStdout(chunk: string): void {
-    this.lineBuffer += chunk;
-    for (;;) {
-      const nl = this.lineBuffer.indexOf("\n");
-      if (nl < 0) break;
-      const line = this.lineBuffer.slice(0, nl).trim();
-      this.lineBuffer = this.lineBuffer.slice(nl + 1);
-      if (!line) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      const id = parsed.id;
-      const entry = typeof id === "number" ? this.pending.get(id) : undefined;
-      if (!entry) continue;
-      this.pending.delete(id as number);
-      clearTimeout(entry.timer);
-      logDebug("ipc.done", {
-        id: id as number,
-        op: entry.op,
-        ms: Date.now() - entry.startedAt,
-        ok: parsed.ok === true,
-      });
-      entry.resolve(parsed);
+    let nl = chunk.indexOf("\n");
+    if (nl < 0) {
+      this.lineChunks.push(chunk);
+      return;
     }
+    const firstLine =
+      this.lineChunks.length > 0 ? `${this.lineChunks.join("")}${chunk.slice(0, nl)}` : chunk.slice(0, nl);
+    this.lineChunks.length = 0;
+    this.handleStdoutLine(firstLine);
+
+    let start = nl + 1;
+    while (start < chunk.length) {
+      nl = chunk.indexOf("\n", start);
+      if (nl < 0) {
+        this.lineChunks.push(chunk.slice(start));
+        break;
+      }
+      this.handleStdoutLine(chunk.slice(start, nl));
+      start = nl + 1;
+    }
+  }
+
+  private handleStdoutLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const id = parsed.id;
+    const entry = typeof id === "number" ? this.pending.get(id) : undefined;
+    if (!entry) return;
+    this.pending.delete(id as number);
+    clearTimeout(entry.timer);
+    logDebug("ipc.done", {
+      id: id as number,
+      op: entry.op,
+      ms: Date.now() - entry.startedAt,
+      ok: parsed.ok === true,
+    });
+    entry.resolve(parsed);
   }
 
   private failAll(message: string): void {
@@ -678,7 +728,7 @@ export class ExecutorClient {
   async close(): Promise<void> {
     const child = this.child;
     this.child = null;
-    this.lineBuffer = "";
+    this.lineChunks = [];
     this.stderrTail = "";
     this.failAll("MCP 服务已停止，执行器已关闭");
     if (!child || child.exitCode !== null || child.signalCode !== null) {
