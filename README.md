@@ -112,5 +112,9 @@ node scripts/deploy-local.mjs        # 本机一键热切换（保隧道不断�
 ## 致谢
 
 - **Nexus 项目**——本项目脱胎于上上游 [ysunyang4/Nexus](https://github.com/ysunyang4/Nexus) 与上游 [shixian64/Nexus](https://github.com/shixian64/Nexus)。OAuth 鉴权模块移植自其 `apps/bridge/src/oauth.ts`，因此本仓库以 **AGPL-3.0** 发布（见 `LICENSE` 与 `NOTICE`）；工具层按「少而清楚」重写。
-- **[opencode](https://github.com/anomalyco/opencode)**（MIT）——`edit` 三级匹配、命令闸门通配匹配与 ripgrep 集成参考自它（见 `NOTICE`）。
-- **[codex](https://github.com/openai/codex)**（Apache-2.0）——输出有界缓冲、UTF-8 边界截断与内置危险命令规则参考自它（见 `NOTICE`）。
+- **[opencode](https://github.com/anomalyco/opencode)**（MIT）——`edit` 三级匹配、命令闸门通配匹配、`ripgrep` 发现与自动下载，以及 `read` 目录列举 / 缺文件 `Did you mean` 建议与大输出落盘等工具体验设计参考自它（详见 `NOTICE` 与 `docs/research/opencode-reusable-parts.md`）。
+- **[codex](https://github.com/openai/codex)**（Apache-2.0）——输出有界缓冲、UTF-8 边界截断、内置危险命令规则与可执行名归一化，以及跨平台 Shell/路径边界与工具 `instructions` 精简规范参考自它（详见 `NOTICE` 与 `docs/research/codex-reusable-parts.md`）。
+- **[Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)**（MIT）——协议层核心依赖。
+- **[ripgrep](https://github.com/burntsushi/ripgrep)**（MIT / Unlicense）——`grep` 工具底层搜索引擎（缺失时按校验和自动下载官方发布包）。
+- **[cloudflared](https://github.com/cloudflare/cloudflared)**（Apache-2.0）与 **[Tailscale](https://tailscale.com/)**（BSD-3-Clause）——提供临时隧道、命名隧道与 Tailscale Funnel 三层公网通道支撑。
+- **[tauri-apps/binary-releases](https://github.com/tauri-apps/binary-releases)**——Windows NSIS 安装包打包脚本（`scripts/package.ts`）复用其固定版本与校验和的 `nsis-3.11.zip` 工具链。
