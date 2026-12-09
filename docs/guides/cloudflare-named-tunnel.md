@@ -126,6 +126,7 @@ ingress:
 > - `service: http://127.0.0.1:8787` 中的端口必须与 `nexus-mcp` 的 `port` 一致（默认 `8787`）。
 > - 最后一行 `- service: http_status:404` 是 Cloudflare 要求的必填兜底规则，不能省略。
 > - `cloudflared` 默认在 `127.0.0.1:20241` 暴露本地 metrics 端口，面板的隧道**状态灯**依靠它读取就绪连接数，无需额外配置；如果你手动改过 `metrics` 地址，同步修改 `config.json` 中的 `tunnel.metricsPort` 即可。
+> - 若所在网络（如运营商宽带、校园网、手机热点 / USB 共享网络）限制或丢弃 UDP `7844`（QUIC），可在 `config.yml` 顶层加一行 `protocol: http2` 强制改走 TCP `7844`，避免日志反复出现 QUIC 超时。
 
 ### 可选：先在终端试跑验证
 

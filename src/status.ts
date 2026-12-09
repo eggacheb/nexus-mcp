@@ -171,16 +171,26 @@ export function probeMetrics(port: number): Promise<MetricsProbe> {
           if (body.length < 4096) body += chunk;
         });
         response.on("end", () => {
-          if (response.statusCode !== 200) {
-            resolve({ ok: false, error: `HTTP ${response.statusCode}` });
+          const code = response.statusCode;
+          // cloudflared 的 /ready 在 readyConnections === 0 时返回 HTTP 503 + JSON；
+          // 仅当 503 响应体确为含数字型 readyConnections 的 JSON 时才视为有效指标，避免误判其它服务的 503。
+          if (code !== 200 && code !== 503) {
+            resolve({ ok: false, error: `HTTP ${code}` });
             return;
           }
           try {
             const parsed = JSON.parse(body) as { readyConnections?: unknown };
-            const connections = typeof parsed.readyConnections === "number" ? parsed.readyConnections : 0;
-            resolve({ ok: true, readyConnections: connections });
+            if (typeof parsed.readyConnections === "number") {
+              resolve({ ok: true, readyConnections: parsed.readyConnections });
+              return;
+            }
+            if (code === 200) {
+              resolve({ ok: true, readyConnections: 0 });
+              return;
+            }
+            resolve({ ok: false, error: "HTTP 503" });
           } catch {
-            resolve({ ok: false, error: "metrics 返回的不是 JSON" });
+            resolve({ ok: false, error: code === 503 ? "HTTP 503" : "metrics 返回的不是 JSON" });
           }
         });
         response.on("error", (error: Error) => resolve({ ok: false, error: error.message }));

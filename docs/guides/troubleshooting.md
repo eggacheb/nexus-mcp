@@ -18,8 +18,8 @@
 
 | 状态灯 | 含义 | 排查动作 |
 |---|---|---|
-| 绿「在线」 | `cloudflared` 正常运行且 `readyConnections > 0` | 隧道已连上 Cloudflare 边缘；若云端仍连不上，点「检测可达性」排查 DNS 或门禁 |
-| 黄「连接中」 | 进程在跑，但 `readyConnections` 为 `0` | 正在建连，或本机网络/防火墙阻断了 Cloudflare 边缘连接 |
+| 绿「在线」 | `cloudflared` 正常运行且 `readyConnections > 0`（`/ready` 返回 `200`） | 隧道已连上 Cloudflare 边缘；若云端仍连不上，点「检测可达性」排查 DNS 或门禁 |
+| 黄「连接中」 | 进程在跑，但 `readyConnections` 为 `0`（`/ready` 返回 `503`） | 正在建连，或本机网络/防火墙阻断了 Cloudflare 边缘连接（优先检查 UDP `7844` / QUIC 是否受限） |
 | 黄「运行中」 | 进程在跑，但本地 `20241` metrics 端口探不到 | 多为外部手动拉起或修改了 `metricsPort`；探不到不等于不通，可点「检测可达性」实测 |
 | 黄「不可用」 | `cloudflaredPath` 或 `configPath` 文件不存在 | 核对 `config.json` 中 `tunnel` 段的路径配置 |
 | 黄「未启用管理」 | `config.json` 没有 `tunnel` 段（只填了 `tunnelUrl`） | 在 `config.json` 补上 `"tunnel": {}` 后点「重载配置」 |
@@ -36,13 +36,13 @@
 - **原因**：默认生成的 `config.json` 不包含 `tunnel` 字段，仅在面板填 `tunnelUrl` 不会自动创建该段。
 - **解决**：打开 `config.json`，补上 `"tunnel": {}`（或填写自定义路径），保存后在面板点 **「重载配置」**。详见 [Cloudflare 命名隧道配置教程](./cloudflare-named-tunnel.md)。
 
-### 2. 访问公网地址报 Cloudflare `error code: 1033`
+### 2. 访问公网地址报 Cloudflare `HTTP 530` / `error code: 1033`
 
-- **原因**：DNS 已指向 Cloudflare，但本机 `cloudflared` 没跑，或没成功连上 Cloudflare 边缘。
+- **原因**：DNS 已指向 Cloudflare，但本机 `cloudflared` 没跑，或没成功连上 Cloudflare 边缘。如果 `tunnel.log` 反复出现 `failed to dial to edge with quic: timeout: no recent network activity`，通常是当前网络（运营商宽带、校园网、手机热点或 USB 共享网络等）丢弃或阻断了默认的 UDP `7844`（QUIC）流量，且 `cloudflared` 默认不走 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量。
 - **解决**：
-  1. 看面板隧道状态灯是否绿灯；若为红灯，查看面板「隧道」卡底部 `tunnel.log` 尾行。
+  1. 看面板隧道状态灯：红灯查看 `tunnel.log` 尾行；黄灯「连接中」且日志报 QUIC 超时，优先在 `~/.cloudflared/config.yml` 顶层加上 `protocol: http2`（与 `tunnel:`、`ingress:` 同级），保存后在面板重启隧道，改走 TCP `7844`。
   2. 检查 `~/.cloudflared/config.yml` 中的 `tunnel:` UUID 和 `credentials-file:` 路径是否完全正确。
-  3. 检查本机防火墙/代理是否拦截了 `cloudflared` 出网。
+  3. 检查本机防火墙或代理规则是否拦截了 `cloudflared` 出网。
 
 ### 3. 本机开了系统代理，点「检测可达性」超时但云端其实能连
 

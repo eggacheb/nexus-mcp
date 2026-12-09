@@ -540,12 +540,20 @@ describe("隧道状态以 cloudflared 就绪连接为准", () => {
   let server: RunningServer;
   let fakeMetrics: http.Server;
   let readyConnections = 3;
+  let metricsMode: "cloudflared" | "non-json-503" = "cloudflared";
 
   beforeAll(async () => {
     fakeMetrics = http.createServer((req, res) => {
       if (req.url === "/ready") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: 200, readyConnections }));
+        if (metricsMode === "non-json-503") {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("Service Unavailable");
+          return;
+        }
+        // 真实 cloudflared 在 readyConnections === 0 时返回 HTTP 503 + JSON
+        const statusCode = readyConnections > 0 ? 200 : 503;
+        res.writeHead(statusCode, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: statusCode, readyConnections }));
         return;
       }
       res.writeHead(404);
@@ -592,12 +600,25 @@ describe("隧道状态以 cloudflared 就绪连接为准", () => {
   );
 
   it(
-    "就绪连接掉到 0 报连接中，不是在线",
+    "就绪连接掉到 0（HTTP 503 + JSON）报连接中，不误报 metrics 不通",
     async () => {
+      metricsMode = "cloudflared";
       readyConnections = 0;
       const status = await getStatus(server);
       expect(status.tunnel.state).toBe("connecting");
       expect(status.tunnel.label).toBe("连接中");
+      expect(status.tunnel.detail ?? "").toContain("还没连上 Cloudflare 边缘");
+    },
+    20_000,
+  );
+
+  it(
+    "非 cloudflared 的 503 纯文本响应不误判为就绪连接，仍按 metrics 异常降级",
+    async () => {
+      metricsMode = "non-json-503";
+      const status = await getStatus(server);
+      expect(status.tunnel.state).toBe("down");
+      expect(status.tunnel.label).toBe("离线");
     },
     20_000,
   );
