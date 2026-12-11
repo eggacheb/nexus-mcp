@@ -56,6 +56,7 @@
 - **[HTTP 上游 MCP 与外部聚合器指南](docs/guides/upstream-mcp.md)** —— 直连远程/本机 HTTP **上游 MCP**、`prefix`/`allow`/`deny` 与内存型**临时媒体链**配置，以及 `mcphub` / `mcpproxy-go` 快速部署
 - **[配置参考与命令闸门](docs/guides/configuration.md)** —— 环境变量优先级、`config.json` 字段全表（含 `upstreams` / `upstreamMedia`）与命令白/黑名单规则
 - **[常见排障手册](docs/guides/troubleshooting.md)** —— 状态灯语义、`1033` 报错、系统代理干扰、配对锁 404、上游 MCP 降级/鉴权与日志排查
+- **[开发、本地构建与双端发布指南](docs/guides/development-and-release.md)** —— 环境准备、目录分层、本地检查与钩子、本机热切换、Windows 发布与 macOS（Codemagic）远端打包流程
 
 ---
 
@@ -102,19 +103,19 @@
 
 ## 开发与本地构建
 
-打包机需要 Rust 与 Node 24；目标机器无需任何运行环境。动手前请先阅读 `AGENTS.md` 与 `GLOSSARY.md`。
+打包机需要 Rust 与 Node 24；目标机器无需任何运行环境。完整环境配置、提交钩子、本机热切换与 Windows / macOS 双端发布步骤见 **[开发、本地构建与双端发布指南](docs/guides/development-and-release.md)**（动手前建议先读 `AGENTS.md` 与 `GLOSSARY.md`）。
 
 ```bash
 npm run build         # cargo build --release（执行器 + 托盘宿主），再 tsc
 npm run check         # build + typecheck + lint:rs + test:vitest + test:rs + smoke
 npm run package       # 产 release/ 下的 Windows NSIS 安装包与绿色 zip
 npm run package:smoke # 在最小环境下验证打包产物（stdio + HTTP）
-npm run release -- 0.7.0 --publish    # 本地一键发布 Windows 产物（默认 Draft，加 --publish 正式发布）
+npm run release -- 0.7.0 --publish     # 本地一键发布 Windows 产物（可附 --subtitle 与 --highlights-file）
 node scripts/build-macos-codemagic.mjs # 通过 Codemagic 手动触发 macOS (darwin-arm64) 远端打包并拉回 release/
-node scripts/deploy-local.mjs         # 本机一键热切换（保隧道不断，10 秒失败自动回滚）
+node scripts/deploy-local.mjs          # 本机一键热切换（保隧道不断，10 秒失败自动回滚）
 ```
 
-克隆后执行 `git config core.hooksPath scripts/hooks` 启用本地提交钩子。目录结构：`src/` TypeScript 协议层、`crates/executor/` Rust 执行层、`crates/tray/` Rust 托盘宿主、`scripts/` 打包与发布、`docs/guides/` 用户教程、`docs/adr/` 架构决策记录。
+克隆后执行 `git config core.hooksPath scripts/hooks` 启用本地提交钩子。
 
 ---
 

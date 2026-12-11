@@ -336,9 +336,14 @@ describe("本地一键 Release 脚本（scripts/release.mjs）", () => {
     }
   }, 20_000);
 
-  it("Release Notes 模板包含 macOS curl|sh 安装命令与 xattr 放行说明", async () => {
+  it("Release Notes 模板包含 macOS curl|sh 安装命令与 xattr 放行说明，并支持 --subtitle 与 --highlights-file", async () => {
     const mod = (await import(pathToFileURL(RELEASE_SCRIPT).href)) as {
-      buildReleaseNotes: (version: string, setupName: string, zipName: string) => string;
+      buildReleaseNotes: (
+        version: string,
+        setupName: string,
+        zipName: string,
+        options?: { subtitle?: string; highlights?: string },
+      ) => string;
     };
     const notes = mod.buildReleaseNotes(
       "0.3.0",
@@ -351,5 +356,46 @@ describe("本地一键 Release 脚本（scripts/release.mjs）", () => {
     expect(notes).toContain("install-macos.sh | NEXUS_VERSION=0.3.0 sh");
     expect(notes).toContain("SHA256SUMS-darwin-arm64.txt");
     expect(notes).toContain('xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"');
-  });
+
+    const withHighlights = mod.buildReleaseNotes(
+      "0.7.0",
+      "nexus-mcp_0.7.0_x64-setup.exe",
+      "nexus-mcp-0.7.0-win64.zip",
+      { subtitle: "上游 MCP 聚合", highlights: "- 新增 HTTP 上游 MCP 聚合代理" },
+    );
+    expect(withHighlights).toContain("## nexus-mcp v0.7.0 — 上游 MCP 聚合");
+    expect(withHighlights).toContain("### 更新亮点\n- 新增 HTTP 上游 MCP 聚合代理");
+
+    // 端到端验证 CLI --subtitle + --highlights-file
+    const repo = createFakeRepo("0.7.0");
+    try {
+      writeFakeArtifacts(repo.dir, "0.7.0");
+      const hlPath = path.join(repo.dir, "highlights.md");
+      writeFileSync(hlPath, "- 亮点一\n- 亮点二\n", "utf8");
+      const ghLog = path.join(repo.dir, "gh-hl.log");
+      const ghStub = writeGhStub(repo.dir, ghLog);
+      await execFileAsync(
+        process.execPath,
+        [RELEASE_SCRIPT, "--subtitle", "测试主题", "--highlights-file", hlPath, "--skip-check"],
+        {
+          cwd: repo.dir,
+          env: { ...process.env, NEXUS_RELEASE_ROOT: repo.dir, NEXUS_GH_STUB: ghStub },
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      const calls = readFileSync(ghLog, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line) as string[]);
+      const createCall = calls.find((c) => c[0] === "release" && c[1] === "create");
+      const notesIdx = createCall ? createCall.indexOf("--notes") : -1;
+      expect(notesIdx).toBeGreaterThan(-1);
+      const passedNotes = createCall![notesIdx + 1];
+      expect(passedNotes).toContain("## nexus-mcp v0.7.0 — 测试主题");
+      expect(passedNotes).toContain("### 更新亮点\n- 亮点一\n- 亮点二");
+    } finally {
+      repo.cleanup();
+    }
+  }, 20_000);
 });

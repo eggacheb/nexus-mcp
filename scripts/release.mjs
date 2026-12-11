@@ -1,6 +1,6 @@
 /**
  * 本地一键发布脚本（遵守 ADR-0003：不启用 GitHub Actions）：
- *   node scripts/release.mjs [<semver>] [--publish] [--skip-check]
+ *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check]
  *
  * 流程：
  *   1. 若传入 <semver>，校验并同步更新 package.json、src/version.ts 与两个 Cargo.toml；
@@ -28,11 +28,14 @@ function step(title) {
 
 function parseArgs(argv) {
   let targetVersion = "";
+  let subtitle = "";
+  let highlightsFile = "";
   let publish = false;
   let updateDraft = false;
   let skipCheck = false;
   let forceCheck = false;
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === "--publish") {
       publish = true;
     } else if (arg === "--update-draft") {
@@ -41,6 +44,12 @@ function parseArgs(argv) {
       skipCheck = true;
     } else if (arg === "--force-check") {
       forceCheck = true;
+    } else if (arg === "--subtitle") {
+      if (i + 1 >= argv.length) fail("参数 --subtitle 缺少取值");
+      subtitle = argv[++i].trim();
+    } else if (arg === "--highlights-file") {
+      if (i + 1 >= argv.length) fail("参数 --highlights-file 缺少取值");
+      highlightsFile = argv[++i].trim();
     } else if (arg.startsWith("-")) {
       fail(`未知参数：${arg}`);
     } else if (!targetVersion) {
@@ -49,7 +58,7 @@ function parseArgs(argv) {
       fail(`多余的位置参数：${arg}`);
     }
   }
-  return { targetVersion, publish, updateDraft, skipCheck, forceCheck };
+  return { targetVersion, subtitle, highlightsFile, publish, updateDraft, skipCheck, forceCheck };
 }
 
 /** 工作区干净且 .git/last-check-ok 与当前 HEAD 一致时返回 fresh=true，免重复跑 55s 全量检查 */
@@ -161,12 +170,21 @@ function isGhReady(cwd) {
   }
 }
 
-export function buildReleaseNotes(version, setupName, zipName) {
+export function buildReleaseNotes(version, setupName, zipName, options = {}) {
   const tag = `v${version}`;
   const macZipName = `nexus-mcp-${version}-darwin-arm64.zip`;
-  return [
-    `## nexus-mcp ${tag}`,
-    "",
+  const subtitle = String(options.subtitle ?? "").trim();
+  const highlights = String(options.highlights ?? "").trim();
+  const header = subtitle ? `## nexus-mcp ${tag} — ${subtitle}` : `## nexus-mcp ${tag}`;
+  const lines = [header, ""];
+  if (highlights) {
+    if (/^###\s+/m.test(highlights)) {
+      lines.push(highlights, "");
+    } else {
+      lines.push("### 更新亮点", highlights, "");
+    }
+  }
+  lines.push(
     "### Windows (x64)",
     "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开控制面板）",
     "- **绿色便携版**：`" + zipName + "`（解压双击 `nexus-mcp.exe`）",
@@ -183,7 +201,8 @@ export function buildReleaseNotes(version, setupName, zipName) {
     "  ```sh",
     '  xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"',
     "  ```",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function main() {
@@ -198,7 +217,19 @@ function main() {
     ? path.resolve(process.env.NEXUS_RELEASE_ROOT.trim())
     : path.resolve(scriptDir, "..");
 
-  const { targetVersion, publish, updateDraft, skipCheck, forceCheck } = parseArgs(process.argv.slice(2));
+  const { targetVersion, subtitle, highlightsFile, publish, updateDraft, skipCheck, forceCheck } =
+    parseArgs(process.argv.slice(2));
+
+  let highlights = "";
+  if (highlightsFile) {
+    const resolvedHighlights = path.isAbsolute(highlightsFile)
+      ? highlightsFile
+      : path.resolve(root, highlightsFile);
+    if (!existsSync(resolvedHighlights)) {
+      fail(`找不到更新亮点文件：${resolvedHighlights}`);
+    }
+    highlights = readFileSync(resolvedHighlights, "utf8").trim();
+  }
 
   if (targetVersion) {
     step(`同步版本号到 ${targetVersion}`);
@@ -259,7 +290,7 @@ function main() {
   );
 
   const tag = `v${version}`;
-  const notes = buildReleaseNotes(version, setupName, zipName);
+  const notes = buildReleaseNotes(version, setupName, zipName, { subtitle, highlights });
 
   const ghArgs = [
     "release",
