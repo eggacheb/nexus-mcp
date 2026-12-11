@@ -50,24 +50,44 @@ const FETCH_BAD_PORTS = new Set([
   3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
 ]);
 
-export function freePort(): Promise<number> {
-  const tryOnce = (): Promise<number> =>
+export function freePort(exclude?: ReadonlySet<number>): Promise<number> {
+  const openProbe = (): Promise<{ server: net.Server; port: number }> =>
     new Promise((resolve, reject) => {
       const probe = net.createServer();
       probe.once("error", reject);
       probe.listen(0, "127.0.0.1", () => {
         const address = probe.address();
         const port = typeof address === "object" && address ? address.port : 0;
-        probe.close(() => resolve(port));
+        resolve({ server: probe, port });
       });
     });
 
+  const closeAll = async (servers: net.Server[]) => {
+    await Promise.all(
+      servers.map(
+        (srv) =>
+          new Promise<void>((resolve) => {
+            srv.close(() => resolve());
+          }),
+      ),
+    );
+  };
+
   return (async () => {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const port = await tryOnce();
-      if (port > 0 && !FETCH_BAD_PORTS.has(port)) return port;
+    // 探测过程中暂不释放未命中的 socket，防止 Windows 短期端口分配器立刻回收并再次返回同一端口
+    const held: net.Server[] = [];
+    try {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const { server, port } = await openProbe();
+        held.push(server);
+        if (port > 0 && !FETCH_BAD_PORTS.has(port) && !exclude?.has(port)) {
+          return port;
+        }
+      }
+      throw new Error("无法分配避开 Fetch bad ports 与排除集的本机临时端口");
+    } finally {
+      await closeAll(held);
     }
-    throw new Error("无法分配避开 Fetch bad ports 的本机临时端口");
   })();
 }
 
@@ -120,7 +140,7 @@ export async function stopChildProcess(child: ChildProcess, timeoutMs = 3000): P
 /** 起一个真实的 dist 进程；面板与 MCP 各占一个空闲端口 */
 export async function startServer(options: StartOptions = {}): Promise<RunningServer> {
   const port = await freePort();
-  const panelPort = await freePort();
+  const panelPort = await freePort(new Set([port]));
   const configDir = mkdtempSync(path.join(os.tmpdir(), "nexus-mcp-test-"));
   const configPath = path.join(configDir, "config.json");
   writeFileSync(

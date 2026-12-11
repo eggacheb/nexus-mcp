@@ -16,6 +16,14 @@ if [ -n "$blocked" ]; then
   exit 1
 fi
 
+gh_workflows=$(printf '%s\n' "$staged" | grep -E '(^|/)\.github/workflows/' || true)
+if [ -n "$gh_workflows" ]; then
+  echo "pre-commit: ADR-0003 禁止添加任何 GitHub Actions 工作流文件：" >&2
+  printf '%s\n' "$gh_workflows" | sed 's/^/  - /' >&2
+  echo "CI 一律本地跑 npm run check，macOS 构建走 GitLab + Codemagic 手动触发，见 docs/adr/0003-no-github-actions.md。" >&2
+  exit 1
+fi
+
 # 票 10 复盘：stdio 测试必须自带 NEXUS_MCP_CONFIG。
 # 直接构造 StdioClientTransport 却不带配置的测试会裸读仓库根的 config.json——
 # 部署配置一旦存在（root 不是项目根），相对路径用例全被带偏（票 10 实测）。
@@ -84,9 +92,9 @@ fi
 
 # 隐私信息护栏（仅扫描本次暂存新增行，排除钩子自身；支持本机 .git/private-patterns 扩展）
 git_dir="$(git rev-parse --git-dir)"
-privacy_builtin=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' | grep -E '^\+[^+]' | grep -Ein 'C:[/\\]Users[/\\]Administrator|\.cloudflared[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json' || true)
+privacy_builtin=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' | grep -E '^\+[^+]' | grep -Ein 'C:[/\\]Users[/\\]Administrator|\.cloudflared[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json|CODEMAGIC_API_TOKEN[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9_-]{24,}' || true)
 if [ -n "$privacy_builtin" ]; then
-  echo "pre-commit: 暂存新增行命中本机隐私路径或真实隧道凭据路径，请脱敏为占位符后再提交：" >&2
+  echo "pre-commit: 暂存新增行命中本机隐私路径、隧道凭据路径或 Codemagic API Token 字面量，请脱敏后再提交：" >&2
   printf '%s\n' "$privacy_builtin" | sed 's/^/  /' >&2
   exit 1
 fi
@@ -135,7 +143,7 @@ echo "pre-commit: stdio-config check + typecheck + lint:rs"
 npm run typecheck || exit 1
 npm run lint:rs || exit 1
 
-if printf '%s\n' "$staged" | grep -qx 'README.md'; then
-  echo "pre-commit: README.md 已改动，运行快速契约测试 tests/packaging.test.ts"
-  ./node_modules/.bin/vitest run --pool=vmThreads tests/packaging.test.ts || exit 1
+if printf '%s\n' "$staged" | grep -Eqx 'README\.md|codemagic\.yaml|scripts/release\.mjs'; then
+  echo "pre-commit: 打包/发布入口文件已改动，运行快速契约测试 tests/packaging.test.ts + tests/release.test.ts"
+  ./node_modules/.bin/vitest run --pool=vmThreads tests/packaging.test.ts tests/release.test.ts || exit 1
 fi

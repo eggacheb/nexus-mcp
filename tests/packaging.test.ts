@@ -291,9 +291,7 @@ describe("打包与配置优先级", () => {
     expect(installSh).not.toMatch(/rm\s+-rf\s+["']?\$DATA_DIR/);
 
     // ADR-0003：彻底移除 .github/workflows/，严禁在 GitHub Actions 上跑任何构建
-    expect(existsSync(path.join(projectRoot, ".github", "workflows", "build-macos.yml"))).toBe(
-      false,
-    );
+    expect(existsSync(path.join(projectRoot, ".github", "workflows"))).toBe(false);
 
     const codemagic = readFileSync(path.join(projectRoot, "codemagic.yaml"), "utf8");
     expect(codemagic).toContain("macos-arm64:");

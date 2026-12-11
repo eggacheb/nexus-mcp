@@ -141,14 +141,38 @@ function extractBuildObj(data) {
   return data?.data || data?.build || data || {};
 }
 
+function extractActions(res) {
+  if (Array.isArray(res)) return res;
+  if (Array.isArray(res?.data)) return res.data;
+  return res?.actions || res?.buildActions || [];
+}
+
+async function fetchCurrentActionSummary(buildId, token) {
+  try {
+    const res = await apiJson(`/api/v3/builds/${encodeURIComponent(buildId)}/actions`, token);
+    const actions = extractActions(res);
+    const running = actions.find((a) =>
+      ["running", "in_progress", "building"].includes(String(a.status || "").toLowerCase()),
+    );
+    if (running) {
+      return `${running.name || running.type} (${running.status})`;
+    }
+    const doneCount = actions.filter((a) =>
+      ["finished", "success", "skipped"].includes(String(a.status || "").toLowerCase()),
+    ).length;
+    if (actions.length > 0 && doneCount > 0) {
+      return `已完成 ${doneCount}/${actions.length} 步`;
+    }
+  } catch {
+    // 进度查询失败不影响主轮询
+  }
+  return "";
+}
+
 async function printFailedActions(buildId, token) {
   try {
     const res = await apiJson(`/api/v3/builds/${encodeURIComponent(buildId)}/actions`, token);
-    const actions = Array.isArray(res)
-      ? res
-      : Array.isArray(res?.data)
-        ? res.data
-        : res?.actions || res?.buildActions || [];
+    const actions = extractActions(res);
     const failed = actions.filter(
       (a) => a.status && !["finished", "success", "skipped"].includes(String(a.status).toLowerCase()),
     );
@@ -265,21 +289,40 @@ async function main() {
     console.log(`追踪已有构建 build_id=${buildId}`);
   }
 
-  const deadline = Date.now() + opts.timeoutMin * 60_000;
+  const startedAt = Date.now();
+  const deadline = startedAt + opts.timeoutMin * 60_000;
   let lastStatus = "";
+  let lastAction = "";
+  let lastHeartbeatAt = startedAt;
   let finalBuild = null;
 
   while (Date.now() < deadline) {
     const data = await apiJson(`/api/v3/builds/${encodeURIComponent(buildId)}`, token);
     const build = extractBuildObj(data);
     const status = String(build.status || "unknown").toLowerCase();
+    const now = Date.now();
     if (status !== lastStatus) {
-      console.log(`[${new Date().toISOString()}] status=${status}`);
+      console.log(`[${new Date(now).toISOString()}] status=${status}`);
       lastStatus = status;
+      lastHeartbeatAt = now;
     }
     if (TERMINAL_STATUSES.has(status)) {
       finalBuild = build;
       break;
+    }
+    if (!["queued", "waiting"].includes(status)) {
+      const actionSummary = await fetchCurrentActionSummary(buildId, token);
+      if (actionSummary && actionSummary !== lastAction) {
+        console.log(`[${new Date(now).toISOString()}] action=${actionSummary}`);
+        lastAction = actionSummary;
+        lastHeartbeatAt = now;
+      }
+    } else if (now - lastHeartbeatAt >= 60_000) {
+      const elapsedSec = Math.floor((now - startedAt) / 1000);
+      const mins = Math.floor(elapsedSec / 60);
+      const secs = elapsedSec % 60;
+      console.log(`[${new Date(now).toISOString()}] status=${status} (已等待 ${mins}m${secs}s)`);
+      lastHeartbeatAt = now;
     }
     await new Promise((r) => setTimeout(r, opts.pollIntervalSec * 1000));
   }

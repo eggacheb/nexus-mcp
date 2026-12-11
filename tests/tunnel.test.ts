@@ -7,7 +7,7 @@ import path from "node:path";
 import { cloudflaredBinaryName } from "../src/quickTunnel.js";
 import { TunnelManager } from "../src/tunnel.js";
 import type { TunnelManagerOptions } from "../src/tunnel.js";
-import { projectRoot, startServer } from "./support/server.js";
+import { startServer } from "./support/server.js";
 import type { RunningServer } from "./support/server.js";
 
 const TOKEN = "tunnel-token-3c9f21";
@@ -1146,15 +1146,5 @@ describe("macOS 代理解析、隧道路径与零 GitHub Actions 边界", () => 
     expect(defaultCloudflaredCacheDir("darwin", {}, "/Users/dev")).toBe(
       "/Users/dev/Library/Application Support/nexus-mcp/bin",
     );
-  });
-
-  it("彻底不启用 GitHub Actions，codemagic.yaml 仅允许手动触发（严禁 triggering 自动 CI）", () => {
-    const workflowPath = path.join(projectRoot, ".github", "workflows", "build-macos.yml");
-    expect(existsSync(workflowPath)).toBe(false);
-    const codemagicPath = path.join(projectRoot, "codemagic.yaml");
-    expect(existsSync(codemagicPath)).toBe(true);
-    const content = readFileSync(codemagicPath, "utf8");
-    expect(content).toContain("macos-arm64:");
-    expect(content).not.toMatch(/^\s*triggering\s*:/m);
   });
 });
