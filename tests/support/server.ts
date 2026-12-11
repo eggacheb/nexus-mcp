@@ -32,6 +32,10 @@ export interface StartOptions {
   tailscaleUrl?: string;
   /** config.json 的 tunnel 段，透传给服务的隧道管理器 */
   tunnel?: Record<string, unknown>;
+  /** config.json 的 upstreams 段 */
+  upstreams?: Record<string, unknown>;
+  /** config.json 的 upstreamMedia 段 */
+  upstreamMedia?: Record<string, unknown>;
   /** NEXUS_TUNNEL_STUB：插在 cloudflared 参数最前面的 stub 脚本路径 */
   tunnelStubPath?: string;
   /** 附加环境变量（如 NEXUS_MCP_EXECUTOR / NEXUS_MCP_LOG_DIR） */
@@ -137,6 +141,8 @@ export async function startServer(options: StartOptions = {}): Promise<RunningSe
         // 默认把 metrics 端口钉到 1：跑测试的机器上可能有真 cloudflared 占着 20241，
         // 不隔离的话隧道用例会被机器状态带偏。用例要测就自己传 metricsPort 覆盖。
         ...(options.tunnel ? { tunnel: { metricsPort: 1, ...options.tunnel } } : {}),
+        ...(options.upstreams ? { upstreams: options.upstreams } : {}),
+        ...(options.upstreamMedia ? { upstreamMedia: options.upstreamMedia } : {}),
       },
       null,
       2,

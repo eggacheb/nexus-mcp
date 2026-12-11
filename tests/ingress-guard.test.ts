@@ -696,11 +696,16 @@ describe("IngressGuard 纯内存单测", () => {
     clock += MEDIA_LINK_TTL_MS - 1;
     const consumed = store.consume(nearExpiry.token);
     expect(consumed).not.toBeNull();
-    expect(consumed?.targetPath).toBe("/sandbox/a.png");
+    expect(consumed?.kind).toBe("file");
+    if (consumed?.kind === "file") {
+      expect(consumed.targetPath).toBe("/sandbox/a.png");
+    }
 
     // 消费后继续推进时钟越过 expiresAt，已取出的记录仍完整可用（传输不被 TTL 中断）
     clock += 60_000;
-    expect(consumed?.targetPath).toBe("/sandbox/a.png");
+    if (consumed?.kind === "file") {
+      expect(consumed.targetPath).toBe("/sandbox/a.png");
+    }
     expect(consumed?.mimeType).toBe("image/png");
     expect(store.consume(nearExpiry.token)).toBeNull();
 

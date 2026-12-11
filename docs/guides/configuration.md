@@ -47,6 +47,8 @@
 | `tailscaleUrl` | — | Tailscale Funnel 固定公网地址（由面板开启时自动写入） |
 | `tunnel` | — | Cloudflare 命名隧道托管段，配置该对象后才启用面板启停与守护（详见下节） |
 | `commandPolicy` | 空 | **命令闸门**配置（白名单 / 黑名单 / 未命中策略） |
+| `upstreams` | 空 | HTTP **上游 MCP** 映射表（键为可读 `upstreamId`，详见下节与 [上游 MCP 指南](./upstream-mcp.md)） |
+| `upstreamMedia` | `{ maxImageMb: 20, maxTotalMb: 128, maxTextKb: 64 }` | **上游 MCP** 返回图片转内存型**临时媒体链**的单张与总内存上限（MiB），以及原始文本头尾截断上限（KiB） |
 
 ### `tunnel` 段详细字段
 
@@ -67,6 +69,27 @@
 - `autoStart`：默认 `true`，服务启动时自动拉起命名隧道。
 - `autoRestart`：默认 `true`，开启**隧道守护**（异常退出 10 秒后自动拉回；面板手动点「停止隧道」不会触发重启）。
 - `metricsPort`：默认 `20241`，供面板隧道**状态灯**读取 `127.0.0.1:<port>/ready`。
+
+### `upstreams` 与 `upstreamMedia` 详细字段
+
+`upstreams` 是以 `upstreamId` 为键的 JSON 对象映射，每个 `upstreamId` 须匹配 `^[a-zA-Z0-9_-]{1,32}$`：
+
+| 字段 | 必填 | 默认值 | 校验规则与说明 |
+|---|---|---|---|
+| `upstreams.<id>.url` | 是 | — | 非空合法 URL；仅允许 `https://` 或严格匹配的本机回环 `http://127.0.0.1` / `http://localhost` / `http://[::1]`；禁止 URL 内嵌凭据（`username`/`password`）；运行时固定禁用 HTTP 30x 自动重定向 |
+| `upstreams.<id>.enabled` | 否 | `true` | 布尔值；设为 `false` 时不建连、暴露工具数为 `0` 并拦截全部调用 |
+| `upstreams.<id>.transport` | 否 | `"streamable-http"` | 仅支持 `"streamable-http"` 或 `"sse"` |
+| `upstreams.<id>.headers` | 否 | — | 静态请求头对象（`Record<string, string>`）；头名须为合法 HTTP token 且按小写去重（大小写冲突拒绝）；头值仅允许可打印 ASCII 与 `\t`（禁 `\r`/`\n`/`\0` 及控制字符）；禁止覆盖 9 个协议保留头（`host`、`content-length`、`transfer-encoding`、`connection`、`content-type`、`accept`、`mcp-session-id`、`mcp-protocol-version`、`last-event-id`）；单上游最多 `32` 个头、单头名 ≤ `256` 字节、单头值 ≤ `4096` 字节、头总计 ≤ `16 KiB` |
+| `upstreams.<id>.timeoutMs` | 否 | 沿用 `defaultTimeoutMs` | 正整数（毫秒），控制该上游单次工具调用超时 |
+| `upstreams.<id>.prefix` | 否 | 沿用 `upstreamId` | 可选字符串；显式 `""` 表示免前缀；非空时上限 `24` 字符，非 `[a-zA-Z0-9_-]` 字符清洗为 `_`（非空输入清洗后为空则拒绝） |
+| `upstreams.<id>.descriptionHint` | 否 | — | 可选运行边界提示字符串；`trim` 后长度 ≤ `200` 字符，聚合暴露时与上游来源一并拼接在工具描述末尾（留空或仅空白忽略） |
+| `upstreams.<id>.allow` | 否 | 不限制 | 字符串数组；按上游原始工具名匹配的大小写敏感 `*` 通配白名单（省略或空数组 `[]` 均不限制） |
+| `upstreams.<id>.deny` | 否 | — | 字符串数组；按上游原始工具名匹配的大小写敏感 `*` 通配黑名单，**优先级高于 `allow`**；与 `allow` 均在 `tools/list` 和 `tools/call` 双向生效 |
+| `upstreamMedia.maxImageMb` | 否 | `20` | 整数，允许范围 `1..40`（MiB），单张上游光栅图片转内存型**临时媒体链**的上限 |
+| `upstreamMedia.maxTotalMb` | 否 | `128` | 整数，允许范围 `1..512`（MiB），全部内存型**临时媒体链**总预算，须满足 `maxTotalMb >= maxImageMb` |
+| `upstreamMedia.maxTextKb` | 否 | `64` | 整数，允许范围 `4..1024`（KiB），单次**上游 MCP** 工具调用原始文本返回的头尾截断上限；全模式生效（含无公网**隧道**与 `--stdio` 模式） |
+
+> **安全边界**：**上游 MCP** 由本机配置显式信任，不受**沙箱根**与**命令闸门**约束。**协议层**绝不将下游 OAuth 访问令牌透传给**上游 MCP**；`headers` 密钥在**面板**中只写不回显，`url` 查询串参数值自动掩码，且在**服务日志**与错误摘要中全程脱敏。
 
 ---
 

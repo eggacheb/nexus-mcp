@@ -4,6 +4,7 @@ import path from "node:path";
 import { dataDir, isPackaged } from "./paths.js";
 import { log } from "./log.js";
 import type { LogLevel } from "./log.js";
+import { isLoopbackUrl } from "./proxy.js";
 import {
   validateShellForPlatform,
   type ConfiguredShellKind,
@@ -14,10 +15,35 @@ export type { LogLevel } from "./log.js";
 export { gitBashPath, type ShellKind } from "./shell.js";
 export type TunnelMode = "none" | "quick" | "tailscale" | "named";
 export type IngressMode = "google" | "any";
+export type UpstreamTransport = "streamable-http" | "sse";
 
 const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>(["debug", "info", "warn", "error"]);
 const VALID_TUNNEL_MODES: ReadonlySet<string> = new Set<TunnelMode>(["none", "quick", "tailscale", "named"]);
 const VALID_INGRESS_MODES: ReadonlySet<string> = new Set<IngressMode>(["google", "any"]);
+const VALID_UPSTREAM_TRANSPORTS: ReadonlySet<string> = new Set<UpstreamTransport>([
+  "streamable-http",
+  "sse",
+]);
+const UPSTREAM_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_HEADER_VALUE_RE = /^[\t\x20-\x7E]*$/;
+const RESERVED_UPSTREAM_HEADERS: ReadonlySet<string> = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "content-type",
+  "accept",
+  "mcp-session-id",
+  "mcp-protocol-version",
+  "last-event-id",
+]);
+const MAX_UPSTREAM_HEADERS = 32;
+const MAX_UPSTREAM_HEADER_NAME_BYTES = 256;
+const MAX_UPSTREAM_HEADER_VALUE_BYTES = 4096;
+const MAX_UPSTREAM_HEADERS_TOTAL_BYTES = 16 * 1024;
+const MAX_UPSTREAM_PREFIX_CHARS = 24;
+const MAX_UPSTREAM_DESCRIPTION_HINT_CHARS = 200;
 
 export interface CommandPolicyConfig {
   /** 白名单：通配模式（如 "git push *"），非空时启用白名单 */
@@ -39,6 +65,27 @@ export interface TunnelConfig {
   autoRestart?: boolean;
   /** cloudflared 本地 metrics 端口，默认 20241（cloudflared 自己的默认监听端口） */
   metricsPort?: number;
+}
+
+export interface UpstreamConfig {
+  /** HTTP 上游 MCP 地址（仅允许 https:// 或本机回环 http://） */
+  url: string;
+  /** 是否启用，默认 true */
+  enabled: boolean;
+  /** 传输协议：streamable-http（默认）或 sse */
+  transport: UpstreamTransport;
+  /** 静态请求头（严禁透传下游 OAuth 令牌） */
+  headers?: Record<string, string>;
+  /** 单次调用超时（毫秒），省略时沿用 config.defaultTimeoutMs */
+  timeoutMs?: number;
+  /** 工具名前缀；省略时默认 upstreamId，显式 "" 表示免前缀 */
+  prefix?: string;
+  /** 运行边界提示（trim 后最长 200 字符），聚合暴露时附加到工具描述末尾 */
+  descriptionHint?: string;
+  /** 按上游原始工具名匹配的大小写敏感 * 通配白名单（省略或空数组不限制） */
+  allow?: string[];
+  /** 按上游原始工具名匹配的大小写敏感 * 通配黑名单（优先于 allow） */
+  deny?: string[];
 }
 
 export interface AppConfig {
@@ -70,6 +117,87 @@ export interface AppConfig {
   tunnelMode?: TunnelMode;
   /** 本机 cloudflared 命名隧道管理；配置了这个段面板才提供命名隧道启停 */
   tunnel?: TunnelConfig;
+  /** HTTP 上游 MCP 映射（键为可读 upstreamId） */
+  upstreams?: Record<string, UpstreamConfig>;
+  /** 上游图片转内存型临时媒体链的容量上限（MiB） */
+  upstreamMedia?: UpstreamMediaConfig;
+}
+
+export interface UpstreamMediaConfig {
+  /** 单张上游图片内存上限（MiB），范围 1..40，默认 20 */
+  maxImageMb: number;
+  /** 全部内存型临时媒体链总预算（MiB），范围 1..512 且 >= maxImageMb，默认 128 */
+  maxTotalMb: number;
+  /** 单次上游工具调用原始文本返回上限（KiB），范围 4..1024，默认 64 */
+  maxTextKb?: number;
+}
+
+export interface ResolvedUpstreamMediaConfig {
+  maxImageMb: number;
+  maxTotalMb: number;
+  maxTextKb: number;
+}
+
+export const DEFAULT_UPSTREAM_MEDIA: Readonly<ResolvedUpstreamMediaConfig> = {
+  maxImageMb: 20,
+  maxTotalMb: 128,
+  maxTextKb: 64,
+};
+
+export function resolveUpstreamMedia(cfg?: UpstreamMediaConfig): ResolvedUpstreamMediaConfig {
+  return {
+    maxImageMb: cfg?.maxImageMb ?? DEFAULT_UPSTREAM_MEDIA.maxImageMb,
+    maxTotalMb: cfg?.maxTotalMb ?? DEFAULT_UPSTREAM_MEDIA.maxTotalMb,
+    maxTextKb: cfg?.maxTextKb ?? DEFAULT_UPSTREAM_MEDIA.maxTextKb,
+  };
+}
+
+export function normalizeUpstreamMedia(
+  raw: unknown,
+  sourceLabel = "config.json 的 upstreamMedia",
+): UpstreamMediaConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${sourceLabel} 必须是 JSON 对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawImage = obj.maxImageMb;
+  const rawTotal = obj.maxTotalMb;
+  const rawTextKb = obj.maxTextKb;
+
+  let maxImageMb = DEFAULT_UPSTREAM_MEDIA.maxImageMb;
+  if (rawImage !== undefined) {
+    if (typeof rawImage !== "number" || !Number.isInteger(rawImage) || rawImage < 1 || rawImage > 40) {
+      throw new Error(`${sourceLabel}.maxImageMb 必须是 1..40 之间的整数（MiB）`);
+    }
+    maxImageMb = rawImage;
+  }
+
+  let maxTotalMb = DEFAULT_UPSTREAM_MEDIA.maxTotalMb;
+  if (rawTotal !== undefined) {
+    if (typeof rawTotal !== "number" || !Number.isInteger(rawTotal) || rawTotal < 1 || rawTotal > 512) {
+      throw new Error(`${sourceLabel}.maxTotalMb 必须是 1..512 之间的整数（MiB）`);
+    }
+    maxTotalMb = rawTotal;
+  }
+
+  if (maxTotalMb < maxImageMb) {
+    throw new Error(`${sourceLabel}.maxTotalMb (${maxTotalMb}) 不能小于 maxImageMb (${maxImageMb})`);
+  }
+
+  let maxTextKb: number | undefined;
+  if (rawTextKb !== undefined) {
+    if (typeof rawTextKb !== "number" || !Number.isInteger(rawTextKb) || rawTextKb < 4 || rawTextKb > 1024) {
+      throw new Error(`${sourceLabel}.maxTextKb 必须是 4..1024 之间的整数（KiB）`);
+    }
+    maxTextKb = rawTextKb;
+  }
+
+  return {
+    maxImageMb,
+    maxTotalMb,
+    ...(maxTextKb !== undefined ? { maxTextKb } : {}),
+  };
 }
 
 const DEFAULTS: Omit<AppConfig, "root" | "panelPort" | "commandPolicy"> = {
@@ -147,6 +275,227 @@ function normalizeTunnel(raw: unknown): TunnelConfig | undefined {
   if (typeof autoStart === "boolean") result.autoStart = autoStart;
   if (typeof autoRestart === "boolean") result.autoRestart = autoRestart;
   if (typeof metricsPort === "number") result.metricsPort = metricsPort;
+  return result;
+}
+
+function safeHeaderLabel(name: string): string {
+  return name.toLowerCase().includes("authorization") ? "auth-header" : name;
+}
+
+/** 校验 upstreamId 合法性（1-32 位字母/数字/下划线/连字符） */
+export function validateUpstreamId(id: string): void {
+  if (!UPSTREAM_ID_RE.test(id)) {
+    throw new Error(
+      `config.json 的 upstreamId "${id}" 非法：只允许 1-32 位字母、数字、下划线与连字符`,
+    );
+  }
+}
+
+/** 校验上游 URL：仅允许 https:// 或严格匹配的本机回环 http://，拒绝内嵌凭据 */
+export function normalizeUpstreamUrl(raw: unknown, id: string): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`config.json 的 upstreams.${id}.url 必须是非空字符串`);
+  }
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`config.json 的 upstreams.${id}.url 不是合法 URL`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`config.json 的 upstreams.${id}.url 禁止内嵌凭据（username/password）`);
+  }
+  if (parsed.protocol === "https:") {
+    return trimmed;
+  }
+  if (parsed.protocol === "http:" && isLoopbackUrl(parsed)) {
+    return trimmed;
+  }
+  throw new Error(
+    `config.json 的 upstreams.${id}.url 仅允许 https:// 或本机回环（127.0.0.1 / localhost / [::1]）的 http:// 协议`,
+  );
+}
+
+/** 校验上游静态 headers：合法 HTTP token、大小写去重、禁保留头、禁控制字符与配额上限 */
+export function normalizeUpstreamHeaders(
+  raw: unknown,
+  id: string,
+): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`config.json 的 upstreams.${id}.headers 必须是键值对象`);
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) return undefined;
+  if (entries.length > MAX_UPSTREAM_HEADERS) {
+    throw new Error(`config.json 的 upstreams.${id}.headers 最多允许 ${MAX_UPSTREAM_HEADERS} 个请求头`);
+  }
+
+  const seenLower = new Set<string>();
+  const normalized: Record<string, string> = {};
+  let totalBytes = 0;
+
+  for (const [key, value] of entries) {
+    if (!HTTP_HEADER_NAME_RE.test(key)) {
+      throw new Error(`config.json 的 upstreams.${id}.headers 包含非法请求头名`);
+    }
+    const keyBytes = Buffer.byteLength(key, "utf8");
+    if (keyBytes > MAX_UPSTREAM_HEADER_NAME_BYTES) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers 请求头名超过 ${MAX_UPSTREAM_HEADER_NAME_BYTES} 字节上限`,
+      );
+    }
+    const lower = key.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers 存在大小写重复冲突的请求头 (${safeHeaderLabel(key)})`,
+      );
+    }
+    seenLower.add(lower);
+    if (RESERVED_UPSTREAM_HEADERS.has(lower)) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers 禁止覆盖协议保留头 (${safeHeaderLabel(key)})`,
+      );
+    }
+    if (typeof value !== "string") {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers.${safeHeaderLabel(key)} 必须是字符串`,
+      );
+    }
+    if (!HTTP_HEADER_VALUE_RE.test(value)) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers.${safeHeaderLabel(key)} 包含非法控制字符或换行`,
+      );
+    }
+    const valueBytes = Buffer.byteLength(value, "utf8");
+    if (valueBytes > MAX_UPSTREAM_HEADER_VALUE_BYTES) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers.${safeHeaderLabel(key)} 超过 ${MAX_UPSTREAM_HEADER_VALUE_BYTES} 字节上限`,
+      );
+    }
+    totalBytes += keyBytes + valueBytes;
+    if (totalBytes > MAX_UPSTREAM_HEADERS_TOTAL_BYTES) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.headers 总体积超过 ${MAX_UPSTREAM_HEADERS_TOTAL_BYTES} 字节上限`,
+      );
+    }
+    normalized[key] = value;
+  }
+
+  return normalized;
+}
+
+/** 校验单条上游 MCP 配置（loadConfig 与面板 CRUD 同源复用） */
+export function normalizeUpstreamConfig(id: string, raw: unknown): UpstreamConfig {
+  validateUpstreamId(id);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`config.json 的 upstreams.${id} 必须是对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const url = normalizeUpstreamUrl(obj.url, id);
+
+  let enabled = true;
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== "boolean") {
+      throw new Error(`config.json 的 upstreams.${id}.enabled 必须是布尔值`);
+    }
+    enabled = obj.enabled;
+  }
+
+  let transport: UpstreamTransport = "streamable-http";
+  if (obj.transport !== undefined) {
+    if (typeof obj.transport !== "string" || !VALID_UPSTREAM_TRANSPORTS.has(obj.transport)) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.transport 只支持 "streamable-http" 或 "sse"，收到 ${JSON.stringify(obj.transport)}`,
+      );
+    }
+    transport = obj.transport as UpstreamTransport;
+  }
+
+  const headers = normalizeUpstreamHeaders(obj.headers, id);
+
+  let timeoutMs: number | undefined;
+  if (obj.timeoutMs !== undefined && obj.timeoutMs !== null) {
+    timeoutMs = normalizePositiveInt(obj.timeoutMs, `upstreams.${id}.timeoutMs`);
+  }
+
+  let prefix: string | undefined;
+  if (obj.prefix !== undefined && obj.prefix !== null) {
+    if (typeof obj.prefix !== "string") {
+      throw new Error(`config.json 的 upstreams.${id}.prefix 必须是字符串`);
+    }
+    if (obj.prefix === "") {
+      prefix = "";
+    } else {
+      if (obj.prefix.length > MAX_UPSTREAM_PREFIX_CHARS) {
+        throw new Error(
+          `config.json 的 upstreams.${id}.prefix 长度不能超过 ${MAX_UPSTREAM_PREFIX_CHARS} 字符`,
+        );
+      }
+      const stripped = obj.prefix.replace(/[^a-zA-Z0-9_-]/g, "");
+      if (stripped.length === 0) {
+        throw new Error(
+          `config.json 的 upstreams.${id}.prefix 清洗非 [a-zA-Z0-9_-] 字符后为空，请提供有效前缀或显式设为 ""`,
+        );
+      }
+      prefix = obj.prefix.replace(/[^a-zA-Z0-9_-]/g, "_");
+    }
+  }
+
+  const normalizePatternList = (value: unknown, field: "allow" | "deny"): string[] | undefined => {
+    if (value === undefined || value === null) return undefined;
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+      throw new Error(`config.json 的 upstreams.${id}.${field} 必须是字符串数组`);
+    }
+    const cleaned = (value as string[]).map((item) => item.trim()).filter((item) => item !== "");
+    return cleaned.length > 0 ? cleaned : undefined;
+  };
+
+  const allow = normalizePatternList(obj.allow, "allow");
+  const deny = normalizePatternList(obj.deny, "deny");
+
+  let descriptionHint: string | undefined;
+  if (obj.descriptionHint !== undefined && obj.descriptionHint !== null) {
+    if (typeof obj.descriptionHint !== "string") {
+      throw new Error(`config.json 的 upstreams.${id}.descriptionHint 必须是字符串`);
+    }
+    const trimmedHint = obj.descriptionHint.trim();
+    if (trimmedHint.length > MAX_UPSTREAM_DESCRIPTION_HINT_CHARS) {
+      throw new Error(
+        `config.json 的 upstreams.${id}.descriptionHint 长度不能超过 ${MAX_UPSTREAM_DESCRIPTION_HINT_CHARS} 字符`,
+      );
+    }
+    if (trimmedHint.length > 0) {
+      descriptionHint = trimmedHint;
+    }
+  }
+
+  return {
+    url,
+    enabled,
+    transport,
+    ...(headers ? { headers } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(prefix !== undefined ? { prefix } : {}),
+    ...(descriptionHint !== undefined ? { descriptionHint } : {}),
+    ...(allow ? { allow } : {}),
+    ...(deny ? { deny } : {}),
+  };
+}
+
+/** 校验 upstreams 整段配置 */
+export function normalizeUpstreams(raw: unknown): Record<string, UpstreamConfig> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("config.json 的 upstreams 必须是对象映射（{ [upstreamId]: UpstreamConfig }）");
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) return undefined;
+  const result: Record<string, UpstreamConfig> = {};
+  for (const [id, item] of entries) {
+    result[id] = normalizeUpstreamConfig(id, item);
+  }
   return result;
 }
 
@@ -408,6 +757,8 @@ export function loadConfig(): AppConfig {
   const tailscaleUrl = normalizeTunnelUrl(raw.tailscaleUrl);
   const tunnelMode = normalizeTunnelMode(raw.tunnelMode);
   const tunnel = normalizeTunnel(raw.tunnel);
+  const upstreams = normalizeUpstreams(raw.upstreams);
+  const upstreamMedia = normalizeUpstreamMedia(raw.upstreamMedia);
 
   return {
     root,
@@ -425,6 +776,8 @@ export function loadConfig(): AppConfig {
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
     ...(tunnelMode ? { tunnelMode } : {}),
     ...(tunnel ? { tunnel } : {}),
+    ...(upstreams ? { upstreams } : {}),
+    ...(upstreamMedia ? { upstreamMedia } : {}),
   };
 }
 
@@ -463,6 +816,16 @@ export function saveConfig(config: AppConfig): void {
   else delete next.tunnelMode;
   if (config.tunnel) next.tunnel = config.tunnel;
   else delete next.tunnel;
+  if (config.upstreams && Object.keys(config.upstreams).length > 0) {
+    next.upstreams = config.upstreams;
+  } else {
+    delete next.upstreams;
+  }
+  if (config.upstreamMedia) {
+    next.upstreamMedia = config.upstreamMedia;
+  } else {
+    delete next.upstreamMedia;
+  }
 
   writePrivateJsonFile(file, `${JSON.stringify(next, null, 2)}\n`);
 }

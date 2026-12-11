@@ -2,7 +2,12 @@ import http from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import path from "node:path";
 import type { AppConfig } from "./config.js";
-import { configFilePath } from "./config.js";
+import {
+  configFilePath,
+  replaceConfigInPlace,
+  resolveUpstreamMedia,
+  saveConfig,
+} from "./config.js";
 import { closeExecutor, getExecutor } from "./executor.js";
 import { GoogleCidrMatcher } from "./googleCidr.js";
 import {
@@ -18,20 +23,75 @@ import {
 } from "./httpHelpers.js";
 import { handleIconRequest } from "./icon.js";
 import { extractRequestMeta, IngressGuard, PROBE_HEADER_NAME } from "./ingressGuard.js";
-import { logDebug, logError, logInfo, logWarn, redactText, summarizeText } from "./log.js";
+import {
+  logDebug,
+  logError,
+  logInfo,
+  logWarn,
+  redactText,
+  setLogLevel,
+  summarizeText,
+} from "./log.js";
 import type { LogFieldValue } from "./log.js";
 import { MediaLinkStore, parseMediaLinkToken } from "./mediaLinks.js";
-import type { IssueMediaLinkInput } from "./mediaLinks.js";
+import type { IssueBufferMediaLinkInput, IssueMediaLinkInput } from "./mediaLinks.js";
 import { OAuthProvider } from "./oauth.js";
 import type { PairingStatus, RevokeAllResult } from "./oauth.js";
 import { sessionIdOf, SessionRegistry } from "./sessionRegistry.js";
 import { getRuntimeIdentity } from "./status.js";
+import { UpstreamManager } from "./upstreamManager.js";
+import { transformUpstreamToolResult } from "./upstreamMedia.js";
+import {
+  createUpstreamsFacade,
+  createUpstreamFacadeError,
+  isUpstreamFacadeError,
+  maskUpstreamUrlForDisplay,
+  mergeUpstreamHeadersForMutation,
+} from "./upstreamsFacade.js";
+import type {
+  MaskedUpstreamHeader,
+  UpstreamFacadeError,
+  UpstreamListSnapshot,
+  UpstreamMediaLimitsInput,
+  UpstreamMutationInput,
+  UpstreamsFacade,
+  UpstreamSummary,
+  UpstreamUpsertInput,
+} from "./upstreamsFacade.js";
+
+export {
+  createUpstreamsFacade,
+  createUpstreamFacadeError,
+  isUpstreamFacadeError,
+  maskUpstreamUrlForDisplay,
+  mergeUpstreamHeadersForMutation,
+};
+export type {
+  MaskedUpstreamHeader,
+  UpstreamFacadeError,
+  UpstreamListSnapshot,
+  UpstreamMediaLimitsInput,
+  UpstreamMutationInput,
+  UpstreamsFacade,
+  UpstreamSummary,
+  UpstreamUpsertInput,
+};
 
 const MCP_PATH = "/mcp";
 /** 健康检查：无鉴权，面板可达性探测与排障（公网/本地）都打这里 */
 const HEALTH_PATH = "/health";
 const LISTEN_HOST = "127.0.0.1";
 const RPC_INTERNAL_ERROR = -32603;
+
+export interface ReloadRuntimeOptions {
+  persist?: boolean;
+  onBeforeReconcile?: () => Promise<void>;
+}
+
+export interface ReloadRuntimeResult {
+  restartedService: boolean;
+  generation: number;
+}
 
 export interface McpService {
   start(): Promise<void>;
@@ -58,6 +118,15 @@ export interface McpService {
   setDynamicPublicUrls(urls: string[]): void;
   /** 绑定单一活跃公网地址提供器（供临时媒体链实时签发使用，与 Host 白名单集合解耦） */
   setActivePublicUrlProvider(provider: () => string | undefined): void;
+  /** 进程内统一配置互斥锁：串行化启停、磁盘读写、内存配置更新、UpstreamManager.reconcile 与 list_changed 扇出 */
+  withConfigLock<T>(fn: () => Promise<T>): Promise<T>;
+  /** 统一配置热加载管线（锁内执行）：按需持久化、同步共享配置与脱敏集、更新媒体预算、执行增量 Diff 或核心字段变更时重启服务 */
+  reloadRuntimeConfig(
+    nextConfig: AppConfig | (() => AppConfig),
+    options?: ReloadRuntimeOptions,
+  ): Promise<ReloadRuntimeResult>;
+  /** 受控上游 MCP 管理子门面（供面板上层端点调用） */
+  upstreams: UpstreamsFacade;
 }
 
 /** debug 级别全量请求诊断字段：保留完整路径、头名清单与凭据形态，零凭据原文泄露 */
@@ -98,7 +167,19 @@ export function createMcpService(config: AppConfig): McpService {
   let actualPort = config.port;
   let ready = false;
   let activePublicUrlProvider: (() => string | undefined) | undefined;
-  const mediaLinks = new MediaLinkStore();
+  const initialMediaLimits = resolveUpstreamMedia(config.upstreamMedia);
+  const mediaLinks = new MediaLinkStore({
+    maxBufferItemBytes: initialMediaLimits.maxImageMb * 1024 * 1024,
+    maxBufferTotalBytes: initialMediaLimits.maxTotalMb * 1024 * 1024,
+  });
+
+  function syncMediaLimitsFromConfig(): void {
+    const limits = resolveUpstreamMedia(config.upstreamMedia);
+    mediaLinks.updateBufferLimits({
+      maxBufferItemBytes: limits.maxImageMb * 1024 * 1024,
+      maxBufferTotalBytes: limits.maxTotalMb * 1024 * 1024,
+    });
+  }
 
   /** 对外公布的 base：配了隧道用隧道地址，否则本机地址；OAuth 元数据与授权入口都从这里拼 */
   function publicBaseUrl(): string {
@@ -128,6 +209,14 @@ export function createMcpService(config: AppConfig): McpService {
     return { url: `${origin}/media/${token}`, expiresAt };
   }
 
+  function issueBufferMediaLink(input: IssueBufferMediaLinkInput): { url: string; expiresAt: number } | null {
+    const origin = activePublicOrigin();
+    if (!origin) return null;
+    const issued = mediaLinks.issueBuffer(input);
+    if (!issued) return null;
+    return { url: `${origin}/media/${issued.token}`, expiresAt: issued.expiresAt };
+  }
+
   // OAuth 与活跃会话索引均与 config.json 放同一目录，热切换重启后可透明恢复未关闭的历史会话
   const configDir = path.dirname(configFilePath());
   const oauthStorePath = path.join(configDir, "oauth-store.json");
@@ -150,14 +239,27 @@ export function createMcpService(config: AppConfig): McpService {
     wwwAuthenticate: (oauthError) => oauth.wwwAuthenticate(oauthError),
   });
 
-  const sessions = new SessionRegistry({
+  let sessions!: SessionRegistry;
+  const upstreamManager = new UpstreamManager(config, {
+    onToolsChanged: () => sessions?.notifyToolsListChanged(),
+  });
+
+  sessions = new SessionRegistry({
     config,
     storePath: sessionsStorePath,
     publicBaseUrl,
     issueMediaLink,
+    upstreamManager,
+    transformUpstreamResult: (result) =>
+      transformUpstreamToolResult(result, {
+        hasActivePublicTunnel: () => Boolean(activePublicOrigin()),
+        getMaxImageBytes: () => resolveUpstreamMedia(config.upstreamMedia).maxImageMb * 1024 * 1024,
+        getMaxTextBytes: () => resolveUpstreamMedia(config.upstreamMedia).maxTextKb * 1024,
+        issueBufferMediaLink,
+      }),
   });
 
-  /** 临时媒体链下载路由：方法校验先于消费、局部异常隐身兜底、大文件放宽超时、严守 ADR-0001 经执行层取字节 */
+  /** 临时媒体链下载路由：方法校验先于消费、局部异常隐身兜底、大文件放宽超时；file 走执行层，buffer 直出内存 */
   async function handleMediaRequest(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
     try {
       if ((req.method ?? "GET").toUpperCase() !== "GET") {
@@ -171,17 +273,31 @@ export function createMcpService(config: AppConfig): McpService {
       }
       req.setTimeout(0);
       res.setTimeout(0);
-      const result = await getExecutor().readMediaBytes({
-        root: config.root,
-        path: record.targetPath,
-      });
+
+      let body: Buffer;
+      let mimeType: string;
+      if (record.kind === "buffer") {
+        // 内存型临时媒体链不触碰执行层，Content-Type 严格取自魔数嗅探出的规范 MIME
+        body = record.buffer;
+        mimeType = record.mimeType;
+      } else {
+        const result = await getExecutor().readMediaBytes({
+          root: config.root,
+          path: record.targetPath,
+        });
+        if (res.destroyed || res.writableEnded) {
+          return;
+        }
+        body = Buffer.from(result.data, "base64");
+        mimeType = result.mime_type;
+      }
+
       if (res.destroyed || res.writableEnded) {
         return;
       }
-      const body = Buffer.from(result.data, "base64");
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        "Content-Type": result.mime_type,
+        "Content-Type": mimeType,
         "Content-Length": body.length,
         Connection: "close",
       });
@@ -189,7 +305,8 @@ export function createMcpService(config: AppConfig): McpService {
       const clientIp = extractClientIp(req);
       logInfo("media.served", {
         path: "/media/***",
-        mime: result.mime_type,
+        kind: record.kind,
+        mime: mimeType,
         bytes: body.length,
         ip: clientIp ? redactLogField(clientIp, config.token, 64) : undefined,
         google_cidr: guard.matchesGoogleCidr(clientIp),
@@ -283,7 +400,17 @@ export function createMcpService(config: AppConfig): McpService {
     await sessions.handleMcpRequest(req, res);
   }
 
-  async function start(): Promise<void> {
+  let configLockChain: Promise<unknown> = Promise.resolve();
+  function withConfigLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = configLockChain.then(fn, fn);
+    configLockChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async function startUnlocked(): Promise<void> {
     if (listener) return;
 
     const server = http.createServer((req, res) => {
@@ -311,15 +438,19 @@ export function createMcpService(config: AppConfig): McpService {
     const address = server.address();
     actualPort = typeof address === "object" && address ? address.port : config.port;
     ready = true;
+    syncMediaLimitsFromConfig();
+    upstreamManager.start(config);
     guard.start();
     sessions.start();
     logInfo("service.start", {
       url: url(),
       auth: config.token ? "bearer+oauth" : "loopback_only",
     });
+    // 启动后异步预热已启用的上游 MCP，使面板即时进入就绪态，同时绝不阻塞 /health 与服务启动
+    void upstreamManager.listTools().catch(() => undefined);
   }
 
-  async function stop(): Promise<void> {
+  async function stopUnlocked(): Promise<void> {
     const current = listener;
     listener = undefined;
     ready = false;
@@ -334,10 +465,76 @@ export function createMcpService(config: AppConfig): McpService {
     }
 
     await sessions.stop();
+    await upstreamManager.stop();
     await closeExecutor();
 
     if (current) logInfo("service.stop", { url: url() });
   }
+
+  async function start(): Promise<void> {
+    await withConfigLock(() => startUnlocked());
+  }
+
+  async function stop(): Promise<void> {
+    await withConfigLock(() => stopUnlocked());
+  }
+
+  async function applyRuntimeConfigUnlocked(
+    nextConfig: AppConfig,
+    options: ReloadRuntimeOptions = {},
+  ): Promise<ReloadRuntimeResult> {
+    const needsServiceRestart =
+      config.port !== nextConfig.port ||
+      config.root !== nextConfig.root ||
+      config.token !== nextConfig.token ||
+      config.transport !== nextConfig.transport;
+
+    if (options.persist) {
+      saveConfig(nextConfig);
+    }
+
+    replaceConfigInPlace(config, nextConfig);
+    setLogLevel(config.logLevel);
+    syncMediaLimitsFromConfig();
+
+    if (options.onBeforeReconcile) {
+      await options.onBeforeReconcile();
+    }
+
+    if (ready) {
+      if (needsServiceRestart) {
+        await stopUnlocked();
+        await startUnlocked();
+        return { restartedService: true, generation: upstreamManager.getGeneration() };
+      }
+      const res = await upstreamManager.reconcile(config);
+      return { restartedService: false, generation: res.generation };
+    }
+
+    // 停服态下仅递增 generation 并刷新内存快照，绝不建连也不扇出 list_changed
+    const res = await upstreamManager.reconcile(config, { stopped: true });
+    return { restartedService: false, generation: res.generation };
+  }
+
+  async function reloadRuntimeConfig(
+    nextConfig: AppConfig | (() => AppConfig),
+    options: ReloadRuntimeOptions = {},
+  ): Promise<ReloadRuntimeResult> {
+    return withConfigLock(() => {
+      const resolved = typeof nextConfig === "function" ? nextConfig() : nextConfig;
+      return applyRuntimeConfigUnlocked(resolved, options);
+    });
+  }
+
+  const upstreamsFacade = createUpstreamsFacade({
+    config,
+    isReady: () => ready,
+    upstreamManager,
+    withConfigLock,
+    applyRuntimeConfigUnlocked,
+    getStatuses: () => upstreamManager.getStatuses(),
+    syncMediaLimitsFromConfig,
+  });
 
   async function revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }> {
     mediaLinks.clear();
@@ -366,5 +563,8 @@ export function createMcpService(config: AppConfig): McpService {
     setActivePublicUrlProvider: (provider: () => string | undefined) => {
       activePublicUrlProvider = provider;
     },
+    withConfigLock,
+    reloadRuntimeConfig,
+    upstreams: upstreamsFacade,
   };
 }

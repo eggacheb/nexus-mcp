@@ -1,13 +1,15 @@
 import { spawn } from "node:child_process";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, resolveUpstreamMedia } from "./config.js";
 import { closeExecutor } from "./executor.js";
-import { configureLogger, logError, logInfo, logWarn, resolveLogDir } from "./log.js";
+import { collectConfigSecrets, configureLogger, logError, logInfo, logWarn, resolveLogDir } from "./log.js";
 import { createMcpService } from "./mcpService.js";
 import { startPanel } from "./panel.js";
-import { applyMacOsSystemProxy } from "./proxy.js";
+import { applyMacOsSystemProxy, mergeNoProxyEnv } from "./proxy.js";
 import { createServer } from "./server.js";
 import { TunnelCoordinator } from "./tunnelCoordinator.js";
+import { UpstreamManager } from "./upstreamManager.js";
+import { transformUpstreamToolResult } from "./upstreamMedia.js";
 import { VERSION } from "./version.js";
 
 // 本机网络经 HTTP 代理出网（HTTPS_PROXY/ALL_PROXY），Node 24 的 fetch 默认不理会这些
@@ -15,6 +17,8 @@ import { VERSION } from "./version.js";
 // fetch 跟随系统代理与 NO_PROXY（无代理环境的机器上这个开关是空操作）。
 process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1";
 applyMacOsSystemProxy();
+// 跨平台无条件合并回环豁免进 NO_PROXY / no_proxy，避免本机回环流量误走系统代理
+mergeNoProxyEnv(process.env);
 
 /** 打包版双击启动时替用户把面板拉起来（Windows 走 cmd start，macOS 走 /usr/bin/open） */
 function openPanelInBrowser(url: string): void {
@@ -38,19 +42,50 @@ async function main(): Promise<void> {
     level: config.logLevel,
     logDir: resolveLogDir(),
     getSecret: () => config.token,
+    getSecrets: () => collectConfigSecrets(config),
   });
 
   // --stdio 优先于配置，方便本机客户端与测试固定走 stdio
   const useStdio = process.argv.includes("--stdio") || config.transport === "stdio";
 
   if (useStdio) {
-    const server = createServer(config);
+    let server!: ReturnType<typeof createServer>;
+    const upstreamManager = new UpstreamManager(config, {
+      onToolsChanged: () => {
+        try {
+          void Promise.resolve(server?.sendToolListChanged()).catch(() => undefined);
+        } catch {
+          // ignore
+        }
+      },
+    });
+    server = createServer(config, {
+      upstreamManager,
+      transformUpstreamResult: (result) =>
+        transformUpstreamToolResult(result, {
+          hasActivePublicTunnel: () => false,
+          getMaxImageBytes: () => resolveUpstreamMedia(config.upstreamMedia).maxImageMb * 1024 * 1024,
+          getMaxTextBytes: () => resolveUpstreamMedia(config.upstreamMedia).maxTextKb * 1024,
+          issueBufferMediaLink: () => null,
+        }),
+    });
     const transport = new StdioServerTransport();
     let stdioStopping = false;
     const shutdownStdio = async (): Promise<void> => {
       if (stdioStopping) return;
       stdioStopping = true;
-      await closeExecutor();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([upstreamManager.stop(), closeExecutor()]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2_000);
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       process.exit(0);
     };
     transport.onclose = () => {

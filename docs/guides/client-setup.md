@@ -16,7 +16,9 @@
 3. 打开 Gemini 网页版 → 进入 **设置 → 应用连接器 / 自定义 MCP** → 添加新的自定义 MCP 连接器，填入上述 MCP 地址并保存。
 4. 浏览器会自动跳转到本服务的 OAuth **授权页**：
    - 粘贴刚才复制的本地**令牌**并点击批准。
-5. 跳回 Gemini 后，确认连接器列表出现 9 个工具（`read`、`write`、`edit`、`bash`、`glob`、`grep`、`job_start`、`job_output`、`job_kill`），即接入成功。
+5. 跳回 Gemini 后，确认连接器列表出现 9 个内置工具（`read`、`write`、`edit`、`bash`、`glob`、`grep`、`job_start`、`job_output`、`job_kill`）以及你已启用的**上游 MCP** 工具，即接入成功。
+
+> **增删直出上游 MCP 后的刷新提示**：Gemini 网页版会快照锁定连接器的工具列表，不会自动响应服务端推送的 `notifications/tools/list_changed`。在**面板**或 `config.json` 中增删、启停或修改直出**上游 MCP** 工具后，请前往 Gemini 连接器设置手动点击 **`Sync schema`** 同步最新工具表。
 
 ### 首次授权后的「配对锁」机制
 
@@ -42,6 +44,8 @@ ChatGPT 连接器或其他非 Google 云端连接器支持直接携带静态 `Au
    - **鉴权方式**：选择 Bearer Token（或自定义请求头 `Authorization: Bearer <你的令牌>`）；如果该连接器走 OAuth 流程，同样按「开放配对 5 分钟 → 授权页输入令牌」完成。
 
 > **安全提醒**：切到 `any` 模式后，请务必确保 `config.json` 中的 `token` 是强随机字符串（默认首次启动已自动生成），绝不要把 `token` 设为空字符串配合公网隧道使用。
+>
+> **增删直出上游 MCP 后的刷新提示**：ChatGPT 连接器同样不会自动刷新服务端变更的工具列表；在**面板**或 `config.json` 增删、修改直出**上游 MCP** 后，请前往 ChatGPT 连接器设置手动点击 **`Refresh`**。
 
 ---
 
@@ -55,4 +59,4 @@ ChatGPT 连接器或其他非 Google 云端连接器支持直接携带静态 `Au
 说明：
 - 传入 `--stdio` 参数会无视 `config.json` 中的 `transport: "http"` 强制走 `stdio`。
 - 如需为某个本地客户端单独指定**沙箱根**，可在客户端的 MCP 启动环境变量中传入 `NEXUS_MCP_ROOT=/path/to/dir` 或 `NEXUS_MCP_CONFIG=/path/to/config.json`。
-- `stdio` 模式下没有公网隧道，因此 `read` 读取位图/PDF 时不会生成**临时媒体链**（会返回可读提示），其余文本与命令工具完全正常。
+- `stdio` 模式同样会聚合已启用的 HTTP **上游 MCP**；因没有活跃公网**隧道**，内置 `read` 读取位图/PDF 时不会生成**临时媒体链**（会返回可读提示），**上游 MCP** 返回的 `ImageContent` 则直接原样透传。

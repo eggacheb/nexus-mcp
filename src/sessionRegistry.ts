@@ -9,6 +9,8 @@ import { headerString, readBody, redactLogField, SECURITY_HEADERS, sendRpcError 
 import { logDebug, logInfo, logWarn } from "./log.js";
 import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { createServer } from "./server.js";
+import type { UpstreamResultTransformer } from "./server.js";
+import type { UpstreamManager } from "./upstreamManager.js";
 
 /** 请求体上限，与传输层默认值一致；超出直接 413，不进入解析 */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -40,6 +42,8 @@ export interface SessionRegistryOptions {
   storePath: string;
   publicBaseUrl: () => string;
   issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
+  upstreamManager?: UpstreamManager;
+  transformUpstreamResult?: UpstreamResultTransformer;
   now?: () => number;
 }
 
@@ -143,6 +147,8 @@ export class SessionRegistry {
   private readonly storePath: string;
   private readonly publicBaseUrl: () => string;
   private readonly issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
+  private readonly upstreamManager?: UpstreamManager;
+  private readonly transformUpstreamResult?: UpstreamResultTransformer;
   private readonly now: () => number;
 
   private readonly sessions = new Map<string, Session>();
@@ -156,6 +162,8 @@ export class SessionRegistry {
     this.storePath = options.storePath;
     this.publicBaseUrl = options.publicBaseUrl;
     this.issueMediaLink = options.issueMediaLink;
+    this.upstreamManager = options.upstreamManager;
+    this.transformUpstreamResult = options.transformUpstreamResult;
     this.now = options.now ?? Date.now;
     this.persistedSessions = loadPersistedSessions(this.storePath, this.now());
     this.lastPersistedAt = new Map<string, number>(this.persistedSessions);
@@ -171,6 +179,26 @@ export class SessionRegistry {
 
   count(): number {
     return this.sessions.size;
+  }
+
+  /** 向全部活跃内存会话扇出 notifications/tools/list_changed（跳过已关闭会话并隔离单会话异常） */
+  notifyToolsListChanged(): void {
+    for (const session of [...this.sessions.values()]) {
+      if (session.closed) continue;
+      try {
+        void Promise.resolve(session.server.sendToolListChanged()).catch((error: unknown) => {
+          logDebug("session.notify_tools_failed", {
+            sid: session.id ? session.id.slice(0, 8) : "unknown",
+            err: redactLogField(error instanceof Error ? error.message : String(error), this.config.token, 120),
+          });
+        });
+      } catch (error) {
+        logDebug("session.notify_tools_failed", {
+          sid: session.id ? session.id.slice(0, 8) : "unknown",
+          err: redactLogField(error instanceof Error ? error.message : String(error), this.config.token, 120),
+        });
+      }
+    }
   }
 
   /**
@@ -504,6 +532,8 @@ export class SessionRegistry {
         sessionId: () => session.id,
         baseUrl: this.publicBaseUrl(),
         issueMediaLink: this.issueMediaLink,
+        upstreamManager: this.upstreamManager,
+        transformUpstreamResult: this.transformUpstreamResult,
       }),
       transport,
       closed: false,
@@ -529,6 +559,8 @@ export class SessionRegistry {
       sessionId: () => sessionId,
       baseUrl: this.publicBaseUrl(),
       issueMediaLink: this.issueMediaLink,
+      upstreamManager: this.upstreamManager,
+      transformUpstreamResult: this.transformUpstreamResult,
     });
     try {
       await server.connect(transport);

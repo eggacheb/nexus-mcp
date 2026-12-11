@@ -44,6 +44,8 @@ export interface LoggerOptions {
   maxFileBytes?: number;
   maxFiles?: number;
   getSecret?: () => string;
+  /** 动态获取多密钥列表（与 getSecret / extraSecret 合并去重、按长度降序脱敏） */
+  getSecrets?: () => string[];
   now?: () => Date;
   writeStderr?: (line: string) => void;
   resetRing?: boolean;
@@ -56,6 +58,7 @@ let currentLogDir: string | null = null;
 let currentMaxFileBytes = DEFAULT_MAX_FILE_BYTES;
 let currentMaxFiles = DEFAULT_MAX_FILES;
 let currentGetSecret: () => string = () => "";
+let currentGetSecrets: () => string[] = () => [];
 let currentNow: () => Date = () => new Date();
 let currentWriteStderr: (line: string) => void = (line) => console.error(line);
 /** 缓存当前活跃日志文件路径与字节数，避免每条日志都做 mkdirSync + existsSync + statSync */
@@ -100,6 +103,7 @@ export function configureLogger(options: LoggerOptions): void {
   if (options.maxFileBytes !== undefined) currentMaxFileBytes = options.maxFileBytes;
   if (options.maxFiles !== undefined) currentMaxFiles = options.maxFiles;
   if (options.getSecret !== undefined) currentGetSecret = options.getSecret;
+  if (options.getSecrets !== undefined) currentGetSecrets = options.getSecrets;
   if (options.now !== undefined) currentNow = options.now;
   if (options.writeStderr !== undefined) currentWriteStderr = options.writeStderr;
   if (options.resetRing) lines.length = 0;
@@ -122,12 +126,115 @@ export function getLogLevel(): LogLevel {
   return currentLevel;
 }
 
-/** 抹除文本中的配置令牌、临时媒体链令牌以及 TOKEN= / PASSWORD= / SECRET= / KEY= / Bearer 形态 */
+const NON_CREDENTIAL_HEADERS: ReadonlySet<string> = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "content-type",
+  "user-agent",
+  "cache-control",
+  "pragma",
+  "origin",
+  "referer",
+  "x-request-id",
+  "x-correlation-id",
+]);
+
+const MIN_UPSTREAM_SECRET_LENGTH = 6;
+
+export interface SecretConfigSource {
+  token?: string;
+  upstreams?: Record<string, { url?: string; headers?: Record<string, string> }>;
+}
+
+/**
+ * 从当前配置动态收集全部需脱敏密钥（主 token + 上游 URL 查询串值 + 上游敏感 headers 原值与 Bearer 裸令牌），
+ * 跳过非凭证头与 < 6 字符短值避免误伤时间戳或状态码。
+ */
+export function collectConfigSecrets(config: SecretConfigSource): string[] {
+  const secrets = new Set<string>();
+  if (config.token) {
+    secrets.add(config.token);
+  }
+  if (config.upstreams) {
+    for (const upstream of Object.values(config.upstreams)) {
+      if (!upstream) continue;
+      if (upstream.url) {
+        try {
+          const parsed = new URL(upstream.url);
+          for (const rawValue of parsed.searchParams.values()) {
+            const trimmed = rawValue.trim();
+            if (trimmed.length >= MIN_UPSTREAM_SECRET_LENGTH) {
+              secrets.add(trimmed);
+              secrets.add(encodeURIComponent(trimmed));
+            }
+          }
+          if (parsed.search.length > 1) {
+            for (const part of parsed.search.slice(1).split("&")) {
+              const eqIdx = part.indexOf("=");
+              const rawSegment = (eqIdx >= 0 ? part.slice(eqIdx + 1) : part).trim();
+              if (rawSegment.length >= MIN_UPSTREAM_SECRET_LENGTH) {
+                secrets.add(rawSegment);
+              }
+            }
+          }
+        } catch {
+          // 忽略非法 URL，避免阻断其他密钥收集
+        }
+      }
+      if (!upstream.headers) continue;
+      for (const [headerName, rawValue] of Object.entries(upstream.headers)) {
+        if (NON_CREDENTIAL_HEADERS.has(headerName.toLowerCase())) continue;
+        const trimmed = rawValue.trim();
+        if (trimmed.length >= MIN_UPSTREAM_SECRET_LENGTH) {
+          secrets.add(trimmed);
+        }
+        const bearerMatch = /^Bearer\s+(.+)$/i.exec(trimmed);
+        const bare = bearerMatch?.[1]?.trim();
+        if (bare && bare.length >= MIN_UPSTREAM_SECRET_LENGTH) {
+          secrets.add(bare);
+        }
+      }
+    }
+  }
+  return Array.from(secrets);
+}
+
+/** 写日志前剥离 URL 的查询串、fragment 与内嵌凭据 */
+export function sanitizeUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+  }
+}
+
+/** 清理上游日志与错误文本，确保不出现 "Authorization" 字样（不区分大小写） */
+export function sanitizeErrorText(text: string): string {
+  return text.replace(/authorization/gi, "auth-header");
+}
+
+/** 抹除文本中的配置令牌、上游密钥、临时媒体链令牌以及 TOKEN= / PASSWORD= / SECRET= / KEY= / Bearer 形态 */
 export function redactText(text: string, secret?: string): string {
   let result = text;
-  const effectiveSecret = secret ?? currentGetSecret();
-  if (effectiveSecret) {
-    result = result.split(effectiveSecret).join("***");
+  const secretSet = new Set<string>();
+  const primarySecret = currentGetSecret();
+  if (primarySecret) secretSet.add(primarySecret);
+  for (const s of currentGetSecrets()) {
+    if (s) secretSet.add(s);
+  }
+  if (secret) secretSet.add(secret);
+
+  if (secretSet.size > 0) {
+    const sorted = Array.from(secretSet).sort((a, b) => b.length - a.length);
+    for (const item of sorted) {
+      result = result.split(item).join("***");
+    }
   }
   result = result.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 ***");
   result = result.replace(

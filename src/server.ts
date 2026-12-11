@@ -1,10 +1,15 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, ListToolsResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "./config.js";
 import { formatToolValidationError } from "./errorFormat.js";
 import { serverIcons } from "./icon.js";
+import { logDebug, logInfo, logWarn, sanitizeErrorText, summarizeText } from "./log.js";
 import { configuredShellLabel, hostOsLabel } from "./shell.js";
 import { registerTools } from "./tools.js";
 import type { RegisterToolsOptions } from "./tools.js";
+import { BUILTIN_TOOL_NAMES } from "./upstreamManager.js";
+import type { UpstreamManager } from "./upstreamManager.js";
 import { VERSION } from "./version.js";
 
 /** instructions 首行字符数上限（照顾 Codex 延迟工具摘要 250 字符首行截断，留安全余量） */
@@ -45,8 +50,45 @@ interface InternalToolErrorServer {
   };
 }
 
+export type UpstreamResultTransformer = (
+  result: CallToolResult,
+  meta: { exposedToolName: string },
+) => CallToolResult | Promise<CallToolResult>;
+
+export interface CreateServerOptions extends RegisterToolsOptions {
+  /** 共享的上游 MCP 管理器（HTTP 与 stdio 模式均可注入） */
+  upstreamManager?: UpstreamManager;
+  /** 上游工具结果转换钩子（供上游图片转内存型临时媒体链等扩展点接入） */
+  transformUpstreamResult?: UpstreamResultTransformer;
+}
+
+type NativeRequestHandler = (request: unknown, extra: unknown) => Promise<unknown>;
+
+function getNativeToolHandlers(server: McpServer): {
+  listHandler: NativeRequestHandler;
+  callHandler: NativeRequestHandler;
+} {
+  const internal = server.server as unknown as { _requestHandlers?: unknown };
+  if (!(internal._requestHandlers instanceof Map)) {
+    throw new Error(
+      "无法读取 @modelcontextprotocol/sdk 内部 _requestHandlers Map，请检查 SDK 版本兼容性",
+    );
+  }
+  const listHandler = internal._requestHandlers.get("tools/list");
+  const callHandler = internal._requestHandlers.get("tools/call");
+  if (typeof listHandler !== "function" || typeof callHandler !== "function") {
+    throw new Error(
+      "McpServer 未初始化原生 tools/list 或 tools/call handler，无法挂载上游工具聚合包装层",
+    );
+  }
+  return {
+    listHandler: listHandler as NativeRequestHandler,
+    callHandler: callHandler as NativeRequestHandler,
+  };
+}
+
 /** 每个连接建一个实例，工具注册与配置在这里收敛，传输层只管挂载 */
-export function createServer(config: AppConfig, options?: RegisterToolsOptions): McpServer {
+export function createServer(config: AppConfig, options?: CreateServerOptions): McpServer {
   const base = options?.baseUrl ?? `http://127.0.0.1:${config.port}`;
   const server = new McpServer(
     {
@@ -55,7 +97,7 @@ export function createServer(config: AppConfig, options?: RegisterToolsOptions):
       icons: serverIcons(base),
     },
     {
-      capabilities: { tools: {} },
+      capabilities: { tools: { listChanged: true } },
       instructions: buildServerInstructions(config),
     },
   );
@@ -68,5 +110,90 @@ export function createServer(config: AppConfig, options?: RegisterToolsOptions):
       originalCreateToolError(formatToolValidationError(errorMessage));
   }
   registerTools(server, config, options);
+
+  const upstreamManager = options?.upstreamManager;
+  if (upstreamManager) {
+    const { listHandler: builtinListHandler, callHandler: builtinCallHandler } =
+      getNativeToolHandlers(server);
+
+    server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+      const builtinResult = (await builtinListHandler(request, extra)) as ListToolsResult;
+      const upstreamTools = await upstreamManager.listTools();
+      if (upstreamTools.length === 0) {
+        return builtinResult;
+      }
+      const existingNames = new Set(builtinResult.tools.map((t) => t.name));
+      const merged = [...builtinResult.tools];
+      for (const tool of upstreamTools) {
+        if (!existingNames.has(tool.name)) {
+          existingNames.add(tool.name);
+          merged.push(tool);
+        }
+      }
+      return {
+        ...builtinResult,
+        tools: merged,
+      };
+    });
+
+    server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+      const name = request.params.name;
+      if (BUILTIN_TOOL_NAMES.has(name)) {
+        return (await builtinCallHandler(request, extra)) as CallToolResult;
+      }
+      const rawSid = extra.sessionId ?? options?.sessionId?.();
+      const sid = rawSid ? rawSid.slice(0, 8) : "stdio";
+      const startedAt = Date.now();
+      const initialRoute = upstreamManager.getRouteInfo(name);
+      logDebug("tool.start", { sid, tool: name, upstream: initialRoute?.upstreamId });
+
+      try {
+        let result = await upstreamManager.callTool(
+          name,
+          request.params.arguments as Record<string, unknown> | undefined,
+          { signal: extra.signal },
+        );
+        if (options?.transformUpstreamResult) {
+          result = await options.transformUpstreamResult(result, { exposedToolName: name });
+        }
+        const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
+        const ms = Date.now() - startedAt;
+        if (result.isError === true) {
+          const firstText = Array.isArray(result.content)
+            ? result.content.find(
+                (item): item is { type: "text"; text: string } =>
+                  Boolean(item) && item.type === "text" && typeof item.text === "string",
+              )?.text
+            : undefined;
+          logWarn("tool.err", {
+            sid,
+            tool: name,
+            upstream: routeInfo?.upstreamId,
+            ms,
+            err: sanitizeErrorText(summarizeText(firstText ?? "上游工具返回错误", 200)),
+          });
+        } else {
+          logInfo("tool.ok", {
+            sid,
+            tool: name,
+            upstream: routeInfo?.upstreamId,
+            ms,
+          });
+        }
+        return result;
+      } catch (err) {
+        const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
+        logWarn("tool.err", {
+          sid,
+          tool: name,
+          upstream: routeInfo?.upstreamId,
+          ms: Date.now() - startedAt,
+          err: sanitizeErrorText(summarizeText(err instanceof Error ? err.message : String(err), 200)),
+        });
+        throw err;
+      }
+    });
+  }
+
   return server;
 }

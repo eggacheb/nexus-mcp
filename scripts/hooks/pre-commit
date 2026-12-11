@@ -113,10 +113,18 @@ if [ -f "$git_dir/private-patterns" ]; then
   fi
 fi
 
+# SEA 幽灵依赖护栏：禁止 src/ 引入未声明的 undici 或 Node 内部私有模块
+sea_ghost_deps=$(git diff --cached -U0 -- src | grep -E '^\+[^+]' | grep -En '(from|(require|import)\(|import[[:space:]]+)[[:space:]]*["'\''](undici|node:_)' || true)
+if [ -n "$sea_ghost_deps" ]; then
+  echo "pre-commit: src/ 禁止引入未声明的 undici 或 Node 内部私有模块（会破坏 scripts/package.ts 的 SEA 单文件 CJS 打包）：" >&2
+  printf '%s\n' "$sea_ghost_deps" | sed 's/^/  /' >&2
+  exit 1
+fi
+
 # GLOSSARY.md 禁用词静态检查（仅扫描本次暂存新增行，避免误伤历史注释）
-glossary_hits=$(git diff --cached -U0 -- src crates README.md docs/guides | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层|控制面板|公网入口门禁' || true)
+glossary_hits=$(git diff --cached -U0 -- src crates README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层|控制面板|公网入口门禁|热重载|子 MCP|下游 MCP|公网直链|图床' || true)
 if [ -n "$glossary_hits" ]; then
-  echo "pre-commit: 暂存内容命中 GLOSSARY.md 禁用术语（请改用「树杀」「内置危险表」「协议层」「面板」「入口门禁」）：" >&2
+  echo "pre-commit: 暂存内容命中 GLOSSARY.md 禁用术语（请对照 GLOSSARY.md 改用标准术语）：" >&2
   printf '%s\n' "$glossary_hits" | sed 's/^/  /' >&2
   exit 1
 fi

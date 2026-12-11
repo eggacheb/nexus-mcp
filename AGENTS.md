@@ -7,7 +7,7 @@
 
 ## 目录
 
-- `src/` — TypeScript 协议层：MCP 协议、工具定义、HTTP 传输与会话持久化（`mcpService.ts`）、面板（路由 `panel.ts` + 前端模板 `panelPage.ts`）、配置与服务日志、执行器客户端（`executor.ts`）
+- `src/` — TypeScript 协议层：MCP 协议与工具定义（`server.ts` / `tools.ts`）、HTTP 传输与会话持久化（`mcpService.ts` / `sessionRegistry.ts`）、HTTP 上游 MCP 聚合与容错（`upstreamManager.ts` 多上游编排与增量热加载、`upstreamsFacade.ts` 上游面板 CRUD 受控门面、`circuitBreaker.ts` 纯逻辑三态熔断器、`proxy.ts` 回环免代理与禁 30x 传输、`upstreamMedia.ts` + `mediaLinks.ts` 上游图片内存型临时媒体链）、面板（路由 `panel.ts` + 上游子路由 `panelUpstreams.ts` + 前端模板 `panelPage.ts`）、配置与服务日志（`config.ts` / `log.ts`）、执行器客户端（`executor.ts`）
 - `crates/executor/` — Rust 执行层：唯一接触沙箱磁盘与子进程的部分，stdio 单行 JSON 协议（沙箱路径边界在 `sandbox.rs`；统一输出落盘在 `output_store.rs`，经 `NEXUS_OUTPUT_DIR` 传入且探活不传；rg 缺失自动下载与测试钩子见 `ripgrep.rs` 头注释；运行中并发上限测试钩子 `NEXUS_MAX_RUNNING_JOBS` 见 `jobs.rs`）
 - `scripts/` — 打包、自检与本地 CI 钩子
 
@@ -37,7 +37,7 @@
 ## 约定
 
 - 工具输出与子进程一律强制 UTF-8：Git Bash 设 `LANG=zh_CN.UTF-8`、`LC_ALL=C.UTF-8`；pwsh 7 设 `[Console]::OutputEncoding`。`tasklist`/`taskkill` 这类只做 ASCII 匹配的系统工具除外。
-- 本机出网走系统代理（`HTTPS_PROXY` 等）。Node 24 的 `fetch` 默认忽略代理环境变量：需要公网请求的代码开 `NODE_USE_ENV_PROXY=1`（`src/index.ts` 已开），别裸写直连探测。
+- 本机出网走系统代理（`HTTPS_PROXY` 等）。Node 24 的 `fetch` 默认忽略代理环境变量：需要公网请求的代码开 `NODE_USE_ENV_PROXY=1`（`src/index.ts` 已开），别裸写直连探测；回环免代理与无代理请求统一复用 `src/proxy.ts`（`mergeNoProxyEnv`），且 `src/` 严禁引入未声明的 `undici` 或 Node 私有模块（SEA 经 `scripts/package.ts` 打单文件 CJS）。
 - 测试不得依赖机器状态：stdio 测试必须显式传 `NEXUS_MCP_CONFIG` 隔离配置，隧道用例用 `NEXUS_TUNNEL_EXTERNAL=off` / `isRunningExternal` 桩与真隧道隔离；Unix 上 `child.kill()` 发 `SIGTERM` 会异步落盘，删临时目录前必先等 `exit`，持久化/状态用例用独立 `mkdtempSync`，平台差异文案按 `process.platform` 断言。
 - 面板状态灯只读本地信号：隧道看 `127.0.0.1:20241/ready` 的 `readyConnections`，不拿公网往返驱动颜色（详见 `docs/guides/troubleshooting.md`）。
 - 路径一律相对沙箱根解析，越界直接报错，不做静默裁剪；工具描述简洁直观，不带 `providerId`、`rpcMethod`、`safetyClassification` 等治理元数据。
@@ -46,7 +46,7 @@
 - `cargo test` 中真实 spawn 子进程的用例在模块内串行（照 `jobs_tests.rs` 的 `SPAWN_LOCK`）；vitest 固定走 `--pool=vmThreads`，跨 realm 异常只断言 `message` 内容，禁用 `.toBeInstanceOf(Error)`；凡在 vitest 用例中 `spawn` / `execFile` 子进程，必须显式设置 `>= 15_000` 超时且优先用异步 `execFile`（避免 `vmThreads` 工作线程下同步 `execFileSync` 在高并发时偶发管道卡顿）。
 - 辅助脚本或托盘功能调用 `pwsh.exe` 回退 `powershell.exe` 时，必须同时处理 `NotFound` 与非零退出码（Git 钩子等精简环境下 `pwsh.exe` 可能启动失败）。
 - 票据完成后在票面 `## Comments` 逐条注明验收清单对应的测试用例。
-- 新增或调整底层算法前：先读 `docs/adr/0007-command-policy-reuse-opencode-wildcard.md` 与 `docs/research/{codex,opencode}-reusable-parts.md`；本机参考仓 `cankaoproject/` 严格只读、禁止在其中执行构建。
+- 新增或调整核心匹配算法前：先读 `docs/adr/0007-command-policy-reuse-opencode-wildcard.md` 与 `docs/research/{codex,opencode}-reusable-parts.md`；本机参考仓 `cankaoproject/` 严格只读、禁止在其中执行构建。
 
 ## Agent skills
 

@@ -12,7 +12,6 @@ import {
   normalizePositiveInt,
   normalizeTunnelMode,
   normalizeTunnelUrl,
-  replaceConfigInPlace,
   saveConfig,
   validateShell,
 } from "./config.js";
@@ -27,6 +26,7 @@ import {
   queryLogs,
   redactText,
   resolveLogDir,
+  sanitizeErrorText,
   setLogLevel,
 } from "./log.js";
 import type { McpService } from "./mcpService.js";
@@ -38,6 +38,7 @@ import {
   readLastHotswap,
 } from "./status.js";
 import { PANEL_PAGE } from "./panelPage.js";
+import { handlePanelUpstreamsRoute } from "./panelUpstreams.js";
 import { isTunnelBadRequestError } from "./tunnelCoordinator.js";
 import type { TunnelCoordinator } from "./tunnelCoordinator.js";
 
@@ -448,10 +449,22 @@ export async function startPanel(
         sendJson(res, 400, { error: `目录不存在: ${abs}` });
         return;
       }
-      config.root = abs;
-      saveConfig(config);
+      await service.withConfigLock(async () => {
+        config.root = abs;
+        saveConfig(config);
+      });
       logInfo("panel.root", { root: abs });
       sendJson(res, 200, await statusPayload());
+      return;
+    }
+
+    if (
+      await handlePanelUpstreamsRoute(req, res, url.pathname, {
+        service,
+        readWriteBody: (r, s) => readWriteBody(r, s, panelPort),
+        sendJson,
+      })
+    ) {
       return;
     }
 
@@ -502,24 +515,26 @@ export async function startPanel(
         return;
       }
 
-      // 工具调用每次都现读这个共享对象，改完即生效，不需要重启
-      if (patch.shell !== undefined) config.shell = patch.shell;
-      if (patch.maxOutputBytes !== undefined) config.maxOutputBytes = patch.maxOutputBytes;
-      if (patch.defaultTimeoutMs !== undefined) config.defaultTimeoutMs = patch.defaultTimeoutMs;
-      if (patch.logLevel !== undefined) {
-        config.logLevel = patch.logLevel;
-        setLogLevel(patch.logLevel);
-      }
-      if (patch.ingressMode !== undefined) {
-        config.ingressMode = patch.ingressMode;
-      }
-      if (patch.tunnelUrl !== undefined) {
-        if (patch.tunnelUrl) config.tunnelUrl = patch.tunnelUrl;
-        else delete config.tunnelUrl;
-      }
-      if (patch.commandPolicy !== undefined) config.commandPolicy = patch.commandPolicy;
+      // 统一经进程内配置互斥锁更新内存共享对象并落盘，避免与并发 reload / 上游保存交错
+      await service.withConfigLock(async () => {
+        if (patch.shell !== undefined) config.shell = patch.shell;
+        if (patch.maxOutputBytes !== undefined) config.maxOutputBytes = patch.maxOutputBytes;
+        if (patch.defaultTimeoutMs !== undefined) config.defaultTimeoutMs = patch.defaultTimeoutMs;
+        if (patch.logLevel !== undefined) {
+          config.logLevel = patch.logLevel;
+          setLogLevel(patch.logLevel);
+        }
+        if (patch.ingressMode !== undefined) {
+          config.ingressMode = patch.ingressMode;
+        }
+        if (patch.tunnelUrl !== undefined) {
+          if (patch.tunnelUrl) config.tunnelUrl = patch.tunnelUrl;
+          else delete config.tunnelUrl;
+        }
+        if (patch.commandPolicy !== undefined) config.commandPolicy = patch.commandPolicy;
 
-      saveConfig(config);
+        saveConfig(config);
+      });
       logInfo("panel.settings", {
         shell: config.shell,
         logLevel: config.logLevel,
@@ -547,25 +562,31 @@ export async function startPanel(
           await service.start();
           logInfo("panel.service", { action: "restart" });
         } else if (action === "reload") {
-          const next = loadConfig();
-          replaceConfigInPlace(config, next);
-          setLogLevel(config.logLevel);
-          await tunnelCoordinator.reloadConfig(config);
+          let loadedPanelPort = panelPort;
+          await service.reloadRuntimeConfig(
+            () => {
+              const next = loadConfig();
+              loadedPanelPort = next.panelPort;
+              return next;
+            },
+            {
+              onBeforeReconcile: async () => {
+                await tunnelCoordinator.reloadConfig(config);
+              },
+            },
+          );
           logInfo("panel.service", { action: "reload", root: config.root, logLevel: config.logLevel });
-          if (next.panelPort !== panelPort) {
-            logWarn("panel.reload_port_pending", { panelPort: next.panelPort });
-          }
-          if (service.isRunning()) {
-            await service.stop();
-            await service.start();
+          if (loadedPanelPort !== panelPort) {
+            logWarn("panel.reload_port_pending", { panelPort: loadedPanelPort });
           }
         } else {
           sendJson(res, 400, { error: `未知操作: ${action}` });
           return;
         }
       } catch (error) {
-        logError("panel.service_error", { action, err: (error as Error).message });
-        sendJson(res, 500, { error: `操作失败: ${(error as Error).message}` });
+        const safeErr = sanitizeErrorText(redactText(errorMessage(error), config.token));
+        logError("panel.service_error", { action, err: safeErr });
+        sendJson(res, 500, { error: `操作失败: ${safeErr}` });
         return;
       }
 
@@ -591,14 +612,16 @@ export async function startPanel(
             sendJson(res, 400, { error: "缺少合法的 mode 参数（none / quick / tailscale / named）" });
             return;
           }
-          const { from, to } = await tunnelCoordinator.switchMode(nextMode);
+          const { from, to } = await service.withConfigLock(async () =>
+            tunnelCoordinator.switchMode(nextMode),
+          );
           logInfo("panel.tunnel", { action: "mode", from, to });
         } else if (action === "detect-tailscale") {
           const tailscale = await tunnelCoordinator.detectTailscale();
           sendJson(res, 200, { tailscale, status: await statusPayload() });
           return;
         } else if (action === "start") {
-          const result = await tunnelCoordinator.start();
+          const result = await service.withConfigLock(async () => tunnelCoordinator.start());
           logInfo("panel.tunnel", {
             action: "start",
             mode: tunnelCoordinator.activeMode(),
@@ -716,7 +739,7 @@ export async function startPanel(
   const server = http.createServer((req, res) => {
     route(req, res).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      const safeMessage = redactText(message, config.token);
+      const safeMessage = sanitizeErrorText(redactText(message, config.token));
       logError("panel.error", { err: safeMessage });
       if (res.headersSent) {
         res.end();

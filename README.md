@@ -53,8 +53,9 @@
 - **[Cloudflare 命名隧道配置教程](docs/guides/cloudflare-named-tunnel.md)** —— 从安装 `cloudflared`、创建隧道、DNS 路由、`config.yml` 模板到 `config.json` 与面板验证的完整步骤
 - **[Tailscale Funnel 配置教程](docs/guides/tailscale-funnel.md)** —— 免买域名获取永久固定 HTTPS 地址
 - **[接入云端 AI 与本地客户端](docs/guides/client-setup.md)** —— Gemini 网页版自定义 MCP、ChatGPT 连接器、配对锁窗口与本地 `stdio` 接入
-- **[配置参考与命令闸门](docs/guides/configuration.md)** —— 环境变量优先级、`config.json` 字段全表与命令白/黑名单规则
-- **[常见排障手册](docs/guides/troubleshooting.md)** —— 状态灯语义、`1033` 报错、系统代理干扰、配对锁 404、端口占用与日志排查
+- **[HTTP 上游 MCP 与外部聚合器指南](docs/guides/upstream-mcp.md)** —— 直连远程/本机 HTTP **上游 MCP**、`prefix`/`allow`/`deny` 与内存型**临时媒体链**配置，以及 `mcphub` / `mcpproxy-go` 快速部署
+- **[配置参考与命令闸门](docs/guides/configuration.md)** —— 环境变量优先级、`config.json` 字段全表（含 `upstreams` / `upstreamMedia`）与命令白/黑名单规则
+- **[常见排障手册](docs/guides/troubleshooting.md)** —— 状态灯语义、`1033` 报错、系统代理干扰、配对锁 404、上游 MCP 降级/鉴权与日志排查
 
 ---
 
@@ -75,6 +76,13 @@
 | `job_start` | 后台启动构建、测试或监听任务，纳入系统进程树/进程组托管 |
 | `job_output` | 按字节偏移增量读取后台任务输出，支持 `wait_ms` / `wait_for_exit`，省略 `job_id` 返回任务概览 |
 | `job_kill` | 原子**树杀**整棵进程树（含 detached 孙进程） |
+
+### HTTP 上游 MCP 聚合
+
+- **零额外连接器聚合**：在**协议层**支持挂载 0 到多个 HTTP **上游 MCP**（默认 `streamable-http`，兼容旧版 `sse`），与内置 9 工具统一经同一条 `/mcp` 端点对外提供服务；内置 9 工具始终保持原名且优先级最高。
+- **隔离与容错**：每条上游独立维护三态熔断器与短超时部分成功拉取，单上游离线、超时或撞名绝不阻断内置工具或其他健康上游；支持 `<prefix>__<toolName>` 或 `prefix: ""` 命名、48 字符截断与 `allow`/`deny` 双向过滤。
+- **上游图片临时媒体链**：活跃公网**隧道**下自动将**上游 MCP** 返回的合法光栅 `ImageContent` 转为一次性内存型**临时媒体链**（默认单张 20 MiB / 总预算 128 MiB），兼顾 Gemini 网页版兼容与内存可控。
+- **面板热管理与外部聚合器**：支持在本地**面板**免重启增删改启停与增量热加载（不断**隧道**与活跃**会话**），`headers` 密钥只写不回显且日志全程脱敏；如需托管本地 `stdio` MCP 或大规模路由，可按 **[HTTP 上游 MCP 与外部聚合器指南](docs/guides/upstream-mcp.md)** 快速接入 `mcphub` 或 `mcpproxy-go`。
 
 ### 多层公网安全防护
 
