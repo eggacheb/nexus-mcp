@@ -20,7 +20,7 @@ import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 
-const API_BASE = "https://api.codemagic.io";
+const API_BASE = "https://codemagic.io";
 const TERMINAL_STATUSES = new Set([
   "finished",
   "failed",
@@ -122,7 +122,15 @@ async function startBuild(appId, opts, token) {
     method: "POST",
     body: JSON.stringify(payload),
   });
-  const buildId = data?.build_id || data?.buildId || data?.id || data?._id || data?.build?.id || data?.build?._id;
+  const buildId =
+    data?.data?.id ||
+    data?.data?.build_id ||
+    data?.build_id ||
+    data?.buildId ||
+    data?.id ||
+    data?._id ||
+    data?.build?.id ||
+    data?.build?._id;
   if (!buildId) {
     throw new Error(`触发构建成功但未解析到 build_id，原始响应: ${JSON.stringify(data)}`);
   }
@@ -130,19 +138,29 @@ async function startBuild(appId, opts, token) {
 }
 
 function extractBuildObj(data) {
-  return data?.build || data || {};
+  return data?.data || data?.build || data || {};
 }
 
 async function printFailedActions(buildId, token) {
   try {
     const res = await apiJson(`/api/v3/builds/${encodeURIComponent(buildId)}/actions`, token);
-    const actions = Array.isArray(res) ? res : res?.actions || res?.buildActions || [];
+    const actions = Array.isArray(res)
+      ? res
+      : Array.isArray(res?.data)
+        ? res.data
+        : res?.actions || res?.buildActions || [];
     const failed = actions.filter((a) => a.status && a.status !== "finished" && a.status !== "skipped");
     if (failed.length === 0) return;
     console.error("\n--- 失败步骤摘要 ---");
     for (const act of failed) {
       console.error(`步骤: ${act.name || act.type} | status=${act.status}`);
-      const logUrl = act.log_url || act.logUrl;
+      const actionId = act.id || act._id;
+      const logUrl =
+        act.log_url ||
+        act.logUrl ||
+        (actionId
+          ? `${API_BASE}/api/v3/builds/${encodeURIComponent(buildId)}/actions/${encodeURIComponent(actionId)}/log`
+          : "");
       if (logUrl) {
         try {
           const logRes = await fetch(logUrl, { headers: { "x-auth-token": token } });
@@ -239,6 +257,9 @@ async function main() {
   const finalStatus = String(finalBuild.status || "").toLowerCase();
   if (finalStatus !== "finished") {
     console.error(`构建未成功结束: status=${finalStatus}`);
+    if (finalBuild.failure_message) {
+      console.error(`失败原因: ${finalBuild.failure_message}`);
+    }
     await printFailedActions(buildId, token);
     process.exit(1);
   }
