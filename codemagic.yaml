@@ -1,0 +1,51 @@
+# 遵守 ADR-0003 与 ADR-0014：严禁配置 push / pull_request / schedule 自动 CI，
+# 仅通过 Codemagic Web UI 或 REST API 手动触发构建 darwin-arm64 预编译产物。
+workflows:
+  macos-arm64:
+    name: Build macOS darwin-arm64 (Manual)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      node: "24"
+      xcode: default
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry/cache
+        - $HOME/.cargo/registry/index
+        - $HOME/.cargo/git/db
+        - $HOME/.npm
+    scripts:
+      - name: Setup Rust toolchain (pinned by rust-toolchain.toml)
+        script: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          source "$HOME/.cargo/env"
+          rustup show
+          node -v
+          npm -v
+          rustc -V
+          cargo -V
+      - name: Install dependencies
+        script: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+      - name: Run full check (build + typecheck + clippy + vitest + cargo test + smoke)
+        script: |
+          set -euo pipefail
+          source "$HOME/.cargo/env"
+          npm run check
+      - name: Package macOS darwin-arm64 (.app + zip + SHA256SUMS-darwin-arm64.txt)
+        script: |
+          set -euo pipefail
+          source "$HOME/.cargo/env"
+          npm exec --no -- tsx scripts/package.ts
+      - name: Headless package smoke test
+        script: |
+          set -euo pipefail
+          source "$HOME/.cargo/env"
+          npm run package:smoke
+    artifacts:
+      - release/nexus-mcp-*-darwin-arm64.zip
+      - release/SHA256SUMS-darwin-arm64.txt
