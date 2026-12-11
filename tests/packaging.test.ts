@@ -255,7 +255,7 @@ describe("打包与配置优先级", () => {
     ).toBe(path.join(macData, "logs"));
   });
 
-  it("macOS 打包清单、install-macos.sh 与 build-macos.yml 符合 ADR-0014 与 ADR-0003 边界", async () => {
+  it("macOS 打包清单、install-macos.sh 与 codemagic.yaml 符合 ADR-0014 与 ADR-0003 零 GitHub Actions 边界", async () => {
     const {
       MACOS_CHECKSUM_FILE,
       MACOS_ICON_FILE,
@@ -290,19 +290,19 @@ describe("打包与配置优先级", () => {
     expect(installSh).toContain("Applications");
     expect(installSh).not.toMatch(/rm\s+-rf\s+["']?\$DATA_DIR/);
 
-    const workflow = readFileSync(
-      path.join(projectRoot, ".github", "workflows", "build-macos.yml"),
-      "utf8",
+    // ADR-0003：彻底移除 .github/workflows/，严禁在 GitHub Actions 上跑任何构建
+    expect(existsSync(path.join(projectRoot, ".github", "workflows", "build-macos.yml"))).toBe(
+      false,
     );
-    expect(workflow).toContain("workflow_dispatch:");
-    expect(workflow).toContain("release_tag:");
-    expect(workflow).toContain("contents: write");
-    expect(workflow).toContain("npm run check");
-    expect(workflow).toContain("npm run package:smoke");
-    expect(workflow).toContain("SHA256SUMS-darwin-arm64.txt");
-    expect(workflow).not.toMatch(/^\s*push\s*:/m);
-    expect(workflow).not.toMatch(/^\s*pull_request\s*:/m);
-    expect(workflow).not.toMatch(/^\s*schedule\s*:/m);
+
+    const codemagic = readFileSync(path.join(projectRoot, "codemagic.yaml"), "utf8");
+    expect(codemagic).toContain("macos-arm64:");
+    expect(codemagic).toContain("instance_type: mac_mini_m2");
+    expect(codemagic).toContain("npm run check");
+    expect(codemagic).toContain("npm run package:smoke");
+    expect(codemagic).toContain("SHA256SUMS-darwin-arm64.txt");
+    expect(codemagic).not.toMatch(/^\s*triggering\s*:/m);
+    expect(existsSync(path.join(projectRoot, "scripts", "build-macos-codemagic.mjs"))).toBe(true);
 
     const readme = readFileSync(path.join(projectRoot, "README.md"), "utf8");
     expect(readme).toContain("install-macos.sh");

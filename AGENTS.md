@@ -19,6 +19,7 @@
 - 编译：`npm run build`（先 `cargo build --release` 构建执行器与托盘宿主，再 `tsc`）
 - 最小三件套打包：`npm run package:stage`（产出 `build/package/` 下的 `nexus-mcp.exe` + `nexus-server.exe` + `nexus-executor.exe`，跳过 NSIS）
 - 本地一键发布：`npm run release [-- <semver>] [--update-draft] [--publish] [--force-check]`（同步版本号 → `check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过）→ `scripts/package.ts` + `package:smoke` → `release/SHA256SUMS.txt` → 本机 `gh release create` / `--update-draft` 覆盖上传，默认 Draft，不触碰 GitHub Actions）
+- macOS 远端打包：`node scripts/build-macos-codemagic.mjs [--branch main | --tag vX.Y.Z]`（通过 GitLab 镜像仓 + Codemagic 免费版 `mac_mini_m2` 手动触发 `codemagic.yaml` 的 `macos-arm64` 工作流并拉回 `release/nexus-mcp-<版本>-darwin-arm64.zip` 与 `SHA256SUMS-darwin-arm64.txt`，需环境变量 `CODEMAGIC_API_TOKEN` 与 `CODEMAGIC_APP_ID`）
 - 本机一键热切换：`node scripts/deploy-local.mjs`（最小打包 → 临时端口 `package:smoke` → 托盘内换核或脱离切换，保隧道不断、10 秒 `/health` 失败自动回滚，零改动 `config.json` / `oauth-store.json`；刚跑完 `package` + `package:smoke` 未改源码时加 `--reuse-stage` 跳过重复构建与冒烟，约 15 秒完成）
 - 运行指纹与自检：`GET http://127.0.0.1:8787/health` / `GET http://127.0.0.1:8788/api/status` 返回 `{ version, buildId, startedAt, pid }`；`GET http://127.0.0.1:8788/api/hotswap` 返回最近一次热切换脱敏结果（`logs/last-hotswap.json`）；`GET http://127.0.0.1:8788/api/logs` 支持 `?level=&limit=&q=` 过滤最近 1000 行服务日志（默认返回末尾 200 行）
 - 测试：`npm run test`（vitest，跨组件验收一律走 MCP 客户端入口）；Rust 侧单独跑 `npm run test:rs`；macOS 交叉 clippy 跑 `npm run lint:rs:macos`
@@ -29,7 +30,7 @@
 
 ## 不能碰
 
-- **不要在 GitHub Actions 上跑日常 CI**（严禁配置 `push`/`pull_request` 自动检查，CI 全部在本地 `npm run check` 跑）；按 `docs/adr/0014-macos-support-and-zero-cost-distribution.md`，仅允许使用手动触发（`workflow_dispatch`）的 workflow 构建 macOS 预编译产物。
+- **不要在 GitHub Actions 上跑任何 CI 或构建**（严禁添加 `.github/workflows/*`，CI 全部在本地 `npm run check` 跑）；macOS 预编译产物按 `docs/adr/0014-macos-support-and-zero-cost-distribution.md` 走 GitLab 镜像仓 + Codemagic 手动触发（`codemagic.yaml` 严禁配置 `triggering` 自动构建）。
 - **不要读取或打印仓库根的 `config.json`**（含本机部署令牌与私有路径）；未经明确同意不执行 `git commit` / `git push` 或修改 git 配置。
 - **`bash` 工具默认走 Git Bash**（`C:\Program Files\Git\bin\bash.exe`）。PowerShell 只在配置显式指定时使用，且必须是 PowerShell 7，不碰 5.1。
 - **本机自举连接保护**：宿主机通过独立安装目录（`%LOCALAPPDATA%\Programs\nexus-mcp\`）的托盘宿主承载当前 MCP 会话，严禁手动杀 `8787`/`8788` 进程，更新一律走 `node scripts/deploy-local.mjs`；`cargo build --release` 若因旧执行器占用报 `os error 5`，将 `crates/target/release/nexus-executor.exe` 原地 `mv` 为 `nexus-executor.running.exe` 即可解锁重编。

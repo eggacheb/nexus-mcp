@@ -109,8 +109,9 @@ npm run build         # cargo build --release（执行器 + 托盘宿主），�
 npm run check         # build + typecheck + lint:rs + test:vitest + test:rs + smoke
 npm run package       # 产 release/ 下的 Windows NSIS 安装包与绿色 zip
 npm run package:smoke # 在最小环境下验证打包产物（stdio + HTTP）
-npm run release -- 0.6.0 --publish   # 本地一键发布（默认 Draft，加 --publish 正式发布）
-node scripts/deploy-local.mjs        # 本机一键热切换（保隧道不断，10 秒失败自动回滚）
+npm run release -- 0.7.0 --publish    # 本地一键发布 Windows 产物（默认 Draft，加 --publish 正式发布）
+node scripts/build-macos-codemagic.mjs # 通过 Codemagic 手动触发 macOS (darwin-arm64) 远端打包并拉回 release/
+node scripts/deploy-local.mjs         # 本机一键热切换（保隧道不断，10 秒失败自动回滚）
 ```
 
 克隆后执行 `git config core.hooksPath scripts/hooks` 启用本地提交钩子。目录结构：`src/` TypeScript 协议层、`crates/executor/` Rust 执行层、`crates/tray/` Rust 托盘宿主、`scripts/` 打包与发布、`docs/guides/` 用户教程、`docs/adr/` 架构决策记录。

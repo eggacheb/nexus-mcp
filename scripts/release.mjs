@@ -190,7 +190,7 @@ function main() {
   const hasTestRoot = Boolean(process.env.NEXUS_RELEASE_ROOT?.trim());
   if (process.platform !== "win32" && !hasTestRoot) {
     fail(
-      `scripts/release.mjs 仅用于 Windows 打包发布；macOS darwin-arm64 产物请在 GitHub Actions 手动触发 workflow_dispatch（Build macOS (Manual)）附挂到 Draft Release。`,
+      `scripts/release.mjs 仅用于 Windows 打包发布；macOS darwin-arm64 产物请通过 Codemagic 手动触发构建（node scripts/build-macos-codemagic.mjs）并用 gh release upload 附挂到 GitHub Release。`,
     );
   }
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));

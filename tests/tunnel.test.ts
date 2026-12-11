@@ -1086,7 +1086,7 @@ setInterval(() => {}, 1000);
   }, 25_000);
 });
 
-describe("macOS 代理解析、隧道路径与 workflow_dispatch 边界", () => {
+describe("macOS 代理解析、隧道路径与零 GitHub Actions 边界", () => {
   it("parseScutilProxy 正确解析启用中的 HTTP/HTTPS 代理，未启用或格式异常安全降级", async () => {
     const { parseScutilProxy } = await import("../src/proxy.js");
     const sample = `
@@ -1148,13 +1148,13 @@ describe("macOS 代理解析、隧道路径与 workflow_dispatch 边界", () => 
     );
   });
 
-  it(".github/workflows/build-macos.yml 仅允许 workflow_dispatch，严禁 push/pull_request 自动 CI", () => {
+  it("彻底不启用 GitHub Actions，codemagic.yaml 仅允许手动触发（严禁 triggering 自动 CI）", () => {
     const workflowPath = path.join(projectRoot, ".github", "workflows", "build-macos.yml");
-    expect(existsSync(workflowPath)).toBe(true);
-    const content = readFileSync(workflowPath, "utf8");
-    expect(content).toContain("workflow_dispatch");
-    expect(content).not.toMatch(/^\s*push\s*:/m);
-    expect(content).not.toMatch(/^\s*pull_request\s*:/m);
-    expect(content).not.toMatch(/^\s*schedule\s*:/m);
+    expect(existsSync(workflowPath)).toBe(false);
+    const codemagicPath = path.join(projectRoot, "codemagic.yaml");
+    expect(existsSync(codemagicPath)).toBe(true);
+    const content = readFileSync(codemagicPath, "utf8");
+    expect(content).toContain("macos-arm64:");
+    expect(content).not.toMatch(/^\s*triggering\s*:/m);
   });
 });

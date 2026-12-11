@@ -14,8 +14,8 @@
  *   node scripts/build-macos-codemagic.mjs --build-id <已有 build_id 仅追踪与下载>
  */
 
-import { execSync } from "node:child_process";
-import { createWriteStream, mkdirSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { createWriteStream, mkdirSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
@@ -149,7 +149,9 @@ async function printFailedActions(buildId, token) {
       : Array.isArray(res?.data)
         ? res.data
         : res?.actions || res?.buildActions || [];
-    const failed = actions.filter((a) => a.status && a.status !== "finished" && a.status !== "skipped");
+    const failed = actions.filter(
+      (a) => a.status && !["finished", "success", "skipped"].includes(String(a.status).toLowerCase()),
+    );
     if (failed.length === 0) return;
     console.error("\n--- 失败步骤摘要 ---");
     for (const act of failed) {
@@ -182,6 +184,32 @@ async function printFailedActions(buildId, token) {
   }
 }
 
+function unpackBundleZip(zipPath, absOut) {
+  if (process.platform === "win32") {
+    const script = [
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      `$z = [System.IO.Compression.ZipFile]::OpenRead('${zipPath.replace(/'/g, "''")}')`,
+      "$out = @()",
+      "foreach ($e in $z.Entries) {",
+      "  if ([string]::IsNullOrEmpty($e.Name)) { continue }",
+      `  $dest = Join-Path '${absOut.replace(/'/g, "''")}' $e.Name`,
+      "  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)",
+      "  $out += $dest",
+      "}",
+      "$z.Dispose()",
+      "$out -join \"`n\"",
+    ].join("; ");
+    const out = execFileSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8" }).trim();
+    return out ? out.split(/\r?\n/).filter(Boolean) : [];
+  }
+  execFileSync("unzip", ["-oj", zipPath, "-d", absOut], { stdio: "ignore" });
+  const list = execFileSync("unzip", ["-Z1", zipPath], { encoding: "utf8" })
+    .split(/\r?\n/)
+    .filter((l) => l && !l.endsWith("/"))
+    .map((l) => resolve(absOut, basename(l)));
+  return list;
+}
+
 async function downloadArtifacts(build, outDir, token) {
   const list = build.artefacts || build.artifacts || [];
   if (!Array.isArray(list) || list.length === 0) {
@@ -192,7 +220,7 @@ async function downloadArtifacts(build, outDir, token) {
   mkdirSync(absOut, { recursive: true });
   const saved = [];
   for (const item of list) {
-    const url = item.url;
+    const url = item.short_lived_download_url || item.url || item.download_url;
     const rawName = item.name || (url ? basename(new URL(url).pathname) : "");
     if (!url || !rawName) continue;
     const dest = resolve(absOut, basename(rawName));
@@ -203,7 +231,13 @@ async function downloadArtifacts(build, outDir, token) {
     }
     const ws = createWriteStream(dest);
     await finished(Readable.fromWeb(res.body).pipe(ws));
-    saved.push(dest);
+    if (item.type === "bundle" && dest.toLowerCase().endsWith(".zip")) {
+      const extracted = unpackBundleZip(dest, absOut);
+      unlinkSync(dest);
+      saved.push(...extracted);
+    } else {
+      saved.push(dest);
+    }
   }
   return saved;
 }
