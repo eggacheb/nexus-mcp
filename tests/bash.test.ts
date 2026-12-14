@@ -769,4 +769,41 @@ describe("shell 配置校验", () => {
     expect(msg).not.toContain("nexus-mcp.exe");
     expect(msg).toContain("nexus-mcp");
   });
+
+  it("Windows 平台 Git Bash 自动从非默认盘符 PATH（git.exe / bash.exe）探测并避开 System32 WSL bash", async () => {
+    const { gitBashPath, resolveShellForPlatform } = await import("../src/shell.js");
+
+    // 1) 从 PATH 中的 D:\Tools\Git\cmd\git.exe 反推 D:\Tools\Git\bin\bash.exe
+    const dDriveGit = (p: string) =>
+      p === "D:\\Tools\\Git\\cmd\\git.exe" || p === "D:\\Tools\\Git\\bin\\bash.exe";
+    expect(
+      resolveShellForPlatform(
+        "auto",
+        "win32",
+        { ProgramFiles: "C:\\Program Files", PATH: "C:\\Windows\\System32;D:\\Tools\\Git\\cmd" },
+        dDriveGit,
+      ),
+    ).toEqual({ kind: "git-bash", program: "D:\\Tools\\Git\\bin\\bash.exe" });
+
+    // 2) 避开 C:\Windows\System32\bash.exe（WSL），命中自定义目录中的 bash.exe
+    const customBash = (p: string) =>
+      p === "C:\\Windows\\System32\\bash.exe" || p === "E:\\Dev\\Git\\bin\\bash.exe";
+    expect(
+      gitBashPath(
+        { ProgramFiles: "C:\\Program Files", Path: "C:\\Windows\\System32;E:\\Dev\\Git\\bin" },
+        customBash,
+      ),
+    ).toBe("E:\\Dev\\Git\\bin\\bash.exe");
+
+    // 3) 显式 NEXUS_GIT_BASH 始终优先，不回退 PATH
+    expect(
+      gitBashPath(
+        {
+          NEXUS_GIT_BASH: "X:\\custom\\bash.exe",
+          PATH: "D:\\Tools\\Git\\cmd",
+        },
+        dDriveGit,
+      ),
+    ).toContain("bash.exe");
+  });
 });

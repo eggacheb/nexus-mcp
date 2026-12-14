@@ -19,6 +19,7 @@ const ALL_TOOLS = [
   "job_output",
   "job_start",
   "read",
+  "target_bind",
   "write",
 ];
 
@@ -173,7 +174,7 @@ describe("HTTP 传输（配置了令牌）", () => {
     async () => {
       const { client, transport } = await connectClient(server.mcpUrl, authInit(TOKEN));
       const { tools } = await client.listTools();
-      expect(tools.length).toBe(9);
+      expect(tools.length).toBe(10);
       await transport.terminateSession();
       await client.close();
 

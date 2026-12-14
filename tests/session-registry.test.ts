@@ -37,6 +37,11 @@ const LIST_TOOLS_BODY = {
   params: {},
 };
 
+interface DiskSessionRecord {
+  lastSeen: number;
+  targetId?: string;
+}
+
 const MCP_HEADERS = {
   accept: "application/json, text/event-stream",
   "content-type": "application/json",
@@ -101,14 +106,14 @@ describe("SessionRegistry 纯内存单测", () => {
       activePost.res,
     );
     expect(activePost.statusCode).toBe(200);
-    const beforeStopSaved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, number>;
-    expect(beforeStopSaved[sid]).toBe(initTime);
+    const beforeStopSaved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>;
+    expect(beforeStopSaved[sid]?.lastSeen).toBe(initTime);
 
     // 2) stop() 必须在释放内存会话前强制刷盘，把节流窗内的最新活跃时间戳写入磁盘
     await reg1.stop();
     expect(reg1.count()).toBe(0);
-    const saved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, number>;
-    expect(saved[sid]).toBe(now);
+    const saved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>;
+    expect(saved[sid]?.lastSeen).toBe(now);
 
     // 3) 模拟重启后的新实例，2 天后仍可 POST 透明恢复，且 GET 返回 405 Allow: POST, DELETE
     now += 2 * 24 * 60 * 60 * 1000;
@@ -429,10 +434,10 @@ describe("SessionRegistry 纯内存单测", () => {
     // 新增第 501 条应淘汰最旧的 seed-sid-0000
     const initRes = createMockRes();
     await reg.handleMcpRequest(createMockReq({ method: "POST", headers: MCP_HEADERS, body: INIT_BODY }), initRes.res);
-    const saved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, number>;
+    const saved = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>;
     expect(Object.keys(saved).length).toBe(500);
     expect(saved["seed-sid-0000"]).toBeUndefined();
-    expect(saved["seed-sid-0001"]).toBeDefined();
+    expect(saved["seed-sid-0001"]?.lastSeen).toBeDefined();
 
     // 验证写盘失败不推进节流时间戳：用指向非目录父路径的 storePath 模拟写失败
     const blockedDir = mkdtempSync(path.join(os.tmpdir(), "nexus-session-fail-"));
@@ -468,8 +473,8 @@ describe("SessionRegistry 纯内存单测", () => {
       nextRes.res,
     );
     expect(nextRes.statusCode).toBe(200);
-    const recoveredDisk = JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, number>;
-    expect(recoveredDisk[sidFail]).toBe(now);
+    const recoveredDisk = JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, DiskSessionRecord>;
+    expect(recoveredDisk[sidFail]?.lastSeen).toBe(now);
 
     // 正常写盘成功后，< 60s 的请求应命中节流（不改写磁盘时间戳），>= 60s 后才刷盘
     const persistedTs = now;
@@ -484,7 +489,9 @@ describe("SessionRegistry 纯内存单测", () => {
       throttledRes.res,
     );
     expect(throttledRes.statusCode).toBe(200);
-    expect((JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, number>)[sidFail]).toBe(persistedTs);
+    expect(
+      (JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, DiskSessionRecord>)[sidFail]?.lastSeen,
+    ).toBe(persistedTs);
 
     now += 35_000;
     const flushedRes = createMockRes();
@@ -497,7 +504,9 @@ describe("SessionRegistry 纯内存单测", () => {
       flushedRes.res,
     );
     expect(flushedRes.statusCode).toBe(200);
-    expect((JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, number>)[sidFail]).toBe(now);
+    expect(
+      (JSON.parse(readFileSync(badStorePath, "utf8")) as Record<string, DiskSessionRecord>)[sidFail]?.lastSeen,
+    ).toBe(now);
 
     await reg.stop();
     await regFail.stop();
@@ -551,9 +560,161 @@ describe("SessionRegistry 纯内存单测", () => {
       const expiredSid = String(initRes.headers["mcp-session-id"]);
       now += 7 * 24 * 60 * 60 * 1000 + 1_000;
       await reg.sweepIdle();
-      expect((JSON.parse(readFileSync(storePath, "utf8")) as Record<string, number>)[expiredSid]).toBeUndefined();
+      expect((JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>)[expiredSid]).toBeUndefined();
     } finally {
       await reg.stop();
     }
+  });
+
+  it("兼容旧格式 sessions-store.json 读取并升级写盘，支持 targetId 持久化与 30 分钟空闲恢复保留绑定", async () => {
+    let now = 1_700_000_000_000;
+    const storePath = makeTempStore();
+    const legacySid = "legacy-sid-00000001";
+    const targetDir = mkdtempSync(path.join(os.tmpdir(), "nexus-session-target-"));
+    dirs.push(targetDir);
+
+    // 预置旧格式 { [sid]: number }
+    writeFileSync(storePath, JSON.stringify({ [legacySid]: now - 10_000 }), "utf8");
+
+    const config = makeConfig({
+      targets: {
+        projA: { id: "projA", nodeId: "local", path: targetDir, label: "Project A" },
+      },
+    });
+
+    const reg1 = createRegistry({
+      config,
+      storePath,
+      publicBaseUrl: () => "http://127.0.0.1:8787",
+      now: () => now,
+    });
+
+    // 1) 旧格式会话能被正确读取并出现在 listSessions（10 秒前刚活跃，判为活跃）
+    const initialList = reg1.listSessions();
+    expect(initialList).toEqual([
+      { sessionId: legacySid, active: true, lastSeen: now - 10_000 },
+    ]);
+
+    // 2) 新建活跃会话并绑定目标 projA，立即落盘为新格式
+    const initRes = createMockRes();
+    await reg1.handleMcpRequest(createMockReq({ method: "POST", headers: MCP_HEADERS, body: INIT_BODY }), initRes.res);
+    expect(initRes.statusCode).toBe(200);
+    const activeSid = String(initRes.headers["mcp-session-id"]);
+
+    expect(reg1.setSessionTarget(activeSid, "projA")).toBe(true);
+    expect(reg1.getSessionTarget(activeSid)).toBe("projA");
+    expect(reg1.setSessionTarget("non-existent-sid", "projA")).toBe(false);
+
+    const diskAfterBind = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>;
+    expect(diskAfterBind[legacySid]).toEqual({ lastSeen: now - 10_000 });
+    expect(diskAfterBind[activeSid]).toEqual({ lastSeen: now, targetId: "projA" });
+
+    // 3) 推进 31 分钟触发空闲回收：内存实例释放，但持久化索引与 targetId 完好保留
+    now += 31 * 60 * 1000;
+    await reg1.sweepIdle();
+    expect(reg1.count()).toBe(0);
+    expect(reg1.getSessionTarget(activeSid)).toBe("projA");
+
+    // 4) 通过 handleResumedPost() 调用 target_bind（无参查看状态），应看到仍绑定在 projA
+    const resumedStatus = createMockRes();
+    await reg1.handleMcpRequest(
+      createMockReq({
+        method: "POST",
+        headers: { ...MCP_HEADERS, "mcp-session-id": activeSid },
+        body: {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "target_bind", arguments: {} },
+        },
+      }),
+      resumedStatus.res,
+    );
+    expect(resumedStatus.statusCode).toBe(200);
+    expect(resumedStatus.body).toContain("projA");
+    expect(resumedStatus.body).toContain("Project A");
+
+    // 5) 停机并重启新实例，确认新格式读盘仍保留 targetId；刚活跃在 5 分钟内仍判为活跃
+    await reg1.stop();
+    const reg2 = createRegistry({
+      config,
+      storePath,
+      publicBaseUrl: () => "http://127.0.0.1:8787",
+      now: () => now,
+    });
+    expect(reg2.getSessionTarget(activeSid)).toBe("projA");
+    const listedAfterRestart = reg2.listSessions();
+    expect(listedAfterRestart.find((s) => s.sessionId === activeSid)).toEqual({
+      sessionId: activeSid,
+      active: true,
+      lastSeen: now,
+      targetId: "projA",
+    });
+
+    // 清除绑定并验证落盘去除 targetId
+    expect(reg2.setSessionTarget(activeSid, null)).toBe(true);
+    expect(reg2.getSessionTarget(activeSid)).toBeUndefined();
+    const diskAfterClear = JSON.parse(readFileSync(storePath, "utf8")) as Record<string, DiskSessionRecord>;
+    expect(diskAfterClear[activeSid]?.targetId).toBeUndefined();
+
+    await reg2.stop();
+  });
+
+  it("listSessions / setSessionTarget / terminateSession 完整管理活跃与持久化会话", async () => {
+    let now = 1_700_000_000_000;
+    const storePath = makeTempStore();
+    const config = makeConfig();
+
+    const reg1 = createRegistry({
+      config,
+      storePath,
+      publicBaseUrl: () => "http://127.0.0.1:8787",
+      now: () => now,
+    });
+
+    // 创建会话 1 并停机使其成为仅持久化会话
+    const init1 = createMockRes();
+    await reg1.handleMcpRequest(createMockReq({ method: "POST", headers: MCP_HEADERS, body: INIT_BODY }), init1.res);
+    const sid1 = String(init1.headers["mcp-session-id"]);
+    await reg1.stop();
+
+    // 推进 6 分钟使 sid1 超出 5 分钟活跃窗口进入休眠态
+    now += 6 * 60_000;
+    const reg2 = createRegistry({
+      config,
+      storePath,
+      publicBaseUrl: () => "http://127.0.0.1:8787",
+      now: () => now,
+    });
+
+    // 创建会话 2（活跃）
+    const init2 = createMockRes();
+    await reg2.handleMcpRequest(createMockReq({ method: "POST", headers: MCP_HEADERS, body: INIT_BODY }), init2.res);
+    const sid2 = String(init2.headers["mcp-session-id"]);
+    expect(reg2.setSessionTarget(sid1, "t1")).toBe(true);
+    expect(reg2.setSessionTarget(sid2, "t2")).toBe(true);
+
+    // listSessions 按 lastSeen 倒序返回活跃与休眠会话
+    const list = reg2.listSessions();
+    expect(list.map((s) => ({ id: s.sessionId, active: s.active, targetId: s.targetId }))).toEqual([
+      { id: sid2, active: true, targetId: "t2" },
+      { id: sid1, active: false, targetId: "t1" },
+    ]);
+
+    // pruneInactiveSessions 只清理休眠的 sid1，保留活跃的 sid2
+    expect(reg2.pruneInactiveSessions()).toBe(1);
+    expect(reg2.listSessions().map((s) => s.sessionId)).toEqual([sid2]);
+
+    // terminateSession 终止活跃会话 sid2
+    expect(await reg2.terminateSession(sid2)).toBe(true);
+    expect(reg2.count()).toBe(0);
+    expect(reg2.listSessions()).toEqual([]);
+    expect(JSON.parse(readFileSync(storePath, "utf8"))).toEqual({});
+
+    // 再次终止不存在的会话返回 false
+    expect(await reg2.terminateSession(sid1)).toBe(false);
+    expect(await reg2.terminateSession("unknown-sid")).toBe(false);
+
+    await reg2.stop();
   });
 });

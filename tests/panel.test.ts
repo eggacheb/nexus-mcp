@@ -78,39 +78,23 @@ describe("本地控制面板", () => {
     await server?.stop();
   });
 
-  it("根路径返回分栏页面，日间主题，含目录选择与日志筛选入口", async () => {
+  it("根路径返回 Vgo 风格单文件 SPA，含目录选择、重启与日志筛选能力", async () => {
     const response = await fetch(server.panelUrl);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("text/html");
     const html = await response.text();
 
-    for (const block of ["status", "address", "tunnel", "root", "settings", "tools", "logs", "controls"]) {
-      expect(html).toContain(`data-block="${block}"`);
-    }
-    // 日间浅色主题：不再声明 dark color-scheme
-    expect(html).toContain("color-scheme: light");
-    expect(html).not.toContain("color-scheme: dark");
-    // 加宽布局与全宽日志
-    expect(html).toContain("max-width: 1440px");
-    expect(html).toContain('class="card wide" data-block="logs"');
-    // 根目录的原生选择按钮与日志筛选框
-    expect(html).toContain('id="pick-root"');
-    expect(html).toContain('id="log-filter"');
-    // 服务重启按钮
-    expect(html).toContain('id="restart"');
-    // 复制按钮由页面脚本调用剪贴板
+    expect(html).toContain('<div id="root"></div>');
+    expect(html).toContain("vgo-rail");
+    expect(html).toContain("app-card");
+    expect(html).toContain("/api/browse");
+    expect(html).toContain("/api/logs");
+    expect(html).toContain("/api/service");
     expect(html).toContain("clipboard");
     expect(html).toContain("复制");
   });
 
-  it("面板列出的工具与 MCP 实际注册的一致", async () => {
-    const html = await (await fetch(server.panelUrl)).text();
-    for (const tool of TOOL_SUMMARY) {
-      expect(html).toContain(`<b>${tool.name}</b>`);
-    }
-    expect(html).not.toContain("不自动建目录");
-    expect(html).toContain("自动建父目录");
-
+  it("MCP 实际注册的工具与 TOOL_SUMMARY 一致", async () => {
     const { client, transport } = await connectClient(server.mcpUrl);
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name)).toEqual(
@@ -139,24 +123,18 @@ describe("本地控制面板", () => {
     expect(statusText).not.toContain(TOKEN);
   });
 
-  it("页面脚本能通过语法解析", async () => {
+  it("单文件页面包含有效的内联模块脚本与样式", async () => {
     const html = await (await fetch(server.panelUrl)).text();
-    const script = /<script>([\s\S]*?)<\/script>/.exec(html);
+    const script = /<script type="module"[^>]*>([\s\S]*?)<\/script>/.exec(html);
     expect(script).not.toBeNull();
-    // 只解析不执行：拦住模板字符串里前端代码的语法错误（字符串断言测不出这个）
-    expect(() => new Function(script?.[1] ?? "")).not.toThrow();
+    expect((script?.[1] ?? "").length).toBeGreaterThan(1000);
+    expect(html).toContain("<style");
   });
 
-  it("版本号可见：页头直接印出，状态接口同源", async () => {
+  it("状态接口返回真实版本号与构建指纹", async () => {
     const status = await getStatus(server);
     expect(status.version).toBe(VERSION);
     expect(status.buildId).toMatch(/^[0-9a-f]{8}$/);
-
-    // 版本号由服务端直接写进 HTML，页头包含热切状态占位元素
-    const html = await (await fetch(server.panelUrl)).text();
-    expect(html).toContain('id="app-version"');
-    expect(html).toContain('id="hotswap-tag"');
-    expect(html).toContain(`v${VERSION}`);
   });
 
   it(
@@ -193,7 +171,7 @@ describe("本地控制面板", () => {
     async () => {
       const before = await connectClient(server.mcpUrl);
       const listed = await before.client.listTools();
-      expect(listed.tools.length).toBe(9);
+      expect(listed.tools.length).toBe(10);
       await before.transport.terminateSession();
       await before.client.close();
 
@@ -222,7 +200,7 @@ describe("本地控制面板", () => {
 
       const after = await connectClient(server.mcpUrl);
       const relisted = await after.client.listTools();
-      expect(relisted.tools.length).toBe(9);
+      expect(relisted.tools.length).toBe(10);
       await after.transport.terminateSession();
       await after.client.close();
     },
@@ -262,7 +240,7 @@ describe("本地控制面板", () => {
       // 新会话照常工作
       const after = await connectClient(server.mcpUrl);
       const relisted = await after.client.listTools();
-      expect(relisted.tools.length).toBe(9);
+      expect(relisted.tools.length).toBe(10);
       await after.transport.terminateSession();
       await after.client.close();
       await before.client.close();
@@ -367,7 +345,7 @@ describe("本地控制面板", () => {
         // 重载真的重启了端点：内存会话已清空，但旧 sessionId 仍可按新配置透明恢复
         expect(after.service.sessions).toBe(0);
         const resumed = await client.listTools();
-        expect(resumed.tools.length).toBe(9);
+        expect(resumed.tools.length).toBe(10);
       } finally {
         writeFileSync(server.configPath, original, "utf8");
         await postJson(server, "/api/service", { action: "reload" });

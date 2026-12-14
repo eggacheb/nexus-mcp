@@ -4,13 +4,18 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "./config.js";
 import { getExecutor } from "./executor.js";
 import { configuredShellLabel, hostOsLabel } from "./shell.js";
+import { getRuntimeIdentity } from "./status.js";
 import { logDebug, logEvent, logWarn, summarizeText } from "./log.js";
 import type { LogFieldValue, LogLevel } from "./log.js";
 import { MEDIA_LINK_TTL_SECONDS } from "./mediaLinks.js";
 import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { truncateMiddleUtf8 } from "./errorFormat.js";
+import { mergeWebSessionMeta } from "./webSessionMeta.js";
+import type { SessionWebMeta, WebSessionInput } from "./webSessionMeta.js";
 import {
   displayPath,
+  isLexicallyWithin,
+  matchAllowedPath,
   resolveOptionalDir,
   resolveRequiredFileTarget,
 } from "./sandboxPath.js";
@@ -52,6 +57,12 @@ const JOB_KILL_ANNOTATIONS = {
   idempotentHint: true,
   openWorldHint: false,
 } as const;
+const TARGET_BIND_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
 
 /** 与执行层对齐的共享阈值常量，用于工具描述与 schema 校验同源拼接 */
 const DEFAULT_READ_FILE_LIMIT = 2_000;
@@ -73,6 +84,14 @@ export interface RegisterToolsOptions {
   baseUrl?: string;
   /** 实时签发临时媒体链的回调（仅 HTTP 传输注入；无活跃公网隧道或 stdio 模式下返回 null） */
   issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
+  /** 读取当前会话绑定的工作目标 ID（HTTP 由 SessionRegistry 注入；stdio 省略时在闭包内维护） */
+  getSessionTarget?: () => string | undefined;
+  /** 切换或清除当前会话绑定的工作目标 ID */
+  setSessionTarget?: (targetId: string | null) => void;
+  /** 读取当前会话关联的网页对话元数据 */
+  getSessionMeta?: () => SessionWebMeta | undefined;
+  /** 更新或清除当前会话关联的网页对话元数据 */
+  setSessionMeta?: (patch: WebSessionInput | null) => void;
 }
 
 /**
@@ -89,6 +108,7 @@ export const TOOL_SUMMARY: ReadonlyArray<{ name: string; summary: string }> = [
   { name: "job_start", summary: "起后台长任务" },
   { name: "job_output", summary: "读后台任务输出" },
   { name: "job_kill", summary: "结束后台任务" },
+  { name: "target_bind", summary: "查看、切换或清除当前会话的工作目标" },
 ];
 
 type TextResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
@@ -159,6 +179,18 @@ function strictInputSchema<T extends z.ZodRawShape>(shape: T) {
   return z.object(shape).strict();
 }
 
+interface ResolvedExecutionTarget {
+  root: string;
+  targetId?: string;
+  nodeId: string;
+  scope: string;
+}
+
+const TARGET_ID_SCHEMA = z
+  .string()
+  .optional()
+  .describe("可选工作目标 ID（临时覆盖当前会话绑定，省略则沿用会话绑定或默认沙箱根）");
+
 export function registerTools(
   server: McpServer,
   config: AppConfig,
@@ -168,6 +200,128 @@ export function registerTools(
   const osLabel = hostOsLabel();
   const envSuffix = `（沙箱根：${config.root}｜系统：${osLabel}｜Shell：${shellLabel}）`;
   const defaultTimeoutSec = Math.round(config.defaultTimeoutMs / 1000);
+  let localTargetId: string | undefined;
+  let localWebMeta: SessionWebMeta = {};
+  const getSessionTarget = options?.getSessionTarget ?? (() => localTargetId);
+  const setSessionTarget =
+    options?.setSessionTarget ??
+    ((targetId: string | null) => {
+      localTargetId = targetId ?? undefined;
+    });
+  const getSessionMeta = options?.getSessionMeta ?? (() => localWebMeta);
+  const setSessionMeta =
+    options?.setSessionMeta ??
+    ((patch: WebSessionInput | null) => {
+      localWebMeta = mergeWebSessionMeta(localWebMeta, patch);
+    });
+
+  function formatWebMetaLines(meta: SessionWebMeta | undefined): string[] {
+    if (!meta) return [];
+    const lines: string[] = [];
+    const summaryParts: string[] = [];
+    if (meta.webProvider) summaryParts.push(meta.webProvider);
+    if (meta.webChatId) summaryParts.push(meta.webChatId);
+    if (meta.webTitle) summaryParts.push(meta.webTitle);
+    if (summaryParts.length > 0) {
+      lines.push(`网页对话：${summaryParts.join(" · ")}`);
+    }
+    if (meta.webUrl) {
+      lines.push(`直达链接：${meta.webUrl}`);
+    }
+    return lines;
+  }
+
+  /**
+   * 附加外部授权目录解析：当工具收到落在当前目标根之外的绝对路径时，
+   * 若命中 config.allowedPaths 则在遵守只读约束的前提下切换为该授权目录交由 Rust 验根。
+   */
+  function resolveAccessRoot(baseRoot: string, absPath: string, access: "read" | "write"): string {
+    if (isLexicallyWithin(baseRoot, absPath)) return baseRoot;
+    const matched = matchAllowedPath(absPath, config.allowedPaths);
+    if (!matched) return baseRoot;
+    if (access === "write" && matched.readonly) {
+      throw new Error(
+        `外部授权目录 "${matched.path}" 为只读模式，禁止写入或执行命令；如需修改请在面板取消只读勾选。`,
+      );
+    }
+    return matched.path;
+  }
+
+  function resolveExecutionTarget(explicitTargetId?: string): ResolvedExecutionTarget {
+    const explicit = explicitTargetId?.trim() || undefined;
+    const sessionBound = getSessionTarget()?.trim() || undefined;
+    const chosenId = explicit ?? sessionBound;
+    const configuredTargets = config.targets ?? {};
+    const availableIds = Object.keys(configuredTargets);
+
+    if (chosenId !== undefined) {
+      const target = Object.prototype.hasOwnProperty.call(configuredTargets, chosenId)
+        ? configuredTargets[chosenId]
+        : undefined;
+      if (!target) {
+        const availText =
+          availableIds.length > 0
+            ? `当前可用目标：${availableIds.join("、")}`
+            : "当前未配置任何目标（config.targets 为空）";
+        throw new Error(
+          `工作目标 "${chosenId}" 不存在。${availText}；请使用 target_bind 切换或清除绑定，或检查 target_id 参数。`,
+        );
+      }
+      if (target.nodeId !== "local") {
+        throw new Error(
+          `工作目标 "${target.id}" 位于远端节点 "${target.nodeId}"，远端节点路由将在 Phase 2 支持。`,
+        );
+      }
+      return {
+        root: target.path,
+        targetId: target.id,
+        nodeId: target.nodeId,
+        scope: target.id,
+      };
+    }
+
+    if (config.requireTargetBinding === true) {
+      const availText =
+        availableIds.length > 0
+          ? `当前可用目标：${availableIds.join("、")}。`
+          : "当前尚未配置任何目标，请先在面板或 config.json 中添加目标。";
+      throw new Error(
+        `当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 target_id。${availText}`,
+      );
+    }
+
+    return {
+      root: config.root,
+      targetId: undefined,
+      nodeId: "local",
+      scope: config.root,
+    };
+  }
+
+  function previewRootForLog(explicitTargetId?: string): string {
+    const chosenId = explicitTargetId?.trim() || getSessionTarget()?.trim() || undefined;
+    const configuredTargets = config.targets;
+    if (chosenId && configuredTargets && Object.prototype.hasOwnProperty.call(configuredTargets, chosenId)) {
+      const target = configuredTargets[chosenId];
+      if (target && target.nodeId === "local") {
+        return target.path;
+      }
+    }
+    return config.root;
+  }
+
+  function formatTargetsList(): string {
+    const entries = Object.values(config.targets ?? {});
+    if (entries.length === 0) {
+      return "可用目标：无（尚未在 config.json 或面板中配置 targets）";
+    }
+    const lines = entries.map((t) => {
+      const labelPart = t.label ? ` (${t.label})` : "";
+      const nodePart = t.nodeId !== "local" ? ` [节点: ${t.nodeId}]` : "";
+      return `- ${t.id}${labelPart}: ${t.path}${nodePart}`;
+    });
+    return `可用目标（共 ${entries.length} 个）：\n${lines.join("\n")}`;
+  }
   function beginTool(
     tool: string,
     extra: ToolExtra | undefined,
@@ -224,24 +378,29 @@ export function registerTools(
           .describe(
             `最多读取多少行或目录项（省略则文件默认 ${DEFAULT_READ_FILE_LIMIT}、目录默认 ${DEFAULT_READ_DIR_LIMIT}，上限 ${MAX_READ_LIMIT}）`,
           ),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ path: filePath, offset, limit }, extra) => {
+    async ({ path: filePath, offset, limit, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("read", extra, {
-        path: safeDisplayFile(config.root, filePath, config.token),
+        path: safeDisplayFile(logRoot, filePath, config.token),
         offset,
         limit,
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const target = resolveRequiredFileTarget(config.root, filePath);
+        const resolved = resolveExecutionTarget(target_id);
+        const target = resolveRequiredFileTarget(resolved.root, filePath);
+        const effectiveRoot = resolveAccessRoot(target.root, target.path, "read");
         const response = await getExecutor().read({
-          root: target.root,
+          root: effectiveRoot,
           path: target.path,
           offset,
           limit,
           maxOutputBytes: config.maxOutputBytes,
         });
-        const relPath = displayPath(config.root, target.path);
+        const relPath = displayPath(resolved.root, target.path);
         if (response.kind === "directory") {
           const reqOffset = offset ?? 1;
           const dirScopeNote = "包含隐藏与 gitignore 条目";
@@ -277,7 +436,7 @@ export function registerTools(
         if (response.kind === "media") {
           const displayRel = response.auto_matched_path ?? relPath;
           const mediaTargetPath = response.auto_matched_path
-            ? path.resolve(config.root, response.auto_matched_path)
+            ? path.resolve(resolved.root, response.auto_matched_path)
             : target.path;
           const sizeLabel = formatBinaryBytes(response.bytes);
           const extraNotes: string[] = [];
@@ -293,6 +452,8 @@ export function registerTools(
               relPath: displayRel,
               mimeType: response.mime_type,
               expectedBytes: response.bytes,
+              root: effectiveRoot,
+              nodeId: resolved.nodeId,
             }) ?? null;
           if (!issued) {
             const header =
@@ -391,17 +552,22 @@ export function registerTools(
       inputSchema: strictInputSchema({
         path: z.string().describe("文件路径，可传相对沙箱根路径或绝对路径"),
         content: z.string().describe("完整文件内容"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ path: filePath, content }, extra) => {
+    async ({ path: filePath, content, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("write", extra, {
-        path: safeDisplayFile(config.root, filePath, config.token),
+        path: safeDisplayFile(logRoot, filePath, config.token),
         bytes: Buffer.byteLength(content, "utf8"),
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const target = resolveRequiredFileTarget(config.root, filePath);
+        const resolved = resolveExecutionTarget(target_id);
+        const target = resolveRequiredFileTarget(resolved.root, filePath);
+        const effectiveRoot = resolveAccessRoot(target.root, target.path, "write");
         const response = await getExecutor().write({
-          root: target.root,
+          root: effectiveRoot,
           path: target.path,
           content,
         });
@@ -409,7 +575,7 @@ export function registerTools(
         const linesPart =
           typeof response.lines_written === "number" ? `，共 ${response.lines_written} 行` : "";
         return trace.ok(
-          `${action} ${displayPath(config.root, target.path)}（${response.bytes_written} 字节${linesPart}）`,
+          `${action} ${displayPath(resolved.root, target.path)}（${response.bytes_written} 字节${linesPart}）`,
           { bytes: response.bytes_written, lines: response.lines_written, created: response.created },
         );
       } catch (err) {
@@ -433,18 +599,23 @@ export function registerTools(
           .boolean()
           .optional()
           .describe("为 true 时替换全部匹配（省略则默认 false，仅允许唯一匹配）"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ path: filePath, old_string, new_string, replace_all }, extra) => {
+    async ({ path: filePath, old_string, new_string, replace_all, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("edit", extra, {
-        path: safeDisplayFile(config.root, filePath, config.token),
+        path: safeDisplayFile(logRoot, filePath, config.token),
         old_len: old_string.length,
         new_len: new_string.length,
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const target = resolveRequiredFileTarget(config.root, filePath);
+        const resolved = resolveExecutionTarget(target_id);
+        const target = resolveRequiredFileTarget(resolved.root, filePath);
+        const effectiveRoot = resolveAccessRoot(target.root, target.path, "write");
         const response = await getExecutor().edit({
-          root: target.root,
+          root: effectiveRoot,
           path: target.path,
           oldString: old_string,
           newString: new_string,
@@ -466,7 +637,7 @@ export function registerTools(
           response.replacements === 1
             ? `${where}，共 ${response.total_lines} 行${tierNote}`
             : `替换 ${response.replacements} 处，首处${where}，共 ${response.total_lines} 行${tierNote}`;
-        const header = `已编辑 ${displayPath(config.root, target.path)}（${detail}）`;
+        const header = `已编辑 ${displayPath(resolved.root, target.path)}（${detail}）`;
         const text =
           response.replacements === 1 && response.snippet ? `${header}\n${response.snippet}` : header;
         return trace.ok(text, {
@@ -501,25 +672,31 @@ export function registerTools(
           .boolean()
           .optional()
           .describe("为 true 时超时立即终止进程树（省略则默认 false，超时自动转入后台任务）"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ command, cwd, timeout_ms, kill_on_timeout }, extra) => {
+    async ({ command, cwd, timeout_ms, kill_on_timeout, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("bash", extra, {
-        cwd: safeDisplayDir(config.root, cwd, config.token),
+        cwd: safeDisplayDir(logRoot, cwd, config.token),
         cmd: summarizeText(command, MAX_CMD_LOG_CHARS, config.token),
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const dir = resolveOptionalDir(config.root, cwd);
+        const resolved = resolveExecutionTarget(target_id);
+        const dir = resolveOptionalDir(resolved.root, cwd);
+        const effectiveRoot = resolveAccessRoot(resolved.root, dir, "write");
         const timeout = timeout_ms ?? config.defaultTimeoutMs;
         const response = await getExecutor().bash({
           command,
-          root: config.root,
+          root: effectiveRoot,
           cwd: dir,
           timeoutMs: timeout,
           maxOutputBytes: config.maxOutputBytes,
           killOnTimeout: kill_on_timeout,
           shell: config.shell,
           policy: config.commandPolicy,
+          scope: resolved.scope,
         });
         const body = response.output ? `\n\n${response.output}` : "";
         if (response.promoted_to_job) {
@@ -625,18 +802,23 @@ export function registerTools(
           .describe(
             `最多返回多少条路径（1-${MAX_SEARCH_LIMIT}，省略则默认 ${DEFAULT_SEARCH_LIMIT}）`,
           ),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ pattern, path: searchPath, hidden, limit }, extra) => {
+    async ({ pattern, path: searchPath, hidden, limit, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("glob", extra, {
-        path: safeDisplayDir(config.root, searchPath, config.token),
+        path: safeDisplayDir(logRoot, searchPath, config.token),
         pattern: summarizeText(pattern, MAX_PATTERN_LOG_CHARS, config.token),
         limit,
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const dir = resolveOptionalDir(config.root, searchPath);
+        const resolved = resolveExecutionTarget(target_id);
+        const dir = resolveOptionalDir(resolved.root, searchPath);
+        const effectiveRoot = resolveAccessRoot(resolved.root, dir, "read");
         const response = await getExecutor().glob({
-          root: config.root,
+          root: effectiveRoot,
           path: dir,
           pattern,
           hidden,
@@ -711,25 +893,41 @@ export function registerTools(
           .describe(
             `最多返回多少条匹配或文件数（1-${MAX_SEARCH_LIMIT}，省略则默认 ${DEFAULT_SEARCH_LIMIT}）`,
           ),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
     async (
-      { pattern, path: searchPath, glob, ignore_case, literal, hidden, output_mode, context, limit },
+      {
+        pattern,
+        path: searchPath,
+        glob,
+        ignore_case,
+        literal,
+        hidden,
+        output_mode,
+        context,
+        limit,
+        target_id,
+      },
       extra,
     ) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("grep", extra, {
-        path: safeDisplayDir(config.root, searchPath, config.token),
+        path: safeDisplayDir(logRoot, searchPath, config.token),
         pattern: summarizeText(pattern, MAX_PATTERN_LOG_CHARS, config.token),
         glob: glob ? summarizeText(glob, 40, config.token) : undefined,
         mode: output_mode,
         context: context && context > 0 ? context : undefined,
         limit,
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const dir = resolveOptionalDir(config.root, searchPath);
+        const resolved = resolveExecutionTarget(target_id);
+        const dir = resolveOptionalDir(resolved.root, searchPath);
+        const effectiveRoot = resolveAccessRoot(resolved.root, dir, "read");
         const mode = output_mode ?? "content";
         const response = await getExecutor().grep({
-          root: config.root,
+          root: effectiveRoot,
           path: dir,
           pattern,
           glob,
@@ -837,22 +1035,28 @@ export function registerTools(
       inputSchema: strictInputSchema({
         command: z.string().describe("要执行的命令"),
         cwd: z.string().optional().describe("执行目录（省略则默认沙箱根）"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ command, cwd }, extra) => {
+    async ({ command, cwd, target_id }, extra) => {
+      const logRoot = previewRootForLog(target_id);
       const trace = beginTool("job_start", extra, {
-        cwd: safeDisplayDir(config.root, cwd, config.token),
+        cwd: safeDisplayDir(logRoot, cwd, config.token),
         cmd: summarizeText(command, MAX_CMD_LOG_CHARS, config.token),
+        target: target_id ?? getSessionTarget(),
       });
       try {
-        const dir = resolveOptionalDir(config.root, cwd);
+        const resolved = resolveExecutionTarget(target_id);
+        const dir = resolveOptionalDir(resolved.root, cwd);
+        const effectiveRoot = resolveAccessRoot(resolved.root, dir, "write");
         const response = await getExecutor().jobStart({
           command,
-          root: config.root,
+          root: effectiveRoot,
           cwd: dir,
           maxOutputBytes: config.maxOutputBytes,
           shell: config.shell,
           policy: config.commandPolicy,
+          scope: resolved.scope,
         });
         return trace.ok(
           `已启动后台任务 ${response.job_id}（pid ${response.pid}）。用 job_output 查看输出与状态。`,
@@ -889,15 +1093,21 @@ export function registerTools(
           .boolean()
           .optional()
           .describe("为 true 时等待任务退出或 wait_ms 到期才返回，不被中途零碎输出提前唤醒（省略则默认 false）"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ job_id, offset, wait_ms, wait_for_exit }, extra) => {
+    async ({ job_id, offset, wait_ms, wait_for_exit, target_id }, extra) => {
       const trimmedJobId = job_id?.trim();
       if (!trimmedJobId) {
-        const trace = beginTool("job_output", extra, { mode: "overview" });
+        const trace = beginTool("job_output", extra, {
+          mode: "overview",
+          target: target_id ?? getSessionTarget(),
+        });
         try {
+          const resolved = resolveExecutionTarget(target_id);
           const response = await getExecutor().jobOutput({
             maxOutputBytes: config.maxOutputBytes,
+            scope: resolved.scope,
           });
           if ("mode" in response) {
             if (response.jobs.length === 0) {
@@ -938,14 +1148,17 @@ export function registerTools(
         offset: offset ?? 0,
         wait_ms: effectiveWait > 0 ? effectiveWait : undefined,
         wait_for_exit: wait_for_exit || undefined,
+        target: target_id ?? getSessionTarget(),
       });
       try {
+        const resolved = resolveExecutionTarget(target_id);
         const response = await getExecutor().jobOutput({
           jobId: trimmedJobId,
           offset,
           waitMs: effectiveWait,
           waitForExit: wait_for_exit,
           maxOutputBytes: config.maxOutputBytes,
+          scope: resolved.scope,
         });
         if ("mode" in response) {
           return trace.fail("执行器返回了任务概览而非单任务输出");
@@ -1005,12 +1218,17 @@ export function registerTools(
       annotations: JOB_KILL_ANNOTATIONS,
       inputSchema: strictInputSchema({
         job_id: z.string().describe("job_start 返回的任务 id"),
+        target_id: TARGET_ID_SCHEMA,
       }),
     },
-    async ({ job_id }, extra) => {
-      const trace = beginTool("job_kill", extra, { job_id });
+    async ({ job_id, target_id }, extra) => {
+      const trace = beginTool("job_kill", extra, {
+        job_id,
+        target: target_id ?? getSessionTarget(),
+      });
       try {
-        const response = await getExecutor().jobKill({ jobId: job_id });
+        const resolved = resolveExecutionTarget(target_id);
+        const response = await getExecutor().jobKill({ jobId: job_id, scope: resolved.scope });
         const head = [`killed: ${response.killed}`, `status: ${response.status}`, `job_id: ${response.job_id}`];
         if (response.exit_code !== null) {
           head.push(`exit_code: ${response.exit_code}`);
@@ -1032,6 +1250,147 @@ export function registerTools(
         return trace.ok(`${head.join("\n")}\n\n${note}`, {
           killed: response.killed,
           status: response.status,
+        });
+      } catch (err) {
+        return trace.fail(formatCaughtError(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "target_bind",
+    {
+      title: "Bind session target",
+      description:
+        "查看、切换或清除当前会话绑定的工作目标；省略参数时返回当前绑定状态与全部可用目标，传 target_id 切换绑定，传 clear: true 清除绑定。",
+      annotations: TARGET_BIND_ANNOTATIONS,
+      inputSchema: strictInputSchema({
+        target_id: z
+          .string()
+          .optional()
+          .describe("要绑定到当前会话的工作目标 ID（省略则查看当前绑定状态与可用目标列表）"),
+        clear: z.boolean().optional().describe("为 true 时清除当前会话的工作目标绑定"),
+        web_url: z.string().optional().describe("可选：关联到当前会话的网页对话完整链接"),
+        web_chat_id: z.string().optional().describe("可选：关联到当前会话的网页对话短 ID"),
+        web_title: z.string().optional().describe("可选：当前网页对话的简短标题"),
+      }),
+    },
+    async ({ target_id, clear, web_url, web_chat_id, web_title }, extra) => {
+      const trimmedId = target_id?.trim() || undefined;
+      const hasWebPatch =
+        web_url !== undefined || web_chat_id !== undefined || web_title !== undefined;
+      const trace = beginTool("target_bind", extra, {
+        target: trimmedId,
+        clear: clear || undefined,
+        web_meta: hasWebPatch || undefined,
+      });
+      try {
+        const currentShellLabel = configuredShellLabel(config.shell);
+        if (clear && trimmedId) {
+          return trace.fail("不能同时传入 target_id 与 clear: true");
+        }
+
+        const webPatch: WebSessionInput | undefined = hasWebPatch
+          ? {
+              ...(web_url !== undefined ? { webUrl: web_url } : {}),
+              ...(web_chat_id !== undefined ? { webChatId: web_chat_id } : {}),
+              ...(web_title !== undefined ? { webTitle: web_title } : {}),
+            }
+          : undefined;
+
+        if (webPatch) {
+          mergeWebSessionMeta(getSessionMeta(), webPatch);
+        }
+
+        if (clear) {
+          setSessionTarget(null);
+          if (webPatch) {
+            setSessionMeta(webPatch);
+          }
+          const fallbackNote = config.requireTargetBinding
+            ? "当前服务已开启强制目标绑定（requireTargetBinding），后续执行工具前需重新绑定目标或传 target_id。"
+            : `后续将默认使用沙箱根：${config.root}`;
+          const webLines = formatWebMetaLines(getSessionMeta());
+          const extraWeb = webLines.length > 0 ? `\n${webLines.join("\n")}` : "";
+          return trace.ok(
+            `已清除当前会话的工作目标绑定。\n${fallbackNote}\n系统：${osLabel}\nShell：${currentShellLabel}${extraWeb}`,
+            { action: "clear" },
+          );
+        }
+        if (trimmedId) {
+          const configuredTargets = config.targets ?? {};
+          const availableIds = Object.keys(configuredTargets);
+          const target = Object.prototype.hasOwnProperty.call(configuredTargets, trimmedId)
+            ? configuredTargets[trimmedId]
+            : undefined;
+          if (!target) {
+            const availText =
+              availableIds.length > 0
+                ? `当前可用目标：${availableIds.join("、")}`
+                : "当前未配置任何目标（config.targets 为空）";
+            return trace.fail(`工作目标 "${trimmedId}" 不存在。${availText}`);
+          }
+          setSessionTarget(target.id);
+          if (webPatch) {
+            setSessionMeta(webPatch);
+          }
+          const labelPart = target.label ? `（${target.label}）` : "";
+          const webLines = formatWebMetaLines(getSessionMeta());
+          const extraWeb = webLines.length > 0 ? `\n${webLines.join("\n")}` : "";
+          return trace.ok(
+            `已将当前会话绑定到工作目标：${target.id}${labelPart}\n路径：${target.path}\n节点：${target.nodeId}\n系统：${osLabel}\nShell：${currentShellLabel}${extraWeb}`,
+            { action: "bind", target_id: target.id },
+          );
+        }
+
+        if (webPatch) {
+          setSessionMeta(webPatch);
+        }
+
+        const currentId = getSessionTarget()?.trim() || undefined;
+        const configuredTargets = config.targets ?? {};
+        const currentTarget =
+          currentId && Object.prototype.hasOwnProperty.call(configuredTargets, currentId)
+            ? configuredTargets[currentId]
+            : undefined;
+        let statusLines: string[];
+        if (currentTarget) {
+          const labelPart = currentTarget.label ? `（${currentTarget.label}）` : "";
+          statusLines = [
+            `当前绑定目标：${currentTarget.id}${labelPart}`,
+            `路径：${currentTarget.path}`,
+            `节点：${currentTarget.nodeId}`,
+            `系统：${osLabel}`,
+            `Shell：${currentShellLabel}`,
+          ];
+        } else if (currentId) {
+          statusLines = [
+            `当前绑定目标：${currentId}（已失效，不在当前 config.targets 中；请重新绑定或传 clear: true 清除）`,
+            `系统：${osLabel}`,
+            `Shell：${currentShellLabel}`,
+          ];
+        } else {
+          const modeNote = config.requireTargetBinding
+            ? "未绑定（已开启 requireTargetBinding，执行工具前需先绑定目标）"
+            : "未绑定（默认使用沙箱根）";
+          statusLines = [
+            `当前绑定目标：${modeNote}`,
+            `路径：${config.root}`,
+            `系统：${osLabel}`,
+            `Shell：${currentShellLabel}`,
+          ];
+        }
+        const webLines = formatWebMetaLines(getSessionMeta());
+        if (webLines.length > 0) {
+          statusLines.push(...webLines);
+        }
+        const identity = getRuntimeIdentity();
+        statusLines.push(
+          `服务版本：v${identity.version} · 指纹：${identity.buildId} · 启动：${identity.startedAt}`,
+        );
+        return trace.ok(`${statusLines.join("\n")}\n\n${formatTargetsList()}`, {
+          action: webPatch ? "meta" : "status",
+          target_id: currentId,
         });
       } catch (err) {
         return trace.fail(formatCaughtError(err));

@@ -10,7 +10,16 @@ import { logDebug, logInfo, logWarn } from "./log.js";
 import type { IssueMediaLinkInput } from "./mediaLinks.js";
 import { createServer } from "./server.js";
 import type { UpstreamResultTransformer } from "./server.js";
+import { createToolCallStore } from "./toolCalls.js";
+import type { ToolCallStore } from "./toolCalls.js";
 import type { UpstreamManager } from "./upstreamManager.js";
+import {
+  applyWebMetaInPlace,
+  compactWebMeta,
+  loadSanitizedWebMetaFromDisk,
+  mergeWebSessionMeta,
+} from "./webSessionMeta.js";
+import type { SessionWebMeta, WebSessionInput } from "./webSessionMeta.js";
 
 /** 请求体上限，与传输层默认值一致；超出直接 413，不进入解析 */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -29,12 +38,25 @@ const RPC_SESSION_GONE = -32002;
 const RPC_PARSE_ERROR = -32700;
 const RPC_INVALID_REQUEST = -32600;
 
-interface Session {
+export interface SessionSummary extends SessionWebMeta {
+  sessionId: string;
+  active: boolean;
+  lastSeen: number;
+  targetId?: string;
+}
+
+interface PersistedSessionRecord extends SessionWebMeta {
+  lastSeen: number;
+  targetId?: string;
+}
+
+interface Session extends SessionWebMeta {
   id?: string;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   closed: boolean;
   lastSeen: number;
+  targetId?: string;
 }
 
 export interface SessionRegistryOptions {
@@ -44,7 +66,18 @@ export interface SessionRegistryOptions {
   issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
   upstreamManager?: UpstreamManager;
   transformUpstreamResult?: UpstreamResultTransformer;
+  toolCallStore?: ToolCallStore;
   now?: () => number;
+}
+
+function resolveSessionWebMeta(
+  active?: Session,
+  persisted?: PersistedSessionRecord,
+): SessionWebMeta {
+  return compactWebMeta({
+    ...compactWebMeta(persisted),
+    ...compactWebMeta(active),
+  });
 }
 
 export function sessionIdOf(req: IncomingMessage): string | undefined {
@@ -80,15 +113,32 @@ function sendSessionNotFound(res: ServerResponse, sessionId: string, method: str
   sendRpcError(res, 404, RPC_SESSION_GONE, "会话不存在或已结束，请重新 initialize。");
 }
 
-function loadPersistedSessions(storePath: string, now: number): Map<string, number> {
-  const map = new Map<string, number>();
+function loadPersistedSessions(storePath: string, now: number): Map<string, PersistedSessionRecord> {
+  const map = new Map<string, PersistedSessionRecord>();
   if (!existsSync(storePath)) return map;
   try {
     const raw: unknown = JSON.parse(readFileSync(storePath, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return map;
-    for (const [sid, ts] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof ts === "number" && now - ts <= PERSISTED_SESSION_TTL_MS) {
-        map.set(sid, ts);
+    for (const [sid, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof val === "number") {
+        if (Number.isFinite(val) && now - val <= PERSISTED_SESSION_TTL_MS) {
+          map.set(sid, { lastSeen: val });
+        }
+        continue;
+      }
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const obj = val as Record<string, unknown>;
+        const lastSeen = obj.lastSeen;
+        if (typeof lastSeen === "number" && Number.isFinite(lastSeen) && now - lastSeen <= PERSISTED_SESSION_TTL_MS) {
+          const targetId =
+            typeof obj.targetId === "string" && obj.targetId.trim() ? obj.targetId.trim() : undefined;
+          const webMeta = loadSanitizedWebMetaFromDisk(obj);
+          map.set(sid, {
+            lastSeen,
+            ...(targetId !== undefined ? { targetId } : {}),
+            ...webMeta,
+          });
+        }
       }
     }
   } catch {
@@ -99,16 +149,16 @@ function loadPersistedSessions(storePath: string, now: number): Map<string, numb
 
 function savePersistedSessions(
   storePath: string,
-  map: Map<string, number>,
+  map: Map<string, PersistedSessionRecord>,
   onEvict?: (sid: string) => void,
 ): boolean {
   if (map.size > MAX_PERSISTED_SESSIONS) {
-    const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]);
+    const sorted = [...map.entries()].sort((a, b) => b[1].lastSeen - a[1].lastSeen);
     const kept = sorted.slice(0, MAX_PERSISTED_SESSIONS);
     const evicted = sorted.slice(MAX_PERSISTED_SESSIONS);
     map.clear();
-    for (const [sid, ts] of kept) {
-      map.set(sid, ts);
+    for (const [sid, rec] of kept) {
+      map.set(sid, rec);
     }
     for (const [sid] of evicted) {
       onEvict?.(sid);
@@ -117,9 +167,13 @@ function savePersistedSessions(
   const tmp = `${storePath}.tmp.${process.pid}.${Date.now()}`;
   try {
     mkdirSync(path.dirname(storePath), { recursive: true });
-    const obj: Record<string, number> = {};
-    for (const [sid, ts] of map) {
-      obj[sid] = ts;
+    const obj: Record<string, PersistedSessionRecord> = {};
+    for (const [sid, rec] of map) {
+      obj[sid] = {
+        lastSeen: rec.lastSeen,
+        ...(rec.targetId !== undefined ? { targetId: rec.targetId } : {}),
+        ...compactWebMeta(rec),
+      };
     }
     writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     if (process.platform !== "win32") {
@@ -149,10 +203,11 @@ export class SessionRegistry {
   private readonly issueMediaLink?: (input: IssueMediaLinkInput) => { url: string; expiresAt: number } | null;
   private readonly upstreamManager?: UpstreamManager;
   private readonly transformUpstreamResult?: UpstreamResultTransformer;
+  private readonly toolCallStore: ToolCallStore;
   private readonly now: () => number;
 
   private readonly sessions = new Map<string, Session>();
-  private readonly persistedSessions: Map<string, number>;
+  private readonly persistedSessions: Map<string, PersistedSessionRecord>;
   private readonly lastPersistedAt: Map<string, number>;
   private readonly resumedLogged = new Set<string>();
   private sweeper: NodeJS.Timeout | undefined;
@@ -164,9 +219,13 @@ export class SessionRegistry {
     this.issueMediaLink = options.issueMediaLink;
     this.upstreamManager = options.upstreamManager;
     this.transformUpstreamResult = options.transformUpstreamResult;
+    this.toolCallStore = options.toolCallStore ?? createToolCallStore();
     this.now = options.now ?? Date.now;
     this.persistedSessions = loadPersistedSessions(this.storePath, this.now());
-    this.lastPersistedAt = new Map<string, number>(this.persistedSessions);
+    this.lastPersistedAt = new Map<string, number>();
+    for (const [sid, rec] of this.persistedSessions) {
+      this.lastPersistedAt.set(sid, rec.lastSeen);
+    }
   }
 
   start(): void {
@@ -179,6 +238,155 @@ export class SessionRegistry {
 
   count(): number {
     return this.sessions.size;
+  }
+
+  /** 列出全部活跃与有效持久化会话摘要（按最近活跃时间倒序） */
+  listSessions(): SessionSummary[] {
+    const now = this.now();
+    // 热切换或重启后通过无状态恢复路径继续工作的会话不会驻留内存 Map，
+    // 只要最近 5 分钟内有真实请求就视为活跃，避免刚活跃的会话误标“已休眠”。
+    const recentActiveMs = 5 * 60_000;
+    const byId = new Map<string, SessionSummary>();
+    for (const [sid, rec] of this.persistedSessions) {
+      if (now - rec.lastSeen > PERSISTED_SESSION_TTL_MS) continue;
+      const active = this.sessions.get(sid);
+      const lastSeen = active ? Math.max(active.lastSeen, rec.lastSeen) : rec.lastSeen;
+      const targetId = active ? active.targetId : rec.targetId;
+      const meta = resolveSessionWebMeta(active, rec);
+      byId.set(sid, {
+        sessionId: sid,
+        active: Boolean(active) || now - lastSeen <= recentActiveMs,
+        lastSeen,
+        ...(targetId !== undefined ? { targetId } : {}),
+        ...meta,
+      });
+    }
+    for (const [sid, session] of this.sessions) {
+      if (byId.has(sid)) continue;
+      byId.set(sid, {
+        sessionId: sid,
+        active: true,
+        lastSeen: session.lastSeen,
+        ...(session.targetId !== undefined ? { targetId: session.targetId } : {}),
+        ...compactWebMeta(session),
+      });
+    }
+    return [...byId.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+  }
+
+  /** 清理全部休眠的历史会话（保留内存活跃与最近 5 分钟内刚活跃的会话） */
+  pruneInactiveSessions(): number {
+    const now = this.now();
+    const recentActiveMs = 5 * 60_000;
+    let removed = 0;
+    for (const [sid, rec] of [...this.persistedSessions.entries()]) {
+      if (this.sessions.has(sid)) continue;
+      if (now - rec.lastSeen <= recentActiveMs) continue;
+      this.persistedSessions.delete(sid);
+      removed += 1;
+    }
+    if (removed > 0) {
+      this.persistSessionsNow();
+    }
+    return removed;
+  }
+
+  /** 读取指定会话当前绑定的工作目标 ID（同时覆盖活跃会话与空闲回收后的持久化会话） */
+  getSessionTarget(sid: string): string | undefined {
+    const active = this.sessions.get(sid);
+    if (active) return active.targetId;
+    if (!this.hasValidPersistedSession(sid)) return undefined;
+    return this.persistedSessions.get(sid)?.targetId;
+  }
+
+  /** 为指定会话绑定或清除工作目标并立即同步到磁盘；会话不存在时返回 false */
+  setSessionTarget(sid: string, targetId: string | null): boolean {
+    const trimmedSid = typeof sid === "string" ? sid.trim() : "";
+    if (!trimmedSid) return false;
+    const active = this.sessions.get(trimmedSid);
+    const hasPersisted = this.hasValidPersistedSession(trimmedSid);
+    if (!active && !hasPersisted) return false;
+
+    const normalizedTarget =
+      targetId === null ? undefined : targetId.trim() ? targetId.trim() : undefined;
+
+    if (active) {
+      if (normalizedTarget !== undefined) {
+        active.targetId = normalizedTarget;
+      } else {
+        delete active.targetId;
+      }
+    }
+
+    const existing = this.persistedSessions.get(trimmedSid);
+    const lastSeen = active?.lastSeen ?? existing?.lastSeen ?? this.now();
+    const meta = resolveSessionWebMeta(active, existing);
+    if (active) {
+      applyWebMetaInPlace(active, meta);
+    }
+    this.persistedSessions.set(trimmedSid, {
+      lastSeen,
+      ...(normalizedTarget !== undefined ? { targetId: normalizedTarget } : {}),
+      ...meta,
+    });
+    this.persistSessionsNow();
+    return true;
+  }
+
+  /** 读取指定会话关联的网页对话元数据；会话不存在时返回 undefined */
+  getSessionMeta(sid: string): SessionWebMeta | undefined {
+    const trimmedSid = typeof sid === "string" ? sid.trim() : "";
+    if (!trimmedSid) return undefined;
+    const active = this.sessions.get(trimmedSid);
+    const hasPersisted = this.hasValidPersistedSession(trimmedSid);
+    if (!active && !hasPersisted) return undefined;
+    const persisted = hasPersisted ? this.persistedSessions.get(trimmedSid) : undefined;
+    return resolveSessionWebMeta(active, persisted);
+  }
+
+  /** 更新或清空指定会话的网页对话元数据并立即刷盘；会话不存在返回 false */
+  setSessionMeta(sid: string, patch: WebSessionInput | null): boolean {
+    const trimmedSid = typeof sid === "string" ? sid.trim() : "";
+    if (!trimmedSid) return false;
+    const active = this.sessions.get(trimmedSid);
+    const hasPersisted = this.hasValidPersistedSession(trimmedSid);
+    if (!active && !hasPersisted) return false;
+
+    const existing = hasPersisted ? this.persistedSessions.get(trimmedSid) : undefined;
+    const currentMeta = resolveSessionWebMeta(active, existing);
+    const nextMeta = mergeWebSessionMeta(currentMeta, patch);
+
+    if (active) {
+      applyWebMetaInPlace(active, nextMeta);
+    }
+
+    const lastSeen = active?.lastSeen ?? existing?.lastSeen ?? this.now();
+    const targetId = active ? active.targetId : existing?.targetId;
+    this.persistedSessions.set(trimmedSid, {
+      lastSeen,
+      ...(targetId !== undefined ? { targetId } : {}),
+      ...nextMeta,
+    });
+    this.persistSessionsNow();
+    return true;
+  }
+
+  /** 主动终止指定会话（关闭活跃实例并从持久化索引遗忘）；会话不存在返回 false */
+  async terminateSession(sid: string): Promise<boolean> {
+    const trimmedSid = typeof sid === "string" ? sid.trim() : "";
+    if (!trimmedSid) return false;
+    const active = this.sessions.get(trimmedSid);
+    if (active) {
+      await this.releaseSession(active, "client");
+      this.toolCallStore.abortSession(trimmedSid, "会话已终止");
+      return true;
+    }
+    if (this.hasValidPersistedSession(trimmedSid)) {
+      this.forgetSession(trimmedSid);
+      this.toolCallStore.abortSession(trimmedSid, "会话已终止");
+      return true;
+    }
+    return false;
   }
 
   /** 向全部活跃内存会话扇出 notifications/tools/list_changed（跳过已关闭会话并隔离单会话异常） */
@@ -215,6 +423,7 @@ export class SessionRegistry {
       await this.releaseSession(session, "shutdown");
     }
     this.sessions.clear();
+    this.toolCallStore.abortAll("服务已停止");
   }
 
   /**
@@ -229,6 +438,7 @@ export class SessionRegistry {
       await this.releaseSession(session, "client");
     }
     this.sessions.clear();
+    this.toolCallStore.abortAll("会话授权已吊销");
     this.persistSessionsNow();
     return activeSessions.length;
   }
@@ -249,8 +459,8 @@ export class SessionRegistry {
       await Promise.all(releases);
     }
     let changed = false;
-    for (const [sid, ts] of [...this.persistedSessions]) {
-      if (now - ts > PERSISTED_SESSION_TTL_MS) {
+    for (const [sid, rec] of [...this.persistedSessions]) {
+      if (now - rec.lastSeen > PERSISTED_SESSION_TTL_MS) {
         this.persistedSessions.delete(sid);
         this.lastPersistedAt.delete(sid);
         this.resumedLogged.delete(sid);
@@ -292,6 +502,7 @@ export class SessionRegistry {
 
   private deletePersistedSession(sid: string, res: ServerResponse): void {
     this.forgetSession(sid);
+    this.toolCallStore.abortSession(sid, "会话已终止");
     res.writeHead(200, SECURITY_HEADERS);
     res.end();
   }
@@ -442,15 +653,26 @@ export class SessionRegistry {
       this.lastPersistedAt.delete(evictedSid);
     });
     if (saved) {
-      for (const [sid, ts] of this.persistedSessions) {
-        this.lastPersistedAt.set(sid, ts);
+      for (const [sid, rec] of this.persistedSessions) {
+        this.lastPersistedAt.set(sid, rec.lastSeen);
       }
     }
   }
 
   private rememberSession(id: string): void {
     const now = this.now();
-    this.persistedSessions.set(id, now);
+    const active = this.sessions.get(id);
+    const existing = this.persistedSessions.get(id);
+    const targetId = active?.targetId ?? existing?.targetId;
+    const meta = resolveSessionWebMeta(active, existing);
+    if (active) {
+      applyWebMetaInPlace(active, meta);
+    }
+    this.persistedSessions.set(id, {
+      lastSeen: now,
+      ...(targetId !== undefined ? { targetId } : {}),
+      ...meta,
+    });
     this.persistSessionsNow();
   }
 
@@ -463,9 +685,9 @@ export class SessionRegistry {
   }
 
   private hasValidPersistedSession(id: string): boolean {
-    const ts = this.persistedSessions.get(id);
-    if (ts === undefined) return false;
-    if (this.now() - ts > PERSISTED_SESSION_TTL_MS) {
+    const rec = this.persistedSessions.get(id);
+    if (rec === undefined) return false;
+    if (this.now() - rec.lastSeen > PERSISTED_SESSION_TTL_MS) {
       this.forgetSession(id);
       return false;
     }
@@ -473,7 +695,18 @@ export class SessionRegistry {
   }
 
   private touchPersistedSession(id: string, now: number): void {
-    this.persistedSessions.set(id, now);
+    const active = this.sessions.get(id);
+    const existing = this.persistedSessions.get(id);
+    const targetId = active ? active.targetId : existing?.targetId;
+    const meta = resolveSessionWebMeta(active, existing);
+    if (active) {
+      applyWebMetaInPlace(active, meta);
+    }
+    this.persistedSessions.set(id, {
+      lastSeen: now,
+      ...(targetId !== undefined ? { targetId } : {}),
+      ...meta,
+    });
     const lastSaved = this.lastPersistedAt.get(id);
     if (lastSaved === undefined || now - lastSaved >= SESSION_TOUCH_PERSIST_MS) {
       this.persistSessionsNow();
@@ -489,6 +722,9 @@ export class SessionRegistry {
       this.sessions.delete(sid);
       if (reason === "client" || reason === "init_failed") {
         this.forgetSession(sid);
+        this.toolCallStore.abortSession(sid, "会话已终止");
+      } else if (reason === "shutdown") {
+        this.toolCallStore.abortSession(sid, "服务已停止");
       }
     }
     if (session.closed) return;
@@ -534,6 +770,27 @@ export class SessionRegistry {
         issueMediaLink: this.issueMediaLink,
         upstreamManager: this.upstreamManager,
         transformUpstreamResult: this.transformUpstreamResult,
+        toolCallStore: this.toolCallStore,
+        getSessionTarget: () => (session.id ? this.getSessionTarget(session.id) : session.targetId),
+        setSessionTarget: (targetId: string | null) => {
+          if (session.id) {
+            this.setSessionTarget(session.id, targetId);
+          } else if (targetId === null) {
+            delete session.targetId;
+          } else {
+            session.targetId = targetId;
+          }
+        },
+        getSessionMeta: () =>
+          session.id ? this.getSessionMeta(session.id) : compactWebMeta(session),
+        setSessionMeta: (patch: WebSessionInput | null) => {
+          if (session.id) {
+            this.setSessionMeta(session.id, patch);
+          } else {
+            const next = mergeWebSessionMeta(compactWebMeta(session), patch);
+            applyWebMetaInPlace(session, next);
+          }
+        },
       }),
       transport,
       closed: false,
@@ -561,6 +818,15 @@ export class SessionRegistry {
       issueMediaLink: this.issueMediaLink,
       upstreamManager: this.upstreamManager,
       transformUpstreamResult: this.transformUpstreamResult,
+      toolCallStore: this.toolCallStore,
+      getSessionTarget: () => this.getSessionTarget(sessionId),
+      setSessionTarget: (targetId: string | null) => {
+        this.setSessionTarget(sessionId, targetId);
+      },
+      getSessionMeta: () => this.getSessionMeta(sessionId),
+      setSessionMeta: (patch: WebSessionInput | null) => {
+        this.setSessionMeta(sessionId, patch);
+      },
     });
     try {
       await server.connect(transport);

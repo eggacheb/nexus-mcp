@@ -25,6 +25,8 @@ const VALID_UPSTREAM_TRANSPORTS: ReadonlySet<string> = new Set<UpstreamTransport
   "sse",
 ]);
 const UPSTREAM_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const TARGET_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const MAX_TARGET_LABEL_CHARS = 120;
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const HTTP_HEADER_VALUE_RE = /^[\t\x20-\x7E]*$/;
 const RESERVED_UPSTREAM_HEADERS: ReadonlySet<string> = new Set([
@@ -88,6 +90,26 @@ export interface UpstreamConfig {
   deny?: string[];
 }
 
+export interface TargetConfig {
+  /** 目标唯一标识 */
+  id: string;
+  /** 节点标识，默认 "local" */
+  nodeId: string;
+  /** 目标根目录路径 */
+  path: string;
+  /** 可选展示标签 */
+  label?: string;
+}
+
+export interface AllowedPathConfig {
+  /** 规范化后的本地绝对路径 */
+  path: string;
+  /** 是否只读（默认 true；为 true 时仅允许 read / glob / grep，禁止 write / edit / bash / job_start） */
+  readonly: boolean;
+  /** 可选备注名称 */
+  label?: string;
+}
+
 export interface AppConfig {
   /** 唯一允许访问的根目录，绝对路径 */
   root: string;
@@ -121,6 +143,14 @@ export interface AppConfig {
   upstreams?: Record<string, UpstreamConfig>;
   /** 上游图片转内存型临时媒体链的容量上限（MiB） */
   upstreamMedia?: UpstreamMediaConfig;
+  /** 已配置的多项目目标映射（键为 targetId） */
+  targets?: Record<string, TargetConfig>;
+  /** 附加外部授权目录白名单（免绑定按绝对路径直接访问，默认只读） */
+  allowedPaths?: AllowedPathConfig[];
+  /** 为 true 时未绑定目标的会话 fail-closed 报错，不回退到 root（默认 false） */
+  requireTargetBinding?: boolean;
+  /** 外部公网入口地址（原生适配 SSH 隧道 / 自建反代 / VPS 域名，规范化去掉末尾斜杠） */
+  publicUrl?: string;
 }
 
 export interface UpstreamMediaConfig {
@@ -499,6 +529,112 @@ export function normalizeUpstreams(raw: unknown): Record<string, UpstreamConfig>
   return result;
 }
 
+/** 校验 targetId 合法性（字母或数字开头，长度 1-64，仅允许字母/数字/点/下划线/连字符） */
+export function validateTargetId(id: string): void {
+  if (typeof id !== "string" || !TARGET_ID_RE.test(id)) {
+    throw new Error(
+      `config.json 的 targetId "${String(id)}" 非法：必须以字母或数字开头，长度 1-64，仅允许字母、数字、点、下划线与连字符`,
+    );
+  }
+}
+
+/** 校验单条多项目目标配置（loadConfig 与 TargetsFacade 同源复用） */
+export function normalizeTargetConfig(id: string, raw: unknown): TargetConfig {
+  validateTargetId(id);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`config.json 的 targets.${id} 必须是对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.id !== undefined) {
+    if (typeof obj.id !== "string" || obj.id.trim() !== id) {
+      throw new Error(`config.json 的 targets.${id}.id 必须与键名 "${id}" 一致`);
+    }
+  }
+
+  let nodeId = "local";
+  if (obj.nodeId !== undefined && obj.nodeId !== null) {
+    if (typeof obj.nodeId !== "string" || !obj.nodeId.trim()) {
+      throw new Error(`config.json 的 targets.${id}.nodeId 必须是非空字符串`);
+    }
+    const trimmedNodeId = obj.nodeId.trim();
+    if (/\s/.test(trimmedNodeId)) {
+      throw new Error(`config.json 的 targets.${id}.nodeId 不能包含空白字符`);
+    }
+    nodeId = trimmedNodeId;
+  }
+
+  if (typeof obj.path !== "string" || !obj.path.trim()) {
+    throw new Error(`config.json 的 targets.${id}.path 必须是非空字符串`);
+  }
+  const trimmedPath = obj.path.trim();
+  const normalizedPath = nodeId === "local" ? path.resolve(trimmedPath) : trimmedPath;
+
+  let label: string | undefined;
+  if (obj.label !== undefined && obj.label !== null) {
+    if (typeof obj.label !== "string") {
+      throw new Error(`config.json 的 targets.${id}.label 必须是字符串`);
+    }
+    const trimmedLabel = obj.label.trim();
+    if (trimmedLabel.length > MAX_TARGET_LABEL_CHARS) {
+      throw new Error(`config.json 的 targets.${id}.label 长度不能超过 ${MAX_TARGET_LABEL_CHARS} 字符`);
+    }
+    if (trimmedLabel.length > 0) {
+      label = trimmedLabel;
+    }
+  }
+
+  return {
+    id,
+    nodeId,
+    path: normalizedPath,
+    ...(label !== undefined ? { label } : {}),
+  };
+}
+
+/** 校验 targets 整段配置 */
+export function normalizeTargets(raw: unknown): Record<string, TargetConfig> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("config.json 的 targets 必须是对象映射（{ [targetId]: TargetConfig }）");
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) return undefined;
+  const result: Record<string, TargetConfig> = {};
+  for (const [id, item] of entries) {
+    result[id] = normalizeTargetConfig(id, item);
+  }
+  return result;
+}
+
+/** 外部公网入口地址校验：规范化去掉末尾斜杠并校验 http:// 或 https:// */
+export function normalizePublicUrl(
+  value: unknown,
+  sourceLabel = "config.json 的 publicUrl",
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`${sourceLabel} 必须是字符串`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/\s/.test(trimmed)) {
+    throw new Error(`${sourceLabel} 不能包含空白字符`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${sourceLabel} 不是合法 URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${sourceLabel} 仅支持 http:// 或 https:// 协议`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`${sourceLabel} 禁止内嵌凭据（username/password）`);
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
 /**
  * 配置文件位置：环境变量 NEXUS_MCP_CONFIG 显式指定优先，
  * 否则取默认数据目录（Windows 打包态是 exe 同目录，macOS 打包态是 ~/Library/Application Support/nexus-mcp/，开发态是仓库根）。
@@ -759,6 +895,16 @@ export function loadConfig(): AppConfig {
   const tunnel = normalizeTunnel(raw.tunnel);
   const upstreams = normalizeUpstreams(raw.upstreams);
   const upstreamMedia = normalizeUpstreamMedia(raw.upstreamMedia);
+  const targets = normalizeTargets(raw.targets);
+  const allowedPaths = normalizeAllowedPaths(raw.allowedPaths);
+  let requireTargetBinding: boolean | undefined;
+  if (raw.requireTargetBinding !== undefined) {
+    if (typeof raw.requireTargetBinding !== "boolean") {
+      throw new Error("config.json 的 requireTargetBinding 必须是布尔值");
+    }
+    requireTargetBinding = raw.requireTargetBinding;
+  }
+  const publicUrl = normalizePublicUrl(raw.publicUrl);
 
   return {
     root,
@@ -778,7 +924,43 @@ export function loadConfig(): AppConfig {
     ...(tunnel ? { tunnel } : {}),
     ...(upstreams ? { upstreams } : {}),
     ...(upstreamMedia ? { upstreamMedia } : {}),
+    ...(targets ? { targets } : {}),
+    ...(allowedPaths ? { allowedPaths } : {}),
+    ...(requireTargetBinding !== undefined ? { requireTargetBinding } : {}),
+    ...(publicUrl ? { publicUrl } : {}),
   };
+}
+
+/** 规范化附加外部授权目录列表；空数组或未提供返回 undefined */
+export function normalizeAllowedPaths(raw: unknown): AllowedPathConfig[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error("config.json 的 allowedPaths 必须是数组");
+  }
+  const result: AllowedPathConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      throw new Error("config.json 的 allowedPaths 每项必须是对象");
+    }
+    const obj = item as Record<string, unknown>;
+    const rawPath = typeof obj.path === "string" ? obj.path.trim() : "";
+    if (!rawPath) {
+      throw new Error("config.json 的 allowedPaths 每项必须包含非空 path");
+    }
+    const resolved = path.resolve(rawPath);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const readonly = obj.readonly === undefined ? true : Boolean(obj.readonly);
+    const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : undefined;
+    result.push({
+      path: resolved,
+      readonly,
+      ...(label ? { label } : {}),
+    });
+  }
+  return result.length > 0 ? result : undefined;
 }
 
 /** 把当前配置写回 config.json，保留文件里本程序不认识的键 */
@@ -825,6 +1007,26 @@ export function saveConfig(config: AppConfig): void {
     next.upstreamMedia = config.upstreamMedia;
   } else {
     delete next.upstreamMedia;
+  }
+  if (config.targets && Object.keys(config.targets).length > 0) {
+    next.targets = config.targets;
+  } else {
+    delete next.targets;
+  }
+  if (config.allowedPaths && config.allowedPaths.length > 0) {
+    next.allowedPaths = config.allowedPaths;
+  } else {
+    delete next.allowedPaths;
+  }
+  if (typeof config.requireTargetBinding === "boolean") {
+    next.requireTargetBinding = config.requireTargetBinding;
+  } else {
+    delete next.requireTargetBinding;
+  }
+  if (config.publicUrl) {
+    next.publicUrl = config.publicUrl;
+  } else {
+    delete next.publicUrl;
   }
 
   writePrivateJsonFile(file, `${JSON.stringify(next, null, 2)}\n`);

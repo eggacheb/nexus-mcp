@@ -36,11 +36,17 @@ import type { LogFieldValue } from "./log.js";
 import { MediaLinkStore, parseMediaLinkToken } from "./mediaLinks.js";
 import type { IssueBufferMediaLinkInput, IssueMediaLinkInput } from "./mediaLinks.js";
 import { OAuthProvider } from "./oauth.js";
-import type { PairingStatus, RevokeAllResult } from "./oauth.js";
+import type { AuthorizedClientSummary, PairingStatus, RevokeAllResult } from "./oauth.js";
 import { sessionIdOf, SessionRegistry } from "./sessionRegistry.js";
+import type { SessionSummary } from "./sessionRegistry.js";
 import { getRuntimeIdentity } from "./status.js";
+import { createTargetsFacade, defaultValidateLocalDir } from "./targetsFacade.js";
+import type { TargetsFacade } from "./targetsFacade.js";
+import { createToolCallStore } from "./toolCalls.js";
+import type { ToolCallQueryOptions, ToolCallRecord } from "./toolCalls.js";
 import { UpstreamManager } from "./upstreamManager.js";
 import { transformUpstreamToolResult } from "./upstreamMedia.js";
+import type { SessionWebMeta, WebSessionInput } from "./webSessionMeta.js";
 import {
   createUpstreamsFacade,
   createUpstreamFacadeError,
@@ -127,6 +133,26 @@ export interface McpService {
   ): Promise<ReloadRuntimeResult>;
   /** 受控上游 MCP 管理子门面（供面板上层端点调用） */
   upstreams: UpstreamsFacade;
+  /** 多项目工作目标管理子门面 */
+  targets: TargetsFacade;
+  /** 列出全部活跃与有效持久化会话摘要 */
+  listSessions(): SessionSummary[];
+  /** 为指定会话绑定或清除工作目标 */
+  setSessionTarget(sessionId: string, targetId: string | null): boolean;
+  /** 读取指定会话关联的网页对话元数据 */
+  getSessionMeta(sessionId: string): SessionWebMeta | undefined;
+  /** 更新或清除指定会话关联的网页对话元数据 */
+  setSessionMeta(sessionId: string, patch: WebSessionInput | null): boolean;
+  /** 查询最近的结构化工具调用起止追踪记录 */
+  queryToolCalls(options?: ToolCallQueryOptions): ToolCallRecord[];
+  /** 主动终止指定会话并从持久化索引遗忘 */
+  terminateSession(sessionId: string): Promise<boolean>;
+  /** 清理全部休眠历史会话，返回清理数量 */
+  pruneInactiveSessions(): number;
+  /** 列出全部已注册/已授权 OAuth 客户端脱敏摘要 */
+  listAuthorizedClients(): AuthorizedClientSummary[];
+  /** 单客户端吊销 OAuth 授权与令牌 */
+  revokeAuthorizedClient(clientId: string): boolean;
 }
 
 /** debug 级别全量请求诊断字段：保留完整路径、头名清单与凭据形态，零凭据原文泄露 */
@@ -181,8 +207,16 @@ export function createMcpService(config: AppConfig): McpService {
     });
   }
 
-  /** 对外公布的 base：配了隧道用隧道地址，否则本机地址；OAuth 元数据与授权入口都从这里拼 */
+  /** 对外公布的 base：优先级 config.publicUrl > activePublicUrlProvider > config.tunnelUrl > 本机地址 */
   function publicBaseUrl(): string {
+    const explicitPublic = config.publicUrl?.trim();
+    if (explicitPublic) {
+      return ensureHttpUrl(explicitPublic).replace(/\/+$/, "");
+    }
+    const providerUrl = activePublicUrlProvider?.()?.trim();
+    if (providerUrl) {
+      return ensureHttpUrl(providerUrl).replace(/\/+$/, "");
+    }
     const tunnel = config.tunnelUrl?.trim();
     if (tunnel) {
       return ensureHttpUrl(tunnel).replace(/\/+$/, "");
@@ -190,9 +224,11 @@ export function createMcpService(config: AppConfig): McpService {
     return `http://127.0.0.1:${actualPort}`;
   }
 
-  /** 单一活跃公网 origin：经 provider 实时拉取（未绑定时回退 config.tunnelUrl），归一为纯 origin */
+  /** 单一活跃公网 origin：config.publicUrl 优先，否则经 provider 实时拉取（未绑定时回退 config.tunnelUrl），归一为纯 origin */
   function activePublicOrigin(): string | undefined {
-    const raw = activePublicUrlProvider ? activePublicUrlProvider() : config.tunnelUrl;
+    const raw =
+      config.publicUrl?.trim() ||
+      (activePublicUrlProvider ? activePublicUrlProvider() : config.tunnelUrl);
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     try {
@@ -240,6 +276,7 @@ export function createMcpService(config: AppConfig): McpService {
   });
 
   let sessions!: SessionRegistry;
+  const toolCallStore = createToolCallStore();
   const upstreamManager = new UpstreamManager(config, {
     onToolsChanged: () => sessions?.notifyToolsListChanged(),
   });
@@ -250,6 +287,7 @@ export function createMcpService(config: AppConfig): McpService {
     publicBaseUrl,
     issueMediaLink,
     upstreamManager,
+    toolCallStore,
     transformUpstreamResult: (result) =>
       transformUpstreamToolResult(result, {
         hasActivePublicTunnel: () => Boolean(activePublicOrigin()),
@@ -282,7 +320,7 @@ export function createMcpService(config: AppConfig): McpService {
         mimeType = record.mimeType;
       } else {
         const result = await getExecutor().readMediaBytes({
-          root: config.root,
+          root: record.root ?? config.root,
           path: record.targetPath,
         });
         if (res.destroyed || res.writableEnded) {
@@ -536,6 +574,13 @@ export function createMcpService(config: AppConfig): McpService {
     syncMediaLimitsFromConfig,
   });
 
+  const targetsFacade = createTargetsFacade({
+    getConfig: () => config,
+    withConfigLock,
+    saveConfig,
+    validateLocalDir: defaultValidateLocalDir,
+  });
+
   async function revokeAllAuth(): Promise<RevokeAllResult & { closedSessions: number }> {
     mediaLinks.clear();
     const oauthResult = oauth.revokeAll();
@@ -566,5 +611,17 @@ export function createMcpService(config: AppConfig): McpService {
     withConfigLock,
     reloadRuntimeConfig,
     upstreams: upstreamsFacade,
+    targets: targetsFacade,
+    listSessions: () => sessions.listSessions(),
+    setSessionTarget: (sessionId: string, targetId: string | null) =>
+      sessions.setSessionTarget(sessionId, targetId),
+    getSessionMeta: (sessionId: string) => sessions.getSessionMeta(sessionId),
+    setSessionMeta: (sessionId: string, patch: WebSessionInput | null) =>
+      sessions.setSessionMeta(sessionId, patch),
+    queryToolCalls: (options?: ToolCallQueryOptions) => toolCallStore.query(options),
+    terminateSession: (sessionId: string) => sessions.terminateSession(sessionId),
+    pruneInactiveSessions: () => sessions.pruneInactiveSessions(),
+    listAuthorizedClients: () => oauth.listAuthorizedClients(),
+    revokeAuthorizedClient: (clientId: string) => oauth.revokeClient(clientId),
   };
 }

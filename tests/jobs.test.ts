@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gitBashPath } from "../src/shell.js";
 import { projectRoot } from "./support/server.js";
 
 interface ToolResult {
@@ -112,11 +113,11 @@ function jobIdOf(text: string): string {
 
 /** Git Bash 自带的 sleep.exe，仅 Windows 拷贝成哨兵进程用 */
 function gitSleepPath(): string {
+  const detectedBash = gitBashPath();
   const candidates = [
+    path.join(path.dirname(detectedBash), "..", "usr", "bin", "sleep.exe"),
+    path.join(path.dirname(detectedBash), "sleep.exe"),
     path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "usr", "bin", "sleep.exe"),
-    process.env.NEXUS_GIT_BASH
-      ? path.join(path.dirname(process.env.NEXUS_GIT_BASH), "..", "usr", "bin", "sleep.exe")
-      : "",
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;

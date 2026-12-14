@@ -180,7 +180,7 @@ async function smokeStdio(): Promise<void> {
   await client.connect(transport);
   try {
     const listed = await client.listTools();
-    check(listed.tools.length === 9, `工具数量为 9（实际 ${listed.tools.length}）`);
+    check(listed.tools.length === 10, `工具数量为 10（实际 ${listed.tools.length}）`);
 
     const workspace = path.join(dataDir, "workspace");
     check(existsSync(workspace), "首次运行建出了 workspace 目录");

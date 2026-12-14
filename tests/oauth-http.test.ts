@@ -19,6 +19,7 @@ const ALL_TOOLS = [
   "job_output",
   "job_start",
   "read",
+  "target_bind",
   "write",
 ];
 
@@ -194,7 +195,11 @@ describe("HTTP 传输（OAuth + 静态 Bearer 并存）", () => {
           client_id: reg.client_id as string,
         }).toString(),
       });
-      expect((await reuse.json() as Record<string, any>).error).toBe("invalid_grant");
+      // 30 秒并发续期宽限期内，同客户端重放旧 refresh token 幂等返回同一组新令牌
+      expect(reuse.status).toBe(200);
+      const reused = (await reuse.json()) as Record<string, any>;
+      expect(reused.access_token).toBe(refreshed.access_token);
+      expect(reused.refresh_token).toBe(refreshed.refresh_token);
 
       const transport = new StreamableHTTPClientTransport(server.mcpUrl, {
         requestInit: { headers: { Authorization: `Bearer ${refreshed.access_token as string}` } },

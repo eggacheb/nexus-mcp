@@ -161,17 +161,19 @@ describe("OAuth provider", () => {
     );
     expect(replay.json.error).toBe("invalid_grant");
 
-    // refresh 轮换：旧 token 换新后立刻失效
+    // refresh 轮换：旧 token 换新后在 30 秒宽限期内幂等返回同一组新令牌，超过 30 秒后失效
     const refreshed = await tokenRequest(
       { grant_type: "refresh_token", refresh_token: tok.json.refresh_token as string },
       basic,
     );
     expect(refreshed.status).toBe(200);
     expect(refreshed.json.refresh_token).not.toBe(tok.json.refresh_token);
+    nowMs += 31_000;
     const reuse = await tokenRequest(
       { grant_type: "refresh_token", refresh_token: tok.json.refresh_token as string },
       basic,
     );
+    expect(reuse.status).toBe(400);
     expect(reuse.json.error).toBe("invalid_grant");
   });
 
@@ -377,5 +379,136 @@ describe("OAuth provider", () => {
     const header = provider.wwwAuthenticate();
     expect(header).toContain(`resource_metadata="${base}/.well-known/oauth-protected-resource"`);
     expect(header.startsWith("Bearer")).toBe(true);
+  });
+
+  it("多网页并发 refresh_token 续期在 30 秒宽限期内幂等返回同一组新令牌，超期后拒绝", async () => {
+    const reg = await register({ client_name: "MultiTab" });
+    const basic = Buffer.from(`${reg.json.client_id}:${reg.json.client_secret}`).toString("base64");
+    const { verifier, challenge } = pkce();
+    const code = new URL(
+      (await approve(reg.json.client_id as string, challenge)).headers.get("location") as string,
+    ).searchParams.get("code") as string;
+
+    const initial = await tokenRequest(
+      { grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: verifier },
+      basic,
+    );
+    expect(initial.status).toBe(200);
+    const oldRefresh = initial.json.refresh_token as string;
+
+    // 模拟两个网页标签同时发起 refresh_token 续期
+    const [r1, r2] = await Promise.all([
+      tokenRequest({ grant_type: "refresh_token", refresh_token: oldRefresh }, basic),
+      tokenRequest({ grant_type: "refresh_token", refresh_token: oldRefresh }, basic),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r1.json.access_token).toBe(r2.json.access_token);
+    expect(r1.json.refresh_token).toBe(r2.json.refresh_token);
+    expect(r1.json.refresh_token).not.toBe(oldRefresh);
+    expect(provider.validateAccessToken(r1.json.access_token as string)).toBe(true);
+
+    // 29 秒内再次用旧 refresh_token 续期仍幂等返回同一组新令牌
+    nowMs += 29_000;
+    const r3 = await tokenRequest({ grant_type: "refresh_token", refresh_token: oldRefresh }, basic);
+    expect(r3.status).toBe(200);
+    expect(r3.json.access_token).toBe(r1.json.access_token);
+    expect(r3.json.refresh_token).toBe(r1.json.refresh_token);
+
+    // 其他客户端不得借用宽限期内的旧 refresh_token
+    const other = await register({ client_name: "OtherClient" });
+    const otherBasic = Buffer.from(`${other.json.client_id}:${other.json.client_secret}`).toString("base64");
+    const stolen = await tokenRequest({ grant_type: "refresh_token", refresh_token: oldRefresh }, otherBasic);
+    expect(stolen.status).toBe(400);
+    expect(stolen.json.error).toBe("invalid_grant");
+
+    // 超过 30 秒后旧 refresh_token 自动清理并拒绝
+    nowMs += 2_000;
+    const expired = await tokenRequest({ grant_type: "refresh_token", refresh_token: oldRefresh }, basic);
+    expect(expired.status).toBe(400);
+    expect(expired.json.error).toBe("invalid_grant");
+
+    // 宽限期落盘文件绝不泄露明文令牌
+    const rawStore = fs.readFileSync(path.join(tmpDir, "oauth-store.json"), "utf-8");
+    expect(rawStore).not.toContain(r1.json.access_token);
+    expect(rawStore).not.toContain(r1.json.refresh_token);
+    expect(rawStore).not.toContain(oldRefresh);
+  });
+
+  it("listAuthorizedClients 返回脱敏客户端列表，revokeClient 精准吊销单客户端并落盘", async () => {
+    const regA = await register({ client_name: "Client A" });
+    const regB = await register({ client_name: "Client B" });
+    const basicA = Buffer.from(`${regA.json.client_id}:${regA.json.client_secret}`).toString("base64");
+    const basicB = Buffer.from(`${regB.json.client_id}:${regB.json.client_secret}`).toString("base64");
+
+    // 仅给 Client A 签发令牌
+    const pkceA = pkce();
+    const codeA = new URL(
+      (await approve(regA.json.client_id as string, pkceA.challenge)).headers.get("location") as string,
+    ).searchParams.get("code") as string;
+    const tokA = await tokenRequest(
+      { grant_type: "authorization_code", code: codeA, redirect_uri: REDIRECT, code_verifier: pkceA.verifier },
+      basicA,
+    );
+    expect(tokA.status).toBe(200);
+
+    // 刷新一次使旧 refresh_token 进入宽限期
+    const refreshedA = await tokenRequest(
+      { grant_type: "refresh_token", refresh_token: tokA.json.refresh_token as string },
+      basicA,
+    );
+    expect(refreshedA.status).toBe(200);
+
+    // 给 Client B 也签发令牌
+    const pkceB = pkce();
+    const codeB = new URL(
+      (await approve(regB.json.client_id as string, pkceB.challenge)).headers.get("location") as string,
+    ).searchParams.get("code") as string;
+    const tokB = await tokenRequest(
+      { grant_type: "authorization_code", code: codeB, redirect_uri: REDIRECT, code_verifier: pkceB.verifier },
+      basicB,
+    );
+    expect(tokB.status).toBe(200);
+
+    const clients = provider.listAuthorizedClients();
+    expect(clients).toHaveLength(2);
+    const serialized = JSON.stringify(clients);
+    expect(serialized).not.toContain(regA.json.client_secret as string);
+    expect(serialized).not.toContain(refreshedA.json.access_token as string);
+    expect(serialized).not.toContain(refreshedA.json.refresh_token as string);
+
+    const itemA = clients.find((c) => c.clientId === regA.json.client_id);
+    expect(itemA).toMatchObject({
+      clientId: regA.json.client_id,
+      clientName: "Client A",
+      redirectUris: [REDIRECT],
+      hasActiveToken: true,
+    });
+    expect(typeof itemA?.createdAt).toBe("number");
+    expect(typeof itemA?.lastUsedAt).toBe("number");
+
+    // 吊销不存在的客户端返回 false
+    expect(provider.revokeClient("nexus_client_nonexistent")).toBe(false);
+
+    // 吊销 Client A：其 access token、refresh token 与宽限期旧 refresh token 全部失效，Client B 不受影响
+    expect(provider.revokeClient(regA.json.client_id as string)).toBe(true);
+    expect(provider.validateAccessToken(refreshedA.json.access_token as string)).toBe(false);
+    expect(provider.validateAccessToken(tokB.json.access_token as string)).toBe(true);
+
+    const retryGraceA = await tokenRequest(
+      { grant_type: "refresh_token", refresh_token: tokA.json.refresh_token as string },
+      basicA,
+    );
+    expect(retryGraceA.status).toBe(401);
+
+    // 重新从磁盘加载后 Client A 仍已被彻底清除，Client B 仍有效
+    const reloaded = new OAuthProvider({
+      approvalSecret: APPROVAL,
+      publicBaseUrl: () => base,
+      storePath: path.join(tmpDir, "oauth-store.json"),
+      now: () => nowMs,
+    });
+    expect(reloaded.listAuthorizedClients().map((c) => c.clientId)).toEqual([regB.json.client_id]);
+    expect(reloaded.validateAccessToken(tokB.json.access_token as string)).toBe(true);
   });
 });

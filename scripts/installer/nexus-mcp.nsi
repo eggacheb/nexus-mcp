@@ -18,6 +18,7 @@ Unicode true
 !define APP_NAME "nexus-mcp"
 !define APP_EXE "nexus-mcp.exe"
 !define APP_SERVER "nexus-server.exe"
+!define APP_NODE "nexus-node.exe"
 !define APP_EXECUTOR "nexus-executor.exe"
 !define APP_PUBLISHER "nexus-mcp"
 !define APP_ID "nexus-mcp"
@@ -87,7 +88,7 @@ Section "安装" SecInstall
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 95000
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 22000
 SectionEnd
 
 Section "Uninstall"
@@ -105,9 +106,11 @@ Section "Uninstall"
   ; 只删程序文件与热切换/控制残留；config.json、oauth-store.json、sessions-store.json 与 workspace 属于用户数据，卸载不碰
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_SERVER}"
+  Delete "$INSTDIR\${APP_NODE}"
   Delete "$INSTDIR\${APP_EXECUTOR}"
   Delete "$INSTDIR\${APP_EXE}.prev"
   Delete "$INSTDIR\${APP_SERVER}.prev"
+  Delete "$INSTDIR\${APP_NODE}.prev"
   Delete "$INSTDIR\${APP_EXECUTOR}.prev"
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\.tray-control.json"

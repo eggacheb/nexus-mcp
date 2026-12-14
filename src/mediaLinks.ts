@@ -18,6 +18,8 @@ export interface FileMediaLinkRecord {
   mimeType: string;
   expectedBytes: number;
   expiresAt: number;
+  root?: string;
+  nodeId?: string;
 }
 
 export interface BufferMediaLinkRecord {
@@ -35,6 +37,8 @@ export interface IssueMediaLinkInput {
   relPath: string;
   mimeType: string;
   expectedBytes: number;
+  root?: string;
+  nodeId?: string;
 }
 
 export interface IssueBufferMediaLinkInput {
@@ -104,7 +108,16 @@ export class MediaLinkStore {
     this.pruneFilesIfFull(now);
     const token = randomBytes(32).toString("base64url");
     const expiresAt = now + this.ttlMs;
-    this.fileEntries.set(token, { kind: "file", ...input, expiresAt });
+    this.fileEntries.set(token, {
+      kind: "file",
+      targetPath: input.targetPath,
+      relPath: input.relPath,
+      mimeType: input.mimeType,
+      expectedBytes: input.expectedBytes,
+      ...(input.root !== undefined ? { root: input.root } : {}),
+      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+      expiresAt,
+    });
     return { token, expiresAt };
   }
 

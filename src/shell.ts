@@ -21,12 +21,85 @@ export function supportedShellsForPlatform(
   return platform === "win32" ? ["auto", "git-bash", "pwsh"] : ["auto", "zsh", "bash"];
 }
 
-/** 默认 Git Bash 路径；可用环境变量 NEXUS_GIT_BASH 覆盖（测试用） */
-export function gitBashPath(env: NodeJS.ProcessEnv = process.env): string {
+function isWindowsSystemDir(dir: string): boolean {
+  const normalized = dir.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  return (
+    normalized.endsWith("\\windows\\system32") ||
+    normalized.endsWith("\\windows\\syswow64") ||
+    normalized.includes("\\windows\\system32\\") ||
+    normalized.includes("\\windows\\syswow64\\")
+  );
+}
+
+/**
+ * 探测 Windows Git Bash 路径：
+ * 1. 显式环境变量 NEXUS_GIT_BASH（最高优先，便于测试与手动覆盖）；
+ * 2. 常见安装目录（ProgramFiles / ProgramFiles(x86) / LOCALAPPDATA / Scoop）；
+ * 3. 从 PATH 中的 git.exe 或非 System32 的 bash.exe 反推（兼容任意盘符/自定义安装路径）；
+ * 4. 全部未命中时回退默认路径，交由上层统一报错。
+ */
+export function gitBashPath(
+  env: NodeJS.ProcessEnv = process.env,
+  exists: PathExistsFn = existsSync,
+): string {
   const override = env.NEXUS_GIT_BASH;
   if (override && override.trim()) return path.resolve(override.trim());
+
   const programFiles = env.ProgramFiles ?? "C:\\Program Files";
-  return path.join(programFiles, "Git", "bin", "bash.exe");
+  const defaultPath = path.win32.join(programFiles, "Git", "bin", "bash.exe");
+  if (exists(defaultPath)) return defaultPath;
+
+  const fixedCandidates: string[] = [];
+  const programFilesX86 = env["ProgramFiles(x86)"];
+  if (programFilesX86 && programFilesX86.trim()) {
+    fixedCandidates.push(path.win32.join(programFilesX86.trim(), "Git", "bin", "bash.exe"));
+  }
+  const localAppData = env.LOCALAPPDATA;
+  if (localAppData && localAppData.trim()) {
+    fixedCandidates.push(path.win32.join(localAppData.trim(), "Programs", "Git", "bin", "bash.exe"));
+  }
+  const userProfile = env.USERPROFILE;
+  if (userProfile && userProfile.trim()) {
+    fixedCandidates.push(
+      path.win32.join(userProfile.trim(), "scoop", "apps", "git", "current", "bin", "bash.exe"),
+    );
+  }
+  for (const candidate of fixedCandidates) {
+    if (exists(candidate)) return candidate;
+  }
+
+  const rawPath = env.PATH ?? env.Path ?? "";
+  if (rawPath) {
+    const seen = new Set<string>();
+    for (const rawEntry of rawPath.split(";")) {
+      const dir = rawEntry.trim().replace(/^"+|"+$/g, "");
+      if (!dir) continue;
+      const key = dir.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      // 优先通过 git.exe 所在目录反推 Git Bash（例如 D:\Git\cmd\git.exe -> D:\Git\bin\bash.exe）
+      if (exists(path.win32.join(dir, "git.exe"))) {
+        const derived = [
+          path.win32.join(dir, "bash.exe"),
+          path.win32.resolve(dir, "..", "bin", "bash.exe"),
+          path.win32.resolve(dir, "..", "..", "bin", "bash.exe"),
+          path.win32.resolve(dir, "..", "usr", "bin", "bash.exe"),
+        ];
+        for (const candidate of derived) {
+          if (exists(candidate)) return candidate;
+        }
+      }
+
+      // 其次直接检查 PATH 中的 bash.exe，排除 System32/SysWOW64 下的 WSL bash
+      if (!isWindowsSystemDir(dir)) {
+        const directBash = path.win32.join(dir, "bash.exe");
+        if (exists(directBash)) return directBash;
+      }
+    }
+  }
+
+  return defaultPath;
 }
 
 function posixShellKindFromPath(shellPath: string): "zsh" | "bash" | null {
@@ -75,7 +148,7 @@ export function resolveShellForPlatform(
   if (platform === "win32") {
     if (shell === "pwsh") return { kind: "pwsh", program: "pwsh" };
     // 打包版里 auto 可能在缺 Git Bash 的机器上降级放行，真要用 shell 时才在这里报错
-    const bash = gitBashPath(env);
+    const bash = gitBashPath(env, exists);
     if (!exists(bash)) {
       throw new Error(
         `找不到 Git Bash（${bash}），这条工具需要命令执行。装一个 Git for Windows 即可，` +
@@ -132,7 +205,7 @@ export function validateShellForPlatform(
 
   if (platform === "win32") {
     if (shell === "auto" || shell === "git-bash") {
-      const bash = gitBashPath(env);
+      const bash = gitBashPath(env, exists);
       if (!exists(bash)) {
         // 显式选了 git-bash 就是用户点名要它，缺了必须报错。
         // auto 在打包版里降级成警告：没装过开发工具链的机器也要能先跑文件类工具，

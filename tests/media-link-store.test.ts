@@ -161,4 +161,41 @@ describe("MediaLinkStore 内存型条目、隔离配额、字节预算与热缩�
     expect(store.bufferBytes()).toBe(0);
     expect(store.size()).toBe(0);
   });
+
+  it("磁盘型媒体链保留可选的 root 与 nodeId 字段并向后兼容省略场景", () => {
+    const store = new MediaLinkStore({ now: () => 3_000_000 });
+
+    const withTarget = store.issue({
+      targetPath: "/projects/alpha/chart.png",
+      relPath: "chart.png",
+      mimeType: "image/png",
+      expectedBytes: 128,
+      root: "/projects/alpha",
+      nodeId: "node-west",
+    });
+    const recWithTarget = store.consume(withTarget.token);
+    expect(recWithTarget).toEqual({
+      kind: "file",
+      targetPath: "/projects/alpha/chart.png",
+      relPath: "chart.png",
+      mimeType: "image/png",
+      expectedBytes: 128,
+      root: "/projects/alpha",
+      nodeId: "node-west",
+      expiresAt: 3_000_000 + MEDIA_LINK_TTL_MS,
+    });
+
+    const legacy = store.issue({
+      targetPath: "/legacy/pic.png",
+      relPath: "pic.png",
+      mimeType: "image/png",
+      expectedBytes: 64,
+    });
+    const recLegacy = store.consume(legacy.token);
+    expect(recLegacy?.kind).toBe("file");
+    if (recLegacy?.kind === "file") {
+      expect(recLegacy.root).toBeUndefined();
+      expect(recLegacy.nodeId).toBeUndefined();
+    }
+  });
 });

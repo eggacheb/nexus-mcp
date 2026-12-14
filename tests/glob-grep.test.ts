@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gitBashPath } from "../src/shell.js";
 import { projectRoot } from "./support/server.js";
 
 interface ToolResult {
@@ -321,11 +322,13 @@ describe("glob/grep 工具", () => {
     "ripgrep 未安装时返回明确提示，不当作空结果",
     { timeout: 30_000 },
     async () => {
-      // PATH 清空（PATH 查找必 miss）+ 跳过缓存与下载 → 走到「未安装」分支
+      // PATH 清空（PATH 查找必 miss）+ 跳过缓存与下载 → 走到「未安装」分支；
+      // Windows 非默认 Git 路径下显式传入已探测的 NEXUS_GIT_BASH，避免清空 PATH 导致服务启动校验失败
       const offline = await connectStdio({
         NEXUS_MCP_CONFIG: path.join(configDir, "config.json"),
         PATH: "",
         NEXUS_MCP_RG_SKIP_DOWNLOAD: "1",
+        ...(process.platform === "win32" ? { NEXUS_GIT_BASH: gitBashPath() } : {}),
       });
       try {
         const result = await callGrep(offline.client, { pattern: "hello" });
@@ -607,11 +610,11 @@ describe("glob/grep 工具", () => {
   );
 
   it(
-    "全部 9 个工具 schema 导出 additionalProperties: false，传入未知键时回显键名且不回显字段值",
+    "全部 10 个工具 schema 导出 additionalProperties: false，传入未知键时回显键名且不回显字段值",
     { timeout: 15_000 },
     async () => {
       const listed = await session.client.listTools();
-      expect(listed.tools.length).toBe(9);
+      expect(listed.tools.length).toBe(10);
       for (const tool of listed.tools) {
         expect(
           (tool.inputSchema as Record<string, unknown>).additionalProperties,

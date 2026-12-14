@@ -8,6 +8,8 @@ import { logDebug, logInfo, logWarn, sanitizeErrorText, summarizeText } from "./
 import { configuredShellLabel, hostOsLabel } from "./shell.js";
 import { registerTools } from "./tools.js";
 import type { RegisterToolsOptions } from "./tools.js";
+import { createToolCallStore } from "./toolCalls.js";
+import type { ToolCallStore } from "./toolCalls.js";
 import { BUILTIN_TOOL_NAMES } from "./upstreamManager.js";
 import type { UpstreamManager } from "./upstreamManager.js";
 import { VERSION } from "./version.js";
@@ -40,6 +42,7 @@ export function buildServerInstructions(
     "局部修改代码先 read 确认上下文再用 edit，整文件重写或新建才用 write。",
     "耗时构建或全量测试用 job_start 启动，再配合 job_output(wait_ms, wait_for_exit) 跟进。",
     "切勿重复启动仍在运行的后台任务；需要中止时调用 job_kill。",
+    "如配置了多目标，可用 target_bind 查看或切换当前会话的工作目标，或在工具中传 target_id 临时指定。",
   ].join("\n");
 }
 
@@ -60,6 +63,8 @@ export interface CreateServerOptions extends RegisterToolsOptions {
   upstreamManager?: UpstreamManager;
   /** 上游工具结果转换钩子（供上游图片转内存型临时媒体链等扩展点接入） */
   transformUpstreamResult?: UpstreamResultTransformer;
+  /** 结构化工具调用起止追踪缓冲（HTTP 会话共享同一实例；省略则创建局部实例） */
+  toolCallStore?: ToolCallStore;
 }
 
 type NativeRequestHandler = (request: unknown, extra: unknown) => Promise<unknown>;
@@ -112,10 +117,11 @@ export function createServer(config: AppConfig, options?: CreateServerOptions): 
   registerTools(server, config, options);
 
   const upstreamManager = options?.upstreamManager;
-  if (upstreamManager) {
-    const { listHandler: builtinListHandler, callHandler: builtinCallHandler } =
-      getNativeToolHandlers(server);
+  const toolCallStore = options?.toolCallStore ?? createToolCallStore();
+  const { listHandler: builtinListHandler, callHandler: builtinCallHandler } =
+    getNativeToolHandlers(server);
 
+  if (upstreamManager) {
     server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
       const builtinResult = (await builtinListHandler(request, extra)) as ListToolsResult;
       const upstreamTools = await upstreamManager.listTools();
@@ -135,65 +141,106 @@ export function createServer(config: AppConfig, options?: CreateServerOptions): 
         tools: merged,
       };
     });
+  }
 
-    server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-      const name = request.params.name;
-      if (BUILTIN_TOOL_NAMES.has(name)) {
-        return (await builtinCallHandler(request, extra)) as CallToolResult;
-      }
-      const rawSid = extra.sessionId ?? options?.sessionId?.();
-      const sid = rawSid ? rawSid.slice(0, 8) : "stdio";
-      const startedAt = Date.now();
-      const initialRoute = upstreamManager.getRouteInfo(name);
-      logDebug("tool.start", { sid, tool: name, upstream: initialRoute?.upstreamId });
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const name = request.params.name;
+    const rawArgs = request.params.arguments as Record<string, unknown> | undefined;
+    const rawSid = extra.sessionId ?? options?.sessionId?.();
+    const fullSessionId = rawSid && rawSid.trim() ? rawSid.trim() : "stdio";
+    const sid = fullSessionId === "stdio" ? "stdio" : fullSessionId.slice(0, 8);
+    const isBuiltin = BUILTIN_TOOL_NAMES.has(name);
+    const explicitTargetId =
+      isBuiltin && rawArgs && typeof rawArgs.target_id === "string" && rawArgs.target_id.trim()
+        ? rawArgs.target_id.trim()
+        : undefined;
+    const initialTargetId = explicitTargetId ?? options?.getSessionTarget?.();
 
+    if (isBuiltin || !upstreamManager) {
+      const started = toolCallStore.start({
+        sessionId: fullSessionId,
+        tool: name,
+        source: "builtin",
+        targetId: initialTargetId,
+        arguments: rawArgs,
+      });
       try {
-        let result = await upstreamManager.callTool(
-          name,
-          request.params.arguments as Record<string, unknown> | undefined,
-          { signal: extra.signal },
-        );
-        if (options?.transformUpstreamResult) {
-          result = await options.transformUpstreamResult(result, { exposedToolName: name });
-        }
-        const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
-        const ms = Date.now() - startedAt;
-        if (result.isError === true) {
-          const firstText = Array.isArray(result.content)
-            ? result.content.find(
-                (item): item is { type: "text"; text: string } =>
-                  Boolean(item) && item.type === "text" && typeof item.text === "string",
-              )?.text
-            : undefined;
-          logWarn("tool.err", {
-            sid,
-            tool: name,
-            upstream: routeInfo?.upstreamId,
-            ms,
-            err: sanitizeErrorText(summarizeText(firstText ?? "上游工具返回错误", 200)),
-          });
-        } else {
-          logInfo("tool.ok", {
-            sid,
-            tool: name,
-            upstream: routeInfo?.upstreamId,
-            ms,
-          });
-        }
+        const result = (await builtinCallHandler(request, extra)) as CallToolResult;
+        const finalTargetId =
+          name === "target_bind"
+            ? options?.getSessionTarget?.() ?? initialTargetId
+            : initialTargetId;
+        toolCallStore.finish(started.id, { result, targetId: finalTargetId });
         return result;
       } catch (err) {
-        const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
+        toolCallStore.finish(started.id, { error: err });
+        throw err;
+      }
+    }
+
+    const startedAt = Date.now();
+    const initialRoute = upstreamManager.getRouteInfo(name);
+    logDebug("tool.start", { sid, tool: name, upstream: initialRoute?.upstreamId });
+    const started = toolCallStore.start({
+      sessionId: fullSessionId,
+      tool: name,
+      source: "upstream",
+      upstreamId: initialRoute?.upstreamId,
+      targetId: options?.getSessionTarget?.(),
+      arguments: rawArgs,
+      startedAt,
+    });
+
+    try {
+      let result = await upstreamManager.callTool(name, rawArgs, { signal: extra.signal });
+      if (options?.transformUpstreamResult) {
+        result = await options.transformUpstreamResult(result, { exposedToolName: name });
+      }
+      const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
+      toolCallStore.finish(started.id, {
+        result,
+        upstreamId: routeInfo?.upstreamId,
+      });
+      const ms = Date.now() - startedAt;
+      if (result.isError === true) {
+        const firstText = Array.isArray(result.content)
+          ? result.content.find(
+              (item): item is { type: "text"; text: string } =>
+                Boolean(item) && item.type === "text" && typeof item.text === "string",
+            )?.text
+          : undefined;
         logWarn("tool.err", {
           sid,
           tool: name,
           upstream: routeInfo?.upstreamId,
-          ms: Date.now() - startedAt,
-          err: sanitizeErrorText(summarizeText(err instanceof Error ? err.message : String(err), 200)),
+          ms,
+          err: sanitizeErrorText(summarizeText(firstText ?? "上游工具返回错误", 200)),
         });
-        throw err;
+      } else {
+        logInfo("tool.ok", {
+          sid,
+          tool: name,
+          upstream: routeInfo?.upstreamId,
+          ms,
+        });
       }
-    });
-  }
+      return result;
+    } catch (err) {
+      const routeInfo = upstreamManager.getRouteInfo(name) ?? initialRoute;
+      toolCallStore.finish(started.id, {
+        error: err,
+        upstreamId: routeInfo?.upstreamId,
+      });
+      logWarn("tool.err", {
+        sid,
+        tool: name,
+        upstream: routeInfo?.upstreamId,
+        ms: Date.now() - startedAt,
+        err: sanitizeErrorText(summarizeText(err instanceof Error ? err.message : String(err), 200)),
+      });
+      throw err;
+    }
+  });
 
   return server;
 }

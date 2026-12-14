@@ -39,7 +39,7 @@ afterAll(async () => {
 });
 
 describe("工具清单", () => {
-  it("暴露全部 9 个工具（固定确定性顺序且不导出 outputSchema）", async () => {
+  it("暴露全部 10 个工具（固定确定性顺序且不导出 outputSchema）", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual([
       "read",
@@ -51,6 +51,7 @@ describe("工具清单", () => {
       "job_start",
       "job_output",
       "job_kill",
+      "target_bind",
     ]);
     for (const tool of tools) {
       expect(tool.outputSchema).toBeUndefined();
@@ -91,7 +92,7 @@ describe("工具清单", () => {
     expect(byName.get("bash")?.description).toContain("45 秒");
   });
 
-  it("全部 9 个工具均具备显式且准确的 ToolAnnotations", async () => {
+  it("全部 10 个工具均具备显式且准确的 ToolAnnotations", async () => {
     const { tools } = await client.listTools();
     const expected: Record<
       string,
@@ -106,6 +107,7 @@ describe("工具清单", () => {
       bash: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       job_start: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       job_kill: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      target_bind: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     };
     for (const tool of tools) {
       expect(tool.annotations, `${tool.name} annotations`).toEqual(expected[tool.name]);

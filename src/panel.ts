@@ -38,7 +38,11 @@ import {
   readLastHotswap,
 } from "./status.js";
 import { PANEL_PAGE } from "./panelPage.js";
+import { PANEL_PAGE_GENERATED } from "./panelPage.generated.js";
+import { handlePanelTargetsRoute } from "./panelTargets.js";
 import { handlePanelUpstreamsRoute } from "./panelUpstreams.js";
+import { MAX_TOOL_CALL_RECORDS, parseToolCallStatus } from "./toolCalls.js";
+import type { ToolCallStatus } from "./toolCalls.js";
 import { isTunnelBadRequestError } from "./tunnelCoordinator.js";
 import type { TunnelCoordinator } from "./tunnelCoordinator.js";
 
@@ -75,6 +79,10 @@ export interface PanelStatus {
     openUntil: number | null;
     authorizedClients: number;
   };
+  /** 外部公网入口地址（SSH 反向隧道 / 自建反代 / VPS 域名，未配置时为空串） */
+  publicUrl: string;
+  /** 已登记的多项目目标数量 */
+  targetCount: number;
 }
 
 export interface PanelHandle {
@@ -121,10 +129,10 @@ async function readWriteBody(
 }
 
 /**
- * 只认本面板自己的 Origin；浏览器发简单请求时也拦住表单式 POST。
+ * 只认本面板自己的 Origin，拦截跨站请求（供 POST / DELETE 写操作复用）。
  * 返回 true 表示已经拒绝并写完响应，调用方直接 return。
  */
-function blockUnsafeWrite(req: IncomingMessage, res: ServerResponse, panelPort: number): boolean {
+function blockUnsafeOrigin(req: IncomingMessage, res: ServerResponse, panelPort: number): boolean {
   const origin = req.headers.origin;
   const allowed = new Set([
     `http://${LISTEN_HOST}:${panelPort}`,
@@ -138,6 +146,15 @@ function blockUnsafeWrite(req: IncomingMessage, res: ServerResponse, panelPort: 
     sendJson(res, 403, { error: "拒绝跨站写操作" });
     return true;
   }
+  return false;
+}
+
+/**
+ * 只认本面板自己的 Origin；浏览器发简单请求时也拦住表单式 POST。
+ * 返回 true 表示已经拒绝并写完响应，调用方直接 return。
+ */
+function blockUnsafeWrite(req: IncomingMessage, res: ServerResponse, panelPort: number): boolean {
+  if (blockUnsafeOrigin(req, res, panelPort)) return true;
   const type = String(req.headers["content-type"] ?? "")
     .split(";")[0]
     ?.trim()
@@ -306,6 +323,8 @@ export async function startPanel(
         openUntil: pairing.openUntil,
         authorizedClients: pairing.authorizedClients,
       },
+      publicUrl: config.publicUrl ?? "",
+      targetCount: service.targets.list().length,
     };
   }
 
@@ -319,8 +338,13 @@ export async function startPanel(
     oauth: { url: string; available: boolean };
   } {
     const mode = tunnelCoordinator.activeMode();
-    const activeUrl = tunnelCoordinator.activePublicUrl();
-    const publicUrl = activeUrl ? `${activeUrl.replace(/\/+$/, "")}/mcp` : "";
+    const configuredPublicUrl = config.publicUrl?.trim();
+    const activeUrl = configuredPublicUrl || tunnelCoordinator.activePublicUrl();
+    const publicUrl = activeUrl
+      ? activeUrl.endsWith("/mcp")
+        ? activeUrl
+        : `${activeUrl.replace(/\/+$/, "")}/mcp`
+      : "";
     return {
       url: service.url(),
       publicUrl,
@@ -369,7 +393,7 @@ export async function startPanel(
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      res.end(PANEL_PAGE);
+      res.end(PANEL_PAGE_GENERATED || PANEL_PAGE);
       return;
     }
 
@@ -414,6 +438,49 @@ export async function startPanel(
       sendJson(res, 200, {
         lines: queryLogs({ level, limit, q }).map((line) => redactText(line, token)),
       });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/tool-calls") {
+      const token = config.token;
+      const statusRaw = url.searchParams.get("status")?.trim();
+      let status: ToolCallStatus | undefined;
+      if (statusRaw) {
+        const parsedStatus = parseToolCallStatus(statusRaw);
+        if (!parsedStatus) {
+          sendJson(res, 400, { error: `不支持的 status 参数：${statusRaw}` });
+          return;
+        }
+        status = parsedStatus;
+      }
+      const limitRaw = url.searchParams.get("limit")?.trim();
+      let limit: number | undefined;
+      if (limitRaw) {
+        const parsedLimit = Number(limitRaw);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+          sendJson(res, 400, { error: `limit 必须是正整数，收到：${limitRaw}` });
+          return;
+        }
+        limit = Math.min(MAX_TOOL_CALL_RECORDS, parsedLimit);
+      }
+      const sid = url.searchParams.get("sid")?.trim() || undefined;
+      const rawSidsList = url.searchParams.getAll("sids");
+      const sids =
+        rawSidsList.length > 0
+          ? rawSidsList
+              .flatMap((part) => part.split(","))
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+      const q = url.searchParams.get("q") ?? undefined;
+      const calls = service.queryToolCalls({ sid, sids, status, q, limit }).map((item) => ({
+        ...item,
+        args: redactText(item.args, token),
+        ...(item.resultPreview !== undefined
+          ? { resultPreview: redactText(item.resultPreview, token) }
+          : {}),
+      }));
+      sendJson(res, 200, { calls });
       return;
     }
 
@@ -462,6 +529,18 @@ export async function startPanel(
       await handlePanelUpstreamsRoute(req, res, url.pathname, {
         service,
         readWriteBody: (r, s) => readWriteBody(r, s, panelPort),
+        sendJson,
+      })
+    ) {
+      return;
+    }
+
+    if (
+      await handlePanelTargetsRoute(req, res, url, {
+        config,
+        service,
+        readWriteBody: (r, s) => readWriteBody(r, s, panelPort),
+        blockUnsafeDelete: (r, s) => blockUnsafeOrigin(r, s, panelPort),
         sendJson,
       })
     ) {

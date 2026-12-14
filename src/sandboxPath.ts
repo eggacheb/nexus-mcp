@@ -41,6 +41,39 @@ export function resolveOptionalDir(root: string, dirInput: string | undefined): 
   return path.resolve(root, trimmed);
 }
 
+/** 词法判断 absPath 是否落在 root 之内（兼容 Windows 大小写，防止兄弟前缀目录误命中） */
+export function isLexicallyWithin(root: string, absPath: string): boolean {
+  const normRoot = path.resolve(root);
+  const normTarget = path.resolve(absPath);
+  const cmpRoot = process.platform === "win32" ? normRoot.toLowerCase() : normRoot;
+  const cmpTarget = process.platform === "win32" ? normTarget.toLowerCase() : normTarget;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * 在附加外部授权目录中查找覆盖 absPath 的最佳匹配（最长前缀优先）。
+ * 仅对绝对路径生效；真正的文件系统与符号链接边界仍由 Rust 执行层双道验根。
+ */
+export function matchAllowedPath<T extends { path: string }>(
+  absPath: string,
+  allowedPaths: ReadonlyArray<T> | undefined,
+): T | undefined {
+  if (!allowedPaths || allowedPaths.length === 0) return undefined;
+  let best: T | undefined;
+  let bestLen = -1;
+  for (const entry of allowedPaths) {
+    if (isLexicallyWithin(entry.path, absPath)) {
+      const len = path.resolve(entry.path).length;
+      if (len > bestLen) {
+        best = entry;
+        bestLen = len;
+      }
+    }
+  }
+  return best;
+}
+
 /** 相对根目录展示，便于把结果喂给模型时更短（Windows 兼容盘符大小写差异） */
 export function displayPath(root: string, abs: string): string {
   let normalizedAbs = abs;

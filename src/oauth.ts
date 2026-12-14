@@ -25,6 +25,7 @@ import { logError, logInfo, logWarn } from "./log.js";
 
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 小时
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
+const REFRESH_GRACE_WINDOW_MS = 30 * 1000; // 30 秒并发续期宽限期
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 分钟
 const DEFAULT_PAIRING_WINDOW_MS = 5 * 60 * 1000; // 5 分钟限时配对窗口
 const DEFAULT_MAX_CLIENTS = 200;
@@ -41,6 +42,15 @@ export interface RevokeAllResult {
   revokedClients: number;
   revokedTokens: number;
   revokedCodes: number;
+}
+
+export interface AuthorizedClientSummary {
+  clientId: string;
+  clientName?: string;
+  redirectUris: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  hasActiveToken: boolean;
 }
 
 function readPositiveIntEnv(name: string, fallback: number): number {
@@ -74,6 +84,7 @@ interface OAuthClient {
   redirect_uris: string[];
   client_name?: string;
   created_at: number;
+  last_used_at?: number;
 }
 
 interface StoredToken {
@@ -92,6 +103,12 @@ interface PendingCode {
   redirect_uri: string;
   code_challenge: string;
   exp: number;
+}
+
+interface RefreshGraceEntry {
+  client_id: string;
+  expiresAt: number;
+  response: Record<string, unknown>;
 }
 
 export interface OAuthProviderOptions {
@@ -181,6 +198,7 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
 export class OAuthProvider {
   private store: OAuthStore;
   private codes = new Map<string, PendingCode>();
+  private refreshGrace = new Map<string, RefreshGraceEntry>();
   private approvalFailures = new Map<string, { count: number; windowStart: number }>();
   private registerHits = new Map<string, number[]>();
   private pairingOpenUntil: number | null = null;
@@ -242,6 +260,12 @@ export class OAuthProvider {
     }
   }
 
+  private pruneRefreshGrace(now: number): void {
+    for (const [key, value] of this.refreshGrace) {
+      if (value.expiresAt <= now) this.refreshGrace.delete(key);
+    }
+  }
+
   private prune(): void {
     const now = this.now();
     for (const map of [this.store.accessTokens, this.store.refreshTokens]) {
@@ -252,6 +276,7 @@ export class OAuthProvider {
     for (const [key, value] of this.codes) {
       if (value.exp <= now) this.codes.delete(key);
     }
+    this.pruneRefreshGrace(now);
   }
 
   // ---------------------------------------------------------------- 对外 API
@@ -307,6 +332,45 @@ export class OAuthProvider {
     return this.pairingStatus();
   }
 
+  /** 返回脱敏的已注册/已授权客户端列表（绝不返回任何 token 或 secret） */
+  listAuthorizedClients(): AuthorizedClientSummary[] {
+    const activeIds = this.authorizedClientIds();
+    return Object.values(this.store.clients)
+      .map((client) => ({
+        clientId: client.client_id,
+        ...(client.client_name !== undefined ? { clientName: client.client_name } : {}),
+        redirectUris: [...client.redirect_uris],
+        createdAt: client.created_at,
+        lastUsedAt: client.last_used_at ?? null,
+        hasActiveToken: activeIds.has(client.client_id),
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  /** 单客户端吊销：清理其 access/refresh token、待兑换授权码、续期宽限期与客户端记录并立即落盘 */
+  revokeClient(clientId: string): boolean {
+    const trimmed = typeof clientId === "string" ? clientId.trim() : "";
+    if (!trimmed || !Object.prototype.hasOwnProperty.call(this.store.clients, trimmed)) {
+      return false;
+    }
+    delete this.store.clients[trimmed];
+    for (const [key, entry] of Object.entries(this.store.accessTokens)) {
+      if (entry.client_id === trimmed) delete this.store.accessTokens[key];
+    }
+    for (const [key, entry] of Object.entries(this.store.refreshTokens)) {
+      if (entry.client_id === trimmed) delete this.store.refreshTokens[key];
+    }
+    for (const [key, entry] of this.codes) {
+      if (entry.client_id === trimmed) this.codes.delete(key);
+    }
+    for (const [key, entry] of this.refreshGrace) {
+      if (entry.client_id === trimmed) this.refreshGrace.delete(key);
+    }
+    this.persist();
+    logInfo("oauth.client.revoked", { client_id: trimmed });
+    return true;
+  }
+
   /** 一键吊销全部 OAuth 连接器、令牌与待兑换授权码，并立即落盘清空 oauth-store.json */
   revokeAll(): RevokeAllResult {
     const revokedClients = Object.keys(this.store.clients).length;
@@ -316,6 +380,7 @@ export class OAuthProvider {
 
     this.store = { clients: {}, accessTokens: {}, refreshTokens: {} };
     this.codes.clear();
+    this.refreshGrace.clear();
     this.pairingOpenUntil = null;
     this.persist();
     return { revokedClients, revokedTokens, revokedCodes };
@@ -324,7 +389,13 @@ export class OAuthProvider {
   validateAccessToken(token: string): boolean {
     if (!this.oauthEnabled()) return false;
     const entry = this.store.accessTokens[sha256(token)];
-    return Boolean(entry && entry.exp > this.now() && this.store.clients[entry.client_id]);
+    const now = this.now();
+    const client = entry ? this.store.clients[entry.client_id] : undefined;
+    if (entry && entry.exp > now && client) {
+      client.last_used_at = now;
+      return true;
+    }
+    return false;
   }
 
   /** /mcp 401 响应的 WWW-Authenticate 值，指向 RFC 9728 元数据 */
@@ -658,6 +729,10 @@ export class OAuthProvider {
     const now = this.now();
     this.store.accessTokens[sha256(accessToken)] = { client_id: clientId, exp: now + ACCESS_TOKEN_TTL_MS };
     this.store.refreshTokens[sha256(refreshToken)] = { client_id: clientId, exp: now + REFRESH_TOKEN_TTL_MS };
+    const client = this.store.clients[clientId];
+    if (client) {
+      client.last_used_at = now;
+    }
     this.persist();
     return {
       access_token: accessToken,
@@ -720,9 +795,18 @@ export class OAuthProvider {
     }
 
     if (body.grant_type === "refresh_token") {
+      const now = this.now();
+      this.pruneRefreshGrace(now);
       const key = sha256(String(body.refresh_token ?? ""));
       const entry = this.store.refreshTokens[key];
-      if (!entry || entry.exp <= this.now() || entry.client_id !== client.client_id) {
+      if (!entry || entry.exp <= now || entry.client_id !== client.client_id) {
+        const grace = this.refreshGrace.get(key);
+        if (grace && grace.expiresAt > now && grace.client_id === client.client_id) {
+          client.last_used_at = now;
+          logInfo("oauth.token.issue", { client_id: client.client_id, grant: "refresh_token", grace: true });
+          sendJson(res, 200, grace.response);
+          return;
+        }
         logWarn("oauth.token.fail", {
           client_id: client.client_id,
           grant: "refresh_token",
@@ -731,9 +815,15 @@ export class OAuthProvider {
         sendOAuthError(res, 400, "invalid_grant", "刷新令牌无效或已过期");
         return;
       }
-      delete this.store.refreshTokens[key]; // 轮换：旧的立刻作废
+      delete this.store.refreshTokens[key]; // 轮换：旧令牌移出持久表并保留 30 秒并发宽限期
+      const tokens = this.issueTokens(client.client_id);
+      this.refreshGrace.set(key, {
+        client_id: client.client_id,
+        expiresAt: now + REFRESH_GRACE_WINDOW_MS,
+        response: { ...tokens },
+      });
       logInfo("oauth.token.issue", { client_id: client.client_id, grant: "refresh_token" });
-      sendJson(res, 200, this.issueTokens(client.client_id));
+      sendJson(res, 200, tokens);
       return;
     }
 

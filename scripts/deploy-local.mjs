@@ -14,6 +14,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -33,6 +34,7 @@ export function binName(base, platform = process.platform) {
 
 const TRAY_EXE = binName("nexus-mcp");
 const SERVER_EXE = binName("nexus-server");
+const NODE_EXE = binName("nexus-node");
 const EXECUTOR_EXE = binName("nexus-executor");
 const CONTROL_FILE = ".tray-control.json";
 
@@ -273,37 +275,59 @@ async function forceKillPid(pid, logPath) {
   }
 }
 
-async function stopRunningTray(dataDir, logPath) {
-  const ctrl = readControlInfo(dataDir);
-  if (!ctrl || !isPidAlive(ctrl.pid)) return;
-  let quitAccepted = false;
+function forceKillTargetDirProcessesWin(targetDir, logPath) {
+  if (process.platform !== "win32" || !targetDir) return;
   try {
-    const resp = await requestLoopback(
-      ctrl.port,
-      "POST",
-      "/quit",
-      { "X-Tray-Token": ctrl.token },
-      JSON.stringify({ includeTunnel: false }),
-      2000,
-    );
-    if (resp.status === 200) {
-      quitAccepted = true;
-      appendLog(logPath, `worker.quit_sent pid=${ctrl.pid} includeTunnel=false`);
-    } else {
-      appendLog(logPath, `worker.quit_rejected pid=${ctrl.pid} status=${resp.status}`);
+    const escapedDir = path.resolve(targetDir).replace(/'/g, "''");
+    const ps = [
+      `$dir = '${escapedDir}'`,
+      "Get-Process nexus-mcp,nexus-server,nexus-executor -ErrorAction SilentlyContinue |",
+      "  Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } |",
+      "  ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }",
+    ].join(" ");
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+      windowsHide: true,
+    });
+    appendLog(logPath, `worker.force_killed_target_dir dir=${targetDir}`);
+  } catch {
+    // ignore
+  }
+}
+
+async function stopRunningTray(dataDir, logPath, targetDir = dataDir) {
+  const ctrl = readControlInfo(dataDir);
+  if (ctrl && isPidAlive(ctrl.pid)) {
+    let quitAccepted = false;
+    try {
+      const resp = await requestLoopback(
+        ctrl.port,
+        "POST",
+        "/quit",
+        { "X-Tray-Token": ctrl.token },
+        JSON.stringify({ includeTunnel: false }),
+        2000,
+      );
+      if (resp.status === 200) {
+        quitAccepted = true;
+        appendLog(logPath, `worker.quit_sent pid=${ctrl.pid} includeTunnel=false`);
+      } else {
+        appendLog(logPath, `worker.quit_rejected pid=${ctrl.pid} status=${resp.status}`);
+      }
+    } catch (err) {
+      appendLog(logPath, `worker.quit_send_warn err=${err.message}`);
     }
-  } catch (err) {
-    appendLog(logPath, `worker.quit_send_warn err=${err.message}`);
+    if (quitAccepted) {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (!isPidAlive(ctrl.pid)) break;
+        await sleep(100);
+      }
+    }
+    if (isPidAlive(ctrl.pid)) {
+      await forceKillPid(ctrl.pid, logPath);
+    }
   }
-  if (!quitAccepted) return;
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(ctrl.pid)) return;
-    await sleep(100);
-  }
-  if (isPidAlive(ctrl.pid)) {
-    await forceKillPid(ctrl.pid, logPath);
-  }
+  forceKillTargetDirProcessesWin(targetDir, logPath);
 }
 
 function spawnDetachedTray(targetDir, dataDir) {
@@ -326,13 +350,35 @@ function spawnDetachedTray(targetDir, dataDir) {
   return child.pid;
 }
 
+async function syncNodeDistAssets(stageDir, targetDir) {
+  const stageNode = path.join(stageDir, NODE_EXE);
+  if (existsSync(stageNode)) {
+    const dstNode = path.join(targetDir, NODE_EXE);
+    if (sha256File(stageNode) !== sha256File(dstNode)) {
+      await copyWithRetry(stageNode, dstNode);
+    }
+  }
+  const srcDistDir = path.join(stageDir, "node-dist");
+  if (!existsSync(srcDistDir)) return;
+  const dstDistDir = path.join(targetDir, "node-dist");
+  mkdirSync(dstDistDir, { recursive: true });
+  for (const entry of readdirSync(srcDistDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.startsWith("nexus-node-")) continue;
+    const src = path.join(srcDistDir, entry.name);
+    const dst = path.join(dstDistDir, entry.name);
+    if (sha256File(src) !== sha256File(dst)) {
+      await copyWithRetry(src, dst);
+    }
+  }
+}
+
 /** 脱离主进程树的独立切换器：支持托盘自身替换 + 10 秒 /health 失败回滚 */
 async function runWorker(opts) {
   const { targetDir, dataDir, stageDir, delayMs, healthTimeoutMs, logPath } = opts;
   appendLog(logPath, `worker.start target=${targetDir} data=${dataDir} stage=${stageDir} delayMs=${delayMs}`);
   await sleep(delayMs);
 
-  const files = [TRAY_EXE, SERVER_EXE, EXECUTOR_EXE];
+  const files = [TRAY_EXE, SERVER_EXE, NODE_EXE, EXECUTOR_EXE];
   const mcpPort = readMcpPort(dataDir);
   mkdirSync(targetDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
@@ -361,6 +407,7 @@ async function runWorker(opts) {
     for (const item of toReplace) {
       await copyWithRetry(item.src, item.dst);
     }
+    await syncNodeDistAssets(stageDir, targetDir);
     newPid = spawnDetachedTray(targetDir, dataDir);
     appendLog(logPath, `worker.spawned_new pid=${newPid} port=${mcpPort}`);
 
@@ -439,6 +486,7 @@ async function runMain(opts) {
           5000,
         );
         if (resp.status === 202) {
+          await syncNodeDistAssets(opts.stageDir, opts.targetDir);
           const payload = JSON.parse(resp.body);
           console.log(
             JSON.stringify({

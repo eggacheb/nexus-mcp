@@ -316,6 +316,8 @@ export interface JobStartParams {
   /** 配置中的 shell 名称，每次调用动态解析 */
   shell: AppConfig["shell"];
   policy?: AppConfig["commandPolicy"];
+  /** 可选任务归属作用域（用于多目标隔离） */
+  scope?: string;
 }
 
 export interface BashParams extends JobStartParams {
@@ -329,10 +331,14 @@ export interface JobOutputParams {
   waitMs?: number;
   waitForExit?: boolean;
   maxOutputBytes: number;
+  /** 可选任务归属作用域（用于多目标隔离） */
+  scope?: string;
 }
 
 export interface JobKillParams {
   jobId: string;
+  /** 可选任务归属作用域（用于多目标隔离） */
+  scope?: string;
 }
 
 /**
@@ -524,6 +530,7 @@ export class ExecutorClient {
         kill_on_timeout: params.killOnTimeout ?? false,
         shell,
         policy: params.policy,
+        ...(params.scope ? { scope: params.scope } : {}),
       },
       { deadlineMs: options?.deadlineMs ?? params.timeoutMs + IPC_DEADLINE_BUFFER_MS },
     );
@@ -540,6 +547,7 @@ export class ExecutorClient {
         max_output_bytes: params.maxOutputBytes,
         shell,
         policy: params.policy,
+        ...(params.scope ? { scope: params.scope } : {}),
       },
       options,
     );
@@ -551,6 +559,7 @@ export class ExecutorClient {
       return this.request<JobOutputOverview>(
         {
           op: "job_output",
+          ...(params.scope ? { scope: params.scope } : {}),
         },
         options,
       );
@@ -564,6 +573,7 @@ export class ExecutorClient {
         wait_ms: effectiveWait,
         wait_for_exit: params.waitForExit ?? false,
         max_output_bytes: params.maxOutputBytes,
+        ...(params.scope ? { scope: params.scope } : {}),
       },
       {
         deadlineMs:
@@ -577,6 +587,7 @@ export class ExecutorClient {
       {
         op: "job_kill",
         job_id: params.jobId,
+        ...(params.scope ? { scope: params.scope } : {}),
       },
       options,
     );
