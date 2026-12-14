@@ -12,3 +12,6 @@ config.local.json
 config.json
 oauth-store.json
 .DS_Store
+/.scratch
+web/node_modules/
+web/dist/

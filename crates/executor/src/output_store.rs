@@ -8,6 +8,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,9 +25,19 @@ pub const OUTPUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 pub const MAX_OUTPUT_FILES: usize = 50;
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static OVERRIDE_OUTPUT_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// 读取常驻执行器配置的落盘目录；未设置或为空串返回 None（探活进程与无目录单测走此路径）。
+/// 进程内模式显式注入落盘目录（避开 Rust 2024 `unsafe env::set_var`），并立即执行一次启动过期文件清理。
+pub fn init_output_dir(dir: Option<PathBuf>) {
+    let _ = OVERRIDE_OUTPUT_DIR.set(dir);
+    startup_cleanup();
+}
+
+/// 读取常驻执行器配置的落盘目录；优先取 `init_output_dir` 注入值，否则读取 `NEXUS_OUTPUT_DIR`。
 pub fn configured_output_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = OVERRIDE_OUTPUT_DIR.get() {
+        return override_dir.clone();
+    }
     let raw = std::env::var_os(OUTPUT_DIR_ENV)?;
     if raw.is_empty() {
         return None;

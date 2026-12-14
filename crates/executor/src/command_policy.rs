@@ -19,13 +19,13 @@
 //! - 危险规则表：codex `command_safety/is_dangerous_command.rs` 与 `windows_dangerous_commands.rs`
 //!   的 rm 谓词、cmd/PowerShell 删除类规则；format/diskpart/reg delete 为自写（codex 无对应规则）
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// wrapper/替换体递归深度上限，超限按 fail-closed 拒绝（codex 同款上限）。
 const MAX_WRAPPER_DEPTH: usize = 8;
 
-/// 命令策略（来自 config.json 的 commandPolicy，TS 侧原样透传进 bash/job_start 请求）。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+/// 命令策略（来自 config.json 的 commandPolicy，TS/Rust 侧原样透传进 bash/job_start 请求）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CommandPolicySpec {
     /// 白名单：通配模式（如 "git push *"），非空时启用白名单
@@ -36,7 +36,7 @@ pub struct CommandPolicySpec {
     pub on_unmatched: OnUnmatched,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnUnmatched {
     #[default]

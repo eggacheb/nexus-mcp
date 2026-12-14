@@ -52,6 +52,17 @@ pub struct JobStartRequest {
     pub shell: crate::shell_ops::ShellSpec,
     #[serde(default)]
     pub policy: Option<crate::command_policy::CommandPolicySpec>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 任务概览与上限报错中单条命令摘要的最大字符数
@@ -154,6 +165,11 @@ fn format_elapsed_brief(ms: u64) -> String {
     }
 }
 
+/// 规整可选作用域标识：去除首尾空白，空串视为未传 scope。
+fn normalize_scope(scope: Option<&str>) -> Option<&str> {
+    scope.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Deserialize)]
 pub struct JobOutputRequest {
     pub id: u64,
@@ -166,6 +182,8 @@ pub struct JobOutputRequest {
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub wait_for_exit: bool,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// 终止不需要 force/graceful 开关：Windows 侧两侧保险都是硬杀，协议里没有软信号通道。
@@ -173,6 +191,8 @@ pub struct JobOutputRequest {
 pub struct JobKillRequest {
     pub id: u64,
     pub job_id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// 任务状态。Running 期间子进程由监控线程盯着；Exited 后只留输出汇聚器、退出码与终止原因。
@@ -189,7 +209,13 @@ enum JobState {
 /// 任务记录。Arc 共享：注册表管生死，监控线程写状态，output() 读输出汇聚器。
 struct Job {
     started_at: Instant,
+    started_at_ms: u64,
+    pid: Option<u32>,
+    origin: &'static str,
     command_summary: String,
+    cwd: Option<String>,
+    scope: Option<String>,
+    session_id: Option<String>,
     sink: Arc<Mutex<OutputSink>>,
     /// 运行中的子进程；只读已完成归档（如 bash 大输出落盘）为 None
     child: Mutex<Option<Child>>,
@@ -308,17 +334,18 @@ impl JobRegistry {
     /// 启动后台任务（测试直调独立注册表时使用；生产入口请走锁外 spawn 的 `handle_start`）。
     #[cfg(test)]
     pub fn start(&mut self, request: &JobStartRequest) -> Value {
-        let command = match prepare_job_command(request) {
-            Ok(cmd) => cmd,
+        let (command, resolved_cwd) = match prepare_job_command(request) {
+            Ok(pair) => pair,
             Err(response) => return response,
         };
         if let Err(response) = self.check_running_capacity(Some(request.id)) {
             return response;
         }
-        let spawned = match spawn_job_process(command, request, self.output_dir.as_deref()) {
-            Ok(spawned) => spawned,
-            Err(response) => return response,
-        };
+        let spawned =
+            match spawn_job_process(command, resolved_cwd, request, self.output_dir.as_deref()) {
+                Ok(spawned) => spawned,
+                Err(response) => return response,
+            };
         self.register_spawned_job(request.id, spawned)
     }
 
@@ -380,7 +407,13 @@ impl JobRegistry {
         let pid = spawned.pid;
         let job = Arc::new(Job {
             started_at: Instant::now(),
+            started_at_ms: spawned.started_at_ms,
+            pid: Some(pid),
+            origin: "job_start",
             command_summary: spawned.command_summary,
+            cwd: Some(spawned.cwd),
+            scope: spawned.scope,
+            session_id: spawned.session_id,
             sink: spawned.sink,
             child: Mutex::new(Some(spawned.child)),
             reader_done: Mutex::new(spawned.reader_done),
@@ -401,29 +434,31 @@ impl JobRegistry {
     /// 将超时未结束的前景 `bash` 无缝移交为运行中的后台任务；若已达并发上限则原样退回句柄与运行中任务清单供调用方降级树杀。
     pub(crate) fn promote_running_bash(
         &mut self,
-        started_at: Instant,
-        sink: Arc<Mutex<OutputSink>>,
-        child: Child,
-        reader_done: Vec<mpsc::Receiver<()>>,
-        job_guard: JobGuard,
-        command_summary: String,
+        promoted: PromotedBashJob,
     ) -> Result<String, (Child, JobGuard, String)> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
             let running_summary = self.format_running_jobs_list();
-            return Err((child, job_guard, running_summary));
+            return Err((promoted.child, promoted.job_guard, running_summary));
         }
         self.next_id += 1;
         let job_id = self.next_id;
+        let pid = promoted.child.id();
         let job = Arc::new(Job {
-            started_at,
-            command_summary,
-            sink,
-            child: Mutex::new(Some(child)),
-            reader_done: Mutex::new(reader_done),
+            started_at: promoted.started_at,
+            started_at_ms: promoted.started_at_ms,
+            pid: Some(pid),
+            origin: "promoted_bash",
+            command_summary: promoted.command_summary,
+            cwd: promoted.cwd,
+            scope: normalize_scope(promoted.scope.as_deref()).map(String::from),
+            session_id: normalize_scope(promoted.session_id.as_deref()).map(String::from),
+            sink: promoted.sink,
+            child: Mutex::new(Some(promoted.child)),
+            reader_done: Mutex::new(promoted.reader_done),
             state: Mutex::new(JobState::Running),
             killed: AtomicBool::new(false),
-            job_guard,
+            job_guard: promoted.job_guard,
         });
         self.jobs.insert(job_id, Arc::clone(&job));
         thread::spawn(move || monitor(job));
@@ -438,13 +473,20 @@ impl JobRegistry {
         terminated_reason: Option<String>,
         elapsed_ms: u64,
         command_summary: String,
+        scope: Option<String>,
     ) -> String {
         self.reconcile_finished();
         self.next_id += 1;
         let job_id = self.next_id;
         let job = Arc::new(Job {
             started_at: Instant::now(),
+            started_at_ms: now_epoch_ms().saturating_sub(elapsed_ms),
+            pid: None,
+            origin: "output_archive",
             command_summary,
+            cwd: None,
+            scope: normalize_scope(scope.as_deref()).map(String::from),
+            session_id: None,
             sink,
             child: Mutex::new(None),
             reader_done: Mutex::new(Vec::new()),
@@ -463,11 +505,17 @@ impl JobRegistry {
     }
 
     /// 生成当前运行中与近期已完成任务的精简概览（运行中排前，同类按 id 倒序）。
-    pub(crate) fn snapshot_overview(&mut self, req_id: u64) -> Value {
+    /// 当传入非空 `scope` 时，仅列出 `job.scope == req.scope` 的任务；未传时保持原有行为（列出全部）。
+    pub(crate) fn snapshot_overview(&mut self, req_id: u64, scope: Option<&str>) -> Value {
         self.reconcile_finished();
+        let filter_scope = normalize_scope(scope);
         let mut items: Vec<(bool, u64, Value)> = self
             .jobs
             .iter()
+            .filter(|(_, job)| match filter_scope {
+                Some(req_scope) => job.scope.as_deref() == Some(req_scope),
+                None => true,
+            })
             .map(|(&id, job)| {
                 let state = job.state.lock().expect("任务状态锁不应中毒").clone();
                 let total_bytes = job
@@ -494,12 +542,18 @@ impl JobRegistry {
                     id,
                     json!({
                         "job_id": format!("job-{id}"),
+                        "pid": job.pid,
+                        "origin": job.origin,
+                        "started_at_ms": job.started_at_ms,
                         "status": status,
                         "exit_code": exit_code,
                         "terminated_reason": terminated_reason,
                         "elapsed_ms": elapsed_ms,
                         "total_bytes": total_bytes,
                         "command_summary": job.command_summary,
+                        "cwd": job.cwd,
+                        "scope": job.scope,
+                        "session_id": job.session_id,
                     }),
                 )
             })
@@ -526,10 +580,10 @@ impl JobRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return self.snapshot_overview(request.id);
+            return self.snapshot_overview(request.id, request.scope.as_deref());
         };
         let id = Some(request.id);
-        let job = match self.resolve_job(id, raw_job_id) {
+        let job = match self.resolve_job(id, raw_job_id, request.scope.as_deref()) {
             Ok(job) => job,
             Err(response) => return response,
         };
@@ -541,7 +595,7 @@ impl JobRegistry {
     /// 终止单个后台任务（测试直调独立注册表时使用；生产入口请走锁外树杀的 `handle_kill`）。
     #[cfg(test)]
     pub fn kill(&mut self, request: &JobKillRequest) -> Value {
-        let job = match self.resolve_job(Some(request.id), &request.job_id) {
+        let job = match self.resolve_job(Some(request.id), &request.job_id, request.scope.as_deref()) {
             Ok(job) => job,
             Err(response) => return response,
         };
@@ -567,8 +621,14 @@ impl JobRegistry {
     }
 
     /// 解析 job_id 并取出任务：output 与 kill 共用，保证错误形状完全一致。
-    /// 格式错误与「不存在」是两类错误，分别照旧给出原来的文案。
-    fn resolve_job(&mut self, id: Option<u64>, raw: &str) -> Result<Arc<Job>, Value> {
+    /// 格式错误与「不存在」是两类错误，分别照旧给出原来的文案；
+    /// 当请求传了 `scope` 且与目标任务所属 `scope` 不匹配时拒绝访问，防止跨工作目标误查/误杀。
+    fn resolve_job(
+        &mut self,
+        id: Option<u64>,
+        raw: &str,
+        scope: Option<&str>,
+    ) -> Result<Arc<Job>, Value> {
         let Some(job_id) = parse_job_id(raw) else {
             return Err(crate::error_response(
                 id,
@@ -576,15 +636,23 @@ impl JobRegistry {
             ));
         };
         self.reconcile_finished();
-        match self.jobs.get(&job_id) {
-            Some(job) => Ok(Arc::clone(job)),
-            None => Err(crate::error_response(
+        let Some(job) = self.jobs.get(&job_id) else {
+            return Err(crate::error_response(
                 id,
                 format!(
                     "job 不存在: {raw}（id 由 job_start 返回；服务重启后旧 id 一律失效，完成任务过多时最早的记录也会被清理）"
                 ),
-            )),
+            ));
+        };
+        if let Some(req_scope) = normalize_scope(scope)
+            && job.scope.as_deref() != Some(req_scope)
+        {
+            return Err(crate::error_response(
+                id,
+                format!("拒绝访问 {raw}：该任务不属于当前工作目标，无法跨目标查询或终止"),
+            ));
         }
+        Ok(Arc::clone(job))
     }
 
     /// 把已退出的任务登记进 finished 队列，并淘汰超出上限的最早记录，
@@ -638,8 +706,8 @@ pub fn kill_all_running_jobs() {
 /// 并发安全的 job_start 入口：闸门校验、目录解析、Shell 构建（含登录 PATH 探测）与子进程 spawn 全部在锁外完成，
 /// 仅在检查并发上限与登记任务表时短暂持有 `JOB_REGISTRY` 锁，避免阻塞 `control` 车道（ADR-0011）。
 pub fn handle_start(request: &JobStartRequest) -> Value {
-    let command = match prepare_job_command(request) {
-        Ok(cmd) => cmd,
+    let (command, resolved_cwd) = match prepare_job_command(request) {
+        Ok(pair) => pair,
         Err(response) => return response,
     };
     let output_dir = {
@@ -649,10 +717,11 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
         }
         reg.output_dir.clone()
     };
-    let mut spawned = match spawn_job_process(command, request, output_dir.as_deref()) {
-        Ok(spawned) => spawned,
-        Err(response) => return response,
-    };
+    let mut spawned =
+        match spawn_job_process(command, resolved_cwd, request, output_dir.as_deref()) {
+            Ok(spawned) => spawned,
+            Err(response) => return response,
+        };
     let mut reg = registry().lock().expect("任务注册表锁不应中毒");
     if let Err(response) = reg.check_running_capacity(Some(request.id)) {
         drop(reg);
@@ -673,7 +742,7 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
 pub fn handle_kill(request: &JobKillRequest) -> Value {
     let job = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-        match reg.resolve_job(Some(request.id), &request.job_id) {
+        match reg.resolve_job(Some(request.id), &request.job_id, request.scope.as_deref()) {
             Ok(job) => job,
             Err(response) => return response,
         }
@@ -681,16 +750,33 @@ pub fn handle_kill(request: &JobKillRequest) -> Value {
     terminate_single_job(&job, request)
 }
 
+pub(crate) struct PromotedBashJob {
+    pub(crate) started_at: Instant,
+    pub(crate) started_at_ms: u64,
+    pub(crate) sink: Arc<Mutex<OutputSink>>,
+    pub(crate) child: Child,
+    pub(crate) reader_done: Vec<mpsc::Receiver<()>>,
+    pub(crate) job_guard: JobGuard,
+    pub(crate) command_summary: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) scope: Option<String>,
+    pub(crate) session_id: Option<String>,
+}
+
 struct SpawnedJob {
     pid: u32,
+    started_at_ms: u64,
     command_summary: String,
+    cwd: String,
+    scope: Option<String>,
+    session_id: Option<String>,
     sink: Arc<Mutex<OutputSink>>,
     child: Child,
     reader_done: Vec<mpsc::Receiver<()>>,
     job_guard: JobGuard,
 }
 
-fn prepare_job_command(request: &JobStartRequest) -> Result<Command, Value> {
+fn prepare_job_command(request: &JobStartRequest) -> Result<(Command, String), Value> {
     let id = Some(request.id);
     if let Some(response) = crate::command_policy::gate(
         request.policy.as_ref(),
@@ -701,6 +787,7 @@ fn prepare_job_command(request: &JobStartRequest) -> Result<Command, Value> {
         return Err(response);
     }
     let work_dir = crate::sandbox::resolve_work_dir(&request.root, &request.cwd, id)?;
+    let resolved_cwd = crate::sandbox::display_path(&work_dir).replace('\\', "/");
     let mut command = crate::shell_ops::build_shell_command(
         &request.shell.kind,
         &request.shell.program,
@@ -712,15 +799,17 @@ fn prepare_job_command(request: &JobStartRequest) -> Result<Command, Value> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    Ok(command)
+    Ok((command, resolved_cwd))
 }
 
 fn spawn_job_process(
     command: Command,
+    resolved_cwd: String,
     request: &JobStartRequest,
     output_dir: Option<&std::path::Path>,
 ) -> Result<SpawnedJob, Value> {
     let id = Some(request.id);
+    let started_at_ms = now_epoch_ms();
     let (mut child, job_guard) = spawn_job_child(command)
         .map_err(|err| crate::error_response(id, format!("启动 {} 失败: {err}", request.shell.program)))?;
     let pid = child.id();
@@ -736,7 +825,11 @@ fn spawn_job_process(
     crate::shell_ops::drain_stream(stderr_stream, Arc::clone(&sink), Some(stderr_tx));
     Ok(SpawnedJob {
         pid,
+        started_at_ms,
         command_summary: redact_command_summary(&request.command),
+        cwd: resolved_cwd,
+        scope: normalize_scope(request.scope.as_deref()).map(String::from),
+        session_id: normalize_scope(request.session_id.as_deref()).map(String::from),
         sink,
         child,
         reader_done: vec![stdout_rx, stderr_rx],
@@ -774,9 +867,9 @@ fn terminate_single_job(job: &Job, request: &JobKillRequest) -> Value {
 }
 
 /// 独立概览子函数：省略 job_id 时走 control 车道立刻返回当前运行中与近期已完成任务的精简概览。
-fn list_jobs_overview(req_id: u64) -> Value {
+fn list_jobs_overview(req_id: u64, scope: Option<&str>) -> Value {
     let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-    reg.snapshot_overview(req_id)
+    reg.snapshot_overview(req_id, scope)
 }
 
 /// 并发安全的 job_output 入口：省略 job_id 时直接分流至独立概览子函数；
@@ -789,11 +882,11 @@ pub fn handle_output(request: &JobOutputRequest, cancel: &AtomicBool) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return list_jobs_overview(request.id);
+        return list_jobs_overview(request.id, request.scope.as_deref());
     };
     let job = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-        match reg.resolve_job(Some(request.id), raw_job_id) {
+        match reg.resolve_job(Some(request.id), raw_job_id, request.scope.as_deref()) {
             Ok(job) => job,
             Err(response) => return response,
         }
@@ -883,6 +976,13 @@ fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_str: &str) 
     json!({
         "id": request.id, "ok": true,
         "job_id": job_id_str,
+        "pid": job.pid,
+        "origin": job.origin,
+        "started_at_ms": job.started_at_ms,
+        "command_summary": job.command_summary,
+        "cwd": job.cwd,
+        "scope": job.scope,
+        "session_id": job.session_id,
         "status": status,
         "exit_code": exit_code,
         "terminated_reason": terminated_reason,

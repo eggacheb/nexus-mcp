@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::command_policy;
@@ -24,7 +24,7 @@ pub(crate) const POLL_INTERVAL_MS: u64 = 10;
 /// bash 主进程退出后等待 stdout/stderr 读取线程排空的共享宽限期（防孙进程继承管道句柄卡死）
 const BASH_READER_GRACE_MS: u64 = 1_000;
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellSpec {
     pub kind: String,
     pub program: String,
@@ -45,6 +45,10 @@ pub(crate) struct BashRequest {
     pub(crate) policy: Option<command_policy::CommandPolicySpec>,
     #[serde(default)]
     pub(crate) kill_on_timeout: bool,
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
+    #[serde(default)]
+    pub(crate) session_id: Option<String>,
 }
 
 /// 跳过 PowerShell 脚本前导空白与注释（`#` 单行注释与 `<# ... #>` 块注释）。
@@ -466,6 +470,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
         Ok(dir) => dir,
         Err(response) => return response,
     };
+    let resolved_cwd = crate::sandbox::display_path(&work_dir).replace('\\', "/");
 
     let mut command = match build_shell_command(
         &request.shell.kind,
@@ -481,6 +486,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let started_at_ms = jobs::now_epoch_ms();
     let (mut child, job_guard) = match jobs::spawn_job_child(command) {
         Ok(pair) => pair,
         Err(err) => {
@@ -535,14 +541,18 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                         let promoted = jobs::registry()
                             .lock()
                             .expect("任务注册表锁不应中毒")
-                            .promote_running_bash(
+                            .promote_running_bash(jobs::PromotedBashJob {
                                 started_at,
-                                Arc::clone(&sink),
-                                c,
-                                done,
-                                g,
-                                command_summary.clone(),
-                            );
+                                started_at_ms,
+                                sink: Arc::clone(&sink),
+                                child: c,
+                                reader_done: done,
+                                job_guard: g,
+                                command_summary: command_summary.clone(),
+                                cwd: Some(resolved_cwd.clone()),
+                                scope: request.scope.clone(),
+                                session_id: request.session_id.clone(),
+                            });
                         match promoted {
                             Ok(job_id) => {
                                 // 在单次 sink.lock() 内原子拍取预览截断状态、预览正文、总字节数与总行数，
@@ -646,6 +656,7 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
                     exit_reason.clone(),
                     elapsed_ms,
                     command_summary,
+                    request.scope.clone(),
                 );
             json!({
                 "id": request.id,

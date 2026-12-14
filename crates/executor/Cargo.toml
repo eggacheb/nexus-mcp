@@ -3,7 +3,15 @@ name = "nexus-executor"
 version = "0.7.0"
 edition = "2024"
 license = "AGPL-3.0"
-description = "nexus-mcp 执行器：唯一的命令执行层，stdio 单行 JSON 协议"
+description = "nexus-mcp 执行器：进程内库 + stdio 单行 JSON 执行层"
+
+[lib]
+name = "nexus_executor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nexus-executor"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +27,7 @@ unicode-normalization = "0.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

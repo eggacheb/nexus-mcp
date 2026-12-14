@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 fn test_shell() -> Option<(&'static str, String)> {
     #[cfg(windows)]
     {
-        let path = std::env::var("NEXUS_GIT_BASH")
-            .unwrap_or_else(|_| r"C:\Program Files\Git\bin\bash.exe".into());
-        Path::new(&path).exists().then_some(("git-bash", path))
+        crate::jobs::tests::find_windows_git_bash().map(|path| ("git-bash", path))
     }
     #[cfg(not(windows))]
     {
