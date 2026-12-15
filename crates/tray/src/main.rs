@@ -209,6 +209,31 @@ fn poll_once(panel_port: u16, mcp_port: u16) -> MappedStatus {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn format_approval_balloon_body(mapped: &MappedStatus) -> String {
+    let cmd = mapped
+        .pending_approval_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("检测到高危命令执行请求");
+    let rule_tag = mapped
+        .pending_approval_rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("（规则 {r}）"))
+        .unwrap_or_default();
+    if mapped.pending_approvals_count > 1 {
+        format!(
+            "{cmd}{rule_tag} 等共 {} 项待确认，点击打开控制面板处理。",
+            mapped.pending_approvals_count
+        )
+    } else {
+        format!("{cmd}{rule_tag}，点击打开控制面板授权或拒绝。")
+    }
+}
+
 fn shutdown_server_slot(server: &Arc<Mutex<Option<ManagedServer>>>, include_tunnel: bool) {
     let timeout = shutdown_timeout();
     if let Ok(mut guard) = server.lock()
@@ -362,6 +387,11 @@ fn main() {
             tooltip: format!("nexus-mcp :{mcp_port} · 启动中…"),
             tunnel_configured: false,
             tunnel_running: false,
+            server_instance_key: String::new(),
+            pending_approvals_count: 0,
+            pending_approval_latest_seq: 0,
+            pending_approval_summary: None,
+            pending_approval_rule: None,
         }));
 
         let handle_for_ready = Arc::clone(&handle_slot);
@@ -386,8 +416,16 @@ fn main() {
                     *guard = Some(h.clone());
                 }
                 thread::spawn(move || {
+                    let mut last_notified_seq: u64 = 0;
+                    let mut last_instance_key = String::new();
                     while !stop_for_poll.load(Ordering::Relaxed) {
                         let mapped = poll_once(panel_port, mcp_port);
+                        if !mapped.server_instance_key.is_empty()
+                            && mapped.server_instance_key != last_instance_key
+                        {
+                            last_instance_key = mapped.server_instance_key.clone();
+                            last_notified_seq = 0;
+                        }
                         let auto_on = autostart::startup_dir()
                             .map(|d| autostart::is_enabled_in(&d))
                             .unwrap_or(false);
@@ -395,7 +433,19 @@ fn main() {
                             *st = mapped.clone();
                         }
                         h.update(to_tray_ui_state(&mapped, auto_on));
-                        for _ in 0..50 {
+                        if mapped.pending_approvals_count == 0
+                            && mapped.pending_approval_latest_seq == 0
+                        {
+                            last_notified_seq = 0;
+                        } else if mapped.pending_approvals_count > 0
+                            && mapped.pending_approval_latest_seq > last_notified_seq
+                        {
+                            last_notified_seq = mapped.pending_approval_latest_seq;
+                            let body = format_approval_balloon_body(&mapped);
+                            h.notify_approval("Nexus MCP 高危命令待授权", &body);
+                        }
+                        let ticks = if mapped.pending_approvals_count > 0 { 15 } else { 30 };
+                        for _ in 0..ticks {
                             if stop_for_poll.load(Ordering::Relaxed) {
                                 return;
                             }

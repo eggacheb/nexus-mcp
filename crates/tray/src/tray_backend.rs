@@ -42,6 +42,7 @@ pub enum TrayCommand {
 
 pub trait TrayHandleBackend: Send + Sync {
     fn update(&self, state: TrayUiState);
+    fn notify_approval(&self, title: &str, body: &str);
     fn quit(&self);
 }
 
@@ -57,6 +58,10 @@ impl TrayHandle {
 
     pub fn update(&self, state: TrayUiState) {
         self.inner.update(state);
+    }
+
+    pub fn notify_approval(&self, title: &str, body: &str) {
+        self.inner.notify_approval(title, body);
     }
 
     pub fn quit(&self) {

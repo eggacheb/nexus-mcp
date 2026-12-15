@@ -1,4 +1,4 @@
-//! Windows 原生系统托盘（Shell_NotifyIconW + 隐藏消息窗口 + 内存状态灯 HICON）。
+//! Windows 原生系统托盘（Shell_NotifyIconW + 隐藏消息窗口 + 内存状态灯 HICON + 高危命令气泡提醒）。
 
 use std::cell::RefCell;
 use std::ptr;
@@ -10,8 +10,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -19,12 +19,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_QUIT: u32 = WM_APP + 3;
+const WM_TRAY_BALLOON: u32 = WM_APP + 4;
+const NIN_BALLOON_CLICK: u32 = WM_USER + 5;
 const TRAY_UID: u32 = 1;
 
 pub const CMD_OPEN_PANEL: u16 = 1001;
@@ -35,6 +37,11 @@ pub const CMD_TOGGLE_AUTOSTART: u16 = 1005;
 pub const CMD_EXIT: u16 = 1006;
 
 pub use crate::tray_backend::{TrayColor, TrayCommand, TrayUiState};
+
+struct BalloonPayload {
+    title: String,
+    body: String,
+}
 
 struct WindowCtx {
     state: TrayUiState,
@@ -57,21 +64,28 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> HICON {
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = SIZE;
-    bmi.bmiHeader.biHeight = -SIZE; // top-down
+    bmi.bmiHeader.biHeight = -SIZE;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
     let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-    // SAFETY: bmi 已初始化，bits 接收分配的像素缓冲指针
-    let hbm_color =
-        unsafe { CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
+    let hbm_color = unsafe {
+        CreateDIBSection(
+            ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        )
+    };
     if hbm_color.is_null() || bits.is_null() {
         return ptr::null_mut();
     }
 
-    // SAFETY: CreateDIBSection 分配了 SIZE * SIZE * 4 字节
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (SIZE * SIZE * 4) as usize) };
+    let pixels =
+        unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (SIZE * SIZE * 4) as usize) };
     let center = 7.5f32;
     let radius = 6.2f32;
     for y in 0..SIZE {
@@ -88,7 +102,6 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> HICON {
                 0u8
             };
             let idx = ((y * SIZE + x) * 4) as usize;
-            // 预乘 alpha BGRA
             pixels[idx] = ((b as u16 * alpha as u16) / 255) as u8;
             pixels[idx + 1] = ((g as u16 * alpha as u16) / 255) as u8;
             pixels[idx + 2] = ((r as u16 * alpha as u16) / 255) as u8;
@@ -96,9 +109,7 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> HICON {
         }
     }
 
-    // 1bpp 掩码全 0（alpha 通道驱动透明）
     let mask_bytes = [0u8; 32];
-    // SAFETY: 16x16 1bpp 位图大小足够
     let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask_bytes.as_ptr() as *const _) };
     let icon_info = ICONINFO {
         fIcon: 1,
@@ -107,7 +118,6 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> HICON {
         hbmMask: hbm_mask,
         hbmColor: hbm_color,
     };
-    // SAFETY: icon_info 指向有效位图句柄
     let hicon = unsafe { CreateIconIndirect(&icon_info) };
     unsafe {
         DeleteObject(hbm_color);
@@ -124,9 +134,10 @@ fn color_index(c: TrayColor) -> usize {
     }
 }
 
-fn fill_tip(buf: &mut [u16; 128], text: &str) {
+fn fill_wide_buf(buf: &mut [u16], text: &str) {
     buf.fill(0);
-    for (dst, src) in buf.iter_mut().take(127).zip(text.encode_utf16()) {
+    let cap = buf.len().saturating_sub(1);
+    for (dst, src) in buf.iter_mut().take(cap).zip(text.encode_utf16()) {
         *dst = src;
     }
 }
@@ -139,10 +150,26 @@ fn apply_notify_icon(hwnd: HWND, action: u32, icon: HICON, tooltip: &str) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = icon;
-    fill_tip(&mut nid.szTip, tooltip);
-    // SAFETY: nid 字段与 cbSize 完整有效
+    fill_wide_buf(&mut nid.szTip, tooltip);
     unsafe {
         Shell_NotifyIconW(action, &nid);
+    }
+}
+
+fn show_balloon_notification(hwnd: HWND, icon: HICON, tooltip: &str, title: &str, body: &str) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = icon;
+    nid.dwInfoFlags = NIIF_WARNING;
+    fill_wide_buf(&mut nid.szTip, tooltip);
+    fill_wide_buf(&mut nid.szInfoTitle, title);
+    fill_wide_buf(&mut nid.szInfo, body);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -234,7 +261,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TRAY_ICON => {
             let event = (lparam & 0xFFFF) as u32;
-            if event == WM_LBUTTONDBLCLK {
+            if event == WM_LBUTTONDBLCLK || event == NIN_BALLOON_CLICK {
                 CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow().as_ref() {
                         (ctx.on_command)(TrayCommand::OpenPanel);
@@ -269,13 +296,28 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TRAY_UPDATE => {
-            // SAFETY: lparam 由 TrayHandle::update 通过 Box::into_raw 传入，此处唯一接管释放
             let boxed = unsafe { Box::from_raw(lparam as *mut TrayUiState) };
             CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
                     ctx.state = *boxed;
                     let icon = ctx.icons[color_index(ctx.state.color)];
                     apply_notify_icon(hwnd, NIM_MODIFY, icon, &ctx.state.tooltip);
+                }
+            });
+            0
+        }
+        WM_TRAY_BALLOON => {
+            let boxed = unsafe { Box::from_raw(lparam as *mut BalloonPayload) };
+            CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow().as_ref() {
+                    let icon = ctx.icons[color_index(ctx.state.color)];
+                    show_balloon_notification(
+                        hwnd,
+                        icon,
+                        &ctx.state.tooltip,
+                        &boxed.title,
+                        &boxed.body,
+                    );
                 }
             });
             0
@@ -308,8 +350,20 @@ impl TrayHandle {
         let raw = Box::into_raw(Box::new(state)) as LPARAM;
         unsafe {
             if PostMessageW(self.0 as HWND, WM_TRAY_UPDATE, 0, raw) == 0 {
-                // 投递失败时回收内存，避免泄漏
                 drop(Box::from_raw(raw as *mut TrayUiState));
+            }
+        }
+    }
+
+    pub fn notify_approval(&self, title: &str, body: &str) {
+        let payload = BalloonPayload {
+            title: title.to_string(),
+            body: body.to_string(),
+        };
+        let raw = Box::into_raw(Box::new(payload)) as LPARAM;
+        unsafe {
+            if PostMessageW(self.0 as HWND, WM_TRAY_BALLOON, 0, raw) == 0 {
+                drop(Box::from_raw(raw as *mut BalloonPayload));
             }
         }
     }
@@ -326,12 +380,15 @@ impl crate::tray_backend::TrayHandleBackend for TrayHandle {
         TrayHandle::update(self, state);
     }
 
+    fn notify_approval(&self, title: &str, body: &str) {
+        TrayHandle::notify_approval(self, title, body);
+    }
+
     fn quit(&self) {
         TrayHandle::quit(self);
     }
 }
 
-/// 在当前线程创建隐藏窗口、挂载系统托盘并运行 Win32 消息循环，直到收到 quit()。
 pub fn run_tray_loop(
     initial: TrayUiState,
     on_ready: impl FnOnce(TrayHandle),
@@ -379,9 +436,9 @@ pub fn run_tray_loop(
     }
 
     let icons = [
-        create_circle_icon(22, 163, 74),  // 绿 #16a34a
-        create_circle_icon(217, 119, 6),  // 黄 #d97706
-        create_circle_icon(220, 38, 38),  // 红 #dc2626
+        create_circle_icon(22, 163, 74),
+        create_circle_icon(217, 119, 6),
+        create_circle_icon(220, 38, 38),
     ];
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
 

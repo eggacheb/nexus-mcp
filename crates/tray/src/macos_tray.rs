@@ -3,6 +3,7 @@
 //! 在 `StartCause::Init` 阶段创建菜单栏图标与 6 项菜单，通过内存合成的 36×36 RGBA 模板图标
 //! 自动适配浅色/深色菜单栏，并由后台轮询线程经 `EventLoopProxy` 推送状态更新。
 
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use tao::event::{Event, StartCause};
@@ -29,9 +30,35 @@ struct MacosTrayHandle {
     proxy: EventLoopProxy<UserEvent>,
 }
 
+fn escape_applescript_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
 impl TrayHandleBackend for MacosTrayHandle {
     fn update(&self, state: TrayUiState) {
         let _ = self.proxy.send_event(UserEvent::Update(state));
+    }
+
+    fn notify_approval(&self, title: &str, body: &str) {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            escape_applescript_str(body),
+            escape_applescript_str(title)
+        );
+        if let Ok(mut child) = Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 
     fn quit(&self) {
