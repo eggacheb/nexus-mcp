@@ -10,13 +10,14 @@ use crate::output_store::OutputSink;
 
 use super::{
     Job, JobGuard, JobKillRequest, JobStartRequest, JobState, READER_GRACE_MS, normalize_scope,
-    now_epoch_ms, redact_command_summary, spawn_job_child,
+    now_epoch_ms, redact_command, redact_command_summary, spawn_job_child,
 };
 
 pub(super) struct SpawnedJob {
     pub(super) pid: u32,
     pub(super) started_at_ms: u64,
     pub(super) command_summary: String,
+    pub(super) command: String,
     pub(super) cwd: String,
     pub(super) scope: Option<String>,
     pub(super) session_id: Option<String>,
@@ -33,6 +34,7 @@ pub(super) fn prepare_job_command(request: &JobStartRequest) -> Result<(Command,
         &request.command,
         &request.shell.kind,
         id,
+        request.approved_by_user,
     ) {
         return Err(response);
     }
@@ -77,6 +79,7 @@ pub(super) fn spawn_job_process(
         pid,
         started_at_ms,
         command_summary: redact_command_summary(&request.command),
+        command: redact_command(&request.command),
         cwd: resolved_cwd,
         scope: normalize_scope(request.scope.as_deref()).map(String::from),
         session_id: normalize_scope(request.session_id.as_deref()).map(String::from),
@@ -116,12 +119,10 @@ pub(super) fn terminate_single_job(job: &Job, request: &JobKillRequest) -> Value
     })
 }
 
-
 pub(super) fn monitor(job: Arc<Job>) {
     let raw_status = loop {
         thread::sleep(Duration::from_millis(crate::shell_ops::POLL_INTERVAL_MS));
         let Ok(mut guard) = job.child.lock() else {
-            // 锁中毒说明注册表侧已经放弃这个任务，监控线程直接退出
             return;
         };
         let Some(child) = guard.as_mut() else {
@@ -134,8 +135,6 @@ pub(super) fn monitor(job: Arc<Job>) {
         }
     };
 
-    // 输出泵在子进程退出后很快收到 EOF 并发完成信号；宽限内收不到（泄漏的
-    // 孙进程握着管道写端）就放弃等待，信号通道随 receiver 一起丢弃
     let done: Vec<mpsc::Receiver<()>> = job
         .reader_done
         .lock()

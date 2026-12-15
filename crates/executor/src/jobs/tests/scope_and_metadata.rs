@@ -289,6 +289,7 @@ fn readonly_archive_inherits_scope_isolation() {
         None,
         12,
         "echo archived".into(),
+        "echo archived --full".into(),
         Some("proj-a".into()),
     );
 

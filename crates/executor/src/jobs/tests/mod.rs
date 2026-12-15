@@ -104,6 +104,7 @@ pub(super) fn start_request_with_scope(
         policy: None,
         scope: scope.map(String::from),
         session_id: None,
+        approved_by_user: false,
     }
 }
 

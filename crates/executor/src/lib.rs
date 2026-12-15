@@ -32,8 +32,11 @@ use std::sync::atomic::AtomicBool;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-pub use command_policy::{CommandPolicySpec, OnUnmatched};
-pub use jobs::kill_all_running_jobs;
+pub use command_policy::{
+    AskHit, CommandPolicySpec, Decision as CommandPolicyDecision, OnUnmatched, TargetPlatform,
+    evaluate_for_platform as evaluate_command_for_platform,
+};
+pub use jobs::{kill_all_running_jobs, redact_command, redact_command_summary, seed_job_sequence};
 pub use node_ops::{
     CompiledPathPolicy, PathGrant, VerifiedReadStream, VerifiedWriteStreamTarget,
     commit_verified_write_stream, open_verified_file_for_stream, prepare_verified_write_for_stream,

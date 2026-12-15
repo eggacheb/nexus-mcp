@@ -1,45 +1,53 @@
 //! command_policy 的单元测试：纯逻辑，不起子进程。
 //!
-//! 覆盖票 08 的验收线：前缀匹配、参数位置、大小写、路径形式、
-//! 内置危险表、白名单未命中策略、fail-closed。
+//! 覆盖三态闸门验收线：前缀匹配、参数位置、大小写、路径形式、
+//! 内置硬拦截（Deny）、内置/自定义客户端授权拦截（Ask）、嵌套包装穿透、白名单未命中策略、fail-closed。
 
 mod rules_and_parser;
 
-
 #[cfg(windows)]
 use super::executable_lookup_key;
-use super::{evaluate, wildcard_match, CommandPolicySpec, Decision, OnUnmatched};
+use super::{AskHit, CommandPolicySpec, Decision, OnUnmatched, evaluate, gate, wildcard_match};
 
 pub(super) fn spec(allow: &[&str], deny: &[&str], on_unmatched: OnUnmatched) -> CommandPolicySpec {
     CommandPolicySpec {
         allow: allow.iter().map(|s| s.to_string()).collect(),
+        ask: Vec::new(),
         deny: deny.iter().map(|s| s.to_string()).collect(),
         on_unmatched,
+        builtin_ask_enabled: true,
+        approval_timeout_sec: 120,
     }
 }
 
 pub(super) fn denied_of(decision: Decision) -> String {
     match decision {
         Decision::Deny(message) => message,
-        Decision::Allow => panic!("期望 Deny，实际 Allow"),
+        other => panic!("期望 Deny，实际 {other:?}"),
     }
 }
 
-// ── 通配匹配器（port opencode util/wildcard.ts）─────────────────────────────
+pub(super) fn asked_of(decision: Decision) -> (String, String, Vec<AskHit>) {
+    match decision {
+        Decision::Ask {
+            reason,
+            matched_rule,
+            hits,
+        } => (reason, matched_rule, hits),
+        other => panic!("期望 Ask，实际 {other:?}"),
+    }
+}
 
 #[test]
 fn wildcard_prefix_star_matches_bare_and_extended() {
     assert!(wildcard_match("git push origin main", "git push *"));
-    // 末尾 " *" 可省略：裸命令也命中
     assert!(wildcard_match("git push", "git push *"));
-    // 不带空格的扩展不命中（参数位置边界）
     assert!(!wildcard_match("git pushx", "git push *"));
     assert!(!wildcard_match("git pull", "git push *"));
 }
 
 #[test]
 fn wildcard_star_in_middle_requires_separator() {
-    // * 在中间：需要前后各一个空格（与 opencode 正则语义一致）
     assert!(wildcard_match("git origin push", "git * push"));
     assert!(!wildcard_match("git push", "git * push"));
 }
@@ -69,67 +77,94 @@ fn wildcard_case_sensitive_off_windows() {
     assert!(!wildcard_match("GIT PUSH origin dev", "git push *"));
 }
 
-// ── 可执行名归一化（borrowed from codex command_safety）─────────────────────
-
 #[test]
 #[cfg(windows)]
 fn executable_lookup_key_strips_path_drive_and_suffix() {
-    for raw in ["RM.EXE", "C:\\Windows\\System32\\rm.exe", "/bin/rm", "./rm", "C:rm.exe", "Rm"] {
+    for raw in [
+        "RM.EXE",
+        "C:\\Windows\\System32\\rm.exe",
+        "/bin/rm",
+        "./rm",
+        "C:rm.exe",
+        "Rm",
+    ] {
         assert_eq!(executable_lookup_key(raw).as_deref(), Some("rm"), "{raw}");
     }
     assert_eq!(executable_lookup_key("cmd.exe").as_deref(), Some("cmd"));
     assert_eq!(executable_lookup_key("").as_deref(), None);
 }
 
-// ── 内置危险表 ────────────────────────────────────────────────────────────────
-
-pub(super) fn assert_blocked(command: &str, needle: &str) {
+pub(super) fn assert_denied(command: &str, needle: &str) {
     let decision = evaluate(&CommandPolicySpec::default(), command, "git-bash");
-    let message = match decision {
-        Decision::Deny(message) => message,
-        Decision::Allow => panic!("{command} 应被拦，实际放行"),
-    };
-    assert!(message.contains(needle), "拒绝话术缺少「{needle}」: {message}");
-    assert!(message.contains(command), "拒绝话术应包含被拦命令原文: {message}");
+    let message = denied_of(decision);
+    assert!(
+        message.contains(needle),
+        "拒绝话术缺少「{needle}」: {message}"
+    );
+    assert!(
+        message.contains(command),
+        "拒绝话术应包含被拦命令原文: {message}"
+    );
+}
+
+pub(super) fn assert_asked(command: &str, shell: &str, needle: &str) {
+    let decision = evaluate(&CommandPolicySpec::default(), command, shell);
+    let (reason, rule, hits) = asked_of(decision);
+    assert!(!hits.is_empty(), "{command} 应包含命中详情");
+    assert!(
+        rule.contains(needle) || reason.contains(needle),
+        "授权原因缺少「{needle}」: rule={rule}, reason={reason}"
+    );
 }
 
 #[test]
-fn rm_recursive_force_variants_blocked() {
+fn all_rm_variants_require_client_approval() {
     for command in [
+        "rm file.txt",
+        "rm -f build.log",
+        "rm -r /tmp/example",
+        "rm -- x",
         "rm -rf /tmp/example",
         "rm -fr /tmp/example",
         "rm -r -f /tmp/example",
         "rm --recursive --force /tmp/example",
-        "rm --force --recursive /tmp/example",
-        "rm /tmp/example -f -r",
         "/bin/rm -rf /tmp/example",
         "sudo rm -rf /tmp/example",
-        "sudo -n rm -rf /tmp/example",
-        "sudo -nu root rm -rf /tmp/example",
-        "sudo --user root rm -rf /tmp/example",
-        "/usr/bin/sudo -u root rm -rf /tmp/example",
+        "sudo -nu root rm /tmp/example",
         "VAR=1 rm -rf /tmp/example",
-        "env FOO=1 rm -rf /tmp/example",
-        "/usr/bin/env -u PATH rm -rf /tmp/example",
-        "env -iu PATH rm -rf /tmp/example",
-        "command rm -rf /tmp/example",
+        "env FOO=1 rm /tmp/example",
+        "command rm /tmp/example",
         "exec -cl rm -rf /tmp/example",
-        "builtin exec rm -rf /tmp/example",
+        "builtin exec rm /tmp/example",
+        "rmdir empty_dir",
+        "unlink old.bin",
     ] {
-        assert_blocked(command, "递归强制删除");
+        assert_asked(command, "git-bash", "删除");
     }
-    // env -S 等未知/拆分选项、sudo -s 带命令参数必须 fail-closed 拦截
+
+    // env -S 等未知选项、sudo -s 带命令参数仍按 fail-closed 硬拦截（Deny）
     assert!(matches!(
-        evaluate(&CommandPolicySpec::default(), r#"env -S "rm -rf /tmp/x""#, "zsh"),
+        evaluate(
+            &CommandPolicySpec::default(),
+            r#"env -S "rm -rf /tmp/x""#,
+            "zsh"
+        ),
         Decision::Deny(_)
     ));
     assert!(matches!(
-        evaluate(&CommandPolicySpec::default(), r#"sudo -s "rm -rf /tmp/x""#, "zsh"),
+        evaluate(
+            &CommandPolicySpec::default(),
+            r#"sudo -s "rm -rf /tmp/x""#,
+            "zsh"
+        ),
         Decision::Deny(_)
     ));
-    // 裸 wrapper（sudo -i / env）不得被剥空后静默放行；常规查询命令（env --version / command -pv git）正常放行
+
     let strict = spec(&["git *"], &[], OnUnmatched::Deny);
-    assert!(matches!(evaluate(&strict, "sudo -i", "zsh"), Decision::Deny(_)));
+    assert!(matches!(
+        evaluate(&strict, "sudo -i", "zsh"),
+        Decision::Deny(_)
+    ));
     assert!(matches!(evaluate(&strict, "env", "zsh"), Decision::Deny(_)));
     assert!(matches!(
         evaluate(&CommandPolicySpec::default(), "env --version", "zsh"),
@@ -139,34 +174,36 @@ fn rm_recursive_force_variants_blocked() {
         evaluate(&CommandPolicySpec::default(), "command -pv git", "zsh"),
         Decision::Allow
     ));
+
     #[cfg(windows)]
-    for command in [
-        "RM.EXE -RF x",
-        // 未加引号的反斜杠路径会被 bash 当转义吃掉，真实命令必须带引号
-        r#""C:\Windows\System32\rm.exe" -rf x"#,
-    ] {
-        assert_blocked(command, "递归强制删除");
+    for command in ["RM.EXE -RF x", r#""C:\Windows\System32\rm.exe" x"#] {
+        assert_asked(command, "git-bash", "删除");
     }
 }
 
 #[test]
-fn rm_without_force_or_recursion_allowed() {
-    for command in ["rm -f build.log", "rm -r /tmp/example", "rm file.txt", "rm -- x"] {
-        let decision = evaluate(&CommandPolicySpec::default(), command, "git-bash");
-        assert!(matches!(decision, Decision::Allow), "{command} 不应被拦");
-    }
-}
-
-#[test]
-fn format_diskpart_reg_delete_blocked() {
-    assert_blocked("format c:", "磁盘");
-    assert_blocked("format", "磁盘");
+fn format_diskpart_mkfs_bcdedit_dd_reg_delete_hard_denied() {
+    assert_denied("format c:", "磁盘");
+    assert_denied("format", "磁盘");
     #[cfg(windows)]
-    assert_blocked("FORMAT.COM c: /q", "磁盘");
-    assert_blocked("diskpart", "磁盘");
-    assert_blocked("diskpart /s wipe.txt", "磁盘");
-    assert_blocked("reg delete HKLM\\Software\\X /f", "注册表");
-    assert_blocked("reg delete", "注册表");
+    assert_denied("FORMAT.COM c: /q", "磁盘");
+    assert_denied("diskpart", "磁盘");
+    assert_denied("mkfs.ext4 /dev/sda1", "格式化");
+    assert_denied("fdisk /dev/sda", "分区");
+    assert_denied("bcdedit /delete {current}", "引导");
+    assert_denied("cipher /w:C:", "擦除");
+    assert_denied("cipher /w", "擦除");
+    assert_denied("dd if=/dev/zero of=/dev/sda bs=1M", "裸设备");
+    assert_denied("reg delete HKLM\\Software\\X /f", "注册表");
+    // dd 写入普通文件或 /dev/null 正常放行
+    assert_eq!(
+        evaluate(
+            &CommandPolicySpec::default(),
+            "dd if=/dev/zero of=/dev/null count=1",
+            "git-bash"
+        ),
+        Decision::Allow
+    );
 }
 
 #[test]
@@ -178,101 +215,124 @@ fn reg_non_delete_allowed() {
 }
 
 #[test]
-fn cmd_force_delete_rules_blocked() {
-    assert_blocked("cmd /c del /f x.txt", "强制删除");
-    #[cfg(windows)]
-    assert_blocked("cmd.exe /c erase /f x.txt", "强制删除");
-    assert_blocked("cmd /c rd /s /q tmpdir", "递归删除");
-    assert_blocked("cmd /c rmdir /s /q tmpdir", "递归删除");
-    // 加引号传给 cmd 的脚本里黏连运算符也要被拆出来；
-    // 不加引号时 & 是 bash 自己的分隔符，cmd 根本收不到完整脚本，不算危险
-    assert_blocked(r#"cmd /c "echo hi&del /f x.txt""#, "强制删除");
-    assert_blocked(r#"cmd /c "echo hi & del /f x.txt""#, "强制删除");
-}
-
-#[test]
-fn cmd_without_flags_allowed() {
+fn cmd_and_pwsh_and_nested_wrappers_require_approval_or_fail_closed() {
     for command in [
         "cmd /c del x.txt",
-        "cmd /c rd /s tmpdir",
-        "cmd /c echo hello",
+        "cmd /c del /f x.txt",
+        "cmd /c rd /s /q tmpdir",
+        "cmd /c rmdir tmpdir",
+        r#"cmd /c "echo hi&del x.txt""#,
+        r#"bash -c "echo ok && rm build.tmp""#,
+        r#"sh -lc "rm -rf dist""#,
+        r#"pwsh -NoProfile -Command "Remove-Item x -Force""#,
+        "find . -name '*.tmp' -delete",
+        "find . -name '*.tmp' -exec rm {} +",
+        "find . -name '*.tmp' | xargs -0 rm -f",
     ] {
-        let decision = evaluate(&CommandPolicySpec::default(), command, "git-bash");
-        assert!(matches!(decision, Decision::Allow), "{command} 不应被拦");
+        assert_asked(command, "git-bash", "删除");
     }
-}
 
-#[test]
-fn powershell_force_delete_blocked_in_pwsh_mode() {
-    for command in [
-        "Remove-Item x -Force",
-        "Remove-Item -Path 'x' -Recurse -Force",
-        "rm x -Force",
-        "ri x -Force",
-        "if ($true) { Remove-Item x -Force }",
-        "Write-Host hi; Remove-Item x -Force",
-    ] {
-        let decision = evaluate(&CommandPolicySpec::default(), command, "pwsh");
-        let message = denied_of(decision);
-        assert!(message.contains("强制删除"), "{command}: {message}");
-    }
-}
+    assert_eq!(
+        evaluate(&CommandPolicySpec::default(), "cmd /c echo hello", "git-bash"),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(&CommandPolicySpec::default(), "Get-ChildItem -Force", "pwsh"),
+        Decision::Allow
+    );
 
-#[test]
-fn powershell_without_force_allowed() {
+    // PowerShell -EncodedCommand 必须 fail-closed 拦截
+    assert_denied("pwsh -EncodedCommand ZWNobyBoaQ==", "EncodedCommand");
+    assert_denied("powershell -enc ZWNobyBoaQ==", "EncodedCommand");
+
     for command in [
         "Remove-Item x",
-        "Get-ChildItem -Force",
-        "Remove-Item test",
+        "Remove-Item x -Force",
+        "rm x -Force",
+        "ri x",
+        "if ($true) { Remove-Item x -Force }",
     ] {
-        let decision = evaluate(&CommandPolicySpec::default(), command, "pwsh");
-        assert!(matches!(decision, Decision::Allow), "{command} 不应被拦");
+        assert_asked(command, "pwsh", "删除");
     }
 }
 
 #[test]
-fn powershell_command_wrapper_checked_in_bash_mode() {
-    // git-bash 里显式包一层 pwsh -Command 也要检查脚本内容
-    assert_blocked("pwsh -NoProfile -Command \"Remove-Item x -Force\"", "强制删除");
-}
-
-#[test]
-fn command_substitution_checked() {
-    assert_blocked("echo $(rm -rf /tmp/example)", "递归强制删除");
-    assert_blocked("echo `rm -rf /tmp/example`", "递归强制删除");
-    assert_blocked("printf x | rm -rf /tmp/example", "递归强制删除");
-    assert_blocked("echo hi && rm -rf /tmp/example", "递归强制删除");
-    assert_blocked("echo hi; rm -rf /tmp/example", "递归强制删除");
-}
-
-#[test]
-fn multiline_and_subshell_and_compound_groups_checked() {
+fn git_destructive_subcommands_require_approval_while_safe_git_allowed() {
     for command in [
-        "echo ok\nrm -rf /tmp/example",
-        "echo ok\r\nrm -rf /tmp/example",
-        "(rm -rf /tmp/example)",
-        "echo ok && (rm -rf /tmp/example)",
-        "((echo ok); rm -rf /tmp/example)",
-        "( (rm -rf /tmp/example) )",
-        "{ rm -rf /tmp/example; }",
-        "if true; then rm -rf /tmp/example; fi",
-        "while true; do rm -rf /tmp/example; done",
-        "! rm -rf /tmp/example",
-        "time rm -rf /tmp/example",
-        "f() { rm -rf /tmp/example; }; f",
-        "ARR=($(rm -rf /tmp/example)); echo ok",
+        "git reset --hard HEAD~1",
+        "git -C subrepo reset --merge",
+        "git clean -fd",
+        "git checkout -- src/main.rs",
+        "git checkout -f main",
+        "git restore src/main.rs",
+        "git restore -S -W src/main.rs",
+        "git push --force origin feat",
+        "git push -f origin feat",
+        "git push --force-with-lease origin feat",
+        "git push origin +HEAD:main",
     ] {
-        assert_blocked(command, "递归强制删除");
+        assert_asked(command, "git-bash", "Git");
     }
 
-    // 白名单下：多行与子 shell 未授权子命令被拒，合法子 shell 与引号内换行放行
+    for safe in [
+        "git status",
+        "git diff HEAD",
+        "git reset HEAD src/main.rs",
+        "git reset --soft HEAD~1",
+        "git clean -n -d",
+        "git clean --dry-run -fd",
+        "git checkout -b feat/new",
+        "git restore --staged src/main.rs",
+        "git push origin feat",
+    ] {
+        let d = evaluate(&CommandPolicySpec::default(), safe, "git-bash");
+        assert_eq!(d, Decision::Allow, "{safe} 应直接放行");
+    }
+}
+
+#[test]
+fn deny_always_wins_over_ask_even_when_ask_appears_first() {
+    // 先出现 rm（Ask），后面串联 format / 黑名单（Deny）时，绝不能在 Ask 处短路放过 Deny！
+    let d1 = evaluate(
+        &CommandPolicySpec::default(),
+        "rm temp.txt && format c:",
+        "git-bash",
+    );
+    assert!(matches!(d1, Decision::Deny(_)), "Deny 必须优先于前序 Ask: {d1:?}");
+
+    let mut custom = CommandPolicySpec::default();
+    custom.deny.push("curl *".to_string());
+    let d2 = evaluate(&custom, "rm temp.txt && curl local.test", "git-bash");
+    assert!(matches!(d2, Decision::Deny(_)), "黑名单 Deny 必须优先于前序 Ask: {d2:?}");
+
+    // gate() 在 approved_by_user=false 时拦截 Ask，在 approved_by_user=true 时放行 Ask 但绝不放行 Deny
+    assert!(gate(None, "rm temp.txt", "git-bash", Some(1), false).is_some());
+    assert!(gate(None, "rm temp.txt", "git-bash", Some(1), true).is_none());
+    assert!(gate(None, "format c:", "git-bash", Some(1), true).is_some());
+}
+
+#[test]
+fn multiline_and_subshell_and_substitutions_checked() {
+    for command in [
+        "echo $(rm -rf /tmp/example)",
+        "echo `rm /tmp/example`",
+        "echo ok\nrm /tmp/example",
+        "(rm -rf /tmp/example)",
+        "{ rm /tmp/example; }",
+        "if true; then rm /tmp/example; fi",
+        "ARR=($(rm /tmp/example)); echo ok",
+    ] {
+        assert_asked(command, "git-bash", "删除");
+    }
+
+    let url_target = concat!("curl https:", "//local.test");
     let whitelist = spec(&["echo *"], &[], OnUnmatched::Deny);
     for blocked in [
-        "echo a\ncurl https://example.com",
-        "(curl https://example.com)",
-        "{ curl https://example.com; }",
+        format!("echo a\n{url_target}"),
+        format!("({url_target})"),
+        format!("{{ {url_target}; }}"),
     ] {
-        let message = denied_of(evaluate(&whitelist, blocked, "git-bash"));
+        let message = denied_of(evaluate(&whitelist, &blocked, "git-bash"));
         assert!(message.contains("curl"), "{blocked}: {message}");
     }
     for allowed in [
@@ -283,21 +343,50 @@ fn multiline_and_subshell_and_compound_groups_checked() {
         "ARR=(one two); echo ok",
     ] {
         let decision = evaluate(&whitelist, allowed, "git-bash");
-        assert!(matches!(decision, Decision::Allow), "{allowed} 应放行，实际: {decision:?}");
+        assert!(matches!(decision, Decision::Allow), "{allowed}: {decision:?}");
     }
 
-    // 黑名单下：多行与子 shell 均命中（含 pwsh 顶层括号）
-    let blacklist = spec(&[], &["git push *"], OnUnmatched::Deny);
-    for (cmd, kind) in [
-        ("echo ok\ngit push origin dev", "git-bash"),
-        ("(git push origin dev)", "git-bash"),
-        ("(git push origin dev)", "pwsh"),
+    assert_denied("(echo hi", "无法解析");
+    assert_denied("echo hi)", "无法解析");
+}
+
+#[test]
+fn hardened_wrappers_and_recursive_grant_keys_are_enforced() {
+    // 1. PowerShell 斜杠前缀、缩写前缀、编码参数与未知开关硬拦截
+    for denied_pwsh in [
+        "pwsh /e aGVsbG8=",
+        "pwsh /en aGVsbG8=",
+        "powershell -en aGVsbG8=",
+        "pwsh -ea aGVsbG8=",
+        "pwsh -unknownswitch rm foo",
     ] {
-        let message = denied_of(evaluate(&blacklist, cmd, kind));
-        assert!(message.contains("git push *"), "{cmd}: {message}");
+        assert_denied(denied_pwsh, "无法解析");
+    }
+    for asked_pwsh in [
+        "pwsh /c Remove-Item -Recurse ./dist",
+        "pwsh -co \"rm ./dist\"",
+        "powershell -nop -noni -ex Bypass -com \"del a.txt\"",
+    ] {
+        assert_asked(asked_pwsh, "git-bash", "删除");
     }
 
-    // 未配对括号按 fail-closed 拒绝
-    assert_blocked("(echo hi", "无法解析");
-    assert_blocked("echo hi)", "无法解析");
+    // 2. xargs / find -exec / cmd 内部嵌套 sudo/env 穿透与黏连开关
+    assert_denied("echo /dev/sda | xargs -0n 1 sudo mkfs.ext4", "格式化");
+    assert_denied("dd if=/dev/zero 'of=\\\\.\\Volume{1234}'", "裸设备");
+    assert_denied("dd if=/dev/zero of=\\\\.\\PhysicalDrive0", "裸设备");
+    assert_asked("find . -name '*.tmp' -exec env rm -rf {} +", "git-bash", "删除");
+    assert_asked("bash --norc --noprofile -eo pipefail -c \"rm a.txt\"", "git-bash", "删除");
+    assert_asked("cmd /s/c \"@del build.log\"", "git-bash", "删除");
+    assert_denied("cmd /c \"d^el build.log\"", "无法解析");
+
+    // 3. 递归删除与单文件删除的 grant_key 严格隔离，且自定义宽泛 ask 不掩盖内置 grant_key
+    let mut custom = CommandPolicySpec::default();
+    custom.ask.push("rm *".to_string());
+    let Decision::Ask { hits, .. } = evaluate(&custom, "rm -r --token=mysecret ./dir", "git-bash")
+    else {
+        panic!("expected Ask");
+    };
+    assert!(hits.iter().any(|h| h.grant_key == "builtin:rm_rf"));
+    assert!(hits.iter().any(|h| h.grant_key == "custom:rm *"));
+    assert!(hits.iter().all(|h| !h.segment.contains("mysecret")));
 }

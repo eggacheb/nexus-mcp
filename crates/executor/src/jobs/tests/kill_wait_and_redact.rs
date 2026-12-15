@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::jobs::{
-    JobOutputRequest, JobRegistry, handle_kill, handle_output, handle_start, redact_command_summary,
+    JobOutputRequest, JobRegistry, handle_kill, handle_output, handle_start, redact_command,
+    redact_command_summary,
 };
 use super::{kill_request, output_request, spawn_lock, start_request, wait_exited};
 
@@ -269,4 +270,37 @@ fn redact_command_summary_masks_secrets_and_authorization() {
     let s3 = redact_command_summary(&long_cmd);
     assert!(s3.ends_with("..."));
     assert!(s3.chars().count() <= 83);
+
+    // 完整命令脱敏：保留多行缩进与完整长度（>80 字符不截断），同时遮蔽敏感凭据
+    let multiline = format!(
+        "API_KEY=sk-live-999 \\\n  curl --token=tok_abc \\\n    {} \\\n    && echo {}",
+        concat!("https:", "//bob:pwd@local.test/v1"),
+        "x".repeat(200)
+    );
+    let full = redact_command(&multiline);
+    assert!(!full.contains("sk-live-999"));
+    assert!(!full.contains("tok_abc"));
+    assert!(!full.contains("bob:pwd"));
+    assert!(full.contains("API_KEY=[REDACTED]"));
+    assert!(full.contains("--token=[REDACTED]"));
+    assert!(full.contains(concat!("https:", "//[REDACTED]@local.test/v1")));
+    assert!(full.contains("\n  curl"), "应保留原始换行与 2 空格缩进: {full}");
+    assert!(full.contains(&"x".repeat(200)), "200 字符参数不应被截断");
+
+    // seed_sequence 保证重启后新任务序号单调递增不撞号
+    let mut seeded = JobRegistry::new_in_memory();
+    seeded.seed_sequence(40);
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::output_store::OutputSink::new(1024, None),
+    ));
+    let jid = seeded.register_readonly_archive(
+        sink,
+        Some(0),
+        None,
+        5,
+        "echo hi".into(),
+        "echo hi".into(),
+        None,
+    );
+    assert_eq!(jid, "job-41");
 }

@@ -37,7 +37,6 @@ pub struct JobRegistry {
     pub(super) max_running_jobs: usize,
     pub(super) output_dir: Option<PathBuf>,
     pub(super) jobs: HashMap<u64, Arc<Job>>,
-    /// 已退出任务的 id，按发现顺序排队，超出上限时从队首淘汰
     pub(super) finished: VecDeque<u64>,
 }
 
@@ -52,7 +51,6 @@ impl JobRegistry {
         }
     }
 
-    /// 供单测显式构造纯内存注册表，不受外部 `NEXUS_OUTPUT_DIR` 环境变量干扰。
     #[cfg(test)]
     pub fn new_in_memory() -> Self {
         Self {
@@ -64,7 +62,13 @@ impl JobRegistry {
         }
     }
 
-    /// 统计当前运行中的后台任务数（只读已完成归档与已退出任务不计入）。
+    /// 用持久化历史库中的最大序号预置计数器，防止进程重启后 `job-1` 与历史记录撞号。
+    pub fn seed_sequence(&mut self, min_seq: u64) {
+        if min_seq > self.next_id {
+            self.next_id = min_seq;
+        }
+    }
+
     pub fn running_count(&self) -> usize {
         self.jobs
             .values()
@@ -72,7 +76,6 @@ impl JobRegistry {
             .count()
     }
 
-    /// 启动后台任务（测试直调独立注册表时使用；生产入口请走锁外 spawn 的 `handle_start`）。
     #[cfg(test)]
     pub fn start(&mut self, request: &JobStartRequest) -> Value {
         let (command, resolved_cwd) = match prepare_job_command(request) {
@@ -90,7 +93,6 @@ impl JobRegistry {
         self.register_spawned_job(request.id, spawned)
     }
 
-    /// 格式化当前运行中任务清单（供并发上限报错附带，便于模型立刻 job_kill）。
     fn format_running_jobs_list(&self) -> String {
         let mut running: Vec<(u64, u64, String)> = self
             .jobs
@@ -152,6 +154,7 @@ impl JobRegistry {
             pid: Some(pid),
             origin: "job_start",
             command_summary: spawned.command_summary,
+            command: spawned.command,
             cwd: Some(spawned.cwd),
             scope: spawned.scope,
             session_id: spawned.session_id,
@@ -172,7 +175,6 @@ impl JobRegistry {
         })
     }
 
-    /// 将超时未结束的前景 `bash` 无缝移交为运行中的后台任务；若已达并发上限则原样退回句柄与运行中任务清单供调用方降级树杀。
     pub(crate) fn promote_running_bash(
         &mut self,
         promoted: PromotedBashJob,
@@ -191,6 +193,7 @@ impl JobRegistry {
             pid: Some(pid),
             origin: "promoted_bash",
             command_summary: promoted.command_summary,
+            command: promoted.command,
             cwd: promoted.cwd,
             scope: normalize_scope(promoted.scope.as_deref()).map(String::from),
             session_id: normalize_scope(promoted.session_id.as_deref()).map(String::from),
@@ -206,7 +209,7 @@ impl JobRegistry {
         Ok(format!("job-{job_id}"))
     }
 
-    /// 登记一条无运行进程的只读已完成归档（如 bash 大输出落盘），供模型用 `job_output` 分段回查。
+    #[allow(clippy::too_many_arguments)]
     pub fn register_readonly_archive(
         &mut self,
         sink: Arc<Mutex<OutputSink>>,
@@ -214,6 +217,7 @@ impl JobRegistry {
         terminated_reason: Option<String>,
         elapsed_ms: u64,
         command_summary: String,
+        command: String,
         scope: Option<String>,
     ) -> String {
         self.reconcile_finished();
@@ -225,6 +229,7 @@ impl JobRegistry {
             pid: None,
             origin: "output_archive",
             command_summary,
+            command,
             cwd: None,
             scope: normalize_scope(scope.as_deref()).map(String::from),
             session_id: None,
@@ -245,8 +250,6 @@ impl JobRegistry {
         format!("job-{job_id}")
     }
 
-    /// 生成当前运行中与近期已完成任务的精简概览（运行中排前，同类按 id 倒序）。
-    /// 当传入非空 `scope` 时，仅列出 `job.scope == req.scope` 的任务；未传时保持原有行为（列出全部）。
     pub(crate) fn snapshot_overview(&mut self, req_id: u64, scope: Option<&str>) -> Value {
         self.reconcile_finished();
         let filter_scope = normalize_scope(scope);
@@ -292,6 +295,7 @@ impl JobRegistry {
                         "elapsed_ms": elapsed_ms,
                         "total_bytes": total_bytes,
                         "command_summary": job.command_summary,
+                        "command": job.command,
                         "cwd": job.cwd,
                         "scope": job.scope,
                         "session_id": job.session_id,
@@ -299,7 +303,6 @@ impl JobRegistry {
                 )
             })
             .collect();
-        // 运行中排前，同类按 id 倒序（最新任务在前）
         items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         let running_count = items.iter().filter(|(is_running, _, _)| *is_running).count();
         let jobs_json: Vec<Value> = items.into_iter().map(|(_, _, v)| v).collect();
@@ -312,7 +315,6 @@ impl JobRegistry {
         })
     }
 
-    /// 读取任务输出（测试便捷入口；生产路径走 `handle_output` 在等待前释放注册表锁）。
     #[cfg(test)]
     pub fn output(&mut self, request: &JobOutputRequest) -> Value {
         let Some(raw_job_id) = request
@@ -333,7 +335,6 @@ impl JobRegistry {
         snapshot_job_output(&job, request, raw_job_id)
     }
 
-    /// 终止单个后台任务（测试直调独立注册表时使用；生产入口请走锁外树杀的 `handle_kill`）。
     #[cfg(test)]
     pub fn kill(&mut self, request: &JobKillRequest) -> Value {
         let job = match self.resolve_job(Some(request.id), &request.job_id, request.scope.as_deref()) {
@@ -343,7 +344,6 @@ impl JobRegistry {
         terminate_single_job(&job, request)
     }
 
-    /// 只读快照当前仍在运行的任务列表，供关停路径释放注册表锁后再执行同步树杀。
     fn snapshot_running_jobs(&self) -> Vec<Arc<Job>> {
         self.jobs
             .values()
@@ -352,8 +352,6 @@ impl JobRegistry {
             .collect()
     }
 
-    /// 服务退出清理：终止所有还在跑的后台任务，不留孤儿进程。
-    /// Windows 下即便这一步没跑到（执行器被硬杀），job 句柄随进程关闭也会杀树。
     #[cfg(test)]
     pub fn kill_all_running(&mut self) {
         for job in self.snapshot_running_jobs() {
@@ -361,9 +359,6 @@ impl JobRegistry {
         }
     }
 
-    /// 解析 job_id 并取出任务：output 与 kill 共用，保证错误形状完全一致。
-    /// 格式错误与「不存在」是两类错误，分别照旧给出原来的文案；
-    /// 当请求传了 `scope` 且与目标任务所属 `scope` 不匹配时拒绝访问，防止跨工作目标误查/误杀。
     pub(super) fn resolve_job(
         &mut self,
         id: Option<u64>,
@@ -396,11 +391,10 @@ impl JobRegistry {
         Ok(Arc::clone(job))
     }
 
-    /// 把已退出的任务登记进 finished 队列，并淘汰超出上限的最早记录，
-    /// 释放句柄与缓冲，长时间运行不累积内存。
-    /// 按 id 数序（即启动顺序）入队，保证淘汰的确实是最早的任务。
     pub(super) fn reconcile_finished(&mut self) {
-        for job_id in 1..=self.next_id {
+        let mut ids: Vec<u64> = self.jobs.keys().copied().collect();
+        ids.sort_unstable();
+        for job_id in ids {
             if self.finished.iter().any(|&seen| seen == job_id) {
                 continue;
             }
@@ -425,15 +419,18 @@ impl Default for JobRegistry {
     }
 }
 
-/// 进程级唯一注册表：由双车道并发访问，仅在查询/登记状态时短暂持锁。
 static JOB_REGISTRY: OnceLock<Mutex<JobRegistry>> = OnceLock::new();
 
 pub fn registry() -> &'static Mutex<JobRegistry> {
     JOB_REGISTRY.get_or_init(|| Mutex::new(JobRegistry::new()))
 }
 
-/// 关停期无锁树杀：仅在快照运行中任务列表时短暂持有注册表锁，释放锁后再逐个执行同步树杀，
-/// 避免 Unix 200ms SIGTERM 宽限期或 Windows taskkill 阻塞正在收尾的 bash / job_kill。
+pub fn seed_job_sequence(min_seq: u64) {
+    if let Ok(mut reg) = registry().lock() {
+        reg.seed_sequence(min_seq);
+    }
+}
+
 pub fn kill_all_running_jobs() {
     let running = registry()
         .lock()
@@ -443,4 +440,3 @@ pub fn kill_all_running_jobs() {
         job.terminate_tree();
     }
 }
-

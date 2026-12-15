@@ -47,8 +47,6 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
     reg.register_spawned_job(request.id, spawned)
 }
 
-/// 并发安全的 job_kill 入口：仅在查找任务句柄时短暂持有注册表锁，释放锁后再执行同步进程树树杀，
-/// 避免 Unix SIGTERM 200ms 宽限期或 Windows taskkill 阻塞其他车道请求（ADR-0011）。
 pub fn handle_kill(request: &JobKillRequest) -> Value {
     let job = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
@@ -68,6 +66,7 @@ pub(crate) struct PromotedBashJob {
     pub(crate) reader_done: Vec<mpsc::Receiver<()>>,
     pub(crate) job_guard: JobGuard,
     pub(crate) command_summary: String,
+    pub(crate) command: String,
     pub(crate) cwd: Option<String>,
     pub(crate) scope: Option<String>,
     pub(crate) session_id: Option<String>,
@@ -78,9 +77,6 @@ fn list_jobs_overview(req_id: u64, scope: Option<&str>) -> Value {
     reg.snapshot_overview(req_id, scope)
 }
 
-/// 并发安全的 job_output 入口：省略 job_id 时直接分流至独立概览子函数；
-/// 传入 job_id 时仅在查找任务时短暂持有注册表锁，等待阶段释放锁，
-/// 避免带 `wait_ms` 的查询阻塞 `job_start` / `job_kill` / 无等待 `job_output`。
 pub fn handle_output(request: &JobOutputRequest, cancel: &AtomicBool) -> Value {
     let Some(raw_job_id) = request
         .job_id
@@ -101,16 +97,12 @@ pub fn handle_output(request: &JobOutputRequest, cancel: &AtomicBool) -> Value {
     snapshot_job_output(&job, request, raw_job_id)
 }
 
-/// 当 `wait_ms > 0` 且任务仍在运行时短等待：
-/// - 默认（`wait_for_exit = false`）：请求偏移处已有新字节立刻返回；否则等待新输出（约 200ms 合并防抖）或退出；
-/// - `wait_for_exit = true`：忽略中途零碎输出，一直等到任务退出、取消令牌置位或 `wait_ms` 到期再返回。
 pub(super) fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cancel: &AtomicBool) {
     let wait_ms = request.wait_ms.unwrap_or(0).min(MAX_JOB_WAIT_MS);
     if wait_ms == 0 {
         return;
     }
     let requested_offset = request.offset.unwrap_or(0);
-    // 非 wait_for_exit 模式下，请求偏移处已有可读新字节时立刻返回，不进入防抖或等待循环
     if !request.wait_for_exit
         && job.sink.lock().expect("输出缓冲锁不应中毒").total_bytes() > requested_offset
     {
@@ -152,7 +144,6 @@ pub(super) fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cance
 }
 
 pub(super) fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_str: &str) -> Value {
-    // 先读任务状态再拍输出快照：若已 Exited 则输出已最终落定，末尾残缺 UTF-8 序列不再挂起等待
     let (is_running, status, exit_code, terminated_reason, elapsed_ms) = {
         let state = job.state.lock().expect("任务状态锁不应中毒").clone();
         match state {
@@ -186,6 +177,7 @@ pub(super) fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_
         "origin": job.origin,
         "started_at_ms": job.started_at_ms,
         "command_summary": job.command_summary,
+        "command": job.command,
         "cwd": job.cwd,
         "scope": job.scope,
         "session_id": job.session_id,
@@ -201,7 +193,6 @@ pub(super) fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_
     })
 }
 
-/// job_id 解析：接受 job_start 返回的 job-N，也容忍纯数字。
 pub(super) fn parse_job_id(raw: &str) -> Option<u64> {
     let text = raw.trim();
     let text = text.strip_prefix("job-").unwrap_or(text);
