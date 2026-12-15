@@ -1,0 +1,360 @@
+/* View A: Tool Call Cards Feed */
+.ws-tool-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 14px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-tool-card {
+  border-radius: 11px;
+  background: var(--vgo-surface-subtle);
+  border: 1px solid var(--vgo-border);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition:
+    border-color var(--vgo-fast) var(--vgo-ease),
+    background var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-tool-card:hover {
+  border-color: var(--vgo-border-strong);
+  background: var(--vgo-surface2);
+}
+
+/* Opaque mix against solid --vgo-danger prevents dark-mode rgba alpha dilution */
+.ws-tool-card.is-error {
+  border-color: color-mix(in srgb, var(--vgo-danger) 34%, var(--vgo-border));
+  background: color-mix(in srgb, var(--vgo-danger) 7%, var(--vgo-surface));
+}
+
+.ws-tool-card.is-running {
+  border-color: color-mix(in srgb, var(--vgo-accent) 42%, var(--vgo-border));
+}
+
+.ws-tool-card__head {
+  width: 100%;
+  min-height: 40px;
+  padding: 7px 13px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--vgo-text);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.ws-tool-card__head:focus-visible {
+  outline: 2px solid var(--vgo-accent);
+  outline-offset: -2px;
+}
+
+.ws-tool-status {
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ws-tool-status.is-ok {
+  color: var(--vgo-success);
+  background: var(--vgo-success-soft);
+}
+
+.ws-tool-status.is-error {
+  color: var(--vgo-danger);
+  background: var(--vgo-danger-soft);
+}
+
+@keyframes ws-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.ws-tool-status.is-running {
+  color: var(--vgo-accent);
+  background: var(--vgo-accent-soft);
+  animation: ws-pulse 1.2s ease-in-out infinite;
+}
+
+.ws-tool-time {
+  color: var(--vgo-text3);
+  font-size: 12.5px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-tool-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ws-tool-chip.cat-read {
+  color: var(--rail-blue);
+  background: var(--vgo-accent-soft);
+}
+
+.ws-tool-chip.cat-write {
+  color: var(--vgo-warning);
+  background: var(--vgo-warning-soft);
+}
+
+.ws-tool-chip.cat-exec {
+  color: var(--vgo-cyan);
+  background: var(--vgo-cyan-soft);
+}
+
+.ws-tool-chip.cat-bind {
+  color: var(--vgo-success);
+  background: var(--vgo-success-soft);
+}
+
+.ws-tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vgo-text);
+}
+
+.ws-tool-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ws-tool-ms {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--vgo-surface3);
+  color: var(--vgo-text2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-tool-ms.is-fast { color: var(--vgo-success); background: var(--vgo-success-soft); }
+.ws-tool-ms.is-mid { color: var(--vgo-warning); background: var(--vgo-warning-soft); }
+.ws-tool-ms.is-slow { color: var(--vgo-danger); background: var(--vgo-danger-soft); }
+
+.ws-tool-chev {
+  color: var(--vgo-text3);
+  display: inline-flex;
+  transition:
+    transform var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-tool-chev.is-open {
+  transform: rotate(180deg);
+  color: var(--vgo-text);
+}
+
+.ws-tool-card__body {
+  background: var(--vgo-surface);
+  border-top: 1px solid var(--vgo-border);
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-tool-timeline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--vgo-text3);
+}
+
+.ws-tool-panes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.ws-tool-pane {
+  display: flex;
+  flex-direction: column;
+  border-radius: 9px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface2);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.ws-tool-pane.is-err {
+  border-color: color-mix(in srgb, var(--vgo-danger) 32%, var(--vgo-border));
+  background: color-mix(in srgb, var(--vgo-danger) 8%, var(--vgo-surface));
+}
+
+.ws-tool-pane__head {
+  height: 30px;
+  padding: 0 11px;
+  background: color-mix(in srgb, var(--vgo-text) 3%, transparent);
+  border-bottom: 1px solid var(--vgo-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--vgo-text2);
+}
+
+.ws-tool-pane__copy {
+  border: none;
+  background: transparent;
+  color: var(--vgo-text2);
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-tool-pane__copy:hover:not(:disabled) {
+  background: var(--vgo-hover);
+  color: var(--vgo-accent);
+}
+
+.ws-tool-pane__copy:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ws-tool-pane__copy.is-copied,
+.ws-tool-pane__copy.is-copied:hover:not(:disabled) {
+  background: var(--vgo-success-soft);
+  color: var(--vgo-success);
+}
+
+.ws-tool-pane__pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--vgo-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ws-tool-pane.is-err .ws-tool-pane__pre {
+  color: var(--vgo-danger);
+}
+
+/* View B: Syntax-Colored Structured Log Stream */
+.ws-log-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 10px 0 16px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.ws-log-line {
+  display: grid;
+  grid-template-columns: 68px 50px 118px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 16px;
+  line-height: 1.65;
+  transition: background var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-log-line:hover {
+  background: var(--vgo-hover);
+}
+
+.ws-log-line.lvl-warn {
+  background: color-mix(in srgb, var(--vgo-warning) 7%, transparent);
+}
+
+.ws-log-line.lvl-error {
+  background: color-mix(in srgb, var(--vgo-danger) 8%, transparent);
+}
+
+.ws-log-time {
+  color: var(--vgo-text3);
+  font-size: 12.5px;
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-log-lvl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.ws-log-lvl.is-debug { color: var(--vgo-text2); background: var(--vgo-surface3); }
+.ws-log-lvl.is-info { color: var(--vgo-accent); background: var(--vgo-accent-soft); }
+.ws-log-lvl.is-warn { color: var(--vgo-warning); background: var(--vgo-warning-soft); }
+.ws-log-lvl.is-error { color: var(--vgo-danger); background: var(--vgo-danger-soft); }
+
+.ws-log-evt {
+  font-size: 12.5px;
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-log-evt.evt-start { color: var(--vgo-accent); }
+.ws-log-evt.evt-ok { color: var(--vgo-success); }
+.ws-log-evt.evt-err { color: var(--vgo-danger); }
+.ws-log-evt.evt-sess { color: var(--vgo-cyan); }
+.ws-log-evt.evt-other { color: var(--vgo-text2); }
+
+.ws-log-msg {
+  color: var(--vgo-text);
+  word-break: break-word;
+  user-select: text;
+}
+
+.ws-kv { margin-right: 9px; display: inline; }
+.ws-kv__k { color: var(--vgo-text3); }
+.ws-kv__v { color: var(--vgo-text); }
+.ws-kv__v.v-tool { color: var(--vgo-text); font-weight: 600; }
+.ws-kv__v.v-path { color: var(--vgo-accent); }
+.ws-kv__v.v-cmd { color: var(--vgo-warning); }
+.ws-kv__v.v-ms { color: var(--vgo-success); }
+.ws-kv__v.v-err { color: var(--vgo-danger); }
+.ws-kv__v.v-sid { color: var(--vgo-text3); }
+

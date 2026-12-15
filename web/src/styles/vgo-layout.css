@@ -1,0 +1,295 @@
+/* ============================================================================
+ * study feat/3.0 Universal Page Blocks (_blocks.scss port)
+ * ============================================================================ */
+
+.st-page-container,
+.vgo-container,
+.st-stage-body {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* 1. Page Toolbar Card (.st-page-head) — exact 64px height aligns with 64px sidebar brand
+      Math: 1px top border + 11px top pad + 40px Segmented (or 36px Button) + 11px bottom pad + 1px bottom border = 64px */
+.st-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-height: 64px;
+  transition: border-radius 240ms var(--vgo-ease-glide), box-shadow 240ms var(--vgo-ease-glide);
+  padding: 11px 20px;
+  background: var(--vgo-surface);
+  border: 1px solid var(--vgo-glass-border);
+  border-radius: var(--vgo-radius-lg);
+  box-shadow: var(--vgo-shadow);
+  flex-shrink: 0;
+}
+
+.st-page-head__meta {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  font-size: var(--fs-body);
+  color: var(--vgo-text2);
+  overflow: hidden;
+}
+
+@media (max-width: 980px) {
+  .st-page-head__meta {
+    flex-wrap: wrap;
+  }
+}
+
+.st-page-head__meta strong {
+  font-weight: 600;
+  color: var(--vgo-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.st-page-head__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+
+.st-page-head__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Automatic or explicit card fusion when PageHead connects to TableCard
+   Compensate removed 1px bottom border with 12px bottom padding so height stays locked at 64px! */
+.st-page-head.is-fused,
+.st-page-head:has(+ .st-table-card) {
+  margin-bottom: -16px;
+  padding-bottom: 12px;
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow: none;
+}
+
+.st-page-head + .st-table-card,
+.st-table-card.is-fused-top {
+  border-top-color: var(--vgo-border);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* 2. Solid Surface Cards (.app-card) & Clean Typography Titles (.st-card-title) */
+.app-card {
+  background: var(--vgo-surface);
+  border: 1px solid var(--vgo-glass-border);
+  border-radius: var(--vgo-radius-lg);
+  box-shadow: var(--vgo-shadow);
+  padding: 20px 24px;
+}
+
+.app-card--tile {
+  padding: 16px 24px;
+}
+
+.app-card--nopad {
+  padding: 0;
+  overflow: hidden;
+}
+
+.st-card-title,
+.vgo-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.app-card--tile .st-card-title:last-child,
+.app-card--tile .vgo-card-head:last-child {
+  margin-bottom: 0;
+}
+
+.st-card-title__text,
+.vgo-card-head__title {
+  margin: 0;
+  font-size: var(--fs-heading);
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.35;
+}
+
+.st-card-title__meta {
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  color: var(--vgo-text3);
+}
+
+.st-card-title__tail,
+.vgo-card-head__trailing {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vgo-accent-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--vgo-radius-sm);
+  flex-shrink: 0;
+}
+
+
+/* 5. Key-Value Rows (.st-kv-list & .st-kv-row) & Setting Rows (.st-setting-row) */
+.st-kv-list,
+.st-setting-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.st-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 46px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.st-kv-row:first-child {
+  padding-top: 2px;
+}
+
+.st-kv-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.st-kv-k {
+  flex: none;
+  width: 112px;
+  font-size: var(--fs-caption);
+  color: var(--vgo-text3);
+}
+
+.st-kv-v {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--fs-body);
+  color: var(--vgo-text);
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-kv-act {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.st-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.st-setting-row:first-child {
+  padding-top: 4px;
+}
+
+.st-setting-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.st-setting-row__info {
+  min-width: 0;
+  flex: 1;
+}
+
+.st-setting-row__title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--vgo-text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.st-setting-row__desc {
+  margin-top: 2px;
+  font-size: var(--fs-caption);
+  color: var(--vgo-text3);
+  line-height: 1.5;
+}
+
+.st-setting-row__ctrl {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Legacy list classes aligned cleanly to study hairline rows */
+.vgo-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.vgo-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--vgo-border);
+  flex-wrap: wrap;
+}
+
+.vgo-list-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+
+.st-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 12px 20px;
+  border: 1px solid color-mix(in srgb, var(--vgo-warning) 26%, transparent);
+  border-radius: var(--vgo-radius-lg);
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  font-size: var(--fs-body);
+}
+

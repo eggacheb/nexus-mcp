@@ -1,0 +1,313 @@
+/* ============================================================================
+ * Nexus MCP — study feat/3.0 Design System
+ * 1. Shell vs. Content material separation: translucent glass sidebar over subtle
+ *    dual-circle ambient aurora vs. 100% solid white / midnight-navy data cards
+ * 2. Deep navy-ink typography (Inter + HarmonyOS Sans SC) & 5-tier scale
+ * 3. Universal study 3.0 page blocks (.st-page-head, .st-table-card, .st-stat-strip,
+ *    .st-kv-list, .st-setting-row, .st-code-tag, .st-code-block)
+ * 4. Unified 36px / 32px / 28px controls, sliding 40px/36px Segmented, crisp 1px focus
+ * ============================================================================ */
+
+@font-face {
+  font-family: "HarmonyOS Sans SC";
+  font-style: normal;
+  font-weight: 600 900;
+  src: local("HarmonyOS Sans SC Bold");
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+:root {
+  --fs-title: 17px;
+  --fs-heading: 15.5px;
+  --fs-nav: 14px;
+  --fs-body: 14px;
+  --fs-caption: 13px;
+
+  --font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* study feat/3.0 unified motion tokens */
+  --vgo-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --vgo-ease-soft: cubic-bezier(0.32, 0.72, 0, 1);
+  --vgo-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --vgo-fast: 160ms;
+  --vgo-base: 220ms;
+  --vgo-exit: 140ms;
+  --vgo-ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  --vgo-thumb-dur: 380ms;
+  --vgo-tab-color-dur: 260ms;
+  --vgo-stage-dur: 320ms;
+
+  --vgo-radius-sm: 8px;
+  --vgo-radius-md: 10px;
+  --vgo-radius-lg: 16px;
+  --vgo-radius-xl: 20px;
+  --vgo-radius-pill: 999px;
+  --vgo-rail-width: 260px;
+}
+
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--vgo-bg);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  color: var(--vgo-text);
+  background: var(--vgo-bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, textarea, select {
+  font-family: inherit;
+  font-size: var(--fs-body);
+  color: inherit;
+}
+
+/* Global focus hygiene: never leak raw UA black/blue focus ring on mouse click,
+   while guaranteeing crisp accessible brand ring on keyboard :focus-visible */
+:where(button, [role="button"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], a, summary, [tabindex]):focus {
+  outline: none;
+}
+
+:where(button, [role="button"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--vgo-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--vgo-selection);
+}
+
+/* Hover-only invisible 4px pill scrollbars (standardized across engines) */
+* {
+  --scrollbar-thumb: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+*:hover {
+  --scrollbar-thumb: color-mix(in srgb, var(--vgo-text3) 40%, transparent);
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--vgo-radius-pill);
+  background-color: var(--scrollbar-thumb);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--vgo-text3) 76%, transparent);
+}
+*::-webkit-scrollbar-button {
+  display: none;
+}
+
+/* View Transition single-layer circular reveal from pointer origin (zero vacuum ring) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) { z-index: 1; }
+::view-transition-new(root) { z-index: 2; }
+
+/* Global utility animations */
+@keyframes vgo-spin {
+  to { transform: rotate(360deg); }
+}
+
+.is-spinning {
+  animation: vgo-spin 680ms linear infinite;
+}
+
+@keyframes win-view-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Applied ONLY to content stage below PageHead so PageHead never jumps */
+@keyframes vgo-tab-in-forward {
+  from { opacity: 0; transform: translate3d(10px, 0, 0); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes vgo-tab-in-backward {
+  from { opacity: 0; transform: translate3d(-10px, 0, 0); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes vgo-tab-in-initial {
+  from { opacity: 0; transform: translate3d(0, 5px, 0); }
+  to { opacity: 1; transform: none; }
+}
+
+.vgo-tab-stage {
+  animation: vgo-tab-in-initial var(--vgo-stage-dur) var(--vgo-ease-glide) both;
+}
+
+.vgo-tab-stage[data-tab-dir="forward"] {
+  animation-name: vgo-tab-in-forward;
+}
+
+.vgo-tab-stage[data-tab-dir="backward"] {
+  animation-name: vgo-tab-in-backward;
+}
+
+.win-view-in,
+.st-stage-in {
+  animation: vgo-tab-in-initial 280ms var(--vgo-ease-glide) both;
+}
+
+@keyframes vgo-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.vgo-fade-in {
+  animation: vgo-fade-in 240ms var(--vgo-ease-glide) both;
+}
+
+/* Zero-measurement smooth Grid 0fr <-> 1fr collapsible container */
+.vgo-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--vgo-base) var(--vgo-ease),
+    opacity var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.vgo-collapse__inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* ---------------- Ambient Aurora Desktop Shell Frame ---------------- */
+.app-canvas {
+  position: relative;
+  isolation: isolate;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  overflow: hidden;
+  background: var(--vgo-bg);
+}
+
+.app-canvas::before,
+.app-canvas::after {
+  content: "";
+  position: fixed;
+  width: 68vw;
+  height: 68vw;
+  min-width: 680px;
+  min-height: 680px;
+  border-radius: 50%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.app-canvas::before {
+  top: -28vw;
+  left: -16vw;
+  background: radial-gradient(circle, var(--vgo-aurora1) 0%, transparent 62%);
+}
+
+.app-canvas::after {
+  right: -20vw;
+  bottom: -32vw;
+  background: radial-gradient(circle, var(--vgo-aurora2) 0%, transparent 62%);
+}
+
+
+/* Form helpers & utility classes */
+.vgo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vgo-field-label {
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--vgo-text2);
+}
+
+.vgo-path {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.nx-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nx-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nx-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.nx-flex-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.nx-mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.nx-muted {
+  color: var(--vgo-text3);
+  font-size: var(--fs-caption);
+}
+
+.nx-strong {
+  font-weight: 600;
+  color: var(--vgo-text);
+  font-size: var(--fs-body);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,525 @@
+/* ============================================================================
+ * study feat/3.0 App Shell (Single Translucent Glass Sidebar + Clean Content Stage)
+ * ============================================================================ */
+
+.app-canvas {
+  padding: 0;
+  gap: 0;
+}
+
+.vgo-rail.uni-rail {
+  --uni-width: 260px;
+  position: relative;
+  z-index: 2;
+  width: var(--uni-width);
+  min-width: var(--uni-width);
+  max-width: var(--uni-width);
+  flex: 0 0 var(--uni-width);
+  height: calc(100% - 24px);
+  margin: 12px 0 12px 12px;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-right: none;
+  padding: 0;
+  user-select: none;
+}
+
+.uni-rail__card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0 12px 10px;
+  background: var(--vgo-glass);
+  backdrop-filter: var(--vgo-blur);
+  -webkit-backdrop-filter: var(--vgo-blur);
+  border: 1px solid var(--vgo-glass-border);
+  border-radius: 16px;
+  box-shadow: var(--vgo-shadow);
+  overflow: hidden;
+}
+
+/* 1. Brand Top Row — 64px height aligns horizontally with .st-page-head */
+.uni-rail__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 64px;
+  padding: 0 4px 0 8px;
+  flex-shrink: 0;
+}
+
+.uni-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  border: none;
+  background: transparent;
+  padding: 3px 6px 3px 0;
+  color: var(--vgo-text);
+  cursor: pointer;
+  border-radius: 10px;
+  min-width: 0;
+  transition: opacity var(--vgo-fast) var(--vgo-ease);
+}
+
+.uni-brand:hover {
+  opacity: 0.88;
+}
+
+.uni-brand__mark {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: var(--vgo-nav-active-shadow);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    box-shadow var(--vgo-fast) var(--vgo-ease);
+}
+
+[data-theme="dark"] .uni-brand__mark {
+  background: var(--vgo-surface2);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.09),
+    var(--vgo-shadow-sm);
+}
+
+.uni-brand__title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--vgo-text);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 2. Top Primary Nav Group */
+.uni-rail__quick {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 4px;
+  flex-shrink: 0;
+}
+
+.uni-rail__search {
+  padding: 6px 0 4px;
+}
+
+/* Top/Foot small icon tools */
+.ws-pane__tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ws-tool-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-tool-btn:hover:not(:disabled) {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.ws-tool-btn:active:not(:disabled) {
+  background: var(--vgo-press);
+}
+
+.ws-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ws-tool-btn.is-active {
+  background: var(--vgo-accent-soft);
+  color: var(--vgo-accent);
+}
+
+.ws-tool-btn__dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--vgo-status-success);
+}
+
+/* 3. Scrollable Workspace & Session Tree */
+.ws-pane__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  margin-top: 12px;
+  padding: 2px 0 12px;
+}
+
+.ws-pane__empty {
+  padding: 24px 12px;
+  text-align: center;
+}
+
+.ws-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ws-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 4px 10px;
+  min-height: 24px;
+}
+
+.ws-section__label {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--vgo-text3);
+}
+
+.ws-section__add {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vgo-text3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-section__add:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.ws-section__add:active {
+  background: var(--vgo-press);
+}
+
+.ws-folder-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ws-folder-block + .ws-folder-block {
+  margin-top: 2px;
+}
+
+.ws-folder-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--vgo-base) var(--vgo-ease),
+    opacity var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-folder-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.ws-folder-children {
+  overflow: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* study 3.0 Sidebar Rows:
+   Left padding 10px + Icon 17px + Gap 10px = 37px exact title start.
+   Zero-reflow action overlay prevents title ellipsis jumping on hover! */
+.ws-row {
+  --ws-row-mask: #eef2f7;
+  position: relative;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--vgo-text);
+  font-size: var(--fs-nav);
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    box-shadow var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+[data-theme="dark"] .ws-row {
+  --ws-row-mask: #162032;
+}
+
+.ws-row:focus-visible,
+.ws-subagent-row:focus-visible,
+.ws-empty-hint:focus-visible {
+  outline: 2px solid var(--vgo-accent);
+  outline-offset: -2px;
+}
+
+.ws-row--nav {
+  height: 38px;
+}
+
+.ws-row--folder {
+  font-weight: 500;
+}
+
+.ws-row:hover,
+.ws-row.is-menu-open {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.ws-row:active {
+  background: var(--vgo-press);
+}
+
+.ws-row.is-selected {
+  --ws-row-mask: #ffffff;
+  background: var(--vgo-nav-active-bg);
+  box-shadow: var(--vgo-nav-active-shadow);
+  color: var(--vgo-text);
+  font-weight: 600;
+}
+
+[data-theme="dark"] .ws-row.is-selected {
+  --ws-row-mask: #202c40;
+}
+
+.ws-row__icon {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  color: var(--vgo-text2);
+  transition: color var(--vgo-fast) var(--vgo-ease);
+}
+
+.ws-row.is-selected .ws-row__icon {
+  color: var(--vgo-accent);
+}
+
+.ws-row--child {
+  position: relative;
+  height: 34px;
+  padding-left: 37px;
+  padding-right: 8px;
+}
+
+.ws-row__text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.45;
+  color: inherit;
+}
+
+
+/* 4. Integrated Bottom Status & Appearance Footer */
+.uni-rail__foot {
+  flex-shrink: 0;
+  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.uni-rail__status-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--vgo-text);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--vgo-fast) var(--vgo-ease);
+}
+
+.uni-rail__status-btn:hover {
+  background: var(--vgo-hover);
+}
+
+.uni-rail__status-btn:active {
+  background: var(--vgo-press);
+}
+
+.uni-rail__status-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.32;
+}
+
+.uni-rail__status-text strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--vgo-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uni-rail__status-text small {
+  font-size: 12px;
+  color: var(--vgo-text3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uni-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.uni-status-dot.is-ok {
+  background: var(--vgo-status-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vgo-status-success) 18%, transparent);
+}
+
+.uni-status-dot.is-err {
+  background: var(--vgo-status-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vgo-status-error) 18%, transparent);
+}
+
+.uni-rail__foot-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+@keyframes ws-theme-icon-pop {
+  0% { transform: scale(0.78) rotate(-18deg); }
+  65% { transform: scale(1.08) rotate(4deg); }
+  100% { transform: none; }
+}
+
+.uni-dock__theme-btn {
+  height: 30px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--vgo-text2);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.uni-dock__theme-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.uni-dock__theme-btn:active {
+  background: var(--vgo-press);
+}
+
+.uni-dock__theme-btn.is-pop svg {
+  animation: ws-theme-icon-pop 230ms var(--vgo-ease);
+}
+
+/* ---------------- Right Content Stage (study MainLayout.vue .content) ----------------
+   Left padding 20px, Right padding 10px + 10px stable scrollbar-gutter = symmetric 20px!
+   Both scrollable & fixed views keep identical overflow-y + scrollbar-gutter geometry
+   so PageHead width NEVER shifts by 10px when switching views! */
+.vgo-inset-stage {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 12px 10px 28px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.vgo-inset-stage.is-fixed {
+  padding: 12px 10px 12px 20px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.st-head-slot-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+

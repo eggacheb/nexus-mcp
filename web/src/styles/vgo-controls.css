@@ -1,0 +1,536 @@
+/* ============================================================================
+ * Unified Controls — study feat/3.0 _element.scss tactile rules
+ * Standard button: pure white surface preserved on hover, text & border wake to
+ * primary blue, subtle tint on active press, ZERO cheap rubbery scale bounce.
+ * ============================================================================ */
+
+.vgo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 15px;
+  border-radius: var(--vgo-radius-md);
+  border: 1px solid var(--vgo-border-control);
+  background: var(--vgo-surface);
+  color: var(--vgo-text);
+  font-size: var(--fs-body);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    border-color var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease),
+    box-shadow var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-btn:hover:not(:disabled) {
+  border-color: var(--vgo-accent-line);
+  background: var(--vgo-surface);
+  color: var(--vgo-accent);
+}
+
+.vgo-btn:active:not(:disabled) {
+  border-color: var(--vgo-accent);
+  background: var(--vgo-accent-soft);
+  color: var(--vgo-accent-strong);
+}
+
+.vgo-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vgo-btn--primary {
+  background: var(--vgo-primary-fill);
+  border-color: transparent;
+  color: var(--vgo-inverse);
+}
+
+.vgo-btn--primary:hover:not(:disabled) {
+  background: var(--vgo-primary-fill-hover);
+  border-color: transparent;
+  color: var(--vgo-inverse);
+}
+
+.vgo-btn--primary:active:not(:disabled) {
+  background: var(--vgo-primary-fill-active);
+  border-color: transparent;
+  color: var(--vgo-inverse);
+}
+
+.vgo-btn--tonal {
+  background: var(--vgo-accent-soft);
+  border-color: transparent;
+  color: var(--vgo-accent-ink);
+}
+
+.vgo-btn--tonal:hover:not(:disabled) {
+  background: var(--vgo-accent-soft-hover);
+  border-color: transparent;
+  color: var(--vgo-accent-strong);
+}
+
+.vgo-btn--tonal:active:not(:disabled) {
+  background: color-mix(in srgb, var(--vgo-accent) 22%, var(--vgo-surface));
+  border-color: transparent;
+  color: var(--vgo-accent-strong);
+}
+
+/* Danger button aligned with study .el-button--danger.is-plain:
+   soft red deepens on hover/active while keeping high-contrast danger text (AA compliant in dark & light) */
+.vgo-btn--danger {
+  background: var(--vgo-danger-soft);
+  border-color: color-mix(in srgb, var(--vgo-danger) 20%, transparent);
+  color: var(--vgo-danger);
+}
+
+.vgo-btn--danger:hover:not(:disabled) {
+  background: var(--vgo-danger-soft-hover);
+  border-color: color-mix(in srgb, var(--vgo-danger) 38%, transparent);
+  color: var(--vgo-danger);
+}
+
+.vgo-btn--danger:active:not(:disabled) {
+  background: color-mix(in srgb, var(--vgo-danger) 28%, var(--vgo-surface));
+  border-color: var(--vgo-danger);
+  color: var(--vgo-danger);
+}
+
+.vgo-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--vgo-text2);
+}
+
+.vgo-btn--ghost:hover:not(:disabled) {
+  background: var(--vgo-hover);
+  border-color: transparent;
+  color: var(--vgo-text);
+}
+
+.vgo-btn--ghost:active:not(:disabled) {
+  background: var(--vgo-press);
+  border-color: transparent;
+  color: var(--vgo-text);
+}
+
+.vgo-btn--sm {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  border-radius: var(--vgo-radius-sm);
+}
+
+.vgo-btn--xs {
+  height: 27px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  border-radius: 7px;
+}
+
+/* CopyButton anti-jitter stacked sizer & emerald copied state */
+.vgo-copy-btn__stack {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.vgo-copy-btn__sizer,
+.vgo-copy-btn__live {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.vgo-copy-btn__sizer {
+  visibility: hidden;
+  pointer-events: none;
+  height: 0;
+  overflow: hidden;
+}
+
+.vgo-copy-btn.is-copied,
+.vgo-copy-btn.is-copied:hover:not(:disabled) {
+  background: var(--vgo-success-soft);
+  border-color: color-mix(in srgb, var(--vgo-success) 34%, transparent);
+  color: var(--vgo-success);
+}
+
+/* TextInput (36px md / 32px sm) — study _element.scss:100 crisp 1px border focus, zero outer halo */
+.vgo-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--vgo-radius-md);
+  border: 1px solid var(--vgo-border-control);
+  background: var(--vgo-surface);
+  min-width: 0;
+  transition:
+    border-color var(--vgo-fast) var(--vgo-ease),
+    background var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-field > .vgo-input-wrap,
+.nx-flex-1 > .vgo-input-wrap,
+.uni-rail__search .vgo-input-wrap {
+  display: flex;
+  width: 100%;
+}
+
+.vgo-input-wrap:hover:not(.is-disabled):not(:focus-within) {
+  border-color: var(--vgo-border-hover);
+}
+
+.vgo-input-wrap--sm {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--vgo-radius-sm);
+}
+
+.vgo-input-wrap:focus-within {
+  border-color: var(--vgo-accent);
+}
+
+.vgo-input-wrap.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vgo-input-field {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: none;
+  outline: none !important;
+  background: transparent;
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--vgo-text);
+  font-size: var(--fs-body);
+  padding: 0;
+}
+
+.vgo-input-wrap--sm .vgo-input-field {
+  font-size: 13px;
+}
+
+.vgo-input-field::placeholder {
+  color: var(--vgo-text3);
+}
+
+.vgo-input-field.is-mono {
+  font-family: var(--font-mono);
+}
+
+.vgo-input-affix {
+  display: inline-flex;
+  align-items: center;
+  color: var(--vgo-text3);
+  font-size: var(--fs-caption);
+  flex-shrink: 0;
+}
+
+
+/* NumberStepper (32px crisp inline stepper, 1px focus border) */
+.vgo-stepper {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 3px;
+  gap: 3px;
+  border-radius: var(--vgo-radius-sm);
+  border: 1px solid var(--vgo-border-control);
+  background: var(--vgo-surface);
+  transition: border-color var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-stepper:hover:not(:focus-within) {
+  border-color: var(--vgo-border-hover);
+}
+
+.vgo-stepper:focus-within {
+  border-color: var(--vgo-accent);
+}
+
+.vgo-stepper__btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: var(--vgo-surface2);
+  color: var(--vgo-text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-stepper__btn:hover:not(:disabled) {
+  background: var(--vgo-accent-soft);
+  color: var(--vgo-accent);
+}
+
+.vgo-stepper__btn:active:not(:disabled) {
+  background: var(--vgo-accent-soft-hover);
+}
+
+.vgo-stepper__btn:focus-visible {
+  outline: 1.5px solid var(--vgo-accent);
+  outline-offset: -1px;
+}
+
+.vgo-stepper__btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.vgo-stepper__input {
+  width: 58px;
+  min-width: 48px;
+  border: none;
+  outline: none !important;
+  background: transparent;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vgo-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.vgo-stepper__unit {
+  font-size: 12px;
+  color: var(--vgo-text3);
+  padding-right: 4px;
+  flex-shrink: 0;
+}
+
+/* Segmented Control — study 40px md / 36px sm scale + Real Sliding White Thumb */
+.vgo-segmented {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--vgo-surface3);
+  border: none;
+  gap: 2px;
+  user-select: none;
+}
+
+.vgo-segmented--full {
+  display: flex;
+  width: 100%;
+}
+
+.vgo-segmented__thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  z-index: 0;
+  border-radius: 9px;
+  background: var(--vgo-surface-elevated);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10), 0 1px 2px rgba(15, 23, 42, 0.05);
+  pointer-events: none;
+  will-change: transform, width;
+}
+
+[data-theme="dark"] .vgo-segmented__thumb {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.vgo-segmented[data-ready="true"] .vgo-segmented__thumb {
+  transition:
+    transform var(--vgo-thumb-dur) var(--vgo-ease-glide),
+    width var(--vgo-thumb-dur) var(--vgo-ease-glide),
+    opacity 160ms ease-out;
+}
+
+.vgo-segmented--sm {
+  padding: 3px;
+  border-radius: 10px;
+}
+
+.vgo-segmented--sm .vgo-segmented__thumb {
+  top: 3px;
+  bottom: 3px;
+  border-radius: 8px;
+}
+
+.vgo-segmented__item {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  min-width: 88px;
+  height: 32px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--vgo-text2);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: color var(--vgo-tab-color-dur) var(--vgo-ease-glide);
+}
+
+.vgo-segmented--full .vgo-segmented__item {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.vgo-segmented--sm .vgo-segmented__item {
+  min-width: 64px;
+  height: 30px;
+  padding: 0 14px;
+  font-size: 13.5px;
+  border-radius: 8px;
+}
+
+.vgo-segmented__item:hover:not(:disabled):not(.is-active) {
+  color: var(--vgo-accent);
+}
+
+/* Keep font-weight stable at 500 + micro text-shadow so switching NEVER shifts button widths! */
+.vgo-segmented__item.is-active {
+  color: var(--vgo-accent);
+  text-shadow: 0 0 0.35px currentColor;
+}
+
+[data-theme="dark"] .vgo-segmented__item.is-active {
+  color: var(--vgo-text);
+  text-shadow: 0 0 0.3px currentColor;
+}
+
+.vgo-segmented__item:focus-visible {
+  outline: 2px solid var(--vgo-accent);
+  outline-offset: -2px;
+}
+
+.vgo-segmented__item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Borderless 24px Pastel Chips, StatusIndicator & Tactile Switch */
+.win-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--vgo-radius-pill);
+  border: none;
+  background: var(--vgo-surface3);
+  color: var(--vgo-text2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.win-chip--brand { background: var(--vgo-accent-soft); color: var(--vgo-accent-ink); }
+.win-chip--success { background: var(--vgo-success-soft); color: var(--vgo-success); }
+.win-chip--warning { background: var(--vgo-warning-soft); color: var(--vgo-warning); }
+.win-chip--danger { background: var(--vgo-danger-soft); color: var(--vgo-danger); }
+
+.vgo-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.vgo-status__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.vgo-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--vgo-border-control);
+  background: var(--vgo-surface3);
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    border-color var(--vgo-fast) var(--vgo-ease);
+}
+
+.vgo-switch:hover:not(:disabled):not(.is-on) {
+  border-color: var(--vgo-border-hover);
+}
+
+.vgo-switch:hover:not(:disabled).is-on {
+  background: var(--vgo-primary-fill-hover);
+}
+
+.vgo-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--vgo-knob);
+  box-shadow: var(--vgo-shadow-sm);
+  transition:
+    transform 190ms var(--vgo-ease),
+    width 140ms var(--vgo-ease);
+}
+
+.vgo-switch:active:not(:disabled)::after {
+  width: 19px;
+}
+
+.vgo-switch.is-on {
+  background: var(--vgo-primary-fill);
+  border-color: transparent;
+}
+
+.vgo-switch.is-on::after {
+  transform: translateX(18px);
+}
+
+.vgo-switch.is-on:active:not(:disabled)::after {
+  transform: translateX(15px);
+}
+
+.vgo-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
