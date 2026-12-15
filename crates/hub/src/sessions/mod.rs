@@ -1,13 +1,15 @@
 //! MCP 会话注册表：SQLite `history.db` 持久化恢复、30 分钟内存空闲回收、已鉴权连接池无感自愈、
-//! 子代理历史留存与父会话自动锚定、网页对话元数据（含 Gemini `c_<hex>` 自动直达链接合成）与 SSE 广播。
+//! 簇级真归档/恢复/置顶、子代理历史留存与父会话自动锚定、网页对话元数据与 SSE 广播。
 
+mod archive;
 mod lifecycle;
 mod persistence;
 pub mod web_meta;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -27,9 +29,10 @@ pub use web_meta::{
 
 pub(super) const IDLE_SESSION_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-pub(super) const RECENT_ACTIVE_MS: u64 = 5 * 60 * 1000;
+pub(crate) const RECENT_ACTIVE_MS: u64 = 5 * 60 * 1000;
 pub(super) const MAX_PERSISTED_SESSIONS: usize = 800;
 pub(super) const SESSION_TOUCH_PERSIST_MS: u64 = 30_000;
+pub(super) const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +45,10 @@ pub struct SessionSummary {
     pub tool_call_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +69,10 @@ pub(super) struct PersistedSessionRecord {
     pub(super) resumable: bool,
     #[serde(default)]
     pub(super) tool_call_count: u64,
+    #[serde(default)]
+    pub(super) pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) archived_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +93,7 @@ pub(super) struct ActiveSession {
     pub(super) created_at: u64,
     pub(super) last_seen: u64,
     pub(super) tool_call_count: u64,
+    pub(super) pinned: bool,
     pub(super) target_id: Option<String>,
     pub(super) client_name: Option<String>,
     pub(super) meta: SessionWebMeta,
@@ -93,7 +105,17 @@ pub(super) struct RegistryInner {
     pub(super) active: HashMap<String, ActiveSession>,
     pub(super) persisted: HashMap<String, PersistedSessionRecord>,
     pub(super) last_persisted_at: HashMap<String, u64>,
+    pub(super) restored_at: HashMap<String, u64>,
     pub(super) resumed_logged: HashSet<String>,
+}
+
+impl RegistryInner {
+    pub(super) fn effective_retention_ts(&self, sid: &str, last_seen: u64) -> u64 {
+        self.restored_at
+            .get(sid)
+            .copied()
+            .map_or(last_seen, |r_ts| last_seen.max(r_ts))
+    }
 }
 
 pub struct SessionRegistry {
@@ -116,7 +138,7 @@ pub fn generate_uuid_v4() -> String {
 
 fn retention_days_to_ttl_ms(days: u32) -> u64 {
     if days == 0 {
-        365 * 24 * 60 * 60 * 1000
+        3650 * 24 * 60 * 60 * 1000
     } else {
         (days as u64).saturating_mul(24 * 60 * 60 * 1000)
     }
@@ -136,7 +158,7 @@ pub(super) fn has_meaningful_identity(
         || meta.web_title.is_some()
 }
 
-fn is_valid_session_token(sid: &str) -> bool {
+pub(super) fn is_valid_session_token(sid: &str) -> bool {
     let len = sid.len();
     (8..=128).contains(&len)
         && sid
@@ -145,6 +167,10 @@ fn is_valid_session_token(sid: &str) -> bool {
 }
 
 impl SessionRegistry {
+    pub(super) fn lock_inner(&self) -> MutexGuard<'_, RegistryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(store_path: PathBuf) -> Self {
         let now = now_ms();
         let persisted = load_persisted_json(&store_path, now, DEFAULT_TTL_MS);
@@ -161,6 +187,7 @@ impl SessionRegistry {
                 active: HashMap::new(),
                 persisted,
                 last_persisted_at,
+                restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
             }),
         }
@@ -176,7 +203,10 @@ impl SessionRegistry {
         let mut persisted = HashMap::with_capacity(seed_rows.len());
         let mut last_persisted_at = HashMap::with_capacity(seed_rows.len());
         for row in seed_rows {
-            if now.saturating_sub(row.last_seen) > ttl_ms {
+            if row.status == "archived" {
+                continue;
+            }
+            if !row.pinned && now.saturating_sub(row.last_seen) > ttl_ms {
                 continue;
             }
             last_persisted_at.insert(row.session_id.clone(), row.last_seen);
@@ -188,6 +218,8 @@ impl SessionRegistry {
                     status: row.status.clone(),
                     resumable: row.resumable,
                     tool_call_count: row.tool_call_count,
+                    pinned: row.pinned,
+                    archived_at: row.archived_at,
                     target_id: row.target_id.clone(),
                     client_name: row.client_name.clone(),
                     meta: row.meta.clone(),
@@ -203,23 +235,25 @@ impl SessionRegistry {
                 active: HashMap::new(),
                 persisted,
                 last_persisted_at,
+                restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
             }),
         }
     }
 
     pub fn set_retention_days(&self, days: u32) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.ttl_ms = retention_days_to_ttl_ms(days);
-        }
+        let mut g = self.lock_inner();
+        g.ttl_ms = retention_days_to_ttl_ms(days);
     }
 
     pub fn open_session(&self, client_name: Option<String>) -> String {
         let sid = generate_uuid_v4();
         let now = now_ms();
         let (sse_tx, _) = broadcast::channel(32);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let clean_client = client_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let mut guard = self.lock_inner();
+        let clean_client = client_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut initial_meta = SessionWebMeta::default();
         if let Some(ref cname) = clean_client {
             let lower = cname.to_ascii_lowercase();
@@ -236,6 +270,7 @@ impl SessionRegistry {
                 created_at: now,
                 last_seen: now,
                 tool_call_count: 0,
+                pinned: false,
                 target_id: None,
                 client_name: clean_client.clone(),
                 meta: initial_meta.clone(),
@@ -248,6 +283,8 @@ impl SessionRegistry {
             status: "active".to_string(),
             resumable: true,
             tool_call_count: 0,
+            pinned: false,
+            archived_at: None,
             target_id: None,
             client_name: clean_client,
             meta: initial_meta,
@@ -257,67 +294,8 @@ impl SessionRegistry {
         sid
     }
 
-    pub fn rehydrate_authenticated_session(&self, sid: &str) -> bool {
-        let trimmed = sid.trim();
-        if !is_valid_session_token(trimmed) {
-            return false;
-        }
-        let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if let Some(act) = guard.active.get_mut(trimmed) {
-            act.last_seen = now;
-            return true;
-        }
-        let (created_at, tool_calls, target_id, client_name, meta) =
-            if let Some(existing) = guard.persisted.get(trimmed) {
-                (
-                    existing.created_at.unwrap_or(now),
-                    existing.tool_call_count,
-                    existing.target_id.clone(),
-                    existing.client_name.clone(),
-                    existing.meta.clone(),
-                )
-            } else {
-                (
-                    now,
-                    0,
-                    None,
-                    Some("Gemini".to_string()),
-                    SessionWebMeta::default(),
-                )
-            };
-        let (sse_tx, _) = broadcast::channel(32);
-        guard.active.insert(
-            trimmed.to_string(),
-            ActiveSession {
-                created_at,
-                last_seen: now,
-                tool_call_count: tool_calls,
-                target_id: target_id.clone(),
-                client_name: client_name.clone(),
-                meta: meta.clone(),
-                sse_tx,
-            },
-        );
-        let rec = PersistedSessionRecord {
-            created_at: Some(created_at),
-            last_seen: now,
-            status: "active".to_string(),
-            resumable: true,
-            tool_call_count: tool_calls,
-            target_id,
-            client_name,
-            meta,
-        };
-        guard.persisted.insert(trimmed.to_string(), rec.clone());
-        self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
-        true
-    }
-
     pub fn active_count(&self) -> usize {
-        self.inner.lock().map(|g| g.active.len()).unwrap_or(0)
+        self.lock_inner().active.len()
     }
 
     pub fn increment_tool_calls(&self, sid: &str) {
@@ -326,9 +304,7 @@ impl SessionRegistry {
             return;
         }
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
+        let mut guard = self.lock_inner();
         let mut updated_rec: Option<PersistedSessionRecord> = None;
         if let Some(act) = guard.active.get_mut(trimmed) {
             act.tool_call_count = act.tool_call_count.saturating_add(1);
@@ -339,13 +315,17 @@ impl SessionRegistry {
                 status: "active".to_string(),
                 resumable: true,
                 tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
                 target_id: act.target_id.clone(),
                 client_name: act.client_name.clone(),
                 meta: act.meta.clone(),
             };
             guard.persisted.insert(trimmed.to_string(), rec.clone());
             updated_rec = Some(rec);
-        } else if let Some(rec) = guard.persisted.get_mut(trimmed) {
+        } else if let Some(rec) = guard.persisted.get_mut(trimmed)
+            && rec.status != "archived"
+        {
             rec.tool_call_count = rec.tool_call_count.saturating_add(1);
             rec.last_seen = now;
             updated_rec = Some(rec.clone());
@@ -358,7 +338,7 @@ impl SessionRegistry {
 
     pub fn check_and_touch_session(&self, sid: &str) -> Option<(bool, bool)> {
         let now = now_ms();
-        let mut guard = self.inner.lock().ok()?;
+        let mut guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
         if let Some(act) = guard.active.get_mut(sid) {
             act.last_seen = now;
@@ -368,6 +348,8 @@ impl SessionRegistry {
                 status: "active".to_string(),
                 resumable: true,
                 tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
                 target_id: act.target_id.clone(),
                 client_name: act.client_name.clone(),
                 meta: act.meta.clone(),
@@ -377,13 +359,19 @@ impl SessionRegistry {
             return Some((true, false));
         }
 
+        let restored_ts = guard.restored_at.get(sid).copied().unwrap_or(0);
         if let Some(rec) = guard.persisted.get_mut(sid) {
-            if !rec.resumable || now.saturating_sub(rec.last_seen) > ttl_ms {
-                if now.saturating_sub(rec.last_seen) > ttl_ms {
+            if rec.status == "archived" {
+                return None;
+            }
+            let eff_seen = rec.last_seen.max(restored_ts);
+            let expired = !rec.pinned && now.saturating_sub(eff_seen) > ttl_ms;
+            if !rec.resumable || expired {
+                if expired {
                     guard.persisted.remove(sid);
                     guard.last_persisted_at.remove(sid);
+                    guard.restored_at.remove(sid);
                     guard.resumed_logged.remove(sid);
-                    self.delete_single_record_locked(&mut guard, sid);
                 }
                 return None;
             }
@@ -399,23 +387,23 @@ impl SessionRegistry {
 
     pub fn subscribe_sse(&self, sid: &str) -> Result<broadcast::Receiver<String>, bool> {
         let now = now_ms();
-        let mut guard = self.inner.lock().map_err(|_| false)?;
+        let mut guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
         if let Some(act) = guard.active.get_mut(sid) {
             act.last_seen = now;
             return Ok(act.sse_tx.subscribe());
         }
-        let has_persisted = guard
-            .persisted
-            .get(sid)
-            .is_some_and(|r| r.resumable && now.saturating_sub(r.last_seen) <= ttl_ms);
+        let has_persisted = guard.persisted.get(sid).is_some_and(|r| {
+            let eff_seen = guard.effective_retention_ts(sid, r.last_seen);
+            r.status != "archived"
+                && r.resumable
+                && (r.pinned || now.saturating_sub(eff_seen) <= ttl_ms)
+        });
         Err(has_persisted)
     }
 
     pub fn notify_tools_list_changed(&self) {
-        let Ok(guard) = self.inner.lock() else {
-            return;
-        };
+        let guard = self.lock_inner();
         let msg = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/tools/list_changed"
@@ -428,14 +416,19 @@ impl SessionRegistry {
 
     pub fn get_session_target(&self, sid: &str) -> Option<String> {
         let now = now_ms();
-        let guard = self.inner.lock().ok()?;
+        let guard = self.lock_inner();
         if let Some(act) = guard.active.get(sid) {
             return act.target_id.clone();
         }
         guard
             .persisted
             .get(sid)
-            .filter(|r| now.saturating_sub(r.last_seen) <= guard.ttl_ms)
+            .filter(|r| {
+                r.status != "archived"
+                    && (r.pinned
+                        || now.saturating_sub(guard.effective_retention_ts(sid, r.last_seen))
+                            <= guard.ttl_ms)
+            })
             .and_then(|r| r.target_id.clone())
     }
 
@@ -445,73 +438,49 @@ impl SessionRegistry {
             return false;
         }
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
+        let mut guard = self.lock_inner();
+        let norm_target = target_id
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let ttl_ms = guard.ttl_ms;
+
+        let mut rec = if let Some(act) = guard.active.get_mut(trimmed) {
+            act.target_id = norm_target.clone();
+            PersistedSessionRecord {
+                created_at: Some(act.created_at),
+                last_seen: act.last_seen,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
+                target_id: norm_target.clone(),
+                client_name: act.client_name.clone(),
+                meta: act.meta.clone(),
+            }
+        } else if let Some(existing) = guard.persisted.get(trimmed) {
+            let eff_seen = guard.effective_retention_ts(trimmed, existing.last_seen);
+            if existing.status == "archived"
+                || (!existing.pinned && now.saturating_sub(eff_seen) > ttl_ms)
+            {
+                return false;
+            }
+            PersistedSessionRecord {
+                created_at: Some(existing.created_at.unwrap_or(existing.last_seen)),
+                target_id: norm_target.clone(),
+                ..existing.clone()
+            }
+        } else {
             return false;
         };
-        let norm_target = target_id.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        let ttl_ms = guard.ttl_ms;
-        let has_active = guard.active.contains_key(trimmed);
-        let has_persisted = guard
-            .persisted
-            .get(trimmed)
-            .is_some_and(|r| now.saturating_sub(r.last_seen) <= ttl_ms);
-        if !has_active && !has_persisted {
-            return false;
-        }
 
-        let (
-            mut created_at,
-            mut last_seen,
-            mut status,
-            mut resumable,
-            mut tool_calls,
-            mut client_name,
-            mut meta,
-        ) = (
-            now,
-            now,
-            "dormant".to_string(),
-            true,
-            0u64,
-            None,
-            SessionWebMeta::default(),
-        );
-
-        if let Some(act) = guard.active.get_mut(trimmed) {
-            act.target_id = norm_target.clone();
-            created_at = act.created_at;
-            last_seen = act.last_seen;
-            status = "active".to_string();
-            tool_calls = act.tool_call_count;
-            client_name = act.client_name.clone();
-            meta = act.meta.clone();
-        } else if let Some(rec) = guard.persisted.get(trimmed) {
-            created_at = rec.created_at.unwrap_or(rec.last_seen);
-            last_seen = rec.last_seen;
-            status = rec.status.clone();
-            resumable = rec.resumable;
-            tool_calls = rec.tool_call_count;
-            client_name = rec.client_name.clone();
-            meta = rec.meta.clone();
-        }
-
-        if meta.is_subagent == Some(true) || meta.agent_role.is_some() {
-            Self::auto_crystallize_parent_locked(&guard, trimmed, &norm_target, &mut meta);
+        if rec.meta.is_subagent == Some(true) || rec.meta.agent_role.is_some() {
+            Self::auto_crystallize_parent_locked(&guard, trimmed, &norm_target, &mut rec.meta);
             if let Some(act) = guard.active.get_mut(trimmed) {
-                act.meta = meta.clone();
+                act.meta = rec.meta.clone();
             }
         }
 
-        let rec = PersistedSessionRecord {
-            created_at: Some(created_at),
-            last_seen,
-            status,
-            resumable,
-            tool_call_count: tool_calls,
-            target_id: norm_target,
-            client_name,
-            meta,
-        };
         guard.persisted.insert(trimmed.to_string(), rec.clone());
         self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
         true
@@ -519,14 +488,19 @@ impl SessionRegistry {
 
     pub fn get_session_meta(&self, sid: &str) -> Option<SessionWebMeta> {
         let now = now_ms();
-        let guard = self.inner.lock().ok()?;
+        let guard = self.lock_inner();
         if let Some(act) = guard.active.get(sid) {
             return Some(act.meta.clone());
         }
         guard
             .persisted
             .get(sid)
-            .filter(|r| now.saturating_sub(r.last_seen) <= guard.ttl_ms)
+            .filter(|r| {
+                r.status != "archived"
+                    && (r.pinned
+                        || now.saturating_sub(guard.effective_retention_ts(sid, r.last_seen))
+                            <= guard.ttl_ms)
+            })
             .map(|r| r.meta.clone())
     }
 
@@ -540,23 +514,19 @@ impl SessionRegistry {
             return Ok(false);
         }
         let now = now_ms();
-        let mut guard = self.inner.lock().map_err(|_| "会话锁异常".to_string())?;
+        let mut guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
-        let has_active = guard.active.contains_key(trimmed);
-        let has_persisted = guard
-            .persisted
-            .get(trimmed)
-            .is_some_and(|r| now.saturating_sub(r.last_seen) <= ttl_ms);
-        if !has_active && !has_persisted {
-            return Ok(false);
-        }
 
         let (current_meta, target_id) = if let Some(act) = guard.active.get(trimmed) {
             (act.meta.clone(), act.target_id.clone())
         } else if let Some(rec) = guard.persisted.get(trimmed) {
+            let eff_seen = guard.effective_retention_ts(trimmed, rec.last_seen);
+            if rec.status == "archived" || (!rec.pinned && now.saturating_sub(eff_seen) > ttl_ms) {
+                return Ok(false);
+            }
             (rec.meta.clone(), rec.target_id.clone())
         } else {
-            (SessionWebMeta::default(), None)
+            return Ok(false);
         };
 
         let mut next_meta = merge_web_session_meta(&current_meta, patch)?;
@@ -566,41 +536,31 @@ impl SessionRegistry {
             Self::auto_crystallize_parent_locked(&guard, trimmed, &target_id, &mut next_meta);
         }
 
-        let (
-            mut created_at,
-            mut last_seen,
-            mut status,
-            mut resumable,
-            mut tool_calls,
-            mut client_name,
-        ) = (now, now, "dormant".to_string(), true, 0u64, None);
-
-        if let Some(act) = guard.active.get_mut(trimmed) {
+        let rec = if let Some(act) = guard.active.get_mut(trimmed) {
             act.meta = next_meta.clone();
-            created_at = act.created_at;
-            last_seen = act.last_seen;
-            status = "active".to_string();
-            tool_calls = act.tool_call_count;
-            client_name = act.client_name.clone();
-        } else if let Some(rec) = guard.persisted.get(trimmed) {
-            created_at = rec.created_at.unwrap_or(rec.last_seen);
-            last_seen = rec.last_seen;
-            status = rec.status.clone();
-            resumable = rec.resumable;
-            tool_calls = rec.tool_call_count;
-            client_name = rec.client_name.clone();
-        }
-
-        let rec = PersistedSessionRecord {
-            created_at: Some(created_at),
-            last_seen,
-            status,
-            resumable,
-            tool_call_count: tool_calls,
-            target_id,
-            client_name,
-            meta: next_meta,
+            PersistedSessionRecord {
+                created_at: Some(act.created_at),
+                last_seen: act.last_seen,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
+                target_id,
+                client_name: act.client_name.clone(),
+                meta: next_meta,
+            }
+        } else if let Some(existing) = guard.persisted.get(trimmed) {
+            PersistedSessionRecord {
+                created_at: Some(existing.created_at.unwrap_or(existing.last_seen)),
+                target_id,
+                meta: next_meta,
+                ..existing.clone()
+            }
+        } else {
+            return Ok(false);
         };
+
         guard.persisted.insert(trimmed.to_string(), rec.clone());
         self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
         Ok(true)

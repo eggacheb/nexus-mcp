@@ -7,6 +7,7 @@ mod approvals_api;
 mod browse_api;
 mod guards;
 mod history_api;
+mod history_queries_api;
 mod jobs_api;
 mod nodes_api;
 mod oauth_api;
@@ -56,7 +57,7 @@ const PANEL_HTML: &str = include_str!("../../../../web/dist/index.html");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// 由 `HubServer` 实现的主服务启停、配置重载与优雅退出回调接口。
+/// 由 `HubServer` 实现的主服务启停、配置重载、即时生命周期巡检与优雅退出回调接口。
 pub trait PanelServiceControl: Send + Sync + 'static {
     fn is_mcp_running(&self) -> bool;
     fn mcp_port(&self) -> u16;
@@ -64,6 +65,10 @@ pub trait PanelServiceControl: Send + Sync + 'static {
     fn start_mcp(&self) -> BoxFuture<'_, Result<(), String>>;
     fn stop_mcp(&self) -> BoxFuture<'_, Result<(), String>>;
     fn reload_runtime_config(&self) -> BoxFuture<'_, Result<u16, String>>;
+    fn run_lifecycle_sweep_now(
+        &self,
+        retention_days_override: Option<u32>,
+    ) -> BoxFuture<'_, crate::LifecycleSweepOutcome>;
     fn trigger_shutdown(&self, include_tunnel: bool);
 }
 
@@ -113,32 +118,72 @@ impl PanelHandle {
     }
 }
 
+impl Drop for PanelHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            jh.abort();
+        }
+    }
+}
+
+fn push_secret_variants(out: &mut Vec<String>, raw: &str, min_len: usize) {
+    let t = raw.trim();
+    if t.len() < min_len {
+        return;
+    }
+    let mut push_unique = |val: String| {
+        if !val.is_empty() && !out.iter().any(|s| s == &val) {
+            out.push(val);
+        }
+    };
+    push_unique(t.to_string());
+    let encoded: String = url::form_urlencoded::byte_serialize(t.as_bytes()).collect();
+    if encoded != t {
+        if t.contains(' ') {
+            push_unique(encoded.replace('+', "%20"));
+        }
+        push_unique(encoded);
+    }
+}
+
 pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
-    if !cfg.token.trim().is_empty() {
-        out.push(cfg.token.trim().to_string());
-    }
+    push_secret_variants(&mut out, &cfg.token, 1);
     for up in cfg.upstreams.values() {
+        if let Ok(parsed) = url::Url::parse(up.url.trim()) {
+            if let Some(pw) = parsed.password() {
+                push_secret_variants(&mut out, pw, 6);
+            } else if !parsed.username().is_empty() {
+                push_secret_variants(&mut out, parsed.username(), 6);
+            }
+            for (qk, qv) in parsed.query_pairs() {
+                let ql = qk.to_ascii_lowercase();
+                if ["key", "token", "secret", "auth", "pass", "cred"]
+                    .iter()
+                    .any(|w| ql.contains(w))
+                {
+                    push_secret_variants(&mut out, &qv, 6);
+                }
+            }
+        }
         if let Some(ref hdrs) = up.headers {
             for (k, v) in hdrs {
                 let trimmed = v.trim();
-                if trimmed.len() >= 6 {
-                    let k_low = k.to_ascii_lowercase();
-                    if k_low.contains("auth")
-                        || k_low.contains("token")
-                        || k_low.contains("key")
-                        || k_low.contains("secret")
-                        || k_low.contains("cookie")
-                    {
-                        out.push(trimmed.to_string());
-                        if let Some(rest) = trimmed
-                            .strip_prefix("Bearer ")
-                            .or_else(|| trimmed.strip_prefix("bearer "))
+                let k_low = k.to_ascii_lowercase();
+                if trimmed.len() >= 6
+                    && ["auth", "token", "key", "secret", "cookie", "cred", "pass"]
+                        .iter()
+                        .any(|w| k_low.contains(w))
+                {
+                    push_secret_variants(&mut out, trimmed, 6);
+                    for pfx in ["bearer ", "basic ", "token ", "apikey ", "api-key "] {
+                        if trimmed.len() > pfx.len()
+                            && trimmed[..pfx.len()].eq_ignore_ascii_case(pfx)
                         {
-                            let rt = rest.trim();
-                            if rt.len() >= 6 {
-                                out.push(rt.to_string());
-                            }
+                            push_secret_variants(&mut out, &trimmed[pfx.len()..], 6);
                         }
                     }
                 }
@@ -148,15 +193,24 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
     out
 }
 
-fn panel_html_response() -> Response {
-    let mut resp = Response::new(Body::from(PANEL_HTML));
+fn panel_html_response(head_only: bool) -> Response {
+    let body = if head_only { Body::empty() } else { Body::from(PANEL_HTML) };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(hv) = HeaderValue::from_str(&PANEL_HTML.len().to_string()) {
+        h.insert(header::CONTENT_LENGTH, hv);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::EXPIRES, HeaderValue::from_static("0"));
     attach_anti_framing_headers(h);
     resp
 }
@@ -222,7 +276,13 @@ impl PanelDeps {
         let tunnel = self.tunnels.status(mcp_port).await;
 
         let cfg = self.config.read().await;
-        let last_hotswap = read_last_hotswap(&self.log_dir, &cfg.token);
+        let secrets = collect_config_secrets(&cfg);
+        let mut last_hotswap = read_last_hotswap(&self.log_dir, &cfg.token);
+        if let Some(ref mut hs) = last_hotswap
+            && let Some(ref d) = hs.detail
+        {
+            hs.detail = Some(crate::log_store::redact_with_secrets(d, &secrets));
+        }
         let node_count = 1 + cfg.nodes.len();
         let online_node_count = 1 + self.node_hub.online_count();
         let pending_knock_count = self.node_hub.pending_knock_count();
@@ -258,10 +318,10 @@ impl PanelDeps {
             "pendingKnockCount": pending_knock_count,
             "pendingApprovalsCount": approval_digest.pending_count,
             "pendingApprovalLatestSeq": approval_digest.latest_seq,
-            "pendingApprovalSummary": approval_digest.latest_summary.as_deref().map(|s| {
-                let secrets = collect_config_secrets(&cfg);
-                crate::log_store::redact_with_secrets(s, &secrets)
-            }),
+            "pendingApprovalSummary": approval_digest
+                .latest_summary
+                .as_deref()
+                .map(|s| crate::log_store::redact_with_secrets(s, &secrets)),
             "pendingApprovalRule": approval_digest.latest_rule,
         })
     }
@@ -324,7 +384,9 @@ impl PanelDeps {
             "ingressMode": cfg.ingress_mode.as_str(),
             "tunnelUrl": cfg.tunnel_url.clone().unwrap_or_default(),
             "commandPolicy": policy_str,
-            "historyRetentionDays": cfg.history_retention_days,
+            "historyRetentionDays": cfg.effective_history_retention_days(),
+            "logRetentionDays": cfg.effective_log_retention_days(),
+            "autoArchiveIdleHours": cfg.effective_auto_archive_idle_hours(),
         })
     }
 
@@ -370,29 +432,45 @@ pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, Stri
     })
 }
 
+fn is_valid_spa_param_seg(seg: &str) -> bool {
+    let Some(dec) = self::guards::decode_path_segment(seg) else {
+        return false;
+    };
+    if seg.len() > 128 || dec == "." || dec == ".." || dec.contains('\\') {
+        return false;
+    }
+    let has_ext = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        [
+            ".json", ".js", ".mjs", ".cjs", ".css", ".map", ".ico", ".png", ".svg", ".jpg",
+            ".jpeg", ".webp", ".gif", ".woff", ".woff2", ".ttf", ".txt", ".xml", ".wasm", ".html",
+            ".htm",
+        ]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+    };
+    !has_ext(seg) && !has_ext(&dec)
+}
+
 fn is_spa_html_route(pathname: &str) -> bool {
     if pathname == "/" || pathname == "/index.html" {
         return true;
     }
-    if pathname == "/api" || pathname.starts_with("/api/") {
+    if pathname == "/api" || pathname.starts_with("/api/") || pathname.contains("//") {
         return false;
     }
-    matches!(
-        pathname,
-        "/jobs"
-            | "/dashboard"
-            | "/settings"
-            | "/new"
-            | "/workspaces"
-            | "/workspace"
-            | "/sessions"
-            | "/session"
-    ) || pathname.starts_with("/settings/")
-        || pathname.starts_with("/new/")
-        || pathname.starts_with("/workspaces/")
-        || pathname.starts_with("/workspace/")
-        || pathname.starts_with("/sessions/")
-        || pathname.starts_with("/session/")
+    let trimmed = pathname.strip_suffix('/').unwrap_or(pathname);
+    let segs: Vec<&str> = trimmed.trim_start_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["jobs" | "dashboard" | "settings" | "new" | "workspaces" | "workspace" | "sessions" | "session" | "history"] => true,
+        ["settings", "nodes" | "access" | "advanced"] => true,
+        ["new" | "workspaces" | "workspace" | "sessions" | "session", id] => is_valid_spa_param_seg(id),
+        ["sessions" | "session", sid, "tools" | "jobs" | "logs"] => is_valid_spa_param_seg(sid),
+        ["history", "sessions" | "agents" | "tools" | "jobs"] => true,
+        ["history", "sessions" | "session", sid] => is_valid_spa_param_seg(sid),
+        ["history", "sessions" | "session", sid, "tools" | "jobs" | "logs"] => is_valid_spa_param_seg(sid),
+        _ => false,
+    }
 }
 
 async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) -> Response {
@@ -406,27 +484,24 @@ async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) 
         return resp;
     }
 
-    if method == Method::GET && is_spa_html_route(&pathname) {
-        return panel_html_response();
+    if crate::ingress::is_icon_path(&pathname)
+        && let Some(mut icon_resp) = crate::ingress::handle_icon_request(&method, &pathname)
+    {
+        attach_anti_framing_headers(icon_resp.headers_mut());
+        return icon_resp;
+    }
+
+    if (method == Method::GET || method == Method::HEAD) && is_spa_html_route(&pathname) {
+        return panel_html_response(method == Method::HEAD);
     }
 
     if matches!(
         pathname.as_str(),
-        "/api/status"
-            | "/api/credentials"
-            | "/api/hotswap"
-            | "/api/logs"
-            | "/api/tool-calls"
-            | "/api/settings"
-            | "/api/public-url"
+        "/api/status" | "/api/credentials" | "/api/hotswap" | "/api/logs"
+            | "/api/tool-calls" | "/api/settings" | "/api/public-url"
     ) {
         return status_settings::handle_status_settings_route(
-            &deps,
-            method,
-            &pathname,
-            query.as_deref(),
-            &headers,
-            body,
+            &deps, method, &pathname, query.as_deref(), &headers, body,
         )
         .await;
     }
@@ -437,7 +512,10 @@ async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) 
     }
 
     if pathname == "/api/history" || pathname.starts_with("/api/history/") {
-        return history_api::handle_history_route(&deps, method, &pathname, &headers, body).await;
+        return history_api::handle_history_route(
+            &deps, method, &pathname, query.as_deref(), &headers, body,
+        )
+        .await;
     }
 
     if matches!(pathname.as_str(), "/api/browse" | "/api/root") {
@@ -467,7 +545,10 @@ async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) 
     }
 
     if pathname == "/api/sessions" || pathname.starts_with("/api/sessions/") {
-        return sessions_api::handle_sessions_route(&deps, method, &pathname, &headers, body).await;
+        return sessions_api::handle_sessions_route(
+            &deps, method, &pathname, query.as_deref(), &headers, body,
+        )
+        .await;
     }
 
     if pathname == "/api/upstreams" || pathname.starts_with("/api/upstreams/") {
@@ -481,12 +562,7 @@ async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) 
 
     if pathname == "/api/jobs" || pathname.starts_with("/api/jobs/") {
         return jobs_api::handle_jobs_route(
-            &deps,
-            method,
-            &pathname,
-            query.as_deref(),
-            &headers,
-            body,
+            &deps, method, &pathname, query.as_deref(), &headers, body,
         )
         .await;
     }

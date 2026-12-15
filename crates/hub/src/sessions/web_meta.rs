@@ -152,15 +152,17 @@ pub fn merge_web_session_meta(
     }
 
     let is_sub = next.is_subagent == Some(true)
-        || next.agent_role.is_some()
-        || next.parent_session_id.is_some();
-    let newly_marked_sub = p.is_subagent == Some(Some(true))
-        || p.agent_role
-            .as_ref()
-            .is_some_and(|r| r.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        || p.parent_session_id
-            .as_ref()
-            .is_some_and(|pr| pr.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        || next.parent_session_id.is_some()
+        || (next.is_subagent != Some(false) && next.agent_role.is_some());
+    let newly_marked_sub = is_sub
+        && (p.is_subagent == Some(Some(true))
+            || p.parent_session_id
+                .as_ref()
+                .is_some_and(|pr| pr.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            || (next.is_subagent != Some(false)
+                && p.agent_role
+                    .as_ref()
+                    .is_some_and(|r| r.as_deref().is_some_and(|s| !s.trim().is_empty()))));
     // 若先前在未声明子代理身份前通过 _meta 误合成了顶层 Gemini app URL，一旦确认为子代理且未显式传 web_url 即自动清理
     if newly_marked_sub
         && p.web_url.is_none()
@@ -418,5 +420,33 @@ mod tests {
         };
         let merged2 = merge_web_session_meta(&existing, Some(&patch2)).unwrap();
         assert_eq!(merged2.web_url.as_deref(), Some(custom_u));
+
+        // 显式声明 is_subagent: false 且无 parent_session_id 的主会话，即使带 agent_role 也允许自动合成直达链接
+        let main_role_patch = WebSessionPatch {
+            web_chat_id: Some(Some("/working_dir/c_0d6485bb52cf5321".to_string())),
+            agent_role: Some(Some("蜂巢主控编排".to_string())),
+            is_subagent: Some(Some(false)),
+            ..Default::default()
+        };
+        let main_role_merged =
+            merge_web_session_meta(&SessionWebMeta::default(), Some(&main_role_patch)).unwrap();
+        assert_eq!(main_role_merged.is_subagent, Some(false));
+        assert_eq!(main_role_merged.agent_role.as_deref(), Some("蜂巢主控编排"));
+        assert_eq!(
+            main_role_merged.web_url.as_deref(),
+            Some(concat!("https:", "//gemini.google.com/app/0d6485bb52cf5321"))
+        );
+
+        // 若存在 parent_session_id，即使传了 is_subagent: false 仍按子代理禁令禁止自动合成顶层链接
+        let child_role_patch = WebSessionPatch {
+            web_chat_id: Some(Some("c_0d6485bb52cf5321".to_string())),
+            agent_role: Some(Some("子任务执行".to_string())),
+            is_subagent: Some(Some(false)),
+            parent_session_id: Some(Some("orch-parent-1".to_string())),
+            ..Default::default()
+        };
+        let child_role_merged =
+            merge_web_session_meta(&SessionWebMeta::default(), Some(&child_role_patch)).unwrap();
+        assert_eq!(child_role_merged.web_url, None);
     }
 }

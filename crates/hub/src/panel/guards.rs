@@ -56,6 +56,29 @@ pub(super) fn host_allowed(headers: &HeaderMap, panel_port: u16) -> Result<(), R
     }
 }
 
+fn is_allowed_panel_origin(trimmed: &str, panel_port: u16) -> bool {
+    !trimmed.is_empty()
+        && (trimmed == format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{panel_port}")
+            || trimmed.eq_ignore_ascii_case(&format!("{HTTP_PREFIX}localhost:{panel_port}"))
+            || trimmed == format!("{HTTP_PREFIX}[::1]:{panel_port}"))
+}
+
+fn is_allowed_panel_referer(trimmed: &str, panel_port: u16) -> bool {
+    !trimmed.is_empty()
+        && url::Url::parse(trimmed).ok().is_some_and(|u| {
+            u.scheme() == "http"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.port_or_known_default() == Some(panel_port)
+                && u.host_str().is_some_and(|h| {
+                    let clean = h.trim_matches(['[', ']']);
+                    clean == PANEL_LISTEN_HOST
+                        || clean.eq_ignore_ascii_case("localhost")
+                        || clean == "::1"
+                })
+        })
+}
+
 pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
     for val in headers.get_all(header::ORIGIN) {
         let Ok(origin) = val.to_str() else {
@@ -64,12 +87,7 @@ pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Resul
                 &json!({ "error": "拒绝非法 Origin 头" }),
             ));
         };
-        let trimmed = origin.trim();
-        let allowed = !trimmed.is_empty()
-            && (trimmed == format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{panel_port}")
-                || trimmed.eq_ignore_ascii_case(&format!("{HTTP_PREFIX}localhost:{panel_port}"))
-                || trimmed == format!("{HTTP_PREFIX}[::1]:{panel_port}"));
-        if !allowed {
+        if !is_allowed_panel_origin(origin.trim(), panel_port) {
             return Err(panel_json(
                 StatusCode::FORBIDDEN,
                 &json!({ "error": "拒绝跨站写操作" }),
@@ -84,13 +102,24 @@ pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Resul
             ));
         };
         let t = sfs.trim();
-        if !t.is_empty()
-            && !t.eq_ignore_ascii_case("same-origin")
-            && !t.eq_ignore_ascii_case("none")
-        {
+        if !t.eq_ignore_ascii_case("same-origin") {
             return Err(panel_json(
                 StatusCode::FORBIDDEN,
                 &json!({ "error": "拒绝跨站或跨端口写操作" }),
+            ));
+        }
+    }
+    for val in headers.get_all(header::REFERER) {
+        let Ok(referer) = val.to_str() else {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝非法 Referer 头" }),
+            ));
+        };
+        if !is_allowed_panel_referer(referer.trim(), panel_port) {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝跨站 Referer 写操作" }),
             ));
         }
     }

@@ -7,13 +7,15 @@ use nexus_executor::CommandPolicySpec;
 use serde_json::{Value, json};
 
 use crate::config::{
-    IngressMode, LogLevel, normalize_public_url, save_config_to_path, validate_shell,
+    IngressMode, LogLevel, MAX_AUTO_ARCHIVE_IDLE_HOURS, MAX_HISTORY_RETENTION_DAYS,
+    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, normalize_log_retention_days,
+    normalize_public_url, save_config_to_path, validate_shell,
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
-use crate::tool_calls::{MAX_TOOL_CALL_QUERY_LIMIT, ToolCallStatus};
 
-use super::{PanelDeps, collect_config_secrets};
 use super::guards::{get_query_param, panel_json, parse_query_params, parse_write_json};
+use super::history_queries_api::handle_tool_calls_query;
+use super::{PanelDeps, collect_config_secrets};
 
 pub(super) async fn handle_status_settings_route(
     deps: &Arc<PanelDeps>,
@@ -30,8 +32,20 @@ pub(super) async fn handle_status_settings_route(
         return panel_json(StatusCode::OK, &deps.credentials_payload().await);
     }
     if method == Method::GET && pathname == "/api/hotswap" {
-        let cfg = deps.config.read().await;
-        let last = read_last_hotswap(&deps.log_dir, &cfg.token);
+        let (token, secrets) = {
+            let cfg = deps.config.read().await;
+            (cfg.token.clone(), collect_config_secrets(&cfg))
+        };
+        let log_dir = deps.log_dir.clone();
+        let mut last = tokio::task::spawn_blocking(move || read_last_hotswap(&log_dir, &token))
+            .await
+            .ok()
+            .flatten();
+        if let Some(ref mut hs) = last
+            && let Some(ref d) = hs.detail
+        {
+            hs.detail = Some(redact_with_secrets(d, &secrets));
+        }
         return panel_json(StatusCode::OK, &json!({ "lastHotswap": last }));
     }
 
@@ -114,68 +128,7 @@ pub(super) async fn handle_status_settings_route(
     }
 
     if method == Method::GET && pathname == "/api/tool-calls" {
-        let params = parse_query_params(query);
-        let mut status: Option<ToolCallStatus> = None;
-        if let Some(st_raw) = get_query_param(&params, "status")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let Some(parsed) = ToolCallStatus::parse_str(st_raw) else {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("不支持的 status 参数：{st_raw}") }),
-                );
-            };
-            status = Some(parsed);
-        }
-        let mut limit: Option<usize> = None;
-        if let Some(lim_raw) = get_query_param(&params, "limit")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let Ok(parsed) = lim_raw.parse::<usize>() else {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("limit 必须是正整数，收到：{lim_raw}") }),
-                );
-            };
-            if parsed < 1 {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("limit 必须是正整数，收到：{lim_raw}") }),
-                );
-            }
-            limit = Some(parsed.min(MAX_TOOL_CALL_QUERY_LIMIT));
-        }
-        let sid = get_query_param(&params, "sid")
-            .or_else(|| get_query_param(&params, "sessionId"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let sids_vec: Vec<String> = params
-            .iter()
-            .filter(|(k, _)| k == "sids")
-            .flat_map(|(_, v)| v.split(','))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        let sids_opt = (!sids_vec.is_empty()).then_some(sids_vec.as_slice());
-        let q = get_query_param(&params, "q");
-        let secrets = {
-            let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
-        };
-        let effective_limit = limit.or_else(|| {
-            if sid.is_some() || sids_opt.is_some() {
-                Some(1_000)
-            } else {
-                None
-            }
-        });
-        let calls = deps
-            .tool_calls
-            .query(sid, sids_opt, status, q, effective_limit, &secrets);
-        return panel_json(StatusCode::OK, &json!({ "calls": calls }));
+        return handle_tool_calls_query(deps, query).await;
     }
 
     if method == Method::GET && pathname == "/api/settings" {
@@ -195,7 +148,9 @@ pub(super) async fn handle_status_settings_route(
         let mut next_ingress: Option<IngressMode> = None;
         let mut next_tunnel_url: Option<Option<String>> = None;
         let mut next_cmd_policy: Option<CommandPolicySpec> = None;
-        let mut next_retention_days: Option<u32> = None;
+        let mut next_history_retention_days: Option<u32> = None;
+        let mut next_log_retention_days: Option<u32> = None;
+        let mut next_auto_archive_idle_hours: Option<u32> = None;
 
         if let Some(v) = body_map.get("shell") {
             let Some(s) = v.as_str() else {
@@ -251,19 +206,13 @@ pub(super) async fn handle_status_settings_route(
         if let Some(v) = body_map.get("tunnelUrl") {
             match v {
                 Value::Null => next_tunnel_url = Some(None),
-                Value::String(s) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        next_tunnel_url = Some(None);
-                    } else if t.chars().any(char::is_whitespace) {
-                        return panel_json(
-                            StatusCode::BAD_REQUEST,
-                            &json!({ "error": "tunnelUrl 不能包含空白字符" }),
-                        );
-                    } else {
-                        next_tunnel_url = Some(Some(t.to_string()));
+                Value::String(s) => match normalize_public_url(Some(s.as_str())) {
+                    Ok(norm) => next_tunnel_url = Some(norm),
+                    Err(e) => {
+                        let msg = e.replace("publicUrl", "tunnelUrl");
+                        return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": msg }));
                     }
-                }
+                },
                 _ => {
                     return panel_json(
                         StatusCode::BAD_REQUEST,
@@ -298,64 +247,116 @@ pub(super) async fn handle_status_settings_route(
             let Some(days) = v
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|&d| d <= 365)
+                .filter(|&d| d <= MAX_HISTORY_RETENTION_DAYS)
             else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
-                    &json!({ "error": "historyRetentionDays 必须是 0-365 的整数（默认 7 天）" }),
+                    &json!({ "error": "historyRetentionDays 必须是 0-3650 的整数（0 表示关闭历史自动清理）" }),
                 );
             };
-            next_retention_days = Some(days);
+            next_history_retention_days = Some(days);
         }
+        if let Some(v) = body_map.get("logRetentionDays") {
+            let Some(raw_days) = v.as_u64().filter(|&n| {
+                (MIN_LOG_RETENTION_DAYS as u64..=MAX_LOG_RETENTION_DAYS as u64).contains(&n)
+            }) else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "logRetentionDays 必须是 1-365 的整数" }),
+                );
+            };
+            next_log_retention_days = Some(normalize_log_retention_days(raw_days));
+        }
+        if let Some(v) = body_map.get("autoArchiveIdleHours") {
+            let Some(hours) = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&h| h <= MAX_AUTO_ARCHIVE_IDLE_HOURS)
+            else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "autoArchiveIdleHours 必须是 0-8760 的整数（0 表示关闭空闲自动归档）" }),
+                );
+            };
+            next_auto_archive_idle_hours = Some(hours);
+        }
+
+        let trigger_sweep = next_history_retention_days.is_some()
+            || next_log_retention_days.is_some()
+            || next_auto_archive_idle_hours.is_some();
 
         {
             let _lock = deps.config_write_lock.lock().await;
-            let mut cfg = deps.config.write().await;
+            let mut candidate = deps.config.read().await.clone();
             if let Some(s) = next_shell {
-                cfg.shell = s;
+                candidate.shell = s;
             }
             if let Some(n) = next_max_out {
-                cfg.max_output_bytes = n;
+                candidate.max_output_bytes = n;
             }
             if let Some(n) = next_timeout {
-                cfg.default_timeout_ms = n;
+                candidate.default_timeout_ms = n;
             }
             if let Some(lv) = next_log_level {
-                cfg.log_level = lv;
+                candidate.log_level = lv;
             }
             if let Some(im) = next_ingress {
-                cfg.ingress_mode = im;
+                candidate.ingress_mode = im;
             }
             if let Some(tu) = next_tunnel_url {
-                cfg.tunnel_url = tu;
+                candidate.tunnel_url = tu;
             }
             if let Some(cp) = next_cmd_policy {
-                cfg.command_policy = cp;
+                candidate.command_policy = cp;
             }
-            if let Some(days) = next_retention_days {
-                cfg.history_retention_days = days;
-                deps.sessions.set_retention_days(days);
-                if days > 0 {
-                    deps.history_db.enqueue_retention_sweep(days);
-                }
+            if let Some(days) = next_history_retention_days {
+                candidate.history_retention_days = Some(days);
             }
-            if let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
+            if let Some(log_days) = next_log_retention_days {
+                candidate.log_retention_days = Some(log_days);
+            }
+            if let Some(idle_hours) = next_auto_archive_idle_hours {
+                candidate.auto_archive_idle_hours = Some(idle_hours);
+            }
+            let cfg_path = deps.config_path.clone();
+            let to_save = candidate.clone();
+            let save_res =
+                tokio::task::spawn_blocking(move || save_config_to_path(&cfg_path, &to_save))
+                    .await
+                    .map_err(|e| format!("配置写盘任务异常: {e}"))
+                    .and_then(|r| r);
+            if let Err(e) = save_res {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({ "error": format!("保存配置失败: {e}") }),
                 );
             }
-            let secrets = collect_config_secrets(&cfg);
-            deps.logs.update_config(cfg.log_level, secrets);
-            deps.logs.info(
-                "panel.settings",
-                &[
-                    ("shell", json!(cfg.shell)),
-                    ("logLevel", json!(cfg.log_level.as_str())),
-                    ("ingressMode", json!(cfg.ingress_mode.as_str())),
-                    ("retentionDays", json!(cfg.history_retention_days)),
-                ],
-            );
+            let secrets = collect_config_secrets(&candidate);
+            let log_level = candidate.log_level;
+            let log_fields = [
+                ("shell", json!(candidate.shell)),
+                ("logLevel", json!(candidate.log_level.as_str())),
+                ("ingressMode", json!(candidate.ingress_mode.as_str())),
+                ("historyRetentionDays", json!(candidate.effective_history_retention_days())),
+                ("logRetentionDays", json!(candidate.effective_log_retention_days())),
+                ("autoArchiveIdleHours", json!(candidate.effective_auto_archive_idle_hours())),
+            ];
+            {
+                let mut cfg = deps.config.write().await;
+                *cfg = candidate;
+            }
+            if let Some(days) = next_history_retention_days {
+                deps.sessions.set_retention_days(days);
+            }
+            deps.logs.update_config(log_level, secrets);
+            deps.logs.info("panel.settings", &log_fields);
+        }
+
+        if trigger_sweep {
+            let ctrl = Arc::clone(&deps.service_ctrl);
+            tokio::spawn(async move {
+                let _ = ctrl.run_lifecycle_sweep_now(None).await;
+            });
         }
 
         let mut status = deps.status_payload().await;
@@ -395,14 +396,23 @@ pub(super) async fn handle_status_settings_route(
         let out_str = normalized.clone().unwrap_or_default();
         {
             let _lock = deps.config_write_lock.lock().await;
-            let mut cfg = deps.config.write().await;
-            cfg.public_url = normalized.clone();
-            if let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
+            let mut candidate = deps.config.read().await.clone();
+            candidate.public_url = normalized.clone();
+            let cfg_path = deps.config_path.clone();
+            let to_save = candidate.clone();
+            let save_res =
+                tokio::task::spawn_blocking(move || save_config_to_path(&cfg_path, &to_save))
+                    .await
+                    .map_err(|e| format!("配置写盘任务异常: {e}"))
+                    .and_then(|r| r);
+            if let Err(e) = save_res {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({ "error": format!("保存配置失败: {e}") }),
                 );
             }
+            let mut cfg = deps.config.write().await;
+            *cfg = candidate;
         }
         deps.logs.info(
             "panel.public_url",

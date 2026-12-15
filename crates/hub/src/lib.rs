@@ -7,6 +7,7 @@ pub mod approvals;
 pub mod config;
 pub mod history_db;
 pub mod ingress;
+pub mod log_maintenance;
 pub mod log_store;
 pub mod mcp;
 pub mod media;
@@ -25,6 +26,8 @@ mod http_dispatch;
 mod hub_runtime;
 #[cfg(test)]
 mod hub_tests;
+#[cfg(test)]
+mod panel_archive_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,7 +45,7 @@ use crate::panel::collect_config_secrets;
 use crate::router::ExecutorRouter;
 use crate::upstreams::UpstreamManager;
 
-pub use hub_runtime::{HubServer, HubStartOptions};
+pub use hub_runtime::{HubRuntime, HubServer, HubStartOptions, LifecycleSweepOutcome};
 
 /// CLI 启动入口（支持默认全功能模式、`--mode hub` 无头主控模式与 `--stdio` 直连模式）。
 pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {

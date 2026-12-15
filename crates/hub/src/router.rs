@@ -150,6 +150,10 @@ impl ExecutorRouter {
         &self.node_hub
     }
 
+    pub fn output_store(&self) -> nexus_executor::JobOutputStore {
+        nexus_executor::JobOutputStore::current()
+    }
+
     /// 探活本机进程内执行器，返回耗时毫秒。
     pub async fn ping_local(&self) -> Result<u64, String> {
         let started = std::time::Instant::now();

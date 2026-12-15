@@ -540,6 +540,34 @@ pub(super) async fn exec_job_kill(
         .get("terminated_reason")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+    let elapsed_ms_resp = resp.get("elapsed_ms").and_then(Value::as_u64);
+
+    if let Some(db) = env.history_db {
+        db.flush_sync(Duration::from_millis(50));
+        if let Some(mut row) = db.get_job_with_output(None, routed_node, inner_job_id) {
+            let now = now_ms();
+            row.status = "exited".to_string();
+            if exit_code.is_some() {
+                row.exit_code = exit_code;
+            }
+            let effective_reason = term_reason.or(if killed {
+                Some("killed")
+            } else if row.exit_code.is_none() {
+                Some("terminated")
+            } else {
+                None
+            });
+            if let Some(r) = effective_reason {
+                row.terminated_reason = Some(r.to_string());
+            }
+            row.updated_at_ms = now;
+            row.elapsed_ms = row
+                .elapsed_ms
+                .max(elapsed_ms_resp.unwrap_or_else(|| now.saturating_sub(row.started_at_ms)));
+            row.output = None;
+            db.upsert_job(row);
+        }
+    }
 
     let mut head = vec![
         format!("killed: {killed}"),

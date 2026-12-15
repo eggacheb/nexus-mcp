@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot, watch};
@@ -14,14 +15,15 @@ use crate::approvals::ApprovalBroker;
 use crate::config::{
     VERSION, load_config_from_path, resolve_data_dir_from_config, resolve_log_dir,
 };
-use crate::history_db::HistoryDb;
+use crate::history_db::{HistoryDb, PruneReport};
 use crate::http_dispatch::{MainHttpState, handle_main_port_request};
 use crate::ingress::{GoogleCidrMatcher, IngressGuard};
+use crate::log_maintenance::{LogSweepReport, sweep_disk_logs_in_dir};
 use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
 use crate::node_dist::spawn_lan_discovery_responder;
 use crate::node_hub::NodeHub;
-use crate::oauth::OAuthProvider;
+use crate::oauth::{OAuthProvider, now_ms};
 use crate::panel::{
     BoxFuture, PanelDeps, PanelHandle, PanelServiceControl, collect_config_secrets,
     start_panel_server,
@@ -33,12 +35,27 @@ use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
 
 const HTTP_LOCAL_PREFIX: &str = concat!("http:", "//127.0.0.1:");
+const INITIAL_SWEEP_DELAY_SECS: u64 = 20;
+const IDLE_TICK_SECS: u64 = 60;
+const LIFECYCLE_PATROL_TICKS: u64 = 15;
+const HOUR_MS: u64 = 3_600_000;
+const DAY_MS: u64 = 86_400_000;
+const DAY_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone)]
 pub struct HubStartOptions {
     pub config_path: PathBuf,
     pub enable_panel: bool,
     pub open_panel: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleSweepOutcome {
+    pub auto_archived_sessions: usize,
+    pub auto_archived_ids: Vec<String>,
+    pub sqlite: PruneReport,
+    pub disk: LogSweepReport,
 }
 
 struct RunningListener {
@@ -49,7 +66,9 @@ struct RunningListener {
 struct ServiceController {
     http_state: MainHttpState,
     config_path: PathBuf,
+    log_dir: PathBuf,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
+    sweep_lock: tokio::sync::Mutex<()>,
     running: AtomicBool,
     mcp_port: Arc<AtomicU16>,
     listener_slot: tokio::sync::Mutex<Option<RunningListener>>,
@@ -147,6 +166,75 @@ impl ServiceController {
             }
         }
     }
+
+    async fn execute_lifecycle_sweep(
+        &self,
+        retention_days_override: Option<u32>,
+    ) -> LifecycleSweepOutcome {
+        let _sweep_guard = self.sweep_lock.lock().await;
+        let (cfg_history_days, history_days, log_days, idle_hours) = {
+            let cfg = self.http_state.config.read().await;
+            let cfg_hist = cfg.effective_history_retention_days();
+            (
+                cfg_hist,
+                retention_days_override.unwrap_or(cfg_hist),
+                cfg.effective_log_retention_days(),
+                cfg.effective_auto_archive_idle_hours(),
+            )
+        };
+
+        self.http_state.sessions.sweep_idle();
+
+        let mut protected = self.http_state.sessions.live_session_ids();
+        protected.extend(nexus_executor::running_job_session_ids());
+
+        let db = Arc::clone(&self.http_state.history_db);
+        let sessions = Arc::clone(&self.http_state.sessions);
+        let tool_calls = Arc::clone(&self.http_state.tool_calls);
+        let router = Arc::clone(&self.http_state.router);
+        let log_dir = self.log_dir.clone();
+
+        tokio::task::spawn_blocking(move || {
+            db.flush_sync(Duration::from_millis(80));
+            let now = now_ms();
+
+            let auto_archived_ids = if idle_hours > 0 {
+                let idle_cutoff = now.saturating_sub((idle_hours as u64).saturating_mul(HOUR_MS));
+                let ids = db.auto_archive_idle_now(idle_cutoff, now, &protected);
+                if !ids.is_empty() {
+                    sessions.evict_archived_from_memory(&ids);
+                }
+                ids
+            } else {
+                Vec::new()
+            };
+
+            let history_cutoff = (history_days > 0)
+                .then(|| now.saturating_sub((history_days as u64).saturating_mul(DAY_MS)));
+            let log_cutoff = now.saturating_sub((log_days as u64).saturating_mul(DAY_MS));
+            let sqlite = db.prune_expired_now(history_cutoff, log_cutoff, &protected);
+            sessions.sync_retention_cutoff(cfg_history_days);
+            if let Some(cutoff) = history_cutoff {
+                tool_calls.prune_completed_before(cutoff);
+            }
+
+            let mut disk = sweep_disk_logs_in_dir(&log_dir, log_days);
+            let (del_spills, spill_bytes) = router
+                .output_store()
+                .sweep_expired_spill_files(Duration::from_secs((log_days as u64).saturating_mul(DAY_SECS)));
+            disk.deleted_spill_files = disk.deleted_spill_files.saturating_add(del_spills);
+            disk.reclaimed_bytes = disk.reclaimed_bytes.saturating_add(spill_bytes);
+
+            LifecycleSweepOutcome {
+                auto_archived_sessions: auto_archived_ids.len(),
+                auto_archived_ids,
+                sqlite,
+                disk,
+            }
+        })
+        .await
+        .unwrap_or_default()
+    }
 }
 
 impl PanelServiceControl for ServiceController {
@@ -184,9 +272,9 @@ impl PanelServiceControl for ServiceController {
             self.http_state
                 .logs
                 .update_config(loaded.log_level, secrets);
-            self.http_state
-                .sessions
-                .set_retention_days(loaded.history_retention_days);
+            let hist_days = loaded.effective_history_retention_days();
+            self.http_state.sessions.set_retention_days(hist_days);
+            self.http_state.sessions.sync_retention_cutoff(hist_days);
             let media_cfg = loaded.resolved_upstream_media();
             self.http_state.media_store.update_limits(
                 media_cfg.resolved_max_image_bytes(),
@@ -206,6 +294,13 @@ impl PanelServiceControl for ServiceController {
             }
             Ok(loaded_panel_port)
         })
+    }
+
+    fn run_lifecycle_sweep_now(
+        &self,
+        retention_days_override: Option<u32>,
+    ) -> BoxFuture<'_, LifecycleSweepOutcome> {
+        Box::pin(async move { self.execute_lifecycle_sweep(retention_days_override).await })
     }
 
     fn trigger_shutdown(&self, include_tunnel: bool) {
@@ -228,6 +323,8 @@ pub struct HubServer {
     shutdown_rx: watch::Receiver<Option<bool>>,
 }
 
+pub type HubRuntime = HubServer;
+
 impl HubServer {
     pub async fn start(options: HubStartOptions) -> Result<Self, String> {
         let initial_cfg = load_config_from_path(&options.config_path)?;
@@ -235,7 +332,11 @@ impl HubServer {
         let log_dir = resolve_log_dir(&options.config_path);
         nexus_executor::init_output_dir(Some(log_dir.join("outputs")));
 
-        let (history_db, seed) = HistoryDb::open(&data_dir, initial_cfg.history_retention_days)?;
+        let (history_db, seed) = HistoryDb::open_with_policies(
+            &data_dir,
+            initial_cfg.effective_history_retention_days(),
+            initial_cfg.effective_log_retention_days(),
+        )?;
         nexus_executor::seed_job_sequence(seed.max_local_job_seq);
 
         let secrets = collect_config_secrets(&initial_cfg);
@@ -255,7 +356,7 @@ impl HubServer {
         let sessions = Arc::new(SessionRegistry::with_history(
             Arc::clone(&history_db),
             &seed.sessions,
-            initial_cfg.history_retention_days,
+            initial_cfg.effective_history_retention_days(),
         ));
         let tool_calls = Arc::new(ToolCallStore::new());
         tool_calls.attach_history_db(
@@ -320,7 +421,9 @@ impl HubServer {
         let controller = Arc::new(ServiceController {
             http_state,
             config_path: options.config_path.clone(),
+            log_dir: log_dir.clone(),
             config_write_lock: Arc::clone(&config_write_lock),
+            sweep_lock: tokio::sync::Mutex::new(()),
             running: AtomicBool::new(false),
             mcp_port: Arc::clone(&mcp_port),
             listener_slot: tokio::sync::Mutex::new(None),
@@ -375,20 +478,19 @@ impl HubServer {
             }
         });
 
-        let sess_sweep = Arc::clone(&sessions);
-        let db_sweep = Arc::clone(&history_db);
-        let cfg_sweep = Arc::clone(&config);
+        // 双层后台生命周期治理循环：启动 20 秒首次巡检 + 每分钟空闲连接回收 + 每 15 分钟全自动归档与历史/磁盘清扫
+        let ctrl_sweep = Arc::clone(&controller);
         let sweeper_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(INITIAL_SWEEP_DELAY_SECS)).await;
+            let _ = ctrl_sweep.execute_lifecycle_sweep(None).await;
+
             let mut ticks: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(IDLE_TICK_SECS)).await;
                 ticks = ticks.wrapping_add(1);
-                sess_sweep.sweep_idle();
-                if ticks.is_multiple_of(60) {
-                    let days = cfg_sweep.read().await.history_retention_days;
-                    if days > 0 {
-                        db_sweep.enqueue_retention_sweep(days);
-                    }
+                ctrl_sweep.http_state.sessions.sweep_idle();
+                if ticks.is_multiple_of(LIFECYCLE_PATROL_TICKS) {
+                    let _ = ctrl_sweep.execute_lifecycle_sweep(None).await;
                 }
             }
         });
@@ -417,6 +519,10 @@ impl HubServer {
             discovery_stop_tx,
             shutdown_rx,
         })
+    }
+
+    pub async fn run_lifecycle_sweep_now(&self) -> LifecycleSweepOutcome {
+        self.controller.execute_lifecycle_sweep(None).await
     }
 
     pub fn mcp_port(&self) -> u16 {
@@ -465,6 +571,20 @@ impl HubServer {
         };
         tokio::join!(tun_fut, mcp_fut, panel_fut);
         self.history_db.shutdown_flush(Duration::from_millis(600));
+    }
+}
+
+impl Drop for HubServer {
+    fn drop(&mut self) {
+        let _ = self.discovery_stop_tx.send(true);
+        self.sweeper_task.abort();
+        if let Ok(mut guard) = self.controller.listener_slot.try_lock()
+            && let Some(run) = guard.take()
+        {
+            self.controller.running.store(false, Ordering::Relaxed);
+            let _ = run.stop_tx.send(());
+            run.join_handle.abort();
+        }
     }
 }
 

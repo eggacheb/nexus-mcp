@@ -1,113 +1,303 @@
-//! 会话列表汇聚、空壳探测连接过滤、空闲降级、关闭留存与全量吊销生命周期管理。
+//! 会话列表汇聚（严格排除归档会话）、已鉴权/已归档会话重连自愈、关闭留存（不删库）与空闲降级管理。
 
 use std::collections::{HashMap, HashSet};
 
+use tokio::sync::broadcast;
+
+use crate::history_db::is_subagent_meta;
 use crate::oauth::now_ms;
 
 use super::{
-    IDLE_SESSION_MS, PersistedSessionRecord, RECENT_ACTIVE_MS, SessionRegistry, SessionSummary,
-    has_meaningful_identity,
+    ActiveSession, CONTROL_FLUSH_TIMEOUT, IDLE_SESSION_MS, PersistedSessionRecord,
+    RECENT_ACTIVE_MS, RegistryInner, SessionRegistry, SessionSummary, SessionWebMeta,
+    has_meaningful_identity, is_valid_session_token,
 };
 
 impl SessionRegistry {
+    fn touch_active_locked(&self, guard: &mut RegistryInner, sid: &str, now: u64) {
+        if let Some(act) = guard.active.get_mut(sid) {
+            act.last_seen = now;
+            let rec = PersistedSessionRecord {
+                created_at: Some(act.created_at),
+                last_seen: now,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
+                target_id: act.target_id.clone(),
+                client_name: act.client_name.clone(),
+                meta: act.meta.clone(),
+            };
+            guard.persisted.insert(sid.to_string(), rec.clone());
+            self.sync_single_record_locked(guard, sid, &rec, false);
+        }
+    }
+
+    fn activate_record_locked(
+        &self,
+        guard: &mut RegistryInner,
+        sid: &str,
+        existing: PersistedSessionRecord,
+        now: u64,
+    ) {
+        let created_at = existing.created_at.unwrap_or(now);
+        let (sse_tx, _) = broadcast::channel(32);
+        guard.active.insert(
+            sid.to_string(),
+            ActiveSession {
+                created_at,
+                last_seen: now,
+                tool_call_count: existing.tool_call_count,
+                pinned: existing.pinned,
+                target_id: existing.target_id.clone(),
+                client_name: existing.client_name.clone(),
+                meta: existing.meta.clone(),
+                sse_tx,
+            },
+        );
+        let rec = PersistedSessionRecord {
+            created_at: Some(created_at),
+            last_seen: now,
+            status: "active".to_string(),
+            resumable: true,
+            tool_call_count: existing.tool_call_count,
+            pinned: existing.pinned,
+            archived_at: None,
+            target_id: existing.target_id,
+            client_name: existing.client_name,
+            meta: existing.meta,
+        };
+        guard.persisted.insert(sid.to_string(), rec.clone());
+        self.sync_single_record_locked(guard, sid, &rec, true);
+    }
+
+    /// 已鉴权 `POST /mcp` 会话重水合与归档自愈：
+    /// 若内存 `persisted` 未命中但 `history_db.get_session_by_id(sid)` 命中（如已归档会话重连），
+    /// 自动从 `history_db` 恢复元数据并将 `status` 设为 `"active"`、`archived_at = None`，
+    /// 若原为已归档主会话则连带解档同簇关联子代理与兄弟会话回到 `persisted`。
+    pub fn rehydrate_or_create_http(&self, sid: &str) -> bool {
+        let trimmed = sid.trim();
+        if !is_valid_session_token(trimmed) {
+            return false;
+        }
+        let now = now_ms();
+
+        {
+            let mut guard = self.lock_inner();
+            if guard.active.contains_key(trimmed) {
+                self.touch_active_locked(&mut guard, trimmed, now);
+                return true;
+            }
+            if let Some(existing) = guard.persisted.get(trimmed).cloned() {
+                let cascade = (existing.status == "archived" || existing.archived_at.is_some())
+                    && !is_subagent_meta(&existing.meta);
+                self.activate_record_locked(&mut guard, trimmed, existing, now);
+                drop(guard);
+                if cascade {
+                    let _ = self.restore_sessions(&[trimmed.to_string()]);
+                }
+                return true;
+            }
+        }
+
+        // 内存未命中：查询 SQLite history.db（覆盖曾被归档后重新收到已鉴权 POST /mcp 的自愈场景）
+        let db_hit = self.history_db.as_ref().and_then(|db| {
+            db.flush_sync(CONTROL_FLUSH_TIMEOUT);
+            db.get_session_by_id(trimmed)
+        });
+
+        let mut guard = self.lock_inner();
+        if guard.active.contains_key(trimmed) {
+            self.touch_active_locked(&mut guard, trimmed, now);
+            return true;
+        }
+        if let Some(mut existing) = guard.persisted.get(trimmed).cloned() {
+            let mut was_arch = existing.status == "archived" || existing.archived_at.is_some();
+            if let Some(ref row) = db_hit {
+                existing.created_at = Some(
+                    existing
+                        .created_at
+                        .map_or(row.created_at, |c| c.min(row.created_at)),
+                );
+                existing.tool_call_count = existing.tool_call_count.max(row.tool_call_count);
+                was_arch = was_arch || row.status == "archived" || row.archived_at.is_some();
+            }
+            let cascade = was_arch && !is_subagent_meta(&existing.meta);
+            self.activate_record_locked(&mut guard, trimmed, existing, now);
+            drop(guard);
+            if cascade {
+                let _ = self.restore_sessions(&[trimmed.to_string()]);
+            }
+            return true;
+        }
+
+        let (seed_rec, cascade) = if let Some(row) = db_hit {
+            let was_arch = row.status == "archived" || row.archived_at.is_some();
+            let is_main = !is_subagent_meta(&row.meta);
+            (
+                PersistedSessionRecord {
+                    created_at: Some(row.created_at),
+                    last_seen: now,
+                    status: "active".to_string(),
+                    resumable: true,
+                    tool_call_count: row.tool_call_count,
+                    pinned: row.pinned,
+                    archived_at: None,
+                    target_id: row.target_id,
+                    client_name: row.client_name.or_else(|| Some("Gemini".to_string())),
+                    meta: row.meta,
+                },
+                was_arch && is_main,
+            )
+        } else {
+            (
+                PersistedSessionRecord {
+                    created_at: Some(now),
+                    last_seen: now,
+                    status: "active".to_string(),
+                    resumable: true,
+                    tool_call_count: 0,
+                    pinned: false,
+                    archived_at: None,
+                    target_id: None,
+                    client_name: Some("Gemini".to_string()),
+                    meta: SessionWebMeta::default(),
+                },
+                false,
+            )
+        };
+
+        self.activate_record_locked(&mut guard, trimmed, seed_rec, now);
+        drop(guard);
+        if cascade {
+            let _ = self.restore_sessions(&[trimmed.to_string()]);
+        }
+        true
+    }
+
+    pub fn rehydrate_authenticated_session(&self, sid: &str) -> bool {
+        self.rehydrate_or_create_http(sid)
+    }
+
+    /// 终止活跃连接但保留历史记录（`status = "ended", resumable = false`，绝不调用 `delete_session` 删库）。
     pub fn close_session(&self, sid: &str) -> bool {
         let trimmed = sid.trim();
         if trimmed.is_empty() {
             return false;
         }
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        let ttl_ms = guard.ttl_ms;
-        let removed_active = guard.active.remove(trimmed);
-        let existing_persisted = guard.persisted.get(trimmed).cloned();
-        if removed_active.is_none()
-            && !existing_persisted
-                .as_ref()
-                .is_some_and(|r| now.saturating_sub(r.last_seen) <= ttl_ms)
-        {
-            return false;
-        }
+        let need_db_check = {
+            let mut guard = self.lock_inner();
+            let removed_active = guard.active.remove(trimmed);
+            let existing_persisted = guard.persisted.get(trimmed).cloned();
 
-        let (created_at, tool_calls, target_id, client_name, meta) =
-            if let Some(act) = removed_active {
-                (
-                    act.created_at,
-                    act.tool_call_count,
-                    act.target_id,
-                    act.client_name,
-                    act.meta,
-                )
-            } else if let Some(rec) = existing_persisted {
-                (
-                    rec.created_at.unwrap_or(rec.last_seen),
-                    rec.tool_call_count,
-                    rec.target_id,
-                    rec.client_name,
-                    rec.meta,
-                )
+            if removed_active.is_none() && existing_persisted.is_none() {
+                self.history_db.is_some()
             } else {
-                return false;
-            };
+                let (
+                    created_at,
+                    last_seen,
+                    tool_calls,
+                    pinned,
+                    archived_at,
+                    cur_status,
+                    target_id,
+                    client_name,
+                    meta,
+                ) = if let Some(act) = removed_active {
+                    (
+                        act.created_at,
+                        now,
+                        act.tool_call_count,
+                        act.pinned,
+                        None,
+                        "ended".to_string(),
+                        act.target_id,
+                        act.client_name,
+                        act.meta,
+                    )
+                } else if let Some(rec) = existing_persisted {
+                    let next_status = if rec.status == "archived" {
+                        "archived".to_string()
+                    } else {
+                        "ended".to_string()
+                    };
+                    (
+                        rec.created_at.unwrap_or(rec.last_seen),
+                        rec.last_seen,
+                        rec.tool_call_count,
+                        rec.pinned,
+                        rec.archived_at,
+                        next_status,
+                        rec.target_id,
+                        rec.client_name,
+                        rec.meta,
+                    )
+                } else {
+                    return false;
+                };
 
-        guard.resumed_logged.remove(trimmed);
-        if has_meaningful_identity(&meta, &target_id, tool_calls) {
-            let rec = PersistedSessionRecord {
-                created_at: Some(created_at),
-                last_seen: now,
-                status: "ended".to_string(),
-                resumable: false,
-                tool_call_count: tool_calls,
-                target_id,
-                client_name,
-                meta,
-            };
-            guard.persisted.insert(trimmed.to_string(), rec.clone());
-            self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
-        } else {
-            guard.persisted.remove(trimmed);
-            guard.last_persisted_at.remove(trimmed);
-            self.delete_single_record_locked(&mut guard, trimmed);
+                guard.resumed_logged.remove(trimmed);
+                let rec = PersistedSessionRecord {
+                    created_at: Some(created_at),
+                    last_seen,
+                    status: cur_status.clone(),
+                    resumable: false,
+                    tool_call_count: tool_calls,
+                    pinned,
+                    archived_at,
+                    target_id,
+                    client_name,
+                    meta,
+                };
+                if cur_status != "archived" || self.history_db.is_none() {
+                    guard.persisted.insert(trimmed.to_string(), rec.clone());
+                }
+                self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
+                return true;
+            }
+        };
+
+        if need_db_check
+            && let Some(ref db) = self.history_db
+        {
+            db.flush_sync(CONTROL_FLUSH_TIMEOUT);
+            if let Some(mut row) = db.get_session_by_id(trimmed) {
+                if row.status != "archived" {
+                    row.status = "ended".to_string();
+                }
+                row.resumable = false;
+                db.upsert_session(row);
+                db.flush_sync(CONTROL_FLUSH_TIMEOUT);
+                return true;
+            }
         }
-        true
+
+        false
     }
 
     pub fn terminate_session(&self, sid: &str) -> bool {
-        let trimmed = sid.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        let ttl_ms = guard.ttl_ms;
-        let removed_active = guard.active.remove(trimmed).is_some();
-        let had_valid_persisted = guard
-            .persisted
-            .remove(trimmed)
-            .is_some_and(|r| now.saturating_sub(r.last_seen) <= ttl_ms);
-        guard.last_persisted_at.remove(trimmed);
-        guard.resumed_logged.remove(trimmed);
-        if removed_active || had_valid_persisted {
-            self.delete_single_record_locked(&mut guard, trimmed);
-            true
-        } else {
-            false
-        }
+        self.purge_sessions(&[sid.to_string()], false) > 0
     }
 
+    pub fn list_summaries(&self) -> Vec<SessionSummary> {
+        self.list_sessions()
+    }
+
+    /// 列出工作区会话（严格过滤 `status == "archived"`，按 `pinned DESC, active DESC, last_seen DESC` 排序）。
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
         let now = now_ms();
-        let Ok(guard) = self.inner.lock() else {
-            return Vec::new();
-        };
+        let guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
         let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
 
         for (sid, rec) in &guard.persisted {
-            if now.saturating_sub(rec.last_seen) > ttl_ms {
+            if rec.status == "archived" {
+                continue;
+            }
+            let eff_seen = guard.effective_retention_ts(sid, rec.last_seen);
+            if !rec.pinned && now.saturating_sub(eff_seen) > ttl_ms {
                 continue;
             }
             let act = guard.active.get(sid);
@@ -121,6 +311,7 @@ impl SessionRegistry {
             let tool_call_count = act
                 .map(|a| a.tool_call_count.max(rec.tool_call_count))
                 .unwrap_or(rec.tool_call_count);
+            let pinned = act.map(|a| a.pinned).unwrap_or(rec.pinned);
             let target_id = act
                 .and_then(|a| a.target_id.clone())
                 .or_else(|| rec.target_id.clone());
@@ -129,13 +320,14 @@ impl SessionRegistry {
                 .or_else(|| rec.client_name.clone());
             let meta = act.map(|a| a.meta.clone()).unwrap_or_else(|| rec.meta.clone());
 
-            if !has_meaningful_identity(&meta, &target_id, tool_call_count) {
+            if !pinned && !has_meaningful_identity(&meta, &target_id, tool_call_count) {
                 let is_probe_client = client_name
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("mcp"));
+                let probe_seen = last_seen.max(eff_seen);
                 if rec.status == "ended"
                     || (is_probe_client && now.saturating_sub(created_at) > 10_000)
-                    || (act.is_none() && now.saturating_sub(last_seen) > 30_000)
+                    || (act.is_none() && now.saturating_sub(probe_seen) > 30_000)
                 {
                     continue;
                 }
@@ -161,6 +353,8 @@ impl SessionRegistry {
                     last_seen,
                     tool_call_count,
                     status: Some(status_str),
+                    pinned,
+                    archived_at: None,
                     target_id,
                     client_name,
                     meta,
@@ -169,7 +363,8 @@ impl SessionRegistry {
         }
 
         for (sid, act) in &guard.active {
-            if !has_meaningful_identity(&act.meta, &act.target_id, act.tool_call_count)
+            if !act.pinned
+                && !has_meaningful_identity(&act.meta, &act.target_id, act.tool_call_count)
                 && act
                     .client_name
                     .as_deref()
@@ -185,6 +380,8 @@ impl SessionRegistry {
                 last_seen: act.last_seen,
                 tool_call_count: act.tool_call_count,
                 status: Some("active".to_string()),
+                pinned: act.pinned,
+                archived_at: None,
                 target_id: act.target_id.clone(),
                 client_name: act.client_name.clone(),
                 meta: act.meta.clone(),
@@ -192,21 +389,45 @@ impl SessionRegistry {
         }
 
         let mut list: Vec<SessionSummary> = by_id.into_values().collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
+        list.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.active.cmp(&a.active))
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+        });
         list
+    }
+
+    pub fn live_session_ids(&self) -> HashSet<String> {
+        let now = now_ms();
+        let guard = self.lock_inner();
+        let mut live: HashSet<String> = guard.active.keys().cloned().collect();
+        for (sid, rec) in &guard.persisted {
+            if rec.status != "archived"
+                && rec.status != "ended"
+                && rec.resumable
+                && rec.last_seen >= self.booted_at_ms
+                && now.saturating_sub(rec.last_seen) <= RECENT_ACTIVE_MS
+            {
+                live.insert(sid.clone());
+            }
+        }
+        live
     }
 
     pub fn prune_inactive(&self) -> usize {
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return 0;
-        };
+        let mut guard = self.lock_inner();
         let active_keys: HashSet<String> = guard.active.keys().cloned().collect();
         let mut to_delete = Vec::new();
         for (sid, rec) in &guard.persisted {
+            if rec.pinned || rec.status == "archived" {
+                continue;
+            }
+            let eff_seen = guard.effective_retention_ts(sid, rec.last_seen);
             let is_recent = active_keys.contains(sid)
-                || (rec.last_seen >= self.booted_at_ms
-                    && now.saturating_sub(rec.last_seen) <= RECENT_ACTIVE_MS);
+                || (eff_seen >= self.booted_at_ms
+                    && now.saturating_sub(eff_seen) <= RECENT_ACTIVE_MS);
             if !is_recent
                 && !has_meaningful_identity(&rec.meta, &rec.target_id, rec.tool_call_count)
             {
@@ -217,6 +438,8 @@ impl SessionRegistry {
         for sid in &to_delete {
             guard.persisted.remove(sid);
             guard.last_persisted_at.remove(sid);
+            guard.restored_at.remove(sid);
+            guard.resumed_logged.remove(sid);
             if let Some(ref db) = self.history_db {
                 db.delete_session(sid);
             }
@@ -229,20 +452,25 @@ impl SessionRegistry {
 
     pub fn drop_inactive_from_memory(&self) {
         let now = now_ms();
-        if let Ok(mut guard) = self.inner.lock() {
-            let active_keys: HashSet<String> = guard.active.keys().cloned().collect();
-            guard.persisted.retain(|sid, rec| {
-                active_keys.contains(sid)
-                    || (rec.resumable
-                        && rec.status != "ended"
-                        && rec.last_seen >= self.booted_at_ms
-                        && now.saturating_sub(rec.last_seen) <= RECENT_ACTIVE_MS)
-            });
-            let retained: HashSet<String> = guard.persisted.keys().cloned().collect();
-            guard
-                .last_persisted_at
-                .retain(|sid, _| retained.contains(sid));
-        }
+        let mut guard = self.lock_inner();
+        let active_keys: HashSet<String> = guard.active.keys().cloned().collect();
+        let RegistryInner {
+            ref mut persisted,
+            ref mut last_persisted_at,
+            ref mut restored_at,
+            ..
+        } = *guard;
+        persisted.retain(|sid, rec| {
+            rec.pinned
+                || active_keys.contains(sid)
+                || (rec.resumable
+                    && rec.status != "ended"
+                    && rec.status != "archived"
+                    && rec.last_seen >= self.booted_at_ms
+                    && now.saturating_sub(rec.last_seen) <= RECENT_ACTIVE_MS)
+        });
+        last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
+        restored_at.retain(|sid, _| persisted.contains_key(sid));
     }
 
     pub fn sync_retention_cutoff(&self, retention_days: u32) {
@@ -250,23 +478,28 @@ impl SessionRegistry {
             return;
         }
         let cutoff = now_ms().saturating_sub((retention_days as u64).saturating_mul(86_400_000));
-        if let Ok(mut guard) = self.inner.lock() {
-            let active_keys: HashSet<String> = guard.active.keys().cloned().collect();
-            guard
-                .persisted
-                .retain(|sid, rec| active_keys.contains(sid) || rec.last_seen >= cutoff);
-            let retained: HashSet<String> = guard.persisted.keys().cloned().collect();
-            guard
-                .last_persisted_at
-                .retain(|sid, _| retained.contains(sid));
-        }
+        let mut guard = self.lock_inner();
+        let active_keys: HashSet<String> = guard.active.keys().cloned().collect();
+        let RegistryInner {
+            ref mut persisted,
+            ref mut last_persisted_at,
+            ref mut restored_at,
+            ..
+        } = *guard;
+        persisted.retain(|sid, rec| {
+            let eff_seen = restored_at
+                .get(sid)
+                .copied()
+                .map_or(rec.last_seen, |t| rec.last_seen.max(t));
+            rec.pinned || active_keys.contains(sid) || eff_seen >= cutoff
+        });
+        last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
+        restored_at.retain(|sid, _| persisted.contains_key(sid));
     }
 
     pub fn sweep_idle(&self) {
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
+        let mut guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
         let mut demoted = Vec::new();
         guard.active.retain(|sid, act| {
@@ -278,7 +511,9 @@ impl SessionRegistry {
         });
         for sid in demoted {
             let updated = if let Some(rec) = guard.persisted.get_mut(&sid) {
-                rec.status = "dormant".to_string();
+                if rec.status != "archived" {
+                    rec.status = "dormant".to_string();
+                }
                 Some(rec.clone())
             } else {
                 None
@@ -288,18 +523,30 @@ impl SessionRegistry {
             }
         }
         let before = guard.persisted.len();
-        guard
-            .persisted
-            .retain(|_, rec| now.saturating_sub(rec.last_seen) <= ttl_ms);
+        {
+            let RegistryInner {
+                ref mut persisted,
+                ref mut last_persisted_at,
+                ref mut restored_at,
+                ..
+            } = *guard;
+            persisted.retain(|sid, rec| {
+                let eff_seen = restored_at
+                    .get(sid)
+                    .copied()
+                    .map_or(rec.last_seen, |t| rec.last_seen.max(t));
+                rec.pinned || now.saturating_sub(eff_seen) <= ttl_ms
+            });
+            last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
+            restored_at.retain(|sid, _| persisted.contains_key(sid));
+        }
         if guard.persisted.len() != before && self.history_db.is_none() {
             self.persist_json_locked(&mut guard);
         }
     }
 
     pub fn flush_and_release_active(&self) {
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
+        let mut guard = self.lock_inner();
         let active_ids: Vec<String> = guard.active.keys().cloned().collect();
         for sid in active_ids {
             if let Some(act) = guard.active.remove(&sid) {
@@ -309,6 +556,8 @@ impl SessionRegistry {
                     status: "dormant".to_string(),
                     resumable: true,
                     tool_call_count: act.tool_call_count,
+                    pinned: act.pinned,
+                    archived_at: None,
                     target_id: act.target_id,
                     client_name: act.client_name,
                     meta: act.meta,
@@ -325,13 +574,12 @@ impl SessionRegistry {
     }
 
     pub fn revoke_all(&self) -> usize {
-        let Ok(mut guard) = self.inner.lock() else {
-            return 0;
-        };
+        let mut guard = self.lock_inner();
         let closed = guard.active.len();
         guard.active.clear();
         guard.persisted.clear();
         guard.last_persisted_at.clear();
+        guard.restored_at.clear();
         guard.resumed_logged.clear();
         if let Some(ref db) = self.history_db {
             db.delete_all_sessions();

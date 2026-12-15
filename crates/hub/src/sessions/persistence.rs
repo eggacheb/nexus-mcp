@@ -1,6 +1,6 @@
 //! 会话注册表持久化同步辅助（SQLite `history.db` 异步落盘、父会话自动锚定与单测 JSON 兼容层）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -25,40 +25,87 @@ impl SessionRegistry {
         if meta.parent_session_id.is_some() {
             return;
         }
-        let mut best: Option<(bool, bool, u64, String)> = None;
-        for (cand_sid, rec) in &guard.persisted {
-            if cand_sid == child_sid {
+        let mut seen: HashSet<&str> =
+            HashSet::with_capacity(guard.persisted.len() + guard.active.len());
+        let mut best: Option<(bool, bool, bool, u64, String)> = None;
+
+        for cand_sid in guard.active.keys().chain(guard.persisted.keys()) {
+            if !seen.insert(cand_sid.as_str()) || cand_sid == child_sid {
                 continue;
             }
-            if rec.meta.is_subagent == Some(true)
-                || rec.meta.agent_role.is_some()
-                || rec.meta.parent_session_id.is_some()
+            let act = guard.active.get(cand_sid);
+            let rec = guard.persisted.get(cand_sid);
+            if act.is_none() && rec.is_some_and(|r| r.status == "archived") {
+                continue;
+            }
+            let cand_meta = match (act, rec) {
+                (Some(a), _) => &a.meta,
+                (None, Some(r)) => &r.meta,
+                (None, None) => continue,
+            };
+            if cand_meta.is_subagent == Some(true)
+                || cand_meta.agent_role.is_some()
+                || cand_meta.parent_session_id.is_some()
             {
                 continue;
             }
-            let target_exact = rec.target_id == *target_id;
+            let cand_target = act
+                .and_then(|a| a.target_id.as_ref())
+                .or_else(|| rec.and_then(|r| r.target_id.as_ref()));
+            let target_exact = cand_target == target_id.as_ref();
             if !target_exact && target_id.is_some() {
                 continue;
             }
-            // 父会话必须具备真实业务痕迹（工具调用 > 0 或已关联网页对话元数据），绝不误吸 0 调用空探针连接
-            let has_real_signal = rec.tool_call_count > 0
-                || rec.meta.web_url.is_some()
-                || rec.meta.web_chat_id.is_some()
-                || rec.meta.web_title.is_some();
+            let tool_calls = act
+                .map_or(0, |a| a.tool_call_count)
+                .max(rec.map_or(0, |r| r.tool_call_count));
+            let has_web_identity = cand_meta
+                .web_chat_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || cand_meta
+                    .web_title
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            let has_real_signal =
+                tool_calls > 0 || has_web_identity || cand_meta.web_url.is_some();
             if !has_real_signal {
                 continue;
             }
-            let is_act = guard.active.contains_key(cand_sid);
-            let score = (target_exact, is_act, rec.last_seen);
-            if best
-                .as_ref()
-                .is_none_or(|(b_exact, b_act, b_seen, _)| score > (*b_exact, *b_act, *b_seen))
-            {
-                best = Some((target_exact, is_act, rec.last_seen, cand_sid.clone()));
+            let is_act = act.is_some();
+            let last_seen = act
+                .map_or(0, |a| a.last_seen)
+                .max(rec.map_or(0, |r| r.last_seen));
+            let score = (target_exact, has_web_identity, is_act, last_seen);
+            if best.as_ref().is_none_or(|(b_ex, b_web, b_act, b_seen, _)| {
+                score > (*b_ex, *b_web, *b_act, *b_seen)
+            }) {
+                best = Some((
+                    target_exact,
+                    has_web_identity,
+                    is_act,
+                    last_seen,
+                    cand_sid.clone(),
+                ));
             }
         }
-        if let Some((_, _, _, parent_id)) = best {
+        if let Some((_, _, _, _, parent_id)) = best {
             meta.parent_session_id = Some(parent_id);
+        }
+    }
+
+    pub(super) fn from_db_row_unarchived(row: PersistedSessionRow) -> PersistedSessionRecord {
+        PersistedSessionRecord {
+            created_at: Some(row.created_at),
+            last_seen: row.last_seen,
+            status: row.status,
+            resumable: row.resumable,
+            tool_call_count: row.tool_call_count,
+            pinned: row.pinned,
+            archived_at: None,
+            target_id: row.target_id,
+            client_name: row.client_name,
+            meta: row.meta,
         }
     }
 
@@ -73,6 +120,8 @@ impl SessionRegistry {
             target_id: rec.target_id.clone(),
             client_name: rec.client_name.clone(),
             meta: rec.meta.clone(),
+            archived_at: rec.archived_at,
+            pinned: rec.pinned,
         }
     }
 
@@ -99,14 +148,6 @@ impl SessionRegistry {
         }
     }
 
-    pub(super) fn delete_single_record_locked(&self, guard: &mut RegistryInner, sid: &str) {
-        if let Some(ref db) = self.history_db {
-            db.delete_session(sid);
-        } else {
-            self.persist_json_locked(guard);
-        }
-    }
-
     pub(super) fn persist_json_locked(&self, guard: &mut RegistryInner) {
         let Some(ref path) = self.store_path else {
             return;
@@ -114,10 +155,20 @@ impl SessionRegistry {
         if guard.persisted.len() > MAX_PERSISTED_SESSIONS {
             let mut entries: Vec<(String, PersistedSessionRecord)> =
                 guard.persisted.drain().collect();
-            entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_seen));
+            entries.sort_by(|a, b| {
+                b.1.pinned
+                    .cmp(&a.1.pinned)
+                    .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
+            });
             for (sid, rec) in entries.into_iter().take(MAX_PERSISTED_SESSIONS) {
                 guard.persisted.insert(sid, rec);
             }
+            guard
+                .last_persisted_at
+                .retain(|k, _| guard.persisted.contains_key(k));
+            guard
+                .restored_at
+                .retain(|k, _| guard.persisted.contains_key(k));
         }
         let ordered: BTreeMap<&String, &PersistedSessionRecord> = guard.persisted.iter().collect();
         if let Ok(text) = serde_json::to_string_pretty(&ordered)
@@ -161,6 +212,8 @@ pub(super) fn load_persisted_json(
                         status: "dormant".to_string(),
                         resumable: true,
                         tool_call_count: 0,
+                        pinned: false,
+                        archived_at: None,
                         target_id: None,
                         client_name: None,
                         meta: SessionWebMeta::default(),
@@ -175,13 +228,15 @@ pub(super) fn load_persisted_json(
         let Some(last_seen) = obj.get("lastSeen").and_then(parse_lenient_timestamp) else {
             continue;
         };
-        if now.saturating_sub(last_seen) > ttl_ms {
+        let pinned = obj.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        if !pinned && now.saturating_sub(last_seen) > ttl_ms {
             continue;
         }
         let created_at = obj
             .get("createdAt")
             .and_then(parse_lenient_timestamp)
             .or(Some(last_seen));
+        let archived_at = obj.get("archivedAt").and_then(parse_lenient_timestamp);
         let opt_str = |key: &str, max_chars: usize| -> Option<String> {
             obj.get(key)
                 .and_then(Value::as_str)
@@ -202,6 +257,8 @@ pub(super) fn load_persisted_json(
             status: opt_str("status", 24).unwrap_or_else(|| "dormant".to_string()),
             resumable: obj.get("resumable").and_then(Value::as_bool).unwrap_or(true),
             tool_call_count: obj.get("toolCallCount").and_then(Value::as_u64).unwrap_or(0),
+            pinned,
+            archived_at,
             target_id: opt_str("targetId", 64),
             client_name: opt_str("clientName", 120),
             meta: SessionWebMeta {
@@ -222,6 +279,9 @@ pub(super) fn load_persisted_json(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use crate::history_db::HistoryDb;
     use crate::oauth::now_ms;
     use crate::sessions::{SessionRegistry, WebSessionPatch};
 
@@ -271,6 +331,82 @@ mod tests {
             Some((true, false))
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_registry_archive_restore_pin_reconnect_and_close_retention() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-sessions-arc-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (db, seed) = HistoryDb::open(&tmp, 7).unwrap();
+        let reg = SessionRegistry::with_history(db.clone(), &seed.sessions, 7);
+
+        let main_sid = reg.open_session(Some("Gemini".into()));
+        reg.increment_tool_calls(&main_sid);
+        let main_patch = WebSessionPatch {
+            web_title: Some(Some("主控会话标题".into())),
+            ..Default::default()
+        };
+        reg.set_session_meta(&main_sid, Some(&main_patch)).unwrap();
+
+        let sub_sid = reg.open_session(Some("Gemini".into()));
+        let sub_patch = WebSessionPatch {
+            agent_role: Some(Some("子代理角色".into())),
+            is_subagent: Some(Some(true)),
+            ..Default::default()
+        };
+        reg.set_session_meta(&sub_sid, Some(&sub_patch)).unwrap();
+        reg.increment_tool_calls(&sub_sid);
+
+        // 1) 归档主会话级联归档子代理，并从工作区 list_sessions 隐藏
+        let archived = reg.archive_sessions(std::slice::from_ref(&main_sid), true);
+        assert_eq!(archived.len(), 2);
+        assert!(reg.list_sessions().is_empty());
+
+        // 2) 从子代理 sid 触发恢复时，通过 include_parent=true 完整恢复整簇回到工作区会话树
+        let restored = reg.restore_sessions(std::slice::from_ref(&sub_sid));
+        assert_eq!(restored.len(), 2);
+        assert_eq!(reg.list_sessions().len(), 2);
+
+        // 3) 置顶后整簇归档，模拟客户端携带主会话 sid 重连 POST /mcp -> 保留 pinned 并连带解档关联子代理
+        assert!(reg.set_sessions_pinned(std::slice::from_ref(&main_sid), true) >= 1);
+        assert_eq!(
+            reg.archive_sessions(std::slice::from_ref(&main_sid), true)
+                .len(),
+            2
+        );
+        assert!(reg.rehydrate_or_create_http(&main_sid));
+        let rehydrated_meta = reg.get_session_meta(&main_sid).unwrap();
+        assert_eq!(
+            rehydrated_meta.web_title.as_deref(),
+            Some("主控会话标题")
+        );
+        let after_rehydrate = reg.list_sessions();
+        assert_eq!(after_rehydrate.len(), 2, "主会话归档自愈后应连带解档关联子代理");
+        assert!(
+            after_rehydrate
+                .iter()
+                .find(|s| s.session_id == main_sid)
+                .unwrap()
+                .pinned
+        );
+
+        // 4) 验证 close_session 绝不从 history.db 删行
+        assert!(reg.close_session(&main_sid));
+        db.flush_sync(Duration::from_millis(200));
+        let db_row = db.get_session_by_id(&main_sid).expect("close_session 不得删库");
+        assert_eq!(db_row.status, "ended");
+        assert!(db_row.pinned);
+
+        // 5) purge_sessions 物理删除
+        assert!(reg.purge_sessions(std::slice::from_ref(&main_sid), true) >= 1);
+        assert!(db.get_session_by_id(&main_sid).is_none());
+
+        db.shutdown_flush(Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

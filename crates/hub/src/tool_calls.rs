@@ -1,6 +1,6 @@
 //! 工具调用追踪器：进程内热环形缓存 + SQLite `history.db` 压缩归档（跨重启与长会话历史永不丢失）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,10 +44,31 @@ impl ToolCallStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallAttribution {
+    pub session_status: String,
+    pub is_subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     pub session_id: String,
     pub sid: String,
     pub tool: String,
@@ -71,6 +92,8 @@ pub struct ToolCallRecord {
     pub result_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<ToolCallAttribution>,
 }
 
 fn sanitize_and_cap(raw: &str, max_bytes: usize, secrets: &[String]) -> (String, bool) {
@@ -154,11 +177,12 @@ impl Default for ToolCallStore {
 }
 
 fn to_db_row(rec: &ToolCallRecord, fallback_seq: u64) -> PersistedToolCallRow {
-    let seq = rec
-        .id
-        .strip_prefix("tc-")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(fallback_seq);
+    let seq = rec.seq.unwrap_or_else(|| {
+        rec.id
+            .strip_prefix("tc-")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(fallback_seq)
+    });
     PersistedToolCallRow {
         id: rec.id.clone(),
         seq,
@@ -219,16 +243,68 @@ impl ToolCallStore {
             guard
                 .records
                 .retain(|r| r.status == ToolCallStatus::Running);
-            guard.index_by_id.clear();
-            let ids: Vec<(String, usize)> = guard
-                .records
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.id.clone(), i))
-                .collect();
-            for (id, i) in ids {
-                guard.index_by_id.insert(id, i);
+            Self::rebuild_index(&mut guard);
+        }
+    }
+
+    pub fn prune_completed_before(&self, cutoff_ms: u64) {
+        if cutoff_ms == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            let before = guard.records.len();
+            guard.records.retain(|r| {
+                r.status == ToolCallStatus::Running
+                    || r.ended_at.unwrap_or(r.started_at) >= cutoff_ms
+            });
+            if guard.records.len() != before {
+                Self::rebuild_index(&mut guard);
             }
+        }
+    }
+
+    pub fn remove_sessions(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let set: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .records
+                .retain(|r| !set.contains(r.session_id.as_str()) && !set.contains(r.sid.as_str()));
+            Self::rebuild_index(&mut guard);
+        }
+    }
+
+    pub fn running_counts_by_session(&self) -> HashMap<String, u64> {
+        let mut counts = HashMap::new();
+        if let Ok(guard) = self.inner.lock() {
+            for rec in &guard.records {
+                if rec.status == ToolCallStatus::Running {
+                    *counts.entry(rec.session_id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn snapshot_memory_records(&self) -> Vec<ToolCallRecord> {
+        self.inner
+            .lock()
+            .map(|g| g.records.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn rebuild_index(guard: &mut StoreInner) {
+        guard.index_by_id.clear();
+        let ids: Vec<(String, usize)> = guard
+            .records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.clone(), i))
+            .collect();
+        for (id, i) in ids {
+            guard.index_by_id.insert(id, i);
         }
     }
 
@@ -263,6 +339,7 @@ impl ToolCallStore {
 
             let rec = ToolCallRecord {
                 id: id.clone(),
+                seq: Some(cur_seq),
                 session_id,
                 sid,
                 tool: tool.to_string(),
@@ -278,6 +355,7 @@ impl ToolCallStore {
                 result_preview: None,
                 result_truncated: None,
                 is_error: None,
+                attribution: None,
             };
 
             let row = to_db_row(&rec, cur_seq);
