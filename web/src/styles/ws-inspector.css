@@ -515,8 +515,8 @@
 .ws-agent-tag.hue-4 { --tag-hue: #e11d48; }
 .ws-agent-tag.hue-5 { --tag-hue: #0f766e; }
 
-[data-theme="dark"] .ws-agent-tag.hue-0 { --tag-hue: #7dd3fc; }
-[data-theme="dark"] .ws-agent-tag.hue-1 { --tag-hue: #7dd3fc; }
+[data-theme="dark"] .ws-agent-tag.hue-0 { --tag-hue: #60a5fa; }
+[data-theme="dark"] .ws-agent-tag.hue-1 { --tag-hue: #38bdf8; }
 [data-theme="dark"] .ws-agent-tag.hue-2 { --tag-hue: #6ee7b7; }
 [data-theme="dark"] .ws-agent-tag.hue-3 { --tag-hue: #fcd34d; }
 [data-theme="dark"] .ws-agent-tag.hue-4 { --tag-hue: #fda4af; }

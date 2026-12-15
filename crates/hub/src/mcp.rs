@@ -542,11 +542,13 @@ async fn process_single_rpc(
             let client_proto = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or("2025-03-26");
+                .unwrap_or("2025-11-25");
             let negotiated = match client_proto {
                 "2024-11-05" => "2024-11-05",
+                "2025-03-26" => "2025-03-26",
                 "2025-06-18" => "2025-06-18",
-                _ => "2025-03-26",
+                "2025-11-25" => "2025-11-25",
+                _ => "2025-11-25",
             };
             Some(json!({
                 "jsonrpc": "2.0",
@@ -558,10 +560,11 @@ async fn process_single_rpc(
                     },
                     "serverInfo": {
                         "name": "nexus-mcp",
+                        "title": "Nexus MCP Workspace Hub",
                         "version": VERSION,
                         "icons": server_icons(public_base_url),
                     },
-                    "instructions": "Nexus MCP 多节点工作台：使用 target_bind 查看或切换本机与远端设备工作目标（若当前为宿主派发的并发子代理，首次调用 target_bind 时请一并传入 is_subagent: true 与简短 agent_role）；文件修改优先使用 edit；耗时构建与测试优先使用 job_start + job_output；跨设备同步大文件使用 file_transfer。"
+                    "instructions": "Provides authenticated, sandboxed access to the user's local computer and connected remote nodes (Windows, macOS, Linux) for software engineering and workspace tasks. Use this server whenever the request involves local repositories, filesystem paths (such as D:\\..., C:\\..., /Users/..., or ~), reading or editing source code, searching project files, transferring files across machines, or running terminal builds, tests, and git commands. Operations run inside the session's bound workspace target unless another authorized target_id is passed (subagents should include is_subagent: true and a brief agent_role when calling target_bind). 提供已授权沙箱内的本机与多节点远程工作区访问能力：用 target_bind 查看或切换工作目标（并发子代理首次调用请传 is_subagent: true 与 agent_role），改代码优先用 edit，长耗时构建测试用 job_start + job_output，跨机传大文件用 file_transfer。"
                 }
             }))
         }
@@ -655,7 +658,7 @@ async fn process_single_rpc(
                 "id": id_val,
                 "error": {
                     "code": RPC_INVALID_PARAMS,
-                    "message": format!("未找到名为 \"{tool_name}\" 的工具")
+                    "message": format!("未找到名为 \"{tool_name}\" 的工具（Tool not found; verify available tool names from tools/list）")
                 }
             }))
         }

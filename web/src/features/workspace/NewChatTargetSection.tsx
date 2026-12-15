@@ -82,13 +82,26 @@ export function NewChatTargetSection({
     if (nodeFilter !== "all" && nodeFilter !== "local") return false;
     const q = query.trim().toLowerCase();
     if (!q) return true;
-    return "默认工作区".includes(q) || formatPath(defaultRoot).toLowerCase().includes(q);
+    return (
+      "默认全局工作区本机主控local".includes(q) ||
+      formatPath(defaultRoot).toLowerCase().includes(q)
+    );
   }, [nodeFilter, query, defaultRoot]);
 
   const maxInitialProjects = showDefaultCard ? 5 : 6;
-  const displayedTargets =
-    showAllTargets || query.trim() ? sortedTargets : sortedTargets.slice(0, maxInitialProjects);
+  const displayedTargets = useMemo(() => {
+    if (showAllTargets || query.trim()) return sortedTargets;
+    const top = sortedTargets.slice(0, maxInitialProjects);
+    if (selectedProject && !top.some((t) => t.id === selectedProject.id)) {
+      const found = sortedTargets.find((t) => t.id === selectedProject.id);
+      if (found) {
+        return [...top.slice(0, Math.max(0, maxInitialProjects - 1)), found];
+      }
+    }
+    return top;
+  }, [showAllTargets, query, sortedTargets, maxInitialProjects, selectedProject]);
   const hiddenCount = Math.max(0, sortedTargets.length - displayedTargets.length);
+  const noMatches = !showDefaultCard && displayedTargets.length === 0;
 
   const selectedRemoteNode =
     selectedProject && selectedProject.nodeId && selectedProject.nodeId !== "local"
@@ -255,6 +268,21 @@ export function NewChatTargetSection({
           );
         })}
       </div>
+
+      {noMatches && (
+        <div className="nx-row-between st-banner">
+          <span className="nx-muted">没有匹配当前筛选条件的工作区目标</span>
+          <Button
+            size="xs"
+            onClick={() => {
+              setQuery("");
+              setNodeFilter("all");
+            }}
+          >
+            重置筛选
+          </Button>
+        </div>
+      )}
 
       {(hiddenCount > 0 || (showAllTargets && sortedTargets.length > maxInitialProjects)) && (
         <div className="nx-row-between">

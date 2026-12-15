@@ -316,22 +316,42 @@ export function useWorkspaceActions(opts: {
   }, []);
 
   const copyText = useCallback(
-    async (text: string, msg: string, inlineKey?: string) => {
+    async (text: string, msg: string, inlineKey?: string): Promise<boolean> => {
       if (!text) {
         toast("暂无可复制的内容", "error");
-        return;
+        return false;
       }
+      let ok = false;
       try {
         await navigator.clipboard.writeText(text);
-        if (inlineKey) {
-          setCopiedKey(inlineKey);
-          if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-          copiedTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
-        }
-        toast(msg, "success");
+        ok = true;
       } catch {
-        toast("复制失败，请检查剪贴板权限", "error");
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          ta.style.pointerEvents = "none";
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {
+          ok = false;
+        }
       }
+      if (!ok) {
+        toast("复制失败，请检查剪贴板权限", "error");
+        return false;
+      }
+      if (inlineKey) {
+        setCopiedKey(inlineKey);
+        if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
+      }
+      toast(msg, "success");
+      return true;
     },
     [toast]
   );

@@ -102,7 +102,7 @@ export interface NewChatPageProps {
   onSelectTarget: (targetId: string | null) => void;
   onOpenCreateProject: () => void;
   onOpenSettingsTab: (tab: SettingsSubTab) => void;
-  onCopyText: (text: string, successMessage: string) => Promise<void> | void;
+  onCopyText: (text: string, successMessage: string) => Promise<boolean | void> | boolean | void;
 }
 
 export function NewChatPage({
@@ -166,10 +166,12 @@ export function NewChatPage({
     status?.tunnel?.publicUrl?.trim() ||
     "";
   const localMcpUrl = creds?.url?.trim() || `http://127.0.0.1:${status?.service.port ?? 8787}/mcp`;
+  const svcLoading = status === null;
   const svcRunning = status?.service.state === "running";
 
   const triggerCopy = async (toastMsg = "已复制新对话启动指令") => {
-    await onCopyText(fullPrompt, toastMsg);
+    const res = await onCopyText(fullPrompt, toastMsg);
+    if (res === false) return;
     setCopied(true);
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
@@ -195,13 +197,23 @@ export function NewChatPage({
           <>
             <h2 className="st-page-head__title">新对话启动台</h2>
             <StatusIndicator
-              tone={!svcRunning ? "error" : publicMcpUrl ? "success" : "warning"}
+              tone={
+                svcLoading
+                  ? "neutral"
+                  : !svcRunning
+                    ? "error"
+                    : publicMcpUrl
+                      ? "success"
+                      : "warning"
+              }
               label={
-                !svcRunning
-                  ? "MCP 服务未运行"
-                  : publicMcpUrl
-                    ? "云端与本地链路已就绪"
-                    : "仅本机直连（网页 AI 需配置公网入口）"
+                svcLoading
+                  ? "检测服务状态中…"
+                  : !svcRunning
+                    ? "MCP 服务未运行"
+                    : publicMcpUrl
+                      ? "云端与本地链路已就绪"
+                      : "仅本机直连（网页 AI 需配置公网入口）"
               }
             />
             {publicMcpUrl ? (
@@ -258,6 +270,7 @@ export function NewChatPage({
                   <button
                     key={p.id}
                     type="button"
+                    aria-pressed={activePreset === p.id}
                     className={`nc-preset-pill ${activePreset === p.id ? "is-active" : ""}`}
                     onClick={() => handleApplyPreset(p)}
                   >
@@ -294,6 +307,7 @@ export function NewChatPage({
                   )}
                   <button
                     type="button"
+                    aria-expanded={showRawPrompt}
                     className="st-cell-link"
                     onClick={() => setShowRawPrompt((v) => !v)}
                   >
@@ -305,7 +319,7 @@ export function NewChatPage({
 
               <textarea
                 ref={textareaRef}
-                autoFocus
+                aria-label="首条任务描述"
                 className="nc-composer-textarea"
                 rows={3}
                 value={taskText}

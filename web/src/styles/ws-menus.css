@@ -276,6 +276,10 @@
   font-weight: 490;
 }
 
+.ws-row.is-live.is-selected {
+  font-weight: 600;
+}
+
 .ws-row.is-dormant {
   color: var(--vgo-text3);
 }

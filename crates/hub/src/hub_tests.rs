@@ -195,7 +195,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         assert_eq!(r.status(), 200);
     }
 
-    // 6. MCP Streamable HTTP 会话初始化、远端节点写入与跨节点零落盘流式对拷 (file_transfer)
+    // 6. MCP Streamable HTTP 会话初始化（验证 2025-11-25 协议协商与 serverInfo.title）、远端节点写入与跨节点零落盘流式对拷 (file_transfer)
     let init_http = client
         .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
         .header("Host", format!("127.0.0.1:{mcp_port}"))
@@ -205,7 +205,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "clientInfo": { "name": "e2e-rust-client", "version": "1.0" }
             }
@@ -221,6 +221,17 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         .to_str()
         .unwrap()
         .to_string();
+    let init_json: Value = init_http.json().await.unwrap();
+    assert_eq!(init_json["result"]["protocolVersion"], json!("2025-11-25"));
+    assert_eq!(
+        init_json["result"]["serverInfo"]["title"],
+        json!("Nexus MCP Workspace Hub")
+    );
+    assert!(
+        init_json["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("Provides authenticated, sandboxed access"))
+    );
 
     let payload_text = "Pure-Rust-Multi-Node-Stream-Pipe-OK!\n".repeat(7000);
     let write_rpc: Value = client
