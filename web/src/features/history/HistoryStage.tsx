@@ -3,16 +3,14 @@ import {
   archiveSessions,
   deleteSessionsPermanent,
   fetchHistorySessions,
-  formatByteSize,
   pinSessions,
-  pruneHistory,
   restoreSessions,
   sessionCreatedAtMs,
   type BackgroundJobItem,
   type SessionItem,
   type TargetItem,
 } from "../../lib/api";
-import { IconDatabase, IconRefresh } from "../../components/Icons";
+import { IconRefresh } from "../../components/Icons";
 import {
   Button,
   ConfirmDialog,
@@ -118,7 +116,6 @@ export function HistoryStage(props: HistoryStageProps) {
   const toast = useToast();
   const [rawHistorySessions, setRawHistorySessions] = useState<SessionItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
-  const [sweeping, setSweeping] = useState(false);
   const [mutatingSid, setMutatingSid] = useState<string | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<LogicalSession | null>(null);
   const [purgedLocalPinKeys, setPurgedLocalPinKeys] = useState<Set<string>>(() => new Set());
@@ -175,10 +172,6 @@ export function HistoryStage(props: HistoryStageProps) {
 
   const archivedLogicalCount = useMemo(
     () => logicalHistory.filter((s) => s.archived).length,
-    [logicalHistory]
-  );
-  const totalSubagentsCount = useMemo(
-    () => logicalHistory.reduce((acc, s) => acc + s.subagents.length, 0),
     [logicalHistory]
   );
 
@@ -285,28 +278,6 @@ export function HistoryStage(props: HistoryStageProps) {
     }
   };
 
-  const handleQuickSweep = async () => {
-    setSweeping(true);
-    try {
-      const res = await pruneHistory();
-      const p = res?.pruned;
-      const deletedRows =
-        (p?.deletedSessions ?? 0) +
-        (p?.deletedToolCalls ?? 0) +
-        (p?.deletedJobs ?? 0) +
-        (p?.deletedLogs ?? 0);
-      toast(
-        `巡检完成：自动归档 ${p?.autoArchivedSessions ?? 0} 个会话，清理 ${deletedRows} 条记录，释放 ${formatByteSize(p?.reclaimedDiskBytes ?? 0)}`,
-        "success"
-      );
-      await syncAll();
-    } catch (err) {
-      toast((err as Error).message, "error");
-    } finally {
-      setSweeping(false);
-    }
-  };
-
   const deleteDialog = (
     <ConfirmDialog
       open={Boolean(confirmDeleteTarget)}
@@ -375,32 +346,24 @@ export function HistoryStage(props: HistoryStageProps) {
         meta={
           <div className="hist-page-head-titles">
             <h2 className="st-page-head__title">历史归档</h2>
-            <span className="nx-muted">
-              归档会话、历史总代理蜂巢谱系、跨会话工具调用检索与自动生命周期治理
-            </span>
+            {logicalHistory.length > 0 && (
+              <span className="nx-muted">
+                {logicalHistory.length} 个会话
+                {archivedLogicalCount > 0 ? ` · ${archivedLogicalCount} 个已归档` : ""}
+              </span>
+            )}
           </div>
         }
         actions={
-          <>
-            <Button
-              size="sm"
-              variant="tonal"
-              disabled={sweeping}
-              onClick={() => void handleQuickSweep()}
-            >
-              <IconDatabase size={14} />
-              {sweeping ? "巡检中…" : "立即清理巡检"}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={loadingHistory}
-              onClick={() => void loadHistory(false)}
-            >
-              <IconRefresh size={14} className={loadingHistory ? "is-spinning" : ""} />
-              刷新
-            </Button>
-          </>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loadingHistory}
+            onClick={() => void loadHistory(false)}
+          >
+            <IconRefresh size={14} className={loadingHistory ? "is-spinning" : ""} />
+            刷新
+          </Button>
         }
       />
 
@@ -409,16 +372,10 @@ export function HistoryStage(props: HistoryStageProps) {
           value={historyTab}
           onChange={setHistoryTab}
           options={[
-            {
-              value: "sessions",
-              label: `历史会话 (${logicalHistory.length}/${archivedLogicalCount})`,
-            },
-            {
-              value: "agents",
-              label: `历史总代理 (${logicalHistory.length}/${totalSubagentsCount})`,
-            },
+            { value: "sessions", label: "历史会话" },
+            { value: "agents", label: "历史总代理" },
             { value: "tools", label: "历史工具调用" },
-            { value: "jobs", label: "任务与自动治理" },
+            { value: "jobs", label: "自动清理与任务" },
           ]}
         />
       </div>

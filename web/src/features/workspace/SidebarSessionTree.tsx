@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { formatLiveElapsed } from "../../lib/api";
 import type { BackgroundJobItem, NodeItem, TargetItem, ToolCallRecord } from "../../lib/api";
 import {
-  IconArchive, IconChevronDown, IconCompose, IconFolder, IconFolderOpen,
+  IconArchive, IconCompose, IconFolder, IconFolderOpen,
   IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSubagent,
 } from "../../components/Icons";
 import { Collapse } from "../../components/ui";
@@ -12,6 +12,20 @@ import {
   type InspectorTab, type JobsScopeMode, type LogicalSession, type MainView, type Selection,
 } from "./workspaceTypes";
 import { computeSubagentElapsed, formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
+
+function TreeChevron({ size = 11, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M6 3.75L10.25 8L6 12.25"
+        stroke="currentColor"
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 export interface SidebarSessionTreeProps {
   loading: boolean;
@@ -42,48 +56,19 @@ export interface SidebarSessionTreeProps {
   openNewChatView: (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => void;
   openCreateProject: () => void;
   openContextMenu: (e: React.MouseEvent, menu: NonNullable<ContextMenuState>) => void;
-  openAnchorMenu: (
-    e: React.MouseEvent<HTMLButtonElement>,
-    menu: NonNullable<ContextMenuState>
-  ) => void;
+  openAnchorMenu: (e: React.MouseEvent<HTMLButtonElement>, menu: NonNullable<ContextMenuState>) => void;
   busySid: string | null;
   onArchiveSession: (s: LogicalSession) => Promise<void>;
   pruning?: boolean;
 }
 
 export function SidebarSessionTree({
-  loading,
-  mainView,
-  setMainView,
-  inspectorTab,
-  setInspectorTab,
-  setJobsScope,
-  effectiveAgentFilter,
-  setAgentFilter,
-  selection,
-  setSelection,
-  selectedSession,
-  pinnedList,
-  sessionsByFolder,
-  showDefaultFolder,
-  visibleProjects,
-  nodeMap,
-  defaultRoot,
-  activeLogicalCount,
-  focusActive,
-  bgJobs,
-  toolCalls,
-  nowTick,
-  ctxMenu,
-  resolveSessionTitle,
-  isSessionPinned,
-  openNewChatView,
-  openCreateProject,
-  openContextMenu,
-  openAnchorMenu,
-  busySid,
-  onArchiveSession,
-  pruning = false,
+  loading, mainView, setMainView, inspectorTab, setInspectorTab, setJobsScope,
+  effectiveAgentFilter, setAgentFilter, selection, setSelection, selectedSession,
+  pinnedList, sessionsByFolder, showDefaultFolder, visibleProjects, nodeMap,
+  defaultRoot, activeLogicalCount, focusActive, bgJobs, toolCalls, nowTick, ctxMenu,
+  resolveSessionTitle, isSessionPinned, openNewChatView, openCreateProject,
+  openContextMenu, openAnchorMenu, busySid, onArchiveSession, pruning = false,
 }: SidebarSessionTreeProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [expandedAllFolders, setExpandedAllFolders] = useState<Record<string, boolean>>({});
@@ -130,7 +115,16 @@ export function SidebarSessionTree({
     };
 
     return (
-      <div key={menuKey} className="ws-sess-group">
+      <div
+        key={menuKey}
+        className={[
+          "ws-sess-group",
+          isSelected ? "has-selection" : "",
+          subTreeOpen ? "is-subtree-open" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
         <div
           role="button"
           tabIndex={0}
@@ -157,14 +151,13 @@ export function SidebarSessionTree({
             openContextMenu(e, { x: 0, y: 0, menuKey, kind: "session", session: s })
           }
         >
-          {mode === "standalone" && <IconMessage size={17} className="ws-row__icon" />}
-          {s.active && (
-            <span
-              className={`ws-sess-live-dot ${mode === "standalone" ? "is-inline" : ""}`}
-              title="活跃会话"
-              aria-hidden="true"
-            />
-          )}
+          <span
+            className={`ws-sess-lead ${mode === "standalone" ? "is-standalone" : ""}`}
+            title={s.active ? "活跃会话" : undefined}
+          >
+            <IconMessage size={mode === "child" ? 15 : 16} className="ws-row__icon" />
+            {s.active && <span className="ws-sess-live-pip" aria-hidden="true" />}
+          </span>
           <span className="ws-row__text" title={title}>
             {title}
           </span>
@@ -220,9 +213,9 @@ export function SidebarSessionTree({
                 toggleSubTree();
               }}
             >
-              <IconSubagent size={12} />
+              <IconSubagent size={11} />
               <span>{activeSubCount > 0 ? `${activeSubCount}/${subCount}` : subCount}</span>
-              <IconChevronDown size={10} className="ws-sub-pill__chev" />
+              <TreeChevron size={10} className="ws-sub-pill__chev" />
             </button>
           )}
         </div>
@@ -290,7 +283,9 @@ export function SidebarSessionTree({
   }) => {
     const { folderId, name, pathHint, project } = opts;
     const childSessions = sessionsByFolder.get(folderId) ?? [];
-    const collapsed = !!collapsedFolders[folderId];
+    const totalCount = childSessions.length;
+    const activeInFolder = childSessions.filter((c) => c.active).length;
+    const explicitCollapsed = collapsedFolders[folderId];
     const menuKey = `folder-${folderId}`;
     const isMenuOpen = ctxMenu?.menuKey === menuKey;
     const isFolderSelected =
@@ -304,21 +299,28 @@ export function SidebarSessionTree({
       selection?.kind === "session" &&
       childSessions.some((c) => c.id === selection.id);
 
-    const isOpen =
-      !collapsed && (childSessions.length > 0 || isFolderSelected || isComposeTargetingFolder);
+    const defaultOpen = totalCount > 0 || isFolderSelected || isComposeTargetingFolder;
+    const isOpen = explicitCollapsed !== undefined ? !explicitCollapsed : defaultOpen;
+    const showCollapsedCount = !isOpen && totalCount > 0;
     const showAll = !!expandedAllFolders[folderId];
     const displayedChildren = showAll
       ? childSessions
       : childSessions.slice(0, MAX_VISIBLE_CHILDREN);
-    const hiddenCount = childSessions.length - displayedChildren.length;
+    const hiddenCount = totalCount - displayedChildren.length;
 
     const menuPayload: NonNullable<ContextMenuState> = project
       ? { x: 0, y: 0, menuKey, kind: "project", project }
       : { x: 0, y: 0, menuKey, kind: "default_workspace" };
 
+    const toggleFolderOpen = (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setCollapsedFolders((prev) => ({ ...prev, [folderId]: isOpen }));
+    };
+
     const handleFolderActivate = () => {
       if (isFolderSelected || hasChildSelected) {
-        setCollapsedFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
+        setCollapsedFolders((prev) => ({ ...prev, [folderId]: isOpen }));
         if (!isFolderSelected) {
           setMainView("workspace");
           setSelection({ kind: "workspace", id: folderId });
@@ -326,14 +328,14 @@ export function SidebarSessionTree({
       } else {
         setMainView("workspace");
         setSelection({ kind: "workspace", id: folderId });
-        if (collapsed) {
+        if (!isOpen) {
           setCollapsedFolders((prev) => ({ ...prev, [folderId]: false }));
         }
       }
     };
 
     return (
-      <div key={folderId} className="ws-folder-block">
+      <div key={folderId} className={`ws-folder-block ${isOpen ? "is-open" : "is-collapsed"}`}>
         <div
           role="button"
           tabIndex={0}
@@ -341,6 +343,9 @@ export function SidebarSessionTree({
             "ws-row",
             "ws-row--folder",
             isFolderSelected || isComposeTargetingFolder ? "is-selected" : "",
+            hasChildSelected && !isFolderSelected ? "is-parent-active" : "",
+            showCollapsedCount ? "has-folder-count" : "",
+            showCollapsedCount && activeInFolder > 0 ? "has-live-count" : "",
             isMenuOpen ? "is-menu-open" : "",
           ]
             .filter(Boolean)
@@ -355,10 +360,20 @@ export function SidebarSessionTree({
           }}
           onContextMenu={(e) => openContextMenu(e, menuPayload)}
         >
+          <button
+            type="button"
+            aria-expanded={isOpen}
+            aria-label={isOpen ? `收起「${name}」` : `展开「${name}」`}
+            title={isOpen ? `收起「${name}」` : `展开「${name}」`}
+            className={`ws-folder-toggle ${isOpen ? "is-open" : ""}`}
+            onClick={toggleFolderOpen}
+          >
+            <TreeChevron size={11} className="ws-folder-toggle__chev" />
+          </button>
           {isOpen ? (
-            <IconFolderOpen size={17} className="ws-row__icon" />
+            <IconFolderOpen size={16} className="ws-row__icon" />
           ) : (
-            <IconFolder size={17} className="ws-row__icon" />
+            <IconFolder size={16} className="ws-row__icon" />
           )}
           <span className="ws-row__text" title={pathHint ? `${name} · ${pathHint}` : name}>
             {name}
@@ -392,11 +407,26 @@ export function SidebarSessionTree({
               <IconCompose size={15} />
             </button>
           </div>
+          {showCollapsedCount && (
+            <button
+              type="button"
+              className={`ws-folder-count ${activeInFolder > 0 ? "has-live" : ""}`}
+              title={
+                activeInFolder > 0
+                  ? `已收起 ${totalCount} 个会话（${activeInFolder} 个活跃），点击展开`
+                  : `已收起 ${totalCount} 个会话，点击展开`
+              }
+              onClick={toggleFolderOpen}
+            >
+              {activeInFolder > 0 && <span className="ws-folder-count__dot" aria-hidden="true" />}
+              <span>{totalCount}</span>
+            </button>
+          )}
         </div>
 
         <div className={`ws-folder-collapse ${isOpen ? "is-open" : ""}`}>
           <div className="ws-folder-children">
-            {childSessions.length === 0 ? (
+            {totalCount === 0 ? (
               <button
                 type="button"
                 className="ws-empty-hint"
@@ -415,10 +445,10 @@ export function SidebarSessionTree({
                       setExpandedAllFolders((prev) => ({ ...prev, [folderId]: true }))
                     }
                   >
-                    <span className="ws-row__more-text">展开显示</span>
+                    <span className="ws-row__more-text">展开显示 ({hiddenCount})</span>
                   </button>
                 )}
-                {showAll && childSessions.length > MAX_VISIBLE_CHILDREN && (
+                {showAll && totalCount > MAX_VISIBLE_CHILDREN && (
                   <button
                     type="button"
                     className="ws-row ws-row--child ws-row--more"

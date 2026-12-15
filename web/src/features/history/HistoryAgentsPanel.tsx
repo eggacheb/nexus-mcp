@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import type { TargetItem } from "../../lib/api";
 import {
-  IconChevronDown,
   IconExternalLink,
   IconFolder,
   IconSearch,
@@ -135,41 +134,39 @@ export function HistoryAgentsPanel({
 
   return (
     <div className="nx-stack">
-      <Card className="hist-filter-card">
-        <div className="hist-filter-row">
-          <div className="hist-filter-search">
-            <TextInput
-              size="sm"
-              value={search}
-              onChange={setSearch}
-              placeholder="搜索总代理标题或子代理角色名（命中子代理时自动展开谱系树并高亮）…"
-              prefix={<IconSearch size={14} />}
-            />
-          </div>
-
-          <Segmented
+      <div className="hist-toolbar">
+        <div className="hist-filter-search">
+          <TextInput
             size="sm"
-            value={viewMode}
-            onChange={setViewMode}
-            options={[
-              { value: "all", label: `全部总代理 (${allGenealogies.length})` },
-              { value: "hive", label: `蜂巢多代理 (${hiveCount})` },
-              { value: "flat", label: `全部子代理平铺 (${allFlatSubagents.length})` },
-            ]}
-          />
-
-          <Segmented
-            size="sm"
-            value={archiveFilter}
-            onChange={setArchiveFilter}
-            options={[
-              { value: "all", label: "全部" },
-              { value: "archived", label: "已归档" },
-              { value: "unarchived", label: "未归档" },
-            ]}
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索总代理标题或子代理角色名（命中子代理时自动展开谱系树并高亮）…"
+            prefix={<IconSearch size={14} />}
           />
         </div>
-      </Card>
+
+        <Segmented
+          size="sm"
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: "all", label: `全部总代理 (${allGenealogies.length})` },
+            { value: "hive", label: `蜂巢多代理 (${hiveCount})` },
+            { value: "flat", label: `全部子代理平铺 (${allFlatSubagents.length})` },
+          ]}
+        />
+
+        <Segmented
+          size="sm"
+          value={archiveFilter}
+          onChange={setArchiveFilter}
+          options={[
+            { value: "all", label: "全部" },
+            { value: "archived", label: "已归档" },
+            { value: "unarchived", label: "未归档" },
+          ]}
+        />
+      </div>
 
       {loading && sessions.length === 0 ? (
         <Card>
@@ -260,7 +257,10 @@ export function HistoryAgentsPanel({
             const hasWebUrl = isExternalWebUrl(g.session.webUrl);
 
             return (
-              <section key={g.primarySid} className="hist-tree-card">
+              <section
+                key={g.primarySid}
+                className={`hist-tree-card ${open ? "is-open" : ""}`.trim()}
+              >
                 <div className="hist-tree-card__head">
                   <div
                     className="hist-tree-card__info"
@@ -269,23 +269,13 @@ export function HistoryAgentsPanel({
                       else onOpenReplay(g.primarySid);
                     }}
                   >
-                    {g.subagents.length > 0 ? (
-                      <button
-                        type="button"
-                        aria-expanded={open}
-                        className={`hist-tree-chev ${open ? "is-open" : ""}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleTree(g.primarySid, open);
-                        }}
-                      >
-                        <IconChevronDown size={14} />
-                      </button>
-                    ) : (
-                      <span className="hist-tree-icon">
+                    <span className="hist-tree-icon">
+                      {g.subagents.length > 0 ? (
+                        <IconSubagent size={15} />
+                      ) : (
                         <IconSessions size={15} />
-                      </span>
-                    )}
+                      )}
+                    </span>
 
                     <strong className="hist-tree-card__title" title={g.title}>
                       {g.title}
@@ -316,7 +306,7 @@ export function HistoryAgentsPanel({
                       总调用 <strong>{g.totalToolCalls}</strong> 次
                     </span>
 
-                    {g.subagents.length > 0 && (
+                    {g.subagents.length > 0 && open && (
                       <span className="hist-metric-pill">
                         子代理 <strong>{g.subagents.length}</strong> 个
                       </span>
@@ -346,6 +336,25 @@ export function HistoryAgentsPanel({
                     <Button size="xs" variant="standard" onClick={() => onOpenReplay(g.primarySid, "ALL")}>
                       完整回放
                     </Button>
+                    {g.subagents.length > 0 && (
+                      <span className="job-fold-zone is-compact">
+                        <span className="job-fold-sep" aria-hidden="true" />
+                        <button
+                          type="button"
+                          aria-expanded={open}
+                          className={`job-fold-btn is-compact ${open ? "is-open" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleTree(g.primarySid, open);
+                          }}
+                        >
+                          <span>{open ? "收起" : `展开 ${g.subagents.length} 子代理`}</span>
+                          <span className="job-fold-btn__caret" aria-hidden="true">
+                            {open ? "▴" : "▾"}
+                          </span>
+                        </button>
+                      </span>
+                    )}
                   </div>
                 </div>
 

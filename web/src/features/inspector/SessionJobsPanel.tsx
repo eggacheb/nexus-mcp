@@ -120,6 +120,7 @@ export function SessionJobsPanel({
               "ws-job-card",
               isRunning ? "is-running" : "",
               isErr ? "is-error" : "",
+              isOpen ? "is-open is-expanded" : "",
             ]
               .filter(Boolean)
               .join(" ")}
@@ -127,6 +128,7 @@ export function SessionJobsPanel({
             <div
               role="button"
               tabIndex={0}
+              aria-expanded={isOpen}
               className="ws-tool-card__head ws-job-card__head"
               onClick={() => toggleJobExpand(job)}
               onKeyDown={(e) => {
@@ -136,6 +138,13 @@ export function SessionJobsPanel({
                 }
               }}
             >
+              <span
+                className={`job-disclose-tri is-compact ${isOpen ? "is-open" : ""}`}
+                aria-hidden="true"
+              >
+                ▸
+              </span>
+
               <span
                 className={`ws-tool-status ${
                   isRunning ? "is-running" : isErr ? "is-error" : "is-ok"
@@ -202,98 +211,141 @@ export function SessionJobsPanel({
                   </button>
                 )}
 
-                <span className={`ws-tool-chev ${isOpen ? "is-open" : ""}`}>
-                  <IconChevronDown size={14} />
+                <span className="job-fold-zone is-compact">
+                  <span className="job-fold-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`job-fold-btn is-compact ${isOpen ? "is-open" : ""}`}
+                    aria-expanded={isOpen}
+                    title={isOpen ? "收起任务详情" : "展开查看完整命令与输出流"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleJobExpand(job);
+                    }}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                    }}
+                  >
+                    <span>{isOpen ? "收起" : "展开"}</span>
+                    <span className="job-fold-btn__caret" aria-hidden="true">
+                      {isOpen ? "▴" : "▾"}
+                    </span>
+                  </button>
                 </span>
               </span>
             </div>
 
             <Collapse open={isOpen}>
               <div className="ws-tool-card__body ws-job-drawer">
-                <ShellCode
-                  code={fullCommand}
-                  label="完整执行命令 (Command)"
-                  meta={
-                    job.cwd ? (
-                      <span className="ws-tool-timeline">cwd={formatPath(job.cwd)}</span>
-                    ) : undefined
-                  }
-                  copyable
-                  maxHeight={210}
-                  onCopy={(txt) => onCopyText(txt, "已复制完整命令")}
-                />
-
-                <div className="ws-job-drawer__bar">
-                  <div className="ws-tool-timeline">
-                    {job.startedAtMs ? <span>▶ 启动 {formatHHMMSS(job.startedAtMs)}</span> : null}
-                    {job.cwd && <span>· 目录 {formatPath(job.cwd)}</span>}
-                    <span>· 输出 {formatByteSize(totalBytes)}</span>
-                    {job.fromHistory && <span>· 历史库持久化</span>}
-                    {stream?.spillCapped && (
-                      <span className="ws-job-capped">· 已达 10 MB 落盘上限</span>
-                    )}
+                <div className="job-drawer-rail">
+                  <div className="job-cmd-panel">
+                    <ShellCode
+                      code={fullCommand}
+                      label="执行的完整命令 (Command)"
+                      meta={
+                        job.cwd ? (
+                          <span className="ws-tool-timeline">cwd={formatPath(job.cwd)}</span>
+                        ) : undefined
+                      }
+                      copyable
+                      maxHeight={210}
+                      onCopy={(txt) => onCopyText(txt, "已复制完整命令")}
+                    />
                   </div>
 
-                  <div className="ws-job-drawer__acts">
-                    {stream && !stream.followBottom && (
-                      <button
-                        type="button"
-                        className="ws-tool-pane__copy is-accent"
-                        onClick={() => setJobFollowBottom(job.jobId, true, true)}
-                      >
-                        <IconChevronDown size={12} />
-                        贴底跟随
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="ws-tool-pane__copy"
-                      disabled={Boolean(stream?.loading)}
-                      onClick={() => {
-                        void pullJobOutput(job.jobId, stream?.nextOffset ?? 0);
+                  <div className="job-subpanel">
+                    <div className="job-subpanel__head">
+                      <div className="job-subpanel__title-wrap">
+                        <span className="job-subpanel__title">
+                          标准输出 / 错误流 (stdout &amp; stderr)
+                        </span>
+                        <span className="ws-tool-timeline job-subpanel__timeline">
+                          {job.startedAtMs ? (
+                            <span>启动 {formatHHMMSS(job.startedAtMs)}</span>
+                          ) : null}
+                          <span>· 输出 {formatByteSize(totalBytes)}</span>
+                          {job.fromHistory && <span>· 历史库持久化</span>}
+                          {stream?.spillCapped && (
+                            <span className="ws-job-capped">· 已达 10 MB 落盘上限</span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="ws-job-drawer__acts">
+                        {stream && !stream.followBottom && (
+                          <button
+                            type="button"
+                            className="ws-tool-pane__copy is-accent"
+                            onClick={() => setJobFollowBottom(job.jobId, true, true)}
+                          >
+                            <IconChevronDown size={12} />
+                            贴底跟随
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ws-tool-pane__copy"
+                          disabled={Boolean(stream?.loading)}
+                          onClick={() => {
+                            void pullJobOutput(job.jobId, stream?.nextOffset ?? 0);
+                          }}
+                        >
+                          <IconRefresh
+                            size={12}
+                            className={stream?.loading ? "is-spinning" : ""}
+                          />
+                          刷新
+                        </button>
+                        {stream?.text && (
+                          <button
+                            type="button"
+                            className={`ws-tool-pane__copy ${copiedKey === `job-${job.jobId}` ? "is-copied" : ""}`.trim()}
+                            onClick={() =>
+                              onCopyText(stream.text, "已复制进程详情日志", `job-${job.jobId}`)
+                            }
+                          >
+                            {copiedKey === `job-${job.jobId}` ? (
+                              <IconCheck size={12} />
+                            ) : (
+                              <IconCopy size={12} />
+                            )}
+                            {copiedKey === `job-${job.jobId}` ? "已复制" : "复制日志"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <pre
+                      ref={(el) => {
+                        jobPreRefs.current[job.jobId] = el;
+                      }}
+                      className="ws-job-pre job-term-pre"
+                      onScroll={(e) => {
+                        const el = e.currentTarget;
+                        const atBottom =
+                          el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+                        setJobFollowBottom(job.jobId, atBottom);
                       }}
                     >
-                      <IconRefresh size={12} className={stream?.loading ? "is-spinning" : ""} />
-                      刷新
-                    </button>
-                    {stream?.text && (
-                      <button
-                        type="button"
-                        className={`ws-tool-pane__copy ${copiedKey === `job-${job.jobId}` ? "is-copied" : ""}`.trim()}
-                        onClick={() =>
-                          onCopyText(stream.text, "已复制进程详情日志", `job-${job.jobId}`)
-                        }
-                      >
-                        {copiedKey === `job-${job.jobId}` ? (
-                          <IconCheck size={12} />
-                        ) : (
-                          <IconCopy size={12} />
-                        )}
-                        {copiedKey === `job-${job.jobId}` ? "已复制" : "复制日志"}
-                      </button>
-                    )}
+                      {stream?.text
+                        ? stream.text
+                        : stream?.loading
+                          ? "正在拉取实时输出…"
+                          : isRunning
+                            ? "（进程正在后台运行，暂未产生标准输出…）"
+                            : "（该进程未产生文本输出）"}
+                    </pre>
                   </div>
                 </div>
 
-                <pre
-                  ref={(el) => {
-                    jobPreRefs.current[job.jobId] = el;
-                  }}
-                  className="ws-job-pre"
-                  onScroll={(e) => {
-                    const el = e.currentTarget;
-                    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-                    setJobFollowBottom(job.jobId, atBottom);
-                  }}
+                <button
+                  type="button"
+                  className="job-drawer-foot-fold"
+                  onClick={() => toggleJobExpand(job)}
                 >
-                  {stream?.text
-                    ? stream.text
-                    : stream?.loading
-                      ? "正在拉取实时输出…"
-                      : isRunning
-                        ? "（进程正在后台运行，暂未产生标准输出…）"
-                        : "（该进程未产生文本输出）"}
-                </pre>
+                  <span aria-hidden="true">▴</span>
+                  <span>收起任务详情</span>
+                </button>
               </div>
             </Collapse>
           </div>

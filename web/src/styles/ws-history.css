@@ -31,12 +31,15 @@
 .hue-4 { --cur-lane: var(--lane-4); }
 .hue-5 { --cur-lane: var(--lane-5); }
 
-/* ---------------- Page Header, Sub-Tab & Filter Bar ---------------- */
+/* ---------------- Page Header, Sub-Tab & Frameless Filter Toolbar ---------------- */
 .hist-page-head-titles {
   display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; min-width: 0;
 }
 .hist-subnav-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.hist-toolbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 2px 0 6px;
 }
 .hist-filter-card { padding: 12px 16px; }
 .hist-filter-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -99,8 +102,9 @@
 }
 
 /* ---------------- Tab 1: History Sessions & Archive Library ---------------- */
-.hist-bucket-stack { display: flex; flex-direction: column; gap: 16px; }
-.hist-bucket, .hist-card-list { display: flex; flex-direction: column; gap: 8px; }
+.hist-bucket-stack { display: flex; flex-direction: column; gap: 18px; }
+.hist-bucket { display: flex; flex-direction: column; gap: 10px; }
+.hist-card-list { display: flex; flex-direction: column; gap: 12px; }
 .hist-bucket__head { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
 .hist-bucket__title { font-size: 12.5px; font-weight: 600; color: var(--vgo-text2); }
 .hist-bucket__count {
@@ -109,17 +113,38 @@
 }
 
 .hist-sess-card {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  padding: 13px 16px; border-radius: 12px; background: var(--vgo-surface);
+  display: flex; align-items: center; justify-content: space-between; gap: 18px;
+  padding: 16px 20px; border-radius: 12px; background: var(--vgo-surface);
   border: 1px solid var(--vgo-border);
-  transition: border-color var(--vgo-fast) var(--vgo-ease);
+  transition: border-color var(--vgo-fast) var(--vgo-ease), box-shadow var(--vgo-fast) var(--vgo-ease);
 }
 .hist-sess-card:hover { border-color: var(--vgo-border-hover); }
 .hist-sess-card.is-archived { background: var(--vgo-surface); }
-.hist-sess-card__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.hist-sess-card.is-pinned {
+  border-color: color-mix(in srgb, var(--vgo-primary) 26%, var(--vgo-border));
+}
+.hist-sess-card__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .hist-sess-card__title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.hist-sess-card__meta-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hist-sess-card__sub-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-left: 32px; font-size: 12.5px; color: var(--vgo-text3); line-height: 1.5;
+}
 .hist-sess-card__actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
+
+.hist-sub-item { color: var(--vgo-text2); font-variant-numeric: tabular-nums; }
+.hist-sub-item.is-muted { color: var(--vgo-text3); }
+.hist-sub-dot { color: var(--vgo-text3); opacity: 0.55; user-select: none; }
+.hist-sub-link {
+  padding: 0; border: none; background: transparent;
+  font-family: inherit; font-size: inherit; line-height: inherit;
+  color: var(--vgo-text2); cursor: pointer; font-variant-numeric: tabular-nums;
+  transition: color var(--vgo-fast) var(--vgo-ease);
+}
+.hist-sub-link:hover {
+  color: var(--vgo-primary); text-decoration: underline; text-underline-offset: 3px;
+}
+.hist-sub-err { color: var(--vgo-danger); font-weight: 550; font-variant-numeric: tabular-nums; }
+.hist-sub-time { color: var(--vgo-text3); font-variant-numeric: tabular-nums; }
 
 .hist-pin-btn {
   width: 24px; height: 24px; padding: 0; border: 1px solid transparent; border-radius: 6px;
@@ -132,51 +157,50 @@
 
 .hist-sess-card__title {
   border: none; background: transparent; padding: 0; font-size: 14.5px; font-weight: 600;
-  color: var(--vgo-ink); cursor: pointer; text-align: left; max-width: min(520px, 56vw);
+  color: var(--vgo-ink); cursor: pointer; text-align: left; max-width: min(560px, 58vw);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .hist-sess-card__title:hover { color: var(--vgo-primary); }
 
-.hist-role-pills { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.hist-role-summary { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--vgo-text2); }
-.hist-role-pill, .hist-role-more {
-  display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--cur-lane, var(--vgo-border)) 26%, var(--vgo-border));
-  background: color-mix(in srgb, var(--cur-lane, var(--vgo-surface2)) 8%, var(--vgo-surface));
-  color: var(--vgo-ink); font-size: 12px; cursor: pointer; max-width: 170px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  transition: border-color var(--vgo-fast) var(--vgo-ease);
+.hist-icon-action {
+  width: 28px; height: 28px; padding: 0; border: none; border-radius: 7px;
+  background: transparent; color: var(--vgo-text3);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; flex-shrink: 0;
+  transition: background var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
 }
-.hist-role-pill > span:last-child {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.hist-icon-action:hover:not(:disabled) {
+  background: var(--vgo-hover); color: var(--vgo-ink);
 }
-.hist-role-pill:hover, .hist-role-more:hover { border-color: var(--cur-lane, var(--vgo-primary)); }
+.hist-icon-action.is-danger:hover:not(:disabled) {
+  background: var(--vgo-danger-soft); color: var(--vgo-danger);
+}
+.hist-icon-action:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ---------------- Tab 2: Orchestrator & Subagent Hive Genealogy ---------------- */
-.hist-genealogy-list, .hist-flat-sub-list { display: flex; flex-direction: column; gap: 10px; }
+.hist-genealogy-list, .hist-flat-sub-list { display: flex; flex-direction: column; gap: 12px; }
 .hist-tree-card {
-  border-radius: 12px; background: var(--vgo-surface); border: 1px solid var(--vgo-border); overflow: hidden;
+  border-radius: 12px; background: var(--vgo-surface); border: 1px solid var(--vgo-border);
+  overflow: hidden;
+  transition: border-color var(--vgo-fast) var(--vgo-ease), box-shadow var(--vgo-fast) var(--vgo-ease);
+}
+.hist-tree-card:hover { border-color: var(--vgo-border-hover); }
+.hist-tree-card.is-open {
+  border-color: color-mix(in srgb, var(--vgo-primary) 30%, var(--vgo-border));
+  border-left: 3px solid var(--vgo-primary);
 }
 .hist-tree-card__head {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 12px 16px; flex-wrap: wrap;
+  padding: 14px 18px; flex-wrap: wrap;
 }
 .hist-tree-card__info {
   flex: 1; min-width: 240px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer;
 }
-.hist-tree-chev {
-  width: 24px; height: 24px; padding: 0; border: none; border-radius: 6px;
-  background: transparent; color: var(--vgo-text3);
-  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
-  transform: rotate(-90deg);
-  transition: transform var(--vgo-fast) var(--vgo-ease), background var(--vgo-fast) var(--vgo-ease);
-}
-.hist-tree-chev:hover { background: var(--vgo-hover); color: var(--vgo-ink); }
-.hist-tree-chev.is-open { transform: rotate(0deg); }
 .hist-tree-icon {
-  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; color: var(--vgo-text3);
+  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--vgo-text3); flex-shrink: 0;
 }
+.hist-tree-card.is-open .hist-tree-icon { color: var(--vgo-primary); }
 .hist-tree-card__title {
   font-size: 14.5px; font-weight: 600; color: var(--vgo-ink);
   max-width: min(460px, 50vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -187,11 +211,17 @@
 }
 .hist-mode-pill.is-parallel { background: var(--vgo-accent-soft); color: var(--vgo-primary); }
 .hist-mode-pill.is-serial { background: var(--vgo-surface3); color: var(--vgo-text2); }
-.hist-tree-card__actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.hist-tree-card__actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
 
 .hist-sub-branches {
-  border-top: 1px solid var(--vgo-border); background: var(--vgo-surface2);
-  padding: 6px 12px 8px 20px; display: flex; flex-direction: column; gap: 2px;
+  border-top: 1px solid var(--vgo-border);
+  background: #f1f4fa;
+  box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.04);
+  padding: 8px 14px 10px 22px; display: flex; flex-direction: column; gap: 3px;
+}
+[data-theme="dark"] .hist-sub-branches {
+  background: rgba(9, 13, 22, 0.55);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 .hist-branch-row {
   position: relative; width: 100%; min-height: 36px; padding: 5px 10px 5px 20px;
@@ -243,7 +273,7 @@
 .hist-branch-dur { color: var(--vgo-text3); min-width: 52px; text-align: right; }
 
 .hist-flat-sub-row {
-  width: 100%; padding: 10px 14px; border-radius: 10px;
+  width: 100%; padding: 12px 16px; border-radius: 12px;
   border: 1px solid var(--vgo-border); background: var(--vgo-surface);
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   flex-wrap: wrap; cursor: pointer; text-align: left;
@@ -265,9 +295,32 @@
 }
 
 /* ---------------- Tab 3: Cross-Session Global Tool Calls ---------------- */
-.hist-tools-list { display: flex; flex-direction: column; gap: 8px; }
+.hist-tools-list { display: flex; flex-direction: column; gap: 10px; }
 .hist-tool-card { background: var(--vgo-surface); }
-.hist-tool-card__head { padding: 10px 14px; display: flex; flex-direction: column; gap: 7px; cursor: pointer; }
+.hist-tool-card.is-open,
+.hist-tool-card.is-expanded {
+  border-color: color-mix(in srgb, var(--vgo-primary) 34%, var(--vgo-border));
+  border-left: 3px solid var(--vgo-primary);
+}
+.hist-tool-card__head {
+  padding: 11px 15px; display: flex; flex-direction: column; gap: 7px; cursor: pointer;
+  transition: background var(--vgo-fast) var(--vgo-ease);
+}
+.hist-tool-card__head:hover { background: var(--vgo-hover); }
+.hist-tool-card__head:focus-visible { outline: 2px solid var(--vgo-accent); outline-offset: -2px; }
+.hist-tool-card__head:hover .ws-tool-fold-pill:not(.is-open) {
+  border-color: color-mix(in srgb, var(--vgo-primary) 36%, var(--vgo-border));
+  color: var(--vgo-primary);
+}
+.hist-tool-card .ws-tool-card__body {
+  background: #f1f4fa;
+  border-top: 1px solid var(--vgo-border);
+  box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.04);
+}
+[data-theme="dark"] .hist-tool-card .ws-tool-card__body {
+  background: rgba(9, 13, 22, 0.55);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.28);
+}
 .hist-tool-card__top {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
@@ -293,7 +346,7 @@
 .hist-shell-preview .sh-card__pre {
   padding: 7px 10px; font-size: 12.5px; line-height: 1.48; overflow: hidden;
 }
-.hist-shell-expanded { margin-bottom: 10px; }
+.hist-shell-expanded { margin-bottom: 2px; }
 .hist-file-summary {
   font-family: var(--font-mono); font-size: 12.5px; color: var(--vgo-ink);
   padding-left: 27px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

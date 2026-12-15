@@ -3,12 +3,10 @@ import type { TargetItem } from "../../lib/api";
 import {
   IconArchive,
   IconExternalLink,
-  IconFolder,
   IconHistory,
   IconPin,
   IconRestore,
   IconSearch,
-  IconSubagent,
   IconTrash,
 } from "../../components/Icons";
 import {
@@ -30,7 +28,6 @@ import {
   formatDateTimeShort,
   groupByTimeBucket,
   isHistoricalWorkspace,
-  lifecycleBadgeMeta,
   resolveWorkspaceLabel,
 } from "./historyUtils";
 
@@ -78,6 +75,7 @@ export function HistorySessionsPanel({
     () => sessions.filter((s) => s.archived).length,
     [sessions]
   );
+  const unarchivedCount = Math.max(0, sessions.length - archivedCount);
   const pinnedCount = useMemo(
     () => sessions.filter((s) => isSessionPinned(s)).length,
     [sessions, isSessionPinned]
@@ -122,56 +120,61 @@ export function HistorySessionsPanel({
 
   return (
     <div className="nx-stack">
-      <Card className="hist-filter-card">
-        <div className="hist-filter-row">
-          <div className="hist-filter-search">
-            <TextInput
-              size="sm"
-              value={search}
-              onChange={setSearch}
-              placeholder="搜索对话标题、子代理角色、Chat ID、工作区或 Session ID…"
-              prefix={<IconSearch size={14} />}
-            />
-          </div>
-
-          <Segmented
+      <div className="hist-toolbar">
+        <div className="hist-filter-search">
+          <TextInput
             size="sm"
-            value={stateFilter}
-            onChange={setStateFilter}
-            options={[
-              { value: "all", label: `全部 (${sessions.length})` },
-              { value: "archived", label: `已归档 (${archivedCount})` },
-              {
-                value: "active_dormant",
-                label: `活跃与休眠 (${Math.max(0, sessions.length - archivedCount)})`,
-              },
-              { value: "pinned", label: `已置顶 (${pinnedCount})` },
-            ]}
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索会话标题、子代理角色或工作区…"
+            prefix={<IconSearch size={14} />}
           />
+        </div>
 
+        <Segmented
+          size="sm"
+          value={stateFilter}
+          onChange={setStateFilter}
+          options={[
+            { value: "all", label: sessions.length > 0 ? `全部 ${sessions.length}` : "全部" },
+            {
+              value: "archived",
+              label: archivedCount > 0 ? `已归档 ${archivedCount}` : "已归档",
+            },
+            {
+              value: "active_dormant",
+              label: unarchivedCount > 0 ? `未归档 ${unarchivedCount}` : "未归档",
+            },
+            ...(pinnedCount > 0 || stateFilter === "pinned"
+              ? [{ value: "pinned" as const, label: `已置顶 ${pinnedCount}` }]
+              : []),
+          ]}
+        />
+
+        {workspaceOptions.length > 2 && (
           <Select
             size="sm"
-            minWidth={160}
+            minWidth={152}
             value={targetFilter}
             options={workspaceOptions}
             onChange={setTargetFilter}
           />
-        </div>
-      </Card>
+        )}
+      </div>
 
       {loading && sessions.length === 0 ? (
         <Card>
-          <div className="hist-loading-hint nx-muted">正在加载历史会话与归档记录…</div>
+          <div className="hist-loading-hint nx-muted">正在加载历史会话…</div>
         </Card>
       ) : buckets.length === 0 ? (
         <Card noPad>
           <EmptyState
             icon={<IconHistory size={20} />}
-            title={hasFilters ? "没有匹配当前筛选条件的历史会话" : "暂无历史会话或归档记录"}
+            title={hasFilters ? "没有匹配的历史会话" : "暂无历史会话记录"}
             desc={
               hasFilters
-                ? "可清除筛选条件查看全部归档与历史会话。"
-                : "在左侧栏对任意会话执行「归档会话」或触发空闲自动归档后，会话与子代理完整轨迹将永久保存在此，随时可查看回放或一键恢复。"
+                ? "尝试清除搜索词或切换上方状态筛选。"
+                : "归档后的会话会完整保留在此，随时可查看回放或一键恢复到左侧工作区。"
             }
             action={
               hasFilters ? (
@@ -183,7 +186,7 @@ export function HistorySessionsPanel({
                     setTargetFilter("all");
                   }}
                 >
-                  清除筛选条件
+                  清除筛选
                 </Button>
               ) : undefined
             }
@@ -202,27 +205,27 @@ export function HistorySessionsPanel({
                 {bucket.items.map((s) => {
                   const title = resolveSessionTitle(s);
                   const pinned = isSessionPinned(s);
-                  const statusMeta = lifecycleBadgeMeta(s.lifecycleStatus);
                   const wsLabel = resolveWorkspaceLabel(s.targetId, targetMap);
-                  const previewSubs = s.subagents.slice(0, 3);
-                  const overflowSubCount = Math.max(0, s.subagents.length - 3);
+                  const isHistWs = isHistoricalWorkspace(s.targetId, targetMap);
                   const hasWebUrl = isExternalWebUrl(s.webUrl);
                   const isBusy = busySid === s.id;
                   const timeText = s.archived
-                    ? `归档于 ${formatDateTimeShort(s.archivedAt || s.lastSeen)}`
-                    : `活跃于 ${formatDateTimeShort(s.lastSeen)}`;
+                    ? `${formatDateTimeShort(s.archivedAt || s.lastSeen)} 归档`
+                    : formatDateTimeShort(s.lastSeen);
 
                   return (
                     <article
                       key={`${s.id}-${s.archived ? "arch" : "live"}`}
-                      className={`hist-sess-card ${s.archived ? "is-archived" : ""}`.trim()}
+                      className={`hist-sess-card ${s.archived ? "is-archived" : ""} ${
+                        pinned ? "is-pinned" : ""
+                      }`.trim()}
                     >
                       <div className="hist-sess-card__main">
                         <div className="hist-sess-card__title-row">
                           <button
                             type="button"
                             className={`hist-pin-btn ${pinned ? "is-pinned" : ""}`.trim()}
-                            title={pinned ? "取消置顶（取消豁免）" : "置顶会话（免于自动清理与自动归档）"}
+                            title={pinned ? "取消置顶" : "置顶会话（免于自动归档与自动清理）"}
                             onClick={() => onTogglePin(s)}
                           >
                             <IconPin size={13} />
@@ -237,92 +240,62 @@ export function HistorySessionsPanel({
                             {title}
                           </button>
 
-                          <span className={`hist-status-pill ${statusMeta.cls}`}>
-                            {statusMeta.label}
-                          </span>
-
-                          <span
-                            className={`hist-ws-tag ${
-                              isHistoricalWorkspace(s.targetId, targetMap) ? "is-historical" : ""
-                            }`.trim()}
-                            title={wsLabel}
-                          >
-                            <IconFolder size={12} />
-                            <span>{wsLabel}</span>
-                          </span>
+                          {s.active ? (
+                            <span className="hist-status-pill is-active">运行中</span>
+                          ) : s.archived ? (
+                            <span className="hist-status-pill is-archived">已归档</span>
+                          ) : null}
                         </div>
 
-                        <div className="hist-sess-card__meta-row">
-                          <span className="hist-metric-pill">
-                            调用 <strong>{s.totalToolCalls}</strong> 次
+                        <div className="hist-sess-card__sub-row">
+                          <span className={isHistWs ? "hist-sub-item is-muted" : "hist-sub-item"}>
+                            {wsLabel}
                           </span>
 
-                          {s.errorCount > 0 && (
-                            <span className="hist-err-chip">报错 {s.errorCount}</span>
-                          )}
+                          <span className="hist-sub-dot">·</span>
+                          <span className="hist-sub-item">{s.totalToolCalls} 次调用</span>
 
                           {s.subagents.length > 0 && (
-                            <div className="hist-role-pills">
-                              <span className="hist-role-summary">
-                                <IconSubagent size={12} />
-                                {s.mainSids.length > 0
-                                  ? `总代理 + ${s.subagents.length} 子代理`
-                                  : `${s.subagents.length} 子代理组`}
-                              </span>
-                              {previewSubs.map((sa) => (
-                                <button
-                                  key={sa.primarySid}
-                                  type="button"
-                                  className={`hist-role-pill hue-${sa.colorIndex}`}
-                                  title={`点击回放子代理 #${sa.index}: ${sa.agentRole || sa.shortId}`}
-                                  onClick={() => onOpenReplay(s.primarySid, sa.primarySid)}
-                                >
-                                  <span className={`hist-lane-dot hue-${sa.colorIndex}`} />
-                                  <span>{sa.agentRole || `子代理 #${sa.index}`}</span>
-                                </button>
-                              ))}
-                              {overflowSubCount > 0 && (
-                                <button
-                                  type="button"
-                                  className="hist-role-more"
-                                  onClick={() => onOpenReplay(s.primarySid)}
-                                >
-                                  +{overflowSubCount}
-                                </button>
-                              )}
-                            </div>
+                            <>
+                              <span className="hist-sub-dot">·</span>
+                              <button
+                                type="button"
+                                className="hist-sub-link"
+                                onClick={() => onOpenReplay(s.primarySid)}
+                                title={s.subagents
+                                  .map((sa) => sa.agentRole || `子代理 #${sa.index}`)
+                                  .join("、")}
+                              >
+                                {s.subagents.length} 个子代理
+                              </button>
+                            </>
                           )}
 
-                          {s.webChatId && (
-                            <span className="hist-chat-id nx-mono">#{s.webChatId.slice(0, 12)}</span>
+                          {s.errorCount > 0 && (
+                            <>
+                              <span className="hist-sub-dot">·</span>
+                              <span className="hist-sub-err">{s.errorCount} 报错</span>
+                            </>
                           )}
 
-                          <span className="hist-time-text">{timeText}</span>
+                          <span className="hist-sub-dot">·</span>
+                          <span className="hist-sub-time">{timeText}</span>
                         </div>
                       </div>
 
                       <div className="hist-sess-card__actions">
                         {hasWebUrl && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            title="打开关联的网页对话"
+                          <button
+                            type="button"
+                            className="hist-icon-action"
+                            title="打开关联网页对话"
                             onClick={() =>
                               window.open(s.webUrl!, "_blank", "noopener,noreferrer")
                             }
                           >
-                            <span>网页对话</span>
-                            <IconExternalLink size={12} />
-                          </Button>
+                            <IconExternalLink size={14} />
+                          </button>
                         )}
-
-                        <Button
-                          size="xs"
-                          variant="standard"
-                          onClick={() => onOpenReplay(s.primarySid)}
-                        >
-                          查看回放
-                        </Button>
 
                         {s.archived ? (
                           <Button
@@ -350,15 +323,21 @@ export function HistorySessionsPanel({
 
                         <Button
                           size="xs"
-                          variant="ghost"
-                          className="vgo-btn--hover-danger"
+                          variant="standard"
+                          onClick={() => onOpenReplay(s.primarySid)}
+                        >
+                          回放
+                        </Button>
+
+                        <button
+                          type="button"
+                          className="hist-icon-action is-danger"
                           disabled={isBusy}
-                          title="从 SQLite 历史库彻底删除此会话"
+                          title="彻底删除此历史记录…"
                           onClick={() => onRequestPermanentDelete(s)}
                         >
-                          <IconTrash size={13} />
-                          <span>彻底删除…</span>
-                        </Button>
+                          <IconTrash size={14} />
+                        </button>
                       </div>
                     </article>
                   );
