@@ -1,15 +1,20 @@
-//! SQLite `history.db` 表结构、WAL / INCREMENTAL auto_vacuum 初始化与异常重启自愈。
+//! SQLite `history.db` Schema v2 表结构、幂等列迁移、孤儿会话自动回填救援与异常重启自愈。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::sessions::SessionWebMeta;
+use crate::log_maintenance::DiskLogStats;
+use crate::sessions::{SessionWebMeta, WebSessionPatch, merge_web_session_meta};
 use crate::tool_calls::{ToolCallSource, ToolCallStatus};
 
-pub const SCHEMA_VERSION: i64 = 1;
+use super::codec::{MAX_TOOL_ARGS_STORAGE_BYTES, decode_text};
+
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone)]
 pub struct PersistedSessionRow {
@@ -22,6 +27,8 @@ pub struct PersistedSessionRow {
     pub target_id: Option<String>,
     pub client_name: Option<String>,
     pub meta: SessionWebMeta,
+    pub archived_at: Option<u64>,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,9 +92,11 @@ pub struct PersistedLogRow {
 #[serde(rename_all = "snake_case")]
 pub enum ClearCategory {
     Logs,
+    DiskLogs,
     ToolCalls,
     Jobs,
     Sessions,
+    ArchivedSessions,
     All,
 }
 
@@ -95,9 +104,11 @@ impl ClearCategory {
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "logs" => Some(Self::Logs),
+            "disk_logs" | "disklogs" => Some(Self::DiskLogs),
             "tool_calls" | "toolcalls" | "tools" => Some(Self::ToolCalls),
             "jobs" => Some(Self::Jobs),
             "sessions" => Some(Self::Sessions),
+            "archived_sessions" | "archivedsessions" | "archived" => Some(Self::ArchivedSessions),
             "all" => Some(Self::All),
             _ => None,
         }
@@ -124,10 +135,16 @@ pub struct HistoryStats {
     pub compressed_blob_bytes: u64,
     pub saved_bytes: u64,
     pub sessions_count: u64,
+    pub archived_sessions_count: u64,
+    pub subagents_count: u64,
+    pub pinned_sessions_count: u64,
     pub tool_calls_count: u64,
     pub jobs_count: u64,
     pub logs_count: u64,
     pub retention_days: u32,
+    pub log_retention_days: u32,
+    pub auto_archive_idle_hours: u32,
+    pub disk_logs: DiskLogStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_ts_ms: Option<u64>,
 }
@@ -153,6 +170,11 @@ pub fn open_write_connection(db_path: &Path, now_ms: u64) -> Result<Connection, 
         }
     }
 
+    init_schema(&conn, now_ms)?;
+    Ok(conn)
+}
+
+pub fn init_schema(conn: &Connection, now_ms: u64) -> Result<(), String> {
     let page_count: i64 = conn
         .query_row("PRAGMA page_count;", [], |r| r.get(0))
         .unwrap_or(0);
@@ -166,137 +188,423 @@ pub fn open_write_connection(db_path: &Path, now_ms: u64) -> Result<Connection, 
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -4000;
-         PRAGMA foreign_keys = OFF;
+         PRAGMA foreign_keys = OFF;",
+    )
+    .map_err(|e| format!("初始化历史数据库 PRAGMA 失败: {e}"))?;
 
-         CREATE TABLE IF NOT EXISTS meta (
-             key TEXT PRIMARY KEY,
-             val TEXT NOT NULL
-         );
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启历史数据库初始化事务失败: {e}"))?;
 
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, val TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS sessions (
-             session_id TEXT PRIMARY KEY,
-             created_at INTEGER NOT NULL,
-             last_seen INTEGER NOT NULL,
-             status TEXT NOT NULL DEFAULT 'active',
-             resumable INTEGER NOT NULL DEFAULT 1,
-             tool_call_count INTEGER NOT NULL DEFAULT 0,
-             target_id TEXT,
-             client_name TEXT,
-             web_provider TEXT,
-             web_chat_id TEXT,
-             web_url TEXT,
-             web_title TEXT,
-             agent_role TEXT,
-             is_subagent INTEGER,
-             parent_session_id TEXT
+             session_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+             status TEXT NOT NULL DEFAULT 'active', resumable INTEGER NOT NULL DEFAULT 1,
+             tool_call_count INTEGER NOT NULL DEFAULT 0, target_id TEXT, client_name TEXT,
+             web_provider TEXT, web_chat_id TEXT, web_url TEXT, web_title TEXT,
+             agent_role TEXT, is_subagent INTEGER, parent_session_id TEXT,
+             archived_at INTEGER, pinned INTEGER NOT NULL DEFAULT 0
          );
-         CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen DESC);
-
          CREATE TABLE IF NOT EXISTS tool_calls (
-             id TEXT PRIMARY KEY,
-             seq INTEGER NOT NULL,
-             session_id TEXT NOT NULL,
-             sid TEXT NOT NULL,
-             tool TEXT NOT NULL,
-             source TEXT NOT NULL,
-             upstream_id TEXT,
-             target_id TEXT,
-             status TEXT NOT NULL,
-             started_at INTEGER NOT NULL,
-             ended_at INTEGER,
-             duration_ms INTEGER,
-             args_raw_len INTEGER NOT NULL DEFAULT 0,
-             args_encoding INTEGER NOT NULL,
-             args_blob BLOB NOT NULL,
-             args_truncated INTEGER NOT NULL DEFAULT 0,
-             result_raw_len INTEGER NOT NULL DEFAULT 0,
-             result_encoding INTEGER,
-             result_blob BLOB,
-             result_truncated INTEGER NOT NULL DEFAULT 0,
+             id TEXT PRIMARY KEY, seq INTEGER NOT NULL, session_id TEXT NOT NULL, sid TEXT NOT NULL,
+             tool TEXT NOT NULL, source TEXT NOT NULL, upstream_id TEXT, target_id TEXT,
+             status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER,
+             args_raw_len INTEGER NOT NULL DEFAULT 0, args_encoding INTEGER NOT NULL, args_blob BLOB NOT NULL,
+             args_truncated INTEGER NOT NULL DEFAULT 0, result_raw_len INTEGER NOT NULL DEFAULT 0,
+             result_encoding INTEGER, result_blob BLOB, result_truncated INTEGER NOT NULL DEFAULT 0,
              is_error INTEGER NOT NULL DEFAULT 0
          );
-         CREATE INDEX IF NOT EXISTS idx_tool_calls_started ON tool_calls(started_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id, started_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_tool_calls_sid ON tool_calls(sid, started_at DESC);
-
          CREATE TABLE IF NOT EXISTS jobs_history (
-             job_key TEXT PRIMARY KEY,
-             job_id TEXT NOT NULL,
-             node_id TEXT NOT NULL,
-             node_label TEXT NOT NULL,
-             pid INTEGER,
-             origin TEXT NOT NULL,
-             status TEXT NOT NULL,
-             exit_code INTEGER,
-             terminated_reason TEXT,
-             started_at_ms INTEGER NOT NULL,
-             updated_at_ms INTEGER NOT NULL,
-             elapsed_ms INTEGER NOT NULL DEFAULT 0,
-             total_bytes INTEGER NOT NULL DEFAULT 0,
-             omitted_bytes INTEGER NOT NULL DEFAULT 0,
-             spill_capped INTEGER NOT NULL DEFAULT 0,
-             cwd TEXT,
-             scope TEXT,
-             target_id TEXT,
-             target_label TEXT,
-             session_id TEXT,
-             command_summary TEXT NOT NULL,
-             command_raw_len INTEGER NOT NULL DEFAULT 0,
-             command_encoding INTEGER NOT NULL,
-             command_blob BLOB NOT NULL,
-             output_raw_len INTEGER NOT NULL DEFAULT 0,
-             output_encoding INTEGER NOT NULL DEFAULT 0,
+             job_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, node_id TEXT NOT NULL, node_label TEXT NOT NULL,
+             pid INTEGER, origin TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, terminated_reason TEXT,
+             started_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL DEFAULT 0,
+             total_bytes INTEGER NOT NULL DEFAULT 0, omitted_bytes INTEGER NOT NULL DEFAULT 0,
+             spill_capped INTEGER NOT NULL DEFAULT 0, cwd TEXT, scope TEXT, target_id TEXT, target_label TEXT,
+             session_id TEXT, command_summary TEXT NOT NULL,
+             command_raw_len INTEGER NOT NULL DEFAULT 0, command_encoding INTEGER NOT NULL, command_blob BLOB NOT NULL,
+             output_raw_len INTEGER NOT NULL DEFAULT 0, output_encoding INTEGER NOT NULL DEFAULT 0,
              output_blob BLOB NOT NULL DEFAULT X''
          );
-         CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs_history(started_at_ms DESC);
-         CREATE INDEX IF NOT EXISTS idx_jobs_node_id ON jobs_history(node_id, job_id, started_at_ms DESC);
-         CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs_history(session_id, started_at_ms DESC);
-
          CREATE TABLE IF NOT EXISTS service_logs (
-             seq INTEGER PRIMARY KEY AUTOINCREMENT,
-             ts_ms INTEGER NOT NULL,
-             level TEXT NOT NULL,
-             sid TEXT,
-             event TEXT NOT NULL,
-             line_raw_len INTEGER NOT NULL DEFAULT 0,
-             line_encoding INTEGER NOT NULL,
-             line_blob BLOB NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_logs_ts ON service_logs(ts_ms DESC);
-         CREATE INDEX IF NOT EXISTS idx_logs_sid_seq ON service_logs(sid, seq DESC);",
+             seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, level TEXT NOT NULL,
+             sid TEXT, event TEXT NOT NULL, line_raw_len INTEGER NOT NULL DEFAULT 0,
+             line_encoding INTEGER NOT NULL, line_blob BLOB NOT NULL
+         );",
     )
     .map_err(|e| format!("初始化历史数据库表结构失败: {e}"))?;
 
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO meta(key, val) VALUES ('schema_version', ?1)",
-        params![SCHEMA_VERSION.to_string()],
-    );
+    let prev_version: i64 = tx
+        .query_row("SELECT val FROM meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
 
-    // 启动自愈：将本机上一次进程中断残留的 running 记录统一标记为中断终态，杜绝幽灵运行态（远端独立节点进程不受本机重启影响）
+    migrate_sessions_v2_columns(&tx)?;
+
+    let stale_status_idx = prev_version < 2
+        || tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_status_seen'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|sql| !sql.to_ascii_lowercase().contains("pinned desc"));
+    if stale_status_idx {
+        tx.execute_batch("DROP INDEX IF EXISTS idx_sessions_status_seen;")
+            .map_err(|e| format!("清理旧版 idx_sessions_status_seen 索引失败: {e}"))?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen DESC);
+         CREATE INDEX IF NOT EXISTS idx_sessions_pinned_seen ON sessions(pinned DESC, last_seen DESC);
+         CREATE INDEX IF NOT EXISTS idx_sessions_status_seen ON sessions(status, pinned DESC, last_seen DESC);
+         CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+         CREATE INDEX IF NOT EXISTS idx_sessions_web_chat ON sessions(web_chat_id);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_started ON tool_calls(started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id, started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_session_agg ON tool_calls(session_id, status, is_error, started_at, ended_at);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_sid ON tool_calls(sid, started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_seq ON tool_calls(seq DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_seq ON tool_calls(tool, seq DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_status_seq ON tool_calls(status, seq DESC);
+         CREATE INDEX IF NOT EXISTS idx_tool_calls_target_seq ON tool_calls(target_id, seq DESC);
+         CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs_history(started_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_jobs_node_id ON jobs_history(node_id, job_id, started_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs_history(session_id, started_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_logs_ts ON service_logs(ts_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_logs_sid_seq ON service_logs(sid, seq DESC);",
+    )
+    .map_err(|e| format!("初始化历史数据库索引失败: {e}"))?;
+
+    // 启动自愈：将本机上一次进程中断残留的 running 记录统一标记为中断终态
     let now_i64 = now_ms as i64;
-    let _ = conn.execute(
-        "UPDATE jobs_history
-         SET status = 'exited',
-             terminated_reason = COALESCE(terminated_reason, 'server_restarted'),
-             updated_at_ms = ?1
+    tx.execute(
+        "UPDATE jobs_history SET status = 'exited',
+             terminated_reason = COALESCE(terminated_reason, 'server_restarted'), updated_at_ms = ?1
          WHERE status = 'running' AND node_id = 'local'",
         params![now_i64],
-    );
-    let _ = conn.execute(
-        "UPDATE tool_calls
-         SET status = 'error',
-             is_error = 1,
-             ended_at = COALESCE(ended_at, ?1),
-             duration_ms = COALESCE(duration_ms, MAX(0, ?1 - started_at))
+    )
+    .map_err(|e| format!("自愈残留本地任务状态失败: {e}"))?;
+    tx.execute(
+        "UPDATE tool_calls SET status = 'error', is_error = 1,
+             ended_at = COALESCE(ended_at, ?1), duration_ms = COALESCE(duration_ms, MAX(0, ?1 - started_at))
          WHERE status = 'running'",
         params![now_i64],
-    );
-    let _ = conn.execute(
-        "UPDATE sessions SET status = 'dormant' WHERE status = 'active'",
-        [],
-    );
+    )
+    .map_err(|e| format!("自愈残留工具调用状态失败: {e}"))?;
+    tx.execute("UPDATE sessions SET status = 'dormant' WHERE status = 'active'", [])
+        .map_err(|e| format!("自愈残留活跃会话状态失败: {e}"))?;
 
-    Ok(conn)
+    backfill_orphan_sessions_in_tx(&tx)?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, val) VALUES ('schema_version', ?1)",
+        params![SCHEMA_VERSION.to_string()],
+    )
+    .map_err(|e| format!("写入历史数据库 schema_version 失败: {e}"))?;
+
+    tx.commit().map_err(|e| format!("提交历史数据库初始化事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_sessions_v2_columns(conn: &Connection) -> Result<(), String> {
+    let mut existing = HashSet::new();
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(sessions);")
+        .map_err(|e| format!("读取 sessions 表结构失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("查询 sessions 列信息失败: {e}"))?;
+    for col in rows {
+        let name = col.map_err(|e| format!("解析 sessions 列名失败: {e}"))?;
+        existing.insert(name.to_ascii_lowercase());
+    }
+    if !existing.contains("archived_at") {
+        conn.execute("ALTER TABLE sessions ADD COLUMN archived_at INTEGER;", [])
+            .map_err(|e| format!("迁移 sessions.archived_at 列失败: {e}"))?;
+    }
+    if !existing.contains("pinned") {
+        conn.execute("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;", [])
+            .map_err(|e| format!("迁移 sessions.pinned 列失败: {e}"))?;
+    }
+    Ok(())
+}
+
+fn apply_target_bind_call(
+    enc: i64,
+    blob: &[u8],
+    bind_target_id: &mut Option<String>,
+    saw_bind_op: &mut bool,
+    meta: &mut SessionWebMeta,
+) {
+    let raw_json = decode_text(enc, blob, MAX_TOOL_ARGS_STORAGE_BYTES);
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_json) else {
+        return;
+    };
+    let get_str = |k1: &str, k2: &str| -> Option<String> {
+        obj.get(k1)
+            .or_else(|| obj.get(k2))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    if obj.get("clear").and_then(Value::as_bool) == Some(true) {
+        *bind_target_id = None;
+        *saw_bind_op = true;
+    }
+    if let Some(tid) = get_str("target_id", "targetId") {
+        *bind_target_id = Some(tid);
+        *saw_bind_op = true;
+    }
+
+    let mut patch = WebSessionPatch::default();
+    let mut has_patch = false;
+    if let Some(role) = get_str("agent_role", "agentRole") {
+        patch.agent_role = Some(Some(role));
+        has_patch = true;
+    }
+    if let Some(sub) = obj.get("is_subagent").or_else(|| obj.get("isSubagent")).and_then(Value::as_bool) {
+        patch.is_subagent = Some(Some(sub));
+        has_patch = true;
+    }
+    if let Some(pid) = get_str("parent_session_id", "parentSessionId") {
+        patch.parent_session_id = Some(Some(pid));
+        has_patch = true;
+    }
+    if let Some(prov) = get_str("web_provider", "webProvider") {
+        patch.web_provider = Some(Some(prov));
+        has_patch = true;
+    }
+    if let Some(url) = get_str("web_url", "webUrl") {
+        patch.web_url = Some(Some(url));
+        has_patch = true;
+    }
+    if let Some(cid) = get_str("web_chat_id", "webChatId") {
+        patch.web_chat_id = Some(Some(cid));
+        has_patch = true;
+    }
+    if let Some(title) = get_str("web_title", "webTitle") {
+        patch.web_title = Some(Some(title));
+        has_patch = true;
+    }
+
+    if !has_patch {
+        return;
+    }
+    if let Ok(merged) = merge_web_session_meta(meta, Some(&patch)) {
+        *meta = merged;
+        return;
+    }
+    // 逐字段独立委托 merge_web_session_meta 容错回退：剔除单个畸形字段的同时保留完整校验与子代理顶层 URL 清理规则
+    let mut apply_one = |sp: WebSessionPatch| {
+        if let Ok(m) = merge_web_session_meta(meta, Some(&sp)) {
+            *meta = m;
+        }
+    };
+    if patch.is_subagent.is_some() {
+        apply_one(WebSessionPatch { is_subagent: patch.is_subagent, ..Default::default() });
+    }
+    if patch.agent_role.is_some() {
+        apply_one(WebSessionPatch { agent_role: patch.agent_role, ..Default::default() });
+    }
+    if patch.parent_session_id.is_some() {
+        apply_one(WebSessionPatch { parent_session_id: patch.parent_session_id, ..Default::default() });
+    }
+    if patch.web_provider.is_some() {
+        apply_one(WebSessionPatch { web_provider: patch.web_provider, ..Default::default() });
+    }
+    if patch.web_url.is_some() {
+        apply_one(WebSessionPatch { web_url: patch.web_url, ..Default::default() });
+    }
+    if patch.web_chat_id.is_some() {
+        apply_one(WebSessionPatch { web_chat_id: patch.web_chat_id, ..Default::default() });
+    }
+    if patch.web_title.is_some() {
+        apply_one(WebSessionPatch { web_title: patch.web_title, ..Default::default() });
+    }
+}
+
+/// 从 `tool_calls` 的成功 `target_bind` 调用链中解压解析 `args_blob`，提取最终绑定的目标与网页会话/子代理元数据。
+pub(super) fn extract_target_bind_metadata(
+    conn: &Connection,
+    session_id: &str,
+) -> (Option<String>, SessionWebMeta) {
+    let mut bind_target_id: Option<String> = None;
+    let mut saw_bind_op = false;
+    let mut meta = SessionWebMeta::default();
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT args_encoding, args_blob FROM tool_calls
+         WHERE session_id = ?1 AND tool = 'target_bind' AND is_error = 0 AND status != 'error'
+         ORDER BY started_at ASC, seq ASC",
+    ) else {
+        return (None, meta);
+    };
+    let Ok(rows) = stmt.query_map(params![session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) else {
+        return (None, meta);
+    };
+    for (enc, blob) in rows.flatten() {
+        apply_target_bind_call(enc, &blob, &mut bind_target_id, &mut saw_bind_op, &mut meta);
+    }
+    (bind_target_id, meta)
+}
+
+fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
+    let has_orphans: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM tool_calls tc
+                WHERE tc.session_id != '' AND tc.session_id != 'stdio'
+                  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = tc.session_id)
+             )",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .map_err(|e| format!("探测孤儿会话失败: {e}"))?;
+    if !has_orphans {
+        return Ok(0);
+    }
+
+    let mut orphans: Vec<(String, i64, i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tc.session_id, MIN(tc.started_at), MAX(COALESCE(tc.ended_at, tc.started_at)), COUNT(*)
+                 FROM tool_calls tc
+                 WHERE tc.session_id != '' AND tc.session_id != 'stdio'
+                   AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = tc.session_id)
+                 GROUP BY tc.session_id",
+            )
+            .map_err(|e| format!("准备孤儿会话聚合查询失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| format!("执行孤儿会话聚合查询失败: {e}"))?;
+        for row in rows {
+            orphans.push(row.map_err(|e| format!("读取孤儿会话聚合行失败: {e}"))?);
+        }
+    }
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+
+    type RawBindCall = (i64, i64, i64, Vec<u8>);
+    let orphan_sids: HashSet<&str> = orphans.iter().map(|(s, _, _, _)| s.as_str()).collect();
+    let mut bind_calls_by_sid: HashMap<String, Vec<RawBindCall>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, started_at, seq, args_encoding, args_blob FROM tool_calls
+                 WHERE tool = 'target_bind' AND is_error = 0 AND status != 'error'",
+            )
+            .map_err(|e| format!("准备 target_bind 批量扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(|e| format!("执行 target_bind 批量扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, started_at, seq, enc, blob) = row.map_err(|e| format!("读取 target_bind 参数行失败: {e}"))?;
+            if orphan_sids.contains(sid.as_str()) {
+                bind_calls_by_sid.entry(sid).or_default().push((started_at, seq, enc, blob));
+            }
+        }
+    }
+
+    let mut replayed: HashMap<String, (Option<String>, bool, SessionWebMeta)> =
+        HashMap::with_capacity(orphans.len());
+    let mut unbound_sids: HashSet<String> = HashSet::new();
+    for (sid, _, _, _) in &orphans {
+        let mut bind_target_id = None;
+        let mut saw_bind_op = false;
+        let mut meta = SessionWebMeta::default();
+        if let Some(mut calls) = bind_calls_by_sid.remove(sid) {
+            calls.sort_by_key(|(started_at, seq, _, _)| (*started_at, *seq));
+            for (_, _, enc, blob) in &calls {
+                apply_target_bind_call(*enc, blob, &mut bind_target_id, &mut saw_bind_op, &mut meta);
+            }
+        }
+        if !saw_bind_op {
+            unbound_sids.insert(sid.clone());
+        }
+        replayed.insert(sid.clone(), (bind_target_id, saw_bind_op, meta));
+    }
+    drop(orphan_sids);
+
+    let mut fallback_targets: HashMap<String, ((i64, i64), String)> = HashMap::new();
+    if !unbound_sids.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, started_at, seq, target_id FROM tool_calls
+                 WHERE target_id IS NOT NULL AND target_id != ''",
+            )
+            .map_err(|e| format!("准备孤儿 target_id 回退扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))
+            .map_err(|e| format!("执行孤儿 target_id 回退扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, started_at, seq, tid) = row.map_err(|e| format!("读取孤儿 target_id 回退行失败: {e}"))?;
+            if unbound_sids.contains(&sid) {
+                let key = (started_at, seq);
+                match fallback_targets.get_mut(&sid) {
+                    Some((best_key, best_tid)) if key >= *best_key => {
+                        *best_key = key;
+                        *best_tid = tid;
+                    }
+                    None => {
+                        fallback_targets.insert(sid, (key, tid));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut ins = conn
+        .prepare(
+            "INSERT OR IGNORE INTO sessions (
+                session_id, created_at, last_seen, status, resumable, tool_call_count,
+                target_id, client_name, web_provider, web_chat_id, web_url, web_title,
+                agent_role, is_subagent, parent_session_id, archived_at, pinned
+             ) VALUES (?1, ?2, ?3, 'archived', 0, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?3, 0)",
+        )
+        .map_err(|e| format!("准备孤儿会话 INSERT 失败: {e}"))?;
+
+    let mut rescued = 0usize;
+    for (sid, created_at, last_seen, tool_call_count) in orphans {
+        let (bind_target, saw_bind_op, meta) = replayed.remove(&sid).unwrap_or_default();
+        let effective_target = if saw_bind_op {
+            bind_target
+        } else {
+            fallback_targets.remove(&sid).map(|(_, tid)| tid)
+        };
+        let sub_i64 = meta.is_subagent.map(|b| if b { 1i64 } else { 0i64 });
+        rescued += ins
+            .execute(params![
+                sid, created_at.max(0), last_seen.max(created_at).max(0), tool_call_count.max(0),
+                effective_target, meta.web_provider, meta.web_chat_id, meta.web_url,
+                meta.web_title, meta.agent_role, sub_i64, meta.parent_session_id,
+            ])
+            .map_err(|e| format!("写入回填孤儿会话失败 ({sid}): {e}"))?;
+    }
+
+    Ok(rescued)
+}
+
+/// 孤儿会话自动回填救援：从 `tool_calls` 中找回此前因 `DELETE FROM sessions` 丢失的历史归档会话与子代理。
+pub fn backfill_orphan_sessions_from_tool_calls(conn: &Connection) -> usize {
+    if conn.is_autocommit() {
+        let Ok(tx) = Transaction::new_unchecked(conn, TransactionBehavior::Immediate) else {
+            return 0;
+        };
+        let Ok(rescued) = backfill_orphan_sessions_in_tx(&tx) else {
+            return 0;
+        };
+        if tx.commit().is_ok() { rescued } else { 0 }
+    } else {
+        backfill_orphan_sessions_in_tx(conn).unwrap_or(0)
+    }
 }
 
 pub fn open_read_connection(db_path: &Path) -> Result<Connection, String> {

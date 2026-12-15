@@ -250,7 +250,8 @@ pub struct NodeConfig {
     pub arch: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub root: String,
     pub transport: String,
@@ -263,21 +264,51 @@ pub struct AppConfig {
     pub log_level: LogLevel,
     pub ingress_mode: IngressMode,
     pub command_policy: CommandPolicySpec,
-    pub history_retention_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive_idle_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_mode: Option<TunnelMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_media: Option<UpstreamMediaConfig>,
+    #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
+    #[serde(default)]
     pub allowed_paths: Vec<PathGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_target_binding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    #[serde(default)]
     pub nodes: BTreeMap<String, NodeConfig>,
 }
 
+pub type HubConfig = AppConfig;
+
 impl AppConfig {
+    pub fn effective_history_retention_days(&self) -> u32 {
+        self.history_retention_days.unwrap_or(7).min(3650)
+    }
+
+    pub fn effective_log_retention_days(&self) -> u32 {
+        self.log_retention_days.unwrap_or(7).clamp(1, 365)
+    }
+
+    pub fn effective_auto_archive_idle_hours(&self) -> u32 {
+        self.auto_archive_idle_hours.unwrap_or(24).min(8760)
+    }
+
     pub fn effective_tunnel_mode(&self) -> TunnelMode {
         if let Some(m) = self.tunnel_mode {
             m

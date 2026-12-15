@@ -1,21 +1,28 @@
-//! `history.db` 并发只读查询接口（WAL 模式下零阻塞写线程）：启动种子加载、工具调用历史、后台任务历史回放、游标日志查询与存储压缩统计。
+//! `history.db` 并发只读查询接口（WAL 模式下零阻塞写线程）：启动种子加载、单会话读取、后台任务回放、游标日志查询与存储统计。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LogLevel;
 use crate::log_store::redact_with_secrets;
 use crate::sessions::SessionWebMeta;
-use crate::tool_calls::{ToolCallRecord, ToolCallSource, ToolCallStatus};
+use crate::tool_calls::{ToolCallRecord, ToolCallStatus};
 
+use super::archive_queries::{GlobalToolCallsQuery, query_global_tool_calls};
 use super::codec::{
     MAX_JOB_COMMAND_STORAGE_BYTES, MAX_JOB_OUTPUT_STORAGE_BYTES, MAX_LOG_LINE_STORAGE_BYTES,
-    MAX_TOOL_ARGS_STORAGE_BYTES, MAX_TOOL_RESULT_STORAGE_BYTES, decode_text,
+    decode_text,
 };
 use super::schema::{HistoryStats, PersistedJobRow, PersistedSessionRow, open_read_connection};
+
+pub(super) const SELECT_SESSION_COLS: &str = "session_id, created_at, last_seen, status, resumable, tool_call_count, \
+    target_id, client_name, web_provider, web_chat_id, web_url, web_title, \
+    agent_role, is_subagent, parent_session_id, archived_at, pinned";
 
 pub struct StartupSeed {
     pub max_local_job_seq: u64,
@@ -31,6 +38,49 @@ pub struct LogQueryOutput {
     pub lines: Vec<String>,
     pub next_seq: u64,
     pub cursor_reset: bool,
+}
+
+fn opt_trimmed_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    Ok(r.get::<_, Option<String>>(idx)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+pub(super) fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedSessionRow> {
+    Ok(PersistedSessionRow {
+        session_id: r.get(0)?,
+        created_at: r.get::<_, i64>(1)?.max(0) as u64,
+        last_seen: r.get::<_, i64>(2)?.max(0) as u64,
+        status: r.get(3)?,
+        resumable: r.get::<_, i64>(4)? != 0,
+        tool_call_count: r.get::<_, i64>(5)?.max(0) as u64,
+        target_id: opt_trimmed_col(r, 6)?,
+        client_name: opt_trimmed_col(r, 7)?,
+        meta: SessionWebMeta {
+            web_provider: opt_trimmed_col(r, 8)?,
+            web_chat_id: opt_trimmed_col(r, 9)?,
+            web_url: opt_trimmed_col(r, 10)?,
+            web_title: opt_trimmed_col(r, 11)?,
+            agent_role: opt_trimmed_col(r, 12)?,
+            is_subagent: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+            parent_session_id: opt_trimmed_col(r, 14)?,
+        },
+        archived_at: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
+        pinned: r.get::<_, i64>(16).unwrap_or(0) != 0,
+    })
+}
+
+pub(super) fn read_session_row_from_conn(
+    conn: &Connection,
+    sid: &str,
+) -> Option<PersistedSessionRow> {
+    let sql = format!("SELECT {SELECT_SESSION_COLS} FROM sessions WHERE session_id = ?1");
+    conn.query_row(&sql, params![sid], map_session_row).ok()
+}
+
+pub fn get_session_by_id(db_path: &Path, sid: &str) -> Option<PersistedSessionRow> {
+    let conn = open_read_connection(db_path).ok()?;
+    read_session_row_from_conn(&conn, sid)
 }
 
 fn parse_meta_u64(conn: &Connection, key: &str) -> u64 {
@@ -67,38 +117,27 @@ pub fn load_startup_seed(db_path: &Path) -> Result<StartupSeed, String> {
     let max_tool_call_seq = meta_tc_seq.max(table_tc_seq);
 
     let mut sessions = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT session_id, created_at, last_seen, status, resumable, tool_call_count,
-                target_id, client_name, web_provider, web_chat_id, web_url, web_title,
-                agent_role, is_subagent, parent_session_id
-         FROM sessions ORDER BY last_seen DESC LIMIT 1000",
-    ) && let Ok(rows) = stmt.query_map([], |r| {
-        Ok(PersistedSessionRow {
-            session_id: r.get(0)?,
-            created_at: r.get::<_, i64>(1)?.max(0) as u64,
-            last_seen: r.get::<_, i64>(2)?.max(0) as u64,
-            status: r.get(3)?,
-            resumable: r.get::<_, i64>(4)? != 0,
-            tool_call_count: r.get::<_, i64>(5)?.max(0) as u64,
-            target_id: r.get(6)?,
-            client_name: r.get(7)?,
-            meta: SessionWebMeta {
-                web_provider: r.get(8)?,
-                web_chat_id: r.get(9)?,
-                web_url: r.get(10)?,
-                web_title: r.get(11)?,
-                agent_role: r.get(12)?,
-                is_subagent: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
-                parent_session_id: r.get(14)?,
-            },
-        })
-    }) {
+    let sess_sql = format!(
+        "SELECT {SELECT_SESSION_COLS} FROM sessions
+         WHERE status != 'archived'
+         ORDER BY pinned DESC, last_seen DESC LIMIT 1500"
+    );
+    if let Ok(mut stmt) = conn.prepare(&sess_sql)
+        && let Ok(rows) = stmt.query_map([], map_session_row)
+    {
         for item in rows.flatten() {
             sessions.push(item);
         }
     }
 
-    let mut recent_tool_calls = query_tool_calls_inner(&conn, None, None, None, None, 300, &[]);
+    let mut recent_tool_calls = query_global_tool_calls(
+        db_path,
+        &GlobalToolCallsQuery {
+            limit: 400,
+            ..Default::default()
+        },
+    )
+    .calls;
     recent_tool_calls.reverse();
 
     let mut recent_logs = Vec::new();
@@ -136,160 +175,41 @@ pub fn query_tool_calls(
     limit: usize,
     secrets: &[String],
 ) -> Vec<ToolCallRecord> {
-    let Ok(conn) = open_read_connection(db_path) else {
-        return Vec::new();
-    };
-    query_tool_calls_inner(&conn, sid, sids, status, q, limit, secrets)
-}
-
-fn query_tool_calls_inner(
-    conn: &Connection,
-    sid: Option<&str>,
-    sids: Option<&[String]>,
-    status: Option<ToolCallStatus>,
-    q: Option<&str>,
-    limit: usize,
-    secrets: &[String],
-) -> Vec<ToolCallRecord> {
-    let cap = limit.clamp(1, 2_000);
-    let needle = q.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let scan_cap = if sid.is_some() || sids.is_some() || needle.is_some() || status.is_some() {
-        10_000usize
-    } else {
-        cap
-    };
-
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, session_id, sid, tool, source, upstream_id, target_id, status,
-                started_at, ended_at, duration_ms, args_encoding, args_blob, args_truncated,
-                result_encoding, result_blob, result_truncated, is_error
-         FROM tool_calls ORDER BY started_at DESC, seq DESC LIMIT ?1",
-    ) else {
-        return Vec::new();
-    };
-
-    let Ok(rows) = stmt.query_map(params![scan_cap as i64], |r| {
-        let src_s: String = r.get(4)?;
-        let st_s: String = r.get(7)?;
-        let args_enc: i64 = r.get(11)?;
-        let args_blob: Vec<u8> = r.get(12)?;
-        let args_trunc: i64 = r.get(13)?;
-        let res_enc: Option<i64> = r.get(14)?;
-        let res_blob: Option<Vec<u8>> = r.get(15)?;
-        let res_trunc: i64 = r.get(16)?;
-        let is_err: i64 = r.get(17)?;
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            src_s,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            st_s,
-            r.get::<_, i64>(8)?.max(0) as u64,
-            r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
-            r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-            args_enc,
-            args_blob,
-            args_trunc != 0,
-            res_enc,
-            res_blob,
-            res_trunc != 0,
-            is_err != 0,
-        ))
-    }) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::with_capacity(cap.min(256));
-    for item in rows.flatten() {
-        let (
-            id,
-            session_id,
-            short_sid,
-            tool,
-            src_s,
-            upstream_id,
-            target_id,
-            st_s,
-            started_at,
-            ended_at,
-            duration_ms,
-            args_enc,
-            args_blob,
-            args_trunc,
-            res_enc,
-            res_blob,
-            res_trunc,
-            is_err,
-        ) = item;
-
-        let rec_status = ToolCallStatus::parse_str(&st_s).unwrap_or(ToolCallStatus::Ok);
-        if let Some(st) = status
-            && rec_status != st
-        {
-            continue;
-        }
-        if let Some(single) = sid
-            && session_id != single
-            && short_sid != single
-        {
-            continue;
-        }
-        if let Some(list) = sids
-            && !list.is_empty()
-            && !list.iter().any(|s| session_id == *s || short_sid == *s)
-        {
-            continue;
-        }
-
-        let raw_args = decode_text(args_enc, &args_blob, MAX_TOOL_ARGS_STORAGE_BYTES);
-        let safe_args = redact_with_secrets(&raw_args, secrets);
-        let safe_res = match (res_enc, res_blob) {
-            (Some(enc), Some(blob)) => {
-                let txt = decode_text(enc, &blob, MAX_TOOL_RESULT_STORAGE_BYTES);
-                Some(redact_with_secrets(&txt, secrets))
+    let mut merged_sids = Vec::new();
+    if let Some(single) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+        merged_sids.push(single.to_string());
+    }
+    if let Some(list) = sids {
+        for item in list {
+            let t = item.trim();
+            if !t.is_empty() && !merged_sids.iter().any(|x| x == t) {
+                merged_sids.push(t.to_string());
             }
-            _ => None,
-        };
-
-        if let Some(ref n) = needle {
-            let hit = tool.to_lowercase().contains(n)
-                || safe_args.to_lowercase().contains(n)
-                || safe_res.as_ref().is_some_and(|p| p.to_lowercase().contains(n));
-            if !hit {
-                continue;
-            }
-        }
-
-        out.push(ToolCallRecord {
-            id,
-            session_id,
-            sid: short_sid,
-            tool,
-            source: if src_s == "upstream" {
-                ToolCallSource::Upstream
-            } else {
-                ToolCallSource::Builtin
-            },
-            upstream_id,
-            target_id,
-            status: rec_status,
-            started_at,
-            ended_at,
-            duration_ms,
-            args: safe_args,
-            args_truncated: args_trunc.then_some(true),
-            result_preview: safe_res,
-            result_truncated: res_trunc.then_some(true),
-            is_error: Some(is_err),
-        });
-        if out.len() >= cap {
-            break;
         }
     }
-    out
+    let status_str = status.map(|st| match st {
+        ToolCallStatus::Running => "running".to_string(),
+        ToolCallStatus::Ok => "ok".to_string(),
+        ToolCallStatus::Error => "error".to_string(),
+    });
+    query_global_tool_calls(
+        db_path,
+        &GlobalToolCallsQuery {
+            sids: merged_sids,
+            before_seq: None,
+            tools: Vec::new(),
+            category: None,
+            source: None,
+            status: status_str,
+            target_id: None,
+            q: q.map(String::from),
+            limit: limit.clamp(1, 2_000),
+            include_attribution: false,
+            secrets: secrets.to_vec(),
+            live_active_sids: HashSet::new(),
+        },
+    )
+    .calls
 }
 
 pub fn query_jobs_history(
@@ -451,26 +371,61 @@ pub fn query_logs(
 
     let cap = limit.clamp(1, 3_000);
     let needle = q.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let short_sids: Option<Vec<String>> = sids.map(|list| {
-        list.iter()
-            .map(|s| s.chars().take(8).collect::<String>())
-            .collect()
-    });
+    let mut sid_filters: Vec<String> = Vec::new();
+    if let Some(list) = sids {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let short: String = trimmed.chars().take(8).collect();
+            if !sid_filters.contains(&short) {
+                sid_filters.push(short.clone());
+            }
+            if trimmed != short && !sid_filters.iter().any(|x| x == trimmed) {
+                sid_filters.push(trimmed.to_string());
+            }
+        }
+    }
 
-    let scan_cap = if min_level.is_some() || short_sids.is_some() || needle.is_some() {
+    let scan_cap = if min_level.is_some() || needle.is_some() {
         15_000usize
     } else {
         cap
     };
 
-    let sql = if effective_after.is_some() {
-        "SELECT seq, level, sid, line_encoding, line_blob
-         FROM service_logs WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
+    if let Some(after) = effective_after {
+        clauses.push("seq > ?".to_string());
+        bind_vals.push(SqlValue::Integer(after as i64));
+    }
+    if !sid_filters.is_empty() {
+        let ph = std::iter::repeat_n("?", sid_filters.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        clauses.push(format!("sid IN ({ph})"));
+        for s in &sid_filters {
+            bind_vals.push(SqlValue::Text(s.clone()));
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
     } else {
-        "SELECT seq, level, sid, line_encoding, line_blob
-         FROM service_logs ORDER BY seq DESC LIMIT ?1"
+        format!("WHERE {}", clauses.join(" AND "))
     };
-    let Ok(mut stmt) = conn.prepare(sql) else {
+    let order_sql = if effective_after.is_some() {
+        "ORDER BY seq ASC"
+    } else {
+        "ORDER BY seq DESC"
+    };
+    let sql = format!(
+        "SELECT seq, level, line_encoding, line_blob
+         FROM service_logs {where_sql} {order_sql} LIMIT ?"
+    );
+    bind_vals.push(SqlValue::Integer(scan_cap as i64));
+
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return LogQueryOutput {
             lines: Vec::new(),
             next_seq: current_max_seq,
@@ -478,26 +433,14 @@ pub fn query_logs(
         };
     };
 
-    type RawLogRow = (u64, String, Option<String>, i64, Vec<u8>);
-    fn map_log_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawLogRow> {
+    let Ok(rows) = stmt.query_map(params_from_iter(bind_vals), |r| {
         Ok((
             r.get::<_, i64>(0)?.max(0) as u64,
             r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Vec<u8>>(4)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
         ))
-    }
-
-    let after_param = effective_after.unwrap_or(0) as i64;
-    let map_fn: fn(&rusqlite::Row<'_>) -> rusqlite::Result<RawLogRow> = map_log_row;
-    let rows_res = if effective_after.is_some() {
-        stmt.query_map(params![after_param, scan_cap as i64], map_fn)
-    } else {
-        stmt.query_map(params![scan_cap as i64], map_fn)
-    };
-
-    let Ok(rows) = rows_res else {
+    }) else {
         return LogQueryOutput {
             lines: Vec::new(),
             next_seq: current_max_seq,
@@ -508,7 +451,7 @@ pub fn query_logs(
     let mut max_seen_seq = effective_after.unwrap_or(current_max_seq);
     let mut lines = Vec::with_capacity(cap.min(512));
     for item in rows.flatten() {
-        let (seq, lvl_str, row_sid, enc, blob) = item;
+        let (seq, lvl_str, enc, blob) = item;
         if seq > max_seen_seq {
             max_seen_seq = seq;
         }
@@ -517,14 +460,6 @@ pub fn query_logs(
             && lvl < min_l
         {
             continue;
-        }
-        if let Some(ref shorts) = short_sids
-            && !shorts.is_empty()
-        {
-            let matched_sid = row_sid.as_ref().is_some_and(|rs| shorts.iter().any(|s| s == rs));
-            if !matched_sid {
-                continue;
-            }
         }
         let raw_line = decode_text(enc, &blob, MAX_LOG_LINE_STORAGE_BYTES);
         let redacted = redact_with_secrets(&raw_line, secrets);
@@ -579,22 +514,40 @@ pub fn compute_storage_stats(db_path: &Path, retention_days: u32) -> HistoryStat
         .max(0) as u64;
     stats.free_bytes = page_size.saturating_mul(freelist);
 
-    stats.sessions_count = conn
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        .max(0) as u64;
-    stats.tool_calls_count = conn
-        .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        .max(0) as u64;
-    stats.jobs_count = conn
-        .query_row("SELECT COUNT(*) FROM jobs_history", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        .max(0) as u64;
-    stats.logs_count = conn
-        .query_row("SELECT COUNT(*) FROM service_logs", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        .max(0) as u64;
+    let count_u64 = |sql: &str| -> u64 {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64
+    };
+
+    if let Ok((total_s, arch_s, sub_s, pin_s)) = conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(is_subagent, 0) != 0
+                      OR (agent_role IS NOT NULL AND TRIM(agent_role) != '')
+                      OR (parent_session_id IS NOT NULL AND TRIM(parent_session_id) != '')
+                    THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0)
+         FROM sessions",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+            ))
+        },
+    ) {
+        stats.sessions_count = total_s;
+        stats.archived_sessions_count = arch_s;
+        stats.subagents_count = sub_s;
+        stats.pinned_sessions_count = pin_s;
+    }
+    stats.tool_calls_count = count_u64("SELECT COUNT(*) FROM tool_calls");
+    stats.jobs_count = count_u64("SELECT COUNT(*) FROM jobs_history");
+    stats.logs_count = count_u64("SELECT COUNT(*) FROM service_logs");
 
     let sum_pair = |sql: &str| -> (u64, u64) {
         conn.query_row(sql, [], |r| {

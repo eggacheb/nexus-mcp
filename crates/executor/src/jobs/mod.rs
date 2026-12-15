@@ -20,7 +20,10 @@ pub(crate) use handlers::PromotedBashJob;
 pub use handlers::{handle_kill, handle_output, handle_start};
 #[cfg(test)]
 pub use registry::JobRegistry;
-pub use registry::{kill_all_running_jobs, registry, seed_job_sequence};
+pub use registry::{
+    active_spill_paths, kill_all_running_jobs, registry, running_job_session_ids,
+    seed_job_sequence,
+};
 
 /// job 输出缓冲与单次读取的缺省字节上限，与配置 maxOutputBytes 默认一致
 pub(super) const DEFAULT_JOB_MAX_OUTPUT_BYTES: u64 = 64 * 1024;

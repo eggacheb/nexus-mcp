@@ -36,12 +36,17 @@ pub use command_policy::{
     AskHit, CommandPolicySpec, Decision as CommandPolicyDecision, OnUnmatched, TargetPlatform,
     evaluate_for_platform as evaluate_command_for_platform,
 };
-pub use jobs::{kill_all_running_jobs, redact_command, redact_command_summary, seed_job_sequence};
+pub use jobs::{
+    kill_all_running_jobs, redact_command, redact_command_summary, running_job_session_ids,
+    seed_job_sequence,
+};
 pub use node_ops::{
     CompiledPathPolicy, PathGrant, VerifiedReadStream, VerifiedWriteStreamTarget,
     commit_verified_write_stream, open_verified_file_for_stream, prepare_verified_write_for_stream,
 };
-pub use output_store::{init_output_dir, startup_cleanup};
+pub use output_store::{
+    JobOutputStore, init_output_dir, startup_cleanup, sweep_expired_spill_files,
+};
 pub use shell_ops::ShellSpec;
 
 /// 临时媒体链单文件体积硬上限（40 MiB）

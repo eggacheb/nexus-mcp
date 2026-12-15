@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -7,6 +9,9 @@ use serde_json::{Map, Value, json};
 
 use super::normalize::parse_config_map;
 use super::types::AppConfig;
+
+static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn default_data_dir() -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -79,7 +84,8 @@ pub fn write_private_file_atomic(path: &Path, content: &str) -> Result<(), Strin
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "data.json".to_string());
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{ts}", std::process::id()));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{ts}.{seq}", std::process::id()));
 
     #[cfg(unix)]
     {
@@ -152,6 +158,9 @@ pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
             "shell": "auto",
             "maxOutputBytes": 65536,
             "defaultTimeoutMs": 45000,
+            "historyRetentionDays": 7,
+            "logRetentionDays": 7,
+            "autoArchiveIdleHours": 24,
             "commandPolicy": { "allow": [], "deny": [], "onUnmatched": "deny" }
         });
         let _ = write_private_file_atomic(
@@ -169,14 +178,34 @@ pub fn load_config() -> Result<AppConfig, String> {
 }
 
 pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String> {
-    let mut map: Map<String, Value> = if file.exists() {
-        fs::read_to_string(file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    } else {
-        Map::new()
+    let _io_guard = CONFIG_IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut map: Map<String, Value> = match fs::read_to_string(file) {
+        Ok(raw) if raw.trim().is_empty() => Map::new(),
+        Ok(raw) => {
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "既有 config.json 解析失败，拒绝覆盖以防丢失未知扩展字段 ({}): {e}",
+                    file.display()
+                )
+            })?;
+            val.as_object().cloned().ok_or_else(|| {
+                format!(
+                    "既有 config.json 顶层必须是 JSON 对象，拒绝覆盖 ({})",
+                    file.display()
+                )
+            })?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => {
+            return Err(format!(
+                "读取既有 config.json 失败，拒绝覆盖 ({}): {e}",
+                file.display()
+            ));
+        }
     };
 
     map.insert("root".into(), json!(config.root));
@@ -195,7 +224,15 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
     );
     map.insert(
         "historyRetentionDays".into(),
-        json!(config.history_retention_days),
+        json!(config.effective_history_retention_days()),
+    );
+    map.insert(
+        "logRetentionDays".into(),
+        json!(config.effective_log_retention_days()),
+    );
+    map.insert(
+        "autoArchiveIdleHours".into(),
+        json!(config.effective_auto_archive_idle_hours()),
     );
 
     let set_or_remove = |m: &mut Map<String, Value>, key: &str, opt: Option<Value>| {

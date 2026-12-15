@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::AtomicBool;
@@ -439,4 +439,40 @@ pub fn kill_all_running_jobs() {
     for job in running {
         job.terminate_tree();
     }
+}
+
+pub fn active_spill_paths() -> HashSet<PathBuf> {
+    let Ok(reg) = registry().lock() else {
+        return HashSet::new();
+    };
+    reg.jobs
+        .values()
+        .filter_map(|job| {
+            job.sink
+                .lock()
+                .ok()
+                .and_then(|sink| sink.spill_path().map(PathBuf::from))
+        })
+        .collect()
+}
+
+pub fn running_job_session_ids() -> HashSet<String> {
+    let Ok(reg) = registry().lock() else {
+        return HashSet::new();
+    };
+    reg.jobs
+        .values()
+        .filter_map(|job| {
+            let is_running = job
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|st| matches!(*st, JobState::Running));
+            if is_running {
+                job.session_id.clone().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })
+        .collect()
 }

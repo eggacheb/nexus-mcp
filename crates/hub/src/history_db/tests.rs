@@ -1,0 +1,612 @@
+use std::collections::HashSet;
+use std::fs;
+use std::time::Duration;
+
+use rusqlite::{Connection, params};
+use serde_json::json;
+
+use crate::oauth::now_ms;
+use crate::sessions::SessionWebMeta;
+use crate::tool_calls::{ToolCallSource, ToolCallStatus};
+
+use super::codec::encode_text;
+use super::*;
+
+fn temp_db_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-history-db-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn history_db_persists_compresses_self_heals_and_prunes_by_retention() {
+    let dir = temp_db_dir("core");
+    let (db, seed0) = HistoryDb::open(&dir, 7).expect("open fresh history.db");
+    assert_eq!(seed0.max_local_job_seq, 0);
+
+    let now = now_ms();
+    let big_output = "Build step succeeded with zero warnings.\n".repeat(120);
+    db.upsert_job(PersistedJobRow {
+        job_key: make_job_history_key("local", "job-12", now),
+        job_id: "job-12".into(),
+        node_id: "local".into(),
+        node_label: "本机主控".into(),
+        pid: Some(4321),
+        origin: "job_start".into(),
+        status: "running".into(),
+        exit_code: None,
+        terminated_reason: None,
+        started_at_ms: now,
+        updated_at_ms: now,
+        elapsed_ms: 500,
+        total_bytes: big_output.len() as u64,
+        omitted_bytes: 0,
+        spill_capped: false,
+        cwd: Some("D:/repo".into()),
+        scope: None,
+        target_id: None,
+        target_label: None,
+        session_id: Some("sid-12345678".into()),
+        command_summary: "cargo build --workspace".into(),
+        command: "cargo build --workspace --all-targets --release".into(),
+        output: Some(big_output.clone()),
+    });
+
+    let old_ts = now.saturating_sub(10 * 86_400_000);
+    db.append_log(PersistedLogRow {
+        ts_ms: old_ts,
+        level: "info".into(),
+        sid: Some("12345678".into()),
+        event: "old.evt".into(),
+        line: "old log line".into(),
+    });
+    db.append_log(PersistedLogRow {
+        ts_ms: now,
+        level: "info".into(),
+        sid: Some("12345678".into()),
+        event: "new.evt".into(),
+        line: "fresh log line".into(),
+    });
+    db.shutdown_flush(Duration::from_secs(2));
+
+    let (db2, seed1) = HistoryDb::open(&dir, 7).expect("reopen history.db");
+    assert_eq!(seed1.max_local_job_seq, 12);
+    let job = db2
+        .get_job_with_output(None, "local", "job-12")
+        .expect("job-12 persisted");
+    assert_eq!(job.status, "exited");
+    assert_eq!(job.terminated_reason.as_deref(), Some("server_restarted"));
+    assert_eq!(job.output.as_deref(), Some(big_output.as_str()));
+
+    let logs_q = db2.query_logs(None, None, None, None, 50, &[]);
+    assert_eq!(logs_q.lines.len(), 1);
+    assert!(logs_q.lines[0].contains("fresh log line"));
+
+    let stats = db2.storage_stats(7);
+    assert!(stats.saved_bytes > 0);
+    db2.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_v2_migrates_v1_table_and_rescues_orphan_sessions_from_tool_calls() {
+    let dir = temp_db_dir("v2-orphan");
+    let db_path = dir.join("history.db");
+
+    // 1) 手工构造无 archived_at / pinned 列的旧版 v1 数据库，且 sessions 表为空（模拟被误 DELETE）
+    let now = now_ms();
+    let t0 = now.saturating_sub(3_600_000);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO meta(key, val) VALUES ('schema_version', '1');
+             CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY,
+                 created_at INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'active',
+                 resumable INTEGER NOT NULL DEFAULT 1,
+                 tool_call_count INTEGER NOT NULL DEFAULT 0,
+                 target_id TEXT,
+                 client_name TEXT,
+                 web_provider TEXT,
+                 web_chat_id TEXT,
+                 web_url TEXT,
+                 web_title TEXT,
+                 agent_role TEXT,
+                 is_subagent INTEGER,
+                 parent_session_id TEXT
+             );
+             CREATE TABLE tool_calls (
+                 id TEXT PRIMARY KEY,
+                 seq INTEGER NOT NULL,
+                 session_id TEXT NOT NULL,
+                 sid TEXT NOT NULL,
+                 tool TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 upstream_id TEXT,
+                 target_id TEXT,
+                 status TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 ended_at INTEGER,
+                 duration_ms INTEGER,
+                 args_raw_len INTEGER NOT NULL DEFAULT 0,
+                 args_encoding INTEGER NOT NULL,
+                 args_blob BLOB NOT NULL,
+                 args_truncated INTEGER NOT NULL DEFAULT 0,
+                 result_raw_len INTEGER NOT NULL DEFAULT 0,
+                 result_encoding INTEGER,
+                 result_blob BLOB,
+                 result_truncated INTEGER NOT NULL DEFAULT 0,
+                 is_error INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_sessions_status_seen ON sessions(status, last_seen DESC);",
+        )
+        .unwrap();
+
+        let main_bind_args = json!({
+            "target_id": "nexus-repo",
+            "web_chat_id": "/working_dir/c_0d6485bb52cf5321/task.md",
+            "web_title": "历史归档中心架构重构"
+        })
+        .to_string();
+        let (m_enc, m_blob, m_len) = encode_text(&main_bind_args);
+        conn.execute(
+            "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob)
+             VALUES ('tc-1', 1, '50d99f18-main-orch', '50d99f18', 'target_bind', 'builtin', 'nexus-repo', 'ok', ?1, ?2, ?3, ?4, ?5)",
+            params![t0 as i64, (t0 + 100) as i64, m_len as i64, m_enc, m_blob],
+        )
+        .unwrap();
+
+        let (r_enc, r_blob, r_len) = encode_text("{\"path\":\"Cargo.toml\"}");
+        conn.execute(
+            "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob)
+             VALUES ('tc-2', 2, '50d99f18-main-orch', '50d99f18', 'read', 'builtin', 'nexus-repo', 'ok', ?1, ?2, ?3, ?4, ?5)",
+            params![(t0 + 200) as i64, (t0 + 500) as i64, r_len as i64, r_enc, r_blob],
+        )
+        .unwrap();
+
+        let sub_bind_args = json!({
+            "is_subagent": true,
+            "agent_role": "SQLite归档引擎构建",
+            "parent_session_id": "50d99f18-main-orch",
+            "target_id": "nexus-repo",
+            "web_chat_id": "/working_dir/c_0d6485bb52cf5321/subtask.md"
+        })
+        .to_string();
+        let (s_enc, s_blob, s_len) = encode_text(&sub_bind_args);
+        conn.execute(
+            "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob)
+             VALUES ('tc-3', 3, 'a1b2c3d4-sub-worker', 'a1b2c3d4', 'target_bind', 'builtin', 'nexus-repo', 'ok', ?1, ?2, ?3, ?4, ?5)",
+            params![(t0 + 600) as i64, (t0 + 900) as i64, s_len as i64, s_enc, s_blob],
+        )
+        .unwrap();
+    }
+
+    // 2) 用新版 HistoryDb::open 打开，自动完成 v2 列迁移与孤儿回填救援
+    let (db, seed) = HistoryDb::open(&dir, 7).expect("migrate v1 -> v2 and rescue orphans");
+    assert!(
+        seed.sessions.is_empty(),
+        "回填出的归档孤儿会话不应挤入活跃工作区内存启动种子"
+    );
+
+    let main_row = db
+        .get_session_by_id("50d99f18-main-orch")
+        .expect("主控孤儿会话应成功复活");
+    assert_eq!(main_row.status, "archived");
+    assert!(!main_row.resumable);
+    assert_eq!(main_row.tool_call_count, 2);
+    assert_eq!(main_row.created_at, t0);
+    assert_eq!(main_row.last_seen, t0 + 500);
+    assert_eq!(main_row.archived_at, Some(t0 + 500));
+    assert_eq!(main_row.target_id.as_deref(), Some("nexus-repo"));
+    assert_eq!(main_row.meta.web_chat_id.as_deref(), Some("0d6485bb52cf5321"));
+    assert_eq!(
+        main_row.meta.web_title.as_deref(),
+        Some("历史归档中心架构重构")
+    );
+    assert_eq!(
+        main_row.meta.web_url.as_deref(),
+        Some(concat!("https:", "//gemini.google.com/app/0d6485bb52cf5321"))
+    );
+
+    let sub_row = db
+        .get_session_by_id("a1b2c3d4-sub-worker")
+        .expect("子代理孤儿会话应成功复活");
+    assert_eq!(sub_row.status, "archived");
+    assert_eq!(sub_row.meta.is_subagent, Some(true));
+    assert_eq!(sub_row.meta.agent_role.as_deref(), Some("SQLite归档引擎构建"));
+    assert_eq!(
+        sub_row.meta.parent_session_id.as_deref(),
+        Some("50d99f18-main-orch")
+    );
+    assert_eq!(sub_row.meta.web_chat_id.as_deref(), Some("0d6485bb52cf5321"));
+    assert_eq!(sub_row.meta.web_url, None, "子代理传 web_chat_id 时严禁合成顶层网页链接");
+
+    // 校验 v1 同名旧索引已升级重建为含 pinned DESC 的 v2 定义，且新增 idx_tool_calls_session_agg 覆盖索引已就绪
+    {
+        let inspect = schema::open_read_connection(&db_path).unwrap();
+        let idx_sql: String = inspect
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_status_seen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_sql.to_ascii_lowercase().contains("pinned desc"), "旧 v1 索引必须重建包含 pinned DESC: {idx_sql}");
+        let agg_idx_exists: i64 = inspect
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tool_calls_session_agg'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(agg_idx_exists, 1);
+    }
+
+    // 3) 验证搜索子代理角色时，双向簇闭合自动带回主控父会话
+    let hist = db.query_history_sessions(&HistorySessionQuery {
+        q: Some("SQLite归档引擎".into()),
+        state: HistorySessionStateFilter::Archived,
+        ..Default::default()
+    });
+    assert_eq!(hist.sessions.len(), 2, "簇闭合必须同时带回子代理与主控父会话");
+    let stats = db.storage_stats(7);
+    assert_eq!(stats.archived_sessions_count, 2);
+    assert_eq!(stats.subagents_count, 1);
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphan_backfill_clear_preserves_title_ignores_errors_and_sanitizes_fallback() {
+    let dir = temp_db_dir("v2-clear-multi");
+    let db_path = dir.join("history.db");
+    let t0 = now_ms().saturating_sub(600_000) as i64;
+    {
+        let conn = schema::open_write_connection(&db_path, t0 as u64).unwrap();
+        let insert_tc = |id: &str, seq: i64, sid: &str, tid: Option<&str>, st: &str, is_err: i64, args_val: serde_json::Value| {
+            let s = args_val.to_string();
+            let (enc, blob, raw_len) = encode_text(&s);
+            conn.execute(
+                "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob, is_error)
+                 VALUES (?1, ?2, ?3, 'shortid', 'target_bind', 'builtin', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, seq, sid, tid, st, t0 + seq * 100, t0 + seq * 100 + 20, raw_len as i64, enc, blob, is_err],
+            )
+            .unwrap();
+        };
+
+        // 主会话：先绑定 + 传 web_title + 显式 is_subagent:false 带 agent_role -> 二次 clear:true(不传 web_title) -> 三次失败调用
+        insert_tc("c1", 1, "clear-main-sid", Some("nexus-repo"), "ok", 0, json!({
+            "target_id": "nexus-repo",
+            "web_chat_id": "c_0d6485bb52cf5321",
+            "web_title": "多轮解绑保留标题测试",
+            "is_subagent": false,
+            "agent_role": "蜂巢总控"
+        }));
+        insert_tc("c2", 2, "clear-main-sid", Some("nexus-repo"), "ok", 0, json!({ "clear": true }));
+        insert_tc("c3", 3, "clear-main-sid", None, "error", 1, json!({
+            "target_id": "ghost-repo",
+            "web_title": "失败调用不应覆盖"
+        }));
+
+        // 子代理：首次误传 web_chat_id 未声明子代理，二次声明 is_subagent:true 但混入畸形字段触发逐字段容错回退
+        insert_tc("s1", 4, "sub-fb-sid", None, "ok", 0, json!({ "web_chat_id": "c_6effdc81ab5a508d" }));
+        insert_tc("s2", 5, "sub-fb-sid", None, "ok", 0, json!({
+            "is_subagent": true,
+            "agent_role": "W2-01审计",
+            "web_provider": "unsupported_provider",
+            "parent_session_id": "invalid parent with spaces"
+        }));
+    }
+
+    let (db, _) = HistoryDb::open(&dir, 7).expect("reopen and rescue multi-bind orphans");
+    let main_row = db.get_session_by_id("clear-main-sid").expect("clear-main-sid rescued");
+    assert_eq!(main_row.target_id, None, "clear: true 后不应被前序 tool_calls.target_id 复活");
+    assert_eq!(main_row.meta.web_title.as_deref(), Some("多轮解绑保留标题测试"));
+    assert_eq!(main_row.meta.is_subagent, Some(false));
+    assert_eq!(main_row.meta.agent_role.as_deref(), Some("蜂巢总控"));
+    assert_eq!(
+        main_row.meta.web_url.as_deref(),
+        Some(concat!("https:", "//gemini.google.com/app/0d6485bb52cf5321"))
+    );
+
+    let sub_fb = db.get_session_by_id("sub-fb-sid").expect("sub-fb-sid rescued");
+    assert_eq!(sub_fb.meta.is_subagent, Some(true));
+    assert_eq!(sub_fb.meta.agent_role.as_deref(), Some("W2-01审计"));
+    assert_eq!(sub_fb.meta.parent_session_id, None, "畸形 parent_session_id 必须被逐字段校验拒绝");
+    assert_eq!(sub_fb.meta.web_url, None, "容错回退确认为子代理后必须清除前序误合成的顶层 web_url");
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn archive_restore_pin_protection_and_auto_archive_idle_clusters_work_accurately() {
+    let dir = temp_db_dir("lifecycle");
+    let (db, _) = HistoryDb::open(&dir, 7).unwrap();
+    let now = now_ms();
+    let old_10d = now.saturating_sub(10 * 86_400_000);
+    let idle_30h = now.saturating_sub(30 * 3_600_000);
+
+    // A: 10 天前但已置顶的归档会话（连同其过期 tool_call 必须免于清理）
+    db.upsert_session(PersistedSessionRow {
+        session_id: "pinned-old-sid".into(),
+        created_at: old_10d,
+        last_seen: old_10d,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: Some("repo-a".into()),
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta {
+            web_title: Some("重要里程碑对话".into()),
+            ..Default::default()
+        },
+        archived_at: Some(old_10d),
+        pinned: true,
+    });
+    db.upsert_tool_call(PersistedToolCallRow {
+        id: "tc-pin-1".into(),
+        seq: 1,
+        session_id: "pinned-old-sid".into(),
+        sid: "pinned-o".into(),
+        tool: "read".into(),
+        source: ToolCallSource::Builtin,
+        upstream_id: None,
+        target_id: Some("repo-a".into()),
+        status: ToolCallStatus::Ok,
+        started_at: old_10d,
+        ended_at: Some(old_10d + 10),
+        duration_ms: Some(10),
+        args: "{}".into(),
+        args_truncated: false,
+        result_preview: Some("keep me".into()),
+        result_truncated: false,
+        is_error: false,
+    });
+
+    // B: 10 天前未置顶的普通归档会话（应被 7 天保留期淘汰）
+    db.upsert_session(PersistedSessionRow {
+        session_id: "unpinned-old-sid".into(),
+        created_at: old_10d,
+        last_seen: old_10d,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: None,
+        client_name: None,
+        meta: SessionWebMeta::default(),
+        archived_at: Some(old_10d),
+        pinned: false,
+    });
+    db.upsert_tool_call(PersistedToolCallRow {
+        id: "tc-old-2".into(),
+        seq: 2,
+        session_id: "unpinned-old-sid".into(),
+        sid: "unpinned".into(),
+        tool: "bash".into(),
+        source: ToolCallSource::Builtin,
+        upstream_id: None,
+        target_id: None,
+        status: ToolCallStatus::Ok,
+        started_at: old_10d,
+        ended_at: Some(old_10d + 10),
+        duration_ms: Some(10),
+        args: "{}".into(),
+        args_truncated: false,
+        result_preview: None,
+        result_truncated: false,
+        is_error: false,
+    });
+
+    // C: 空闲 30 小时的主从簇（满足 24h 空闲自动归档，且归档后不篡改原始 last_seen）
+    db.upsert_session(PersistedSessionRow {
+        session_id: "idle-parent".into(),
+        created_at: idle_30h,
+        last_seen: idle_30h,
+        status: "dormant".into(),
+        resumable: true,
+        tool_call_count: 2,
+        target_id: Some("repo-b".into()),
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta::default(),
+        archived_at: None,
+        pinned: false,
+    });
+    db.upsert_session(PersistedSessionRow {
+        session_id: "idle-child".into(),
+        created_at: idle_30h,
+        last_seen: idle_30h,
+        status: "ended".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: Some("repo-b".into()),
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta {
+            is_subagent: Some(true),
+            agent_role: Some("子代理测试".into()),
+            parent_session_id: Some("idle-parent".into()),
+            ..Default::default()
+        },
+        archived_at: None,
+        pinned: false,
+    });
+    db.flush_sync(Duration::from_secs(1));
+
+    // 若父会话仍在活跃保护集中，子代理即使已结束 30h 也不应被拆散归档
+    let mut active_prot = HashSet::new();
+    active_prot.insert("idle-parent".to_string());
+    let idle_cutoff = now.saturating_sub(24 * 3_600_000);
+    let none_archived = db.auto_archive_idle_now(idle_cutoff, now, &active_prot);
+    assert!(none_archived.is_empty(), "父会话仍活跃时同簇子代理不得被单独归档");
+
+    // 保护解除后整簇自动归档，且保留原始 last_seen
+    let auto_archived = db.auto_archive_idle_now(idle_cutoff, now, &HashSet::new());
+    assert_eq!(auto_archived.len(), 2);
+    let p_after = db.get_session_by_id("idle-parent").unwrap();
+    assert_eq!(p_after.status, "archived");
+    assert_eq!(p_after.last_seen, idle_30h);
+    assert_eq!(p_after.archived_at, Some(now));
+
+    // 恢复后主会话回到 dormant(resumable=true)，子代理回到 ended(resumable=false)
+    let restored = db.restore_sessions_sync(&["idle-parent".into(), "idle-child".into()]);
+    assert_eq!(restored.len(), 2);
+    let p_rest = db.get_session_by_id("idle-parent").unwrap();
+    let c_rest = db.get_session_by_id("idle-child").unwrap();
+    assert_eq!(p_rest.status, "dormant");
+    assert!(p_rest.resumable);
+    assert_eq!(p_rest.archived_at, None);
+    assert_eq!(c_rest.status, "ended");
+    assert!(!c_rest.resumable);
+
+    // 执行 7 天保留期清理：unpinned-old-sid 及 tc-old-2 被清，pinned-old-sid 及 tc-pin-1 完整幸存
+    let cutoff_7d = now.saturating_sub(7 * 86_400_000);
+    let rep = db.prune_expired_now(Some(cutoff_7d), cutoff_7d, &HashSet::new());
+    assert_eq!(rep.deleted_sessions, 1);
+    assert_eq!(rep.deleted_tool_calls, 1);
+    assert!(db.get_session_by_id("pinned-old-sid").is_some());
+    assert!(db.get_session_by_id("unpinned-old-sid").is_none());
+    assert_eq!(
+        db.query_tool_calls(Some("pinned-old-sid"), None, None, None, 10, &[])
+            .len(),
+        1
+    );
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_tool_calls_cursor_pagination_category_search_and_3_level_attribution() {
+    let dir = temp_db_dir("global-tc");
+    let (db, _) = HistoryDb::open(&dir, 7).unwrap();
+    let now = now_ms();
+
+    db.upsert_session(PersistedSessionRow {
+        session_id: "orch-main-1".into(),
+        created_at: now - 10_000,
+        last_seen: now - 1_000,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: Some("nexus-mcp".into()),
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta {
+            web_provider: Some("gemini".into()),
+            web_chat_id: Some("0d6485bb52cf5321".into()),
+            web_title: Some("历史归档中心与全自动生命周期治理".into()),
+            ..Default::default()
+        },
+        archived_at: Some(now - 500),
+        pinned: false,
+    });
+    db.upsert_session(PersistedSessionRow {
+        session_id: "sub-agent-2a".into(),
+        created_at: now - 9_000,
+        last_seen: now - 2_000,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 4,
+        target_id: Some("nexus-mcp".into()),
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta {
+            agent_role: Some("全局历史工具调用设计".into()),
+            is_subagent: Some(true),
+            parent_session_id: Some("orch-main-1".into()),
+            ..Default::default()
+        },
+        archived_at: Some(now - 500),
+        pinned: false,
+    });
+
+    let tools = [
+        (1u64, "read", "{\"path\":\"a.rs\"}", "fn alpha()"),
+        (2u64, "write", "{\"path\":\"b.rs\"}", "written needle_xyz"),
+        (3u64, "bash", "{\"command\":\"cargo test\"}", "test result: ok"),
+        (4u64, "edit", "{\"path\":\"c.rs\"}", "edited needle_xyz"),
+    ];
+    for (seq, tool, args, res) in tools {
+        db.upsert_tool_call(PersistedToolCallRow {
+            id: format!("tc-{seq}"),
+            seq,
+            session_id: "sub-agent-2a".into(),
+            sid: "sub-agen".into(),
+            tool: tool.into(),
+            source: ToolCallSource::Builtin,
+            upstream_id: None,
+            target_id: Some("nexus-mcp".into()),
+            status: ToolCallStatus::Ok,
+            started_at: now - 8_000 + seq * 100,
+            ended_at: Some(now - 8_000 + seq * 100 + 20),
+            duration_ms: Some(20),
+            args: args.into(),
+            args_truncated: false,
+            result_preview: Some(res.into()),
+            result_truncated: false,
+            is_error: false,
+        });
+    }
+    db.flush_sync(Duration::from_secs(1));
+
+    // 第 1 页（limit=2）
+    let page1 = db.query_global_tool_calls(&GlobalToolCallsQuery {
+        limit: 2,
+        include_attribution: true,
+        ..Default::default()
+    });
+    assert_eq!(page1.calls.len(), 2);
+    assert_eq!(page1.calls[0].seq, Some(4));
+    assert_eq!(page1.calls[1].seq, Some(3));
+    assert!(page1.has_more);
+    assert_eq!(page1.next_before_seq, Some(3));
+
+    // 验证 3 级归属还原：子代理角色 + 父总代理标题 + 自动合成 Gemini 网页直达链接
+    let attr = page1.calls[0].attribution.as_ref().expect("attribution present");
+    assert_eq!(attr.session_status, "archived");
+    assert!(attr.is_subagent);
+    assert_eq!(attr.agent_role.as_deref(), Some("全局历史工具调用设计"));
+    assert_eq!(attr.parent_session_id.as_deref(), Some("orch-main-1"));
+    assert_eq!(attr.orchestrator_sid.as_deref(), Some("orch-main-1"));
+    assert_eq!(
+        attr.orchestrator_title.as_deref(),
+        Some("历史归档中心与全自动生命周期治理")
+    );
+    assert_eq!(
+        attr.web_url.as_deref(),
+        Some(concat!("https:", "//gemini.google.com/app/0d6485bb52cf5321"))
+    );
+
+    // 第 2 页（before_seq = 3）
+    let page2 = db.query_global_tool_calls(&GlobalToolCallsQuery {
+        before_seq: page1.next_before_seq,
+        limit: 2,
+        include_attribution: true,
+        ..Default::default()
+    });
+    assert_eq!(page2.calls.len(), 2);
+    assert_eq!(page2.calls[0].seq, Some(2));
+    assert_eq!(page2.calls[1].seq, Some(1));
+    assert!(!page2.has_more);
+    assert_eq!(page2.next_before_seq, None);
+
+    // 分类过滤 category="write" + 关键词搜索 q="needle_xyz"
+    let filtered = db.query_global_tool_calls(&GlobalToolCallsQuery {
+        category: Some("write".into()),
+        q: Some("needle_xyz".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert_eq!(filtered.calls.len(), 2);
+    assert_eq!(filtered.calls[0].tool, "edit");
+    assert_eq!(filtered.calls[1].tool, "write");
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
