@@ -412,12 +412,12 @@
 }
 
 .vgo-segmented__item:hover:not(:disabled):not(.is-active) {
-  color: var(--vgo-accent);
+  color: var(--vgo-text);
 }
 
-/* Keep font-weight stable at 500 + micro text-shadow so switching NEVER shifts button widths! */
+/* Align with SSO 3.0 (_element.scss:540-542): active segmented item uses crisp ink text (--vgo-text) on white thumb */
 .vgo-segmented__item.is-active {
-  color: var(--vgo-accent);
+  color: var(--vgo-text);
   text-shadow: 0 0 0.35px currentColor;
 }
 

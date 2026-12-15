@@ -214,7 +214,7 @@
   color: var(--vgo-text3);
 }
 
-.st-stat.is-primary .st-stat__value { color: var(--vgo-accent); }
+.st-stat.is-primary .st-stat__value { color: var(--vgo-text); }
 .st-stat.is-success .st-stat__value { color: var(--vgo-success); }
 .st-stat.is-warning .st-stat__value { color: var(--vgo-warning); }
 .st-stat.is-danger .st-stat__value { color: var(--vgo-danger); }

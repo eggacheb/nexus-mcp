@@ -152,7 +152,7 @@
 .nc-target-card.is-selected {
   background: var(--vgo-surface);
   border-color: var(--vgo-accent);
-  box-shadow: 0 0 0 3px var(--vgo-accent-soft);
+  box-shadow: var(--vgo-shadow-sm);
 }
 
 .nc-target-card.is-offline {

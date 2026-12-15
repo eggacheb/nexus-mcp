@@ -276,7 +276,7 @@
    Left padding 10px + Icon 17px + Gap 10px = 37px exact title start.
    Zero-reflow action overlay prevents title ellipsis jumping on hover! */
 .ws-row {
-  --ws-row-mask: #eef2f7;
+  --ws-row-mask: #eef0f5;
   position: relative;
   width: 100%;
   height: 36px;
@@ -299,7 +299,7 @@
 }
 
 [data-theme="dark"] .ws-row {
-  --ws-row-mask: #162032;
+  --ws-row-mask: #161b28;
 }
 
 .ws-row:focus-visible,
@@ -336,7 +336,7 @@
 }
 
 [data-theme="dark"] .ws-row.is-selected {
-  --ws-row-mask: #202c40;
+  --ws-row-mask: #222839;
 }
 
 .ws-row__icon {
