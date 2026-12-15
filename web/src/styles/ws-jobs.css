@@ -82,15 +82,13 @@
 [data-theme="dark"] .job-fold-btn.is-open { background: rgba(81, 101, 194, 0.20); border-color: rgba(122, 144, 238, 0.38); color: #9db0ff; }
 [data-theme="dark"] .job-fold-btn.is-open:hover { background: rgba(81, 101, 194, 0.28); border-color: rgba(122, 144, 238, 0.50); }
 
-/* 3. Three-Layer Depth Hierarchy: Drawer Rail, Sub-Panels & Foot Fold Bar */
+/* 3. Three-Layer Depth Hierarchy: Drawer Container, Sub-Panels & Foot Fold Pill */
 .job-drawer-rail {
   display: flex;
   flex-direction: column;
   gap: 11px;
-  padding-left: 13px;
-  border-left: 2px solid rgba(81, 101, 194, 0.22);
+  min-width: 0;
 }
-[data-theme="dark"] .job-drawer-rail { border-left-color: rgba(122, 144, 238, 0.28); }
 
 .job-cmd-panel > * {
   border: 1px solid rgba(26, 36, 64, 0.12) !important;
@@ -185,42 +183,40 @@
 }
 
 .job-drawer-foot-fold {
-  height: 28px;
-  width: 100%;
+  height: 25px;
+  width: auto;
+  align-self: center;
+  padding: 0 12px;
   margin-top: 2px;
-  border-radius: 7px;
-  border: 1px dashed rgba(81, 101, 194, 0.24);
-  background: rgba(255, 255, 255, 0.66);
-  color: #51607d;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--vgo-text3);
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 560;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
   transition: background var(--vgo-fast) var(--vgo-ease), border-color var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
 }
 .job-drawer-foot-fold:hover {
-  border-style: solid;
-  border-color: rgba(81, 101, 194, 0.36);
+  border-color: rgba(81, 101, 194, 0.28);
   background: rgba(81, 101, 194, 0.10);
   color: var(--vgo-primary, #5165c2);
 }
 [data-theme="dark"] .job-drawer-foot-fold {
-  background: rgba(255, 255, 255, 0.03);
-  border-color: rgba(122, 144, 238, 0.24);
-  color: var(--vgo-text2);
+  color: var(--vgo-text3);
 }
 [data-theme="dark"] .job-drawer-foot-fold:hover {
-  border-style: solid;
-  border-color: rgba(122, 144, 238, 0.44);
+  border-color: rgba(122, 144, 238, 0.36);
   background: rgba(81, 101, 194, 0.20);
   color: #9db0ff;
 }
 
-/* 4. Shared Card Elevation, 3px Left Accent Bar, Top Bar Hover & Drawer Well */
+/* 4. Shared Card Elevation, Top Bar Hover & Drawer Well */
 .ws-tool-card.ws-job-card,
 .jobs-row-item {
   position: relative;
@@ -244,23 +240,6 @@
 [data-theme="dark"] .jobs-row-item.is-open {
   border-color: rgba(114, 136, 230, 0.36);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-}
-
-.ws-tool-card.ws-job-card.is-expanded::before,
-.jobs-row-item.is-expanded::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--vgo-primary, #5165c2);
-  pointer-events: none;
-  z-index: 2;
-}
-.ws-tool-card.ws-job-card.is-error.is-expanded::before,
-.jobs-row-item.is-error.is-expanded::before {
-  background: var(--vgo-danger, #dc2626);
 }
 
 .ws-tool-card__head.ws-job-card__head,

@@ -68,7 +68,6 @@
 .ws-tool-card.is-open,
 .ws-tool-card.is-expanded {
   border-color: var(--tc-open-border);
-  border-left: 3px solid var(--tc-brand);
   box-shadow: var(--tc-open-shadow);
 }
 
@@ -80,7 +79,6 @@
 
 .ws-tool-card.is-error.is-open,
 .ws-tool-card.is-error.is-expanded {
-  border-left: 3px solid var(--tc-brand);
   box-shadow: var(--tc-open-shadow);
 }
 
@@ -228,8 +226,6 @@
 }
 
 .ws-tool-card__rail {
-  border-left: 2px solid var(--tc-rail-line);
-  padding-left: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -333,15 +329,16 @@
 .ws-tool-card__foot { display: flex; justify-content: center; padding-top: 2px; }
 
 .ws-tool-collapse-bar {
-  width: 100%;
-  height: 26px;
-  border-radius: 7px;
-  border: 1px solid var(--tc-pill-border);
-  background: var(--tc-pane-bg);
-  color: var(--vgo-text2);
+  width: auto;
+  height: 24px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--vgo-text3);
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 560;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -352,7 +349,7 @@
 
 .ws-tool-collapse-bar:hover {
   background: var(--tc-pill-open-bg);
-  border-color: var(--tc-pill-open-fg);
+  border-color: color-mix(in srgb, var(--tc-pill-open-fg) 36%, transparent);
   color: var(--tc-pill-open-fg);
 }
 

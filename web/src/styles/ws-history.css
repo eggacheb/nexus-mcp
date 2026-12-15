@@ -187,7 +187,6 @@
 .hist-tree-card:hover { border-color: var(--vgo-border-hover); }
 .hist-tree-card.is-open {
   border-color: color-mix(in srgb, var(--vgo-primary) 30%, var(--vgo-border));
-  border-left: 3px solid var(--vgo-primary);
 }
 .hist-tree-card__head {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -300,7 +299,6 @@
 .hist-tool-card.is-open,
 .hist-tool-card.is-expanded {
   border-color: color-mix(in srgb, var(--vgo-primary) 34%, var(--vgo-border));
-  border-left: 3px solid var(--vgo-primary);
 }
 .hist-tool-card__head {
   padding: 11px 15px; display: flex; flex-direction: column; gap: 7px; cursor: pointer;
