@@ -385,9 +385,9 @@ export function WorkspacePage({
     [targetMap, defaultRoot]
   );
 
-  const dormantRawCount = useMemo(
-    () => rawSessions.filter((s) => !s.active).length,
-    [rawSessions]
+  const dormantUnpinnedSessions = useMemo(
+    () => logicalSessions.filter((s) => !s.active && !isSessionPinned(s)),
+    [logicalSessions, isSessionPinned]
   );
 
   const activeWorkspaceFolderId = selection?.kind === "workspace" ? selection.id : null;
@@ -428,7 +428,7 @@ export function WorkspacePage({
         defaultRoot={defaultRoot}
         logicalSessions={logicalSessions}
         activeLogicalCount={activeLogicalCount}
-        dormantRawCount={dormantRawCount}
+        dormantSessions={dormantUnpinnedSessions}
         bgJobs={bgJobs}
         globalRunningJobs={globalRunningJobs}
         longestGlobalRunningMs={longestGlobalRunningMs}

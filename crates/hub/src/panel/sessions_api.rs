@@ -26,10 +26,20 @@ pub(super) async fn handle_sessions_route(
     }
 
     if method == Method::POST && pathname == "/api/sessions/prune" {
-        if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
-            return r;
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let mut pruned = deps.sessions.prune_inactive();
+        if let Some(arr) = body_map.get("sessionIds").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && deps.sessions.terminate_session(sid)
+                {
+                    pruned += 1;
+                }
+            }
         }
-        let pruned = deps.sessions.prune_inactive();
         return panel_json(
             StatusCode::OK,
             &json!({

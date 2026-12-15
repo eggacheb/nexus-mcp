@@ -59,7 +59,7 @@ export interface SidebarRailProps {
   defaultRoot: string;
   logicalSessions: LogicalSession[];
   activeLogicalCount: number;
-  dormantRawCount: number;
+  dormantSessions: LogicalSession[];
   bgJobs: BackgroundJobItem[];
   globalRunningJobs: BackgroundJobItem[];
   longestGlobalRunningMs: number;
@@ -105,7 +105,7 @@ export function SidebarRail({
   defaultRoot,
   logicalSessions,
   activeLogicalCount,
-  dormantRawCount,
+  dormantSessions,
   bgJobs,
   globalRunningJobs,
   longestGlobalRunningMs,
@@ -198,10 +198,13 @@ export function SidebarRail({
   }, [targets, sessionsByFolder, focusActive, search]);
 
   const handlePruneDormant = async () => {
+    if (dormantSessions.length === 0) return;
+    const count = dormantSessions.length;
+    const sessionIds = Array.from(new Set(dormantSessions.flatMap((s) => s.sids)));
     setPruning(true);
     try {
-      const res = await apiPost<{ pruned?: number }>("/api/sessions/prune", {});
-      toast(`已清理 ${res.pruned ?? 0} 条休眠连接`, "success");
+      await apiPost<{ pruned?: number }>("/api/sessions/prune", { sessionIds });
+      toast(`已清理 ${count} 个休眠会话`, "success");
       await onReloadAll(true);
     } catch (err) {
       toast((err as Error).message, "error");
@@ -405,12 +408,12 @@ export function SidebarRail({
           </button>
 
           <div className="uni-rail__foot-acts">
-            {dormantRawCount > 0 && (
+            {dormantSessions.length > 0 && (
               <button
                 type="button"
                 className="ws-tool-btn"
                 disabled={pruning}
-                title={`清理 ${dormantRawCount} 条休眠连接`}
+                title={`清理 ${dormantSessions.length} 个未置顶休眠会话`}
                 onClick={() => void handlePruneDormant()}
               >
                 <IconArchive size={14} />
