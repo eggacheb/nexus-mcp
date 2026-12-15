@@ -1,11 +1,17 @@
 use std::time::Duration;
 
+use nexus_executor::{redact_command, redact_command_summary};
 use serde_json::{Map, Value, json};
 
 use crate::config::resolve_shell_spec;
+use crate::history_db::{PersistedJobRow, make_job_history_key};
+use crate::log_store::redact_with_secrets;
+use crate::oauth::now_ms;
+use crate::panel::collect_config_secrets;
 use crate::router::split_namespaced_job_id;
 
 use super::BuiltinToolsEnv;
+use super::command_gate::enforce_hub_command_gate;
 use super::formatting::{
     check_allowed_keys, fail_result, format_elapsed_ms, lexical_resolve_cross_os, ok_result,
     opt_bool, opt_str, opt_u64_range, req_str, resolve_access_root, resolve_execution_target,
@@ -54,12 +60,27 @@ pub(super) async fn exec_job_start(
         Err(e) => return (fail_result(e), tid),
     };
 
+    let approved_by_user = match enforce_hub_command_gate(
+        env,
+        "job_start",
+        command,
+        &resolved,
+        &effective_root,
+        &dir,
+    )
+    .await
+    {
+        Ok(flag) => flag,
+        Err(e) => return (fail_result(e), tid),
+    };
+
     let shell_spec = if resolved.node_id == "local" {
         serde_json::to_value(resolve_shell_spec(&env.config.shell)).unwrap_or_default()
     } else {
         json!({ "kind": "auto", "program": "" })
     };
 
+    let started_approx_ms = now_ms();
     let resp = match unwrap_exec_response(
         env.router
             .exec(
@@ -74,6 +95,7 @@ pub(super) async fn exec_job_start(
                     "policy": env.config.command_policy,
                     "scope": resolved.scope,
                     "session_id": env.session.session_id(),
+                    "approved_by_user": approved_by_user,
                 }),
                 Duration::from_secs(20),
             )
@@ -85,6 +107,53 @@ pub(super) async fn exec_job_start(
 
     let job_id = resp.get("job_id").and_then(Value::as_str).unwrap_or("");
     let pid = resp.get("pid").and_then(Value::as_u64).unwrap_or(0);
+
+    if let Some(db) = env.history_db
+        && !job_id.is_empty()
+    {
+        let secrets = collect_config_secrets(env.config);
+        let (_, inner_jid) = split_namespaced_job_id(job_id, &resolved.node_id);
+        let node_label = if resolved.node_id == "local" {
+            "本机主控".to_string()
+        } else {
+            env.config
+                .nodes
+                .get(&resolved.node_id)
+                .map(|n| n.label.clone())
+                .unwrap_or_else(|| resolved.node_id.clone())
+        };
+        let target_label = tid
+            .as_ref()
+            .and_then(|t| env.config.targets.get(t))
+            .and_then(|t| t.label.clone());
+        let now = now_ms();
+        db.upsert_job(PersistedJobRow {
+            job_key: make_job_history_key(&resolved.node_id, inner_jid, started_approx_ms),
+            job_id: inner_jid.to_string(),
+            node_id: resolved.node_id.clone(),
+            node_label,
+            pid: (pid > 0).then_some(pid),
+            origin: "job_start".into(),
+            status: "running".into(),
+            exit_code: None,
+            terminated_reason: None,
+            started_at_ms: started_approx_ms,
+            updated_at_ms: now,
+            elapsed_ms: 0,
+            total_bytes: 0,
+            omitted_bytes: 0,
+            spill_capped: false,
+            cwd: Some(dir.replace('\\', "/")),
+            scope: Some(resolved.scope.clone()),
+            target_id: tid.clone(),
+            target_label,
+            session_id: env.session.session_id(),
+            command_summary: redact_with_secrets(&redact_command_summary(command), &secrets),
+            command: redact_with_secrets(&redact_command(command), &secrets),
+            output: None,
+        });
+    }
+
     (
         ok_result(format!(
             "已启动后台任务 {job_id}（pid {pid}）。用 job_output 查看输出与状态。"
@@ -124,7 +193,6 @@ pub(super) async fn exec_job_output(
         Err(e) => return (fail_result(e), None),
     };
 
-    // 若省略 job_id：返回指定目标（或当前绑定目标）的任务概览
     let Some(trimmed_jid) = raw_job_id else {
         let resolved = match resolve_execution_target(env.config, env.session, target_id) {
             Ok(r) => r,
@@ -196,7 +264,6 @@ pub(super) async fn exec_job_output(
         );
     };
 
-    // 支持直接通过 <nodeId>:job-N 无状态路由到对应节点；但若显式传了无效 target_id 或未带节点前缀时必须严格报错
     let has_explicit_tid = target_id.map(str::trim).is_some_and(|s| !s.is_empty());
     let has_node_prefix = trimmed_jid.contains(':');
     let resolved_opt = match resolve_execution_target(env.config, env.session, target_id) {
@@ -253,7 +320,105 @@ pub(super) async fn exec_job_output(
     };
 
     let status = resp.get("status").and_then(Value::as_str).unwrap_or("exited");
-    let display_jid = resp.get("job_id").and_then(Value::as_str).unwrap_or(trimmed_jid);
+    let raw_out = resp.get("output").and_then(Value::as_str).unwrap_or("");
+
+    if let Some(db) = env.history_db {
+        let secrets = collect_config_secrets(env.config);
+        let started_ms = resp
+            .get("started_at_ms")
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0)
+            .unwrap_or_else(now_ms);
+        let existing_key = db
+            .get_job_with_output(None, routed_node, inner_job_id)
+            .filter(|row| row.started_at_ms.abs_diff(started_ms) <= 5_000)
+            .map(|row| row.job_key)
+            .unwrap_or_else(|| make_job_history_key(routed_node, inner_job_id, started_ms));
+        let node_label = if routed_node == "local" {
+            "本机主控".to_string()
+        } else {
+            env.config
+                .nodes
+                .get(routed_node)
+                .map(|n| n.label.clone())
+                .unwrap_or_else(|| routed_node.to_string())
+        };
+        let scope_str = resp
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let (target_id_row, target_label_row) = match scope_str
+            .as_deref()
+            .and_then(|sc| env.config.targets.get(sc))
+        {
+            Some(t) => (Some(t.id.clone()), t.label.clone()),
+            None => (tid.clone(), None),
+        };
+        let cmd_sum = resp
+            .get("command_summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cmd_full = resp
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cmd_sum);
+        let capture_out = if offset.unwrap_or(0) == 0 && !raw_out.is_empty() {
+            Some(redact_with_secrets(raw_out, &secrets))
+        } else {
+            None
+        };
+        db.upsert_job(PersistedJobRow {
+            job_key: existing_key,
+            job_id: inner_job_id.to_string(),
+            node_id: routed_node.to_string(),
+            node_label,
+            pid: resp.get("pid").and_then(Value::as_u64),
+            origin: resp
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or("job_start")
+                .to_string(),
+            status: status.to_string(),
+            exit_code: resp.get("exit_code").and_then(Value::as_i64),
+            terminated_reason: resp
+                .get("terminated_reason")
+                .and_then(Value::as_str)
+                .map(String::from),
+            started_at_ms: started_ms,
+            updated_at_ms: now_ms(),
+            elapsed_ms: resp.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+            total_bytes: resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
+            omitted_bytes: resp
+                .get("omitted_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            spill_capped: resp
+                .get("spill_capped")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cwd: resp
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(|s| s.replace('\\', "/")),
+            scope: scope_str,
+            target_id: target_id_row,
+            target_label: target_label_row,
+            session_id: resp
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(String::from),
+            command_summary: redact_with_secrets(cmd_sum, &secrets),
+            command: redact_with_secrets(cmd_full, &secrets),
+            output: capture_out,
+        });
+    }
+
+    let display_jid = resp
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or(trimmed_jid);
     let mut head = vec![format!("status: {status}"), format!("job_id: {display_jid}")];
     if let Some(code) = resp.get("exit_code").and_then(Value::as_i64) {
         head.push(format!("exit_code: {code}"));
@@ -279,7 +444,6 @@ pub(super) async fn exec_job_output(
         head.push("spill_capped: 输出已达 10 MB 落盘上限，后续字节已省略".to_string());
     }
 
-    let raw_out = resp.get("output").and_then(Value::as_str).unwrap_or("");
     let body = if raw_out.is_empty() && status == "running" {
         if effective_wait == 0 {
             "（暂无新输出；可传 wait_ms 或 wait_for_exit: true 等待任务进展，避免高频空轮询）"
@@ -367,7 +531,10 @@ pub(super) async fn exec_job_kill(
 
     let killed = resp.get("killed").and_then(Value::as_bool).unwrap_or(false);
     let status = resp.get("status").and_then(Value::as_str).unwrap_or("exited");
-    let display_jid = resp.get("job_id").and_then(Value::as_str).unwrap_or(raw_job_id);
+    let display_jid = resp
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or(raw_job_id);
     let exit_code = resp.get("exit_code").and_then(Value::as_i64);
     let term_reason = resp
         .get("terminated_reason")

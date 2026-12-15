@@ -394,10 +394,23 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(other) => return Err(format!("config.json 的 ingressMode 非法: {other}")),
     };
 
-    let command_policy: CommandPolicySpec = match raw.get("commandPolicy") {
+    let mut command_policy: CommandPolicySpec = match raw.get("commandPolicy") {
         None | Some(Value::Null) => CommandPolicySpec::default(),
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| format!("config.json 的 commandPolicy 格式非法: {e}"))?,
+    };
+    command_policy.approval_timeout_sec = command_policy.approval_timeout_sec.clamp(15, 600);
+
+    let history_retention_days: u32 = match raw.get("historyRetentionDays") {
+        None | Some(Value::Null) => 7,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&d| d <= 365)
+            .ok_or_else(|| {
+                "config.json 的 historyRetentionDays 必须是 0-365 的整数（0 表示关闭按天自动清理）"
+                    .to_string()
+            })?,
     };
 
     let norm_opt_url = |key: &str| -> Result<Option<String>, String> {
@@ -541,6 +554,7 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         log_level,
         ingress_mode,
         command_policy,
+        history_retention_days,
         tunnel_url,
         tailscale_url,
         tunnel_mode,

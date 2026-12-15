@@ -10,7 +10,7 @@ use crate::config::{
     IngressMode, LogLevel, normalize_public_url, save_config_to_path, validate_shell,
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
-use crate::tool_calls::{MAX_TOOL_CALL_RECORDS, ToolCallStatus};
+use crate::tool_calls::{MAX_TOOL_CALL_QUERY_LIMIT, ToolCallStatus};
 
 use super::{PanelDeps, collect_config_secrets};
 use super::guards::{get_query_param, panel_json, parse_query_params, parse_write_json};
@@ -23,7 +23,6 @@ pub(super) async fn handle_status_settings_route(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    // 2. 核心状态、凭据与热切换记录
     if method == Method::GET && pathname == "/api/status" {
         return panel_json(StatusCode::OK, &deps.status_payload().await);
     }
@@ -36,11 +35,13 @@ pub(super) async fn handle_status_settings_route(
         return panel_json(StatusCode::OK, &json!({ "lastHotswap": last }));
     }
 
-    // 3. 日志与结构化工具调用流
     if method == Method::GET && pathname == "/api/logs" {
         let params = parse_query_params(query);
         let mut level: Option<LogLevel> = None;
-        if let Some(lv_raw) = get_query_param(&params, "level").map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(lv_raw) = get_query_param(&params, "level")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let Some(parsed) = LogLevel::parse_str(lv_raw) else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
@@ -50,7 +51,10 @@ pub(super) async fn handle_status_settings_route(
             level = Some(parsed);
         }
         let mut limit: Option<usize> = None;
-        if let Some(lim_raw) = get_query_param(&params, "limit").map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(lim_raw) = get_query_param(&params, "limit")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let Ok(parsed) = lim_raw.parse::<usize>() else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
@@ -65,24 +69,57 @@ pub(super) async fn handle_status_settings_route(
             }
             limit = Some(parsed);
         }
+        let mut after_seq: Option<u64> = None;
+        if let Some(seq_raw) = get_query_param(&params, "afterSeq")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Ok(parsed) = seq_raw.parse::<u64>() else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("afterSeq 必须是非负整数，收到：{seq_raw}") }),
+                );
+            };
+            after_seq = Some(parsed);
+        }
+        let sids_vec: Vec<String> = params
+            .iter()
+            .filter(|(k, _)| k == "sids" || k == "sid")
+            .flat_map(|(_, v)| v.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let sids_opt = (!sids_vec.is_empty()).then_some(sids_vec.as_slice());
+
         let q = get_query_param(&params, "q");
         let secrets = {
             let cfg = deps.config.read().await;
             collect_config_secrets(&cfg)
         };
-        let lines: Vec<String> = deps
-            .logs
-            .query(level, limit, q)
+        let out = deps.logs.query_ext(level, sids_opt, q, after_seq, limit);
+        let lines: Vec<String> = out
+            .lines
             .into_iter()
             .map(|l| redact_with_secrets(&l, &secrets))
             .collect();
-        return panel_json(StatusCode::OK, &json!({ "lines": lines }));
+        return panel_json(
+            StatusCode::OK,
+            &json!({
+                "lines": lines,
+                "nextSeq": out.next_seq,
+                "cursorReset": out.cursor_reset,
+            }),
+        );
     }
 
     if method == Method::GET && pathname == "/api/tool-calls" {
         let params = parse_query_params(query);
         let mut status: Option<ToolCallStatus> = None;
-        if let Some(st_raw) = get_query_param(&params, "status").map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(st_raw) = get_query_param(&params, "status")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let Some(parsed) = ToolCallStatus::parse_str(st_raw) else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
@@ -92,7 +129,10 @@ pub(super) async fn handle_status_settings_route(
             status = Some(parsed);
         }
         let mut limit: Option<usize> = None;
-        if let Some(lim_raw) = get_query_param(&params, "limit").map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(lim_raw) = get_query_param(&params, "limit")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let Ok(parsed) = lim_raw.parse::<usize>() else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
@@ -105,9 +145,12 @@ pub(super) async fn handle_status_settings_route(
                     &json!({ "error": format!("limit 必须是正整数，收到：{lim_raw}") }),
                 );
             }
-            limit = Some(parsed.min(MAX_TOOL_CALL_RECORDS));
+            limit = Some(parsed.min(MAX_TOOL_CALL_QUERY_LIMIT));
         }
-        let sid = get_query_param(&params, "sid").map(str::trim).filter(|s| !s.is_empty());
+        let sid = get_query_param(&params, "sid")
+            .or_else(|| get_query_param(&params, "sessionId"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let sids_vec: Vec<String> = params
             .iter()
             .filter(|(k, _)| k == "sids")
@@ -116,23 +159,25 @@ pub(super) async fn handle_status_settings_route(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
-        let sids_opt = if sids_vec.is_empty() {
-            None
-        } else {
-            Some(sids_vec.as_slice())
-        };
+        let sids_opt = (!sids_vec.is_empty()).then_some(sids_vec.as_slice());
         let q = get_query_param(&params, "q");
         let secrets = {
             let cfg = deps.config.read().await;
             collect_config_secrets(&cfg)
         };
+        let effective_limit = limit.or_else(|| {
+            if sid.is_some() || sids_opt.is_some() {
+                Some(1_000)
+            } else {
+                None
+            }
+        });
         let calls = deps
             .tool_calls
-            .query(sid, sids_opt, status, q, limit, &secrets);
+            .query(sid, sids_opt, status, q, effective_limit, &secrets);
         return panel_json(StatusCode::OK, &json!({ "calls": calls }));
     }
 
-    // 5. 运行参数（/api/settings）
     if method == Method::GET && pathname == "/api/settings" {
         return panel_json(StatusCode::OK, &deps.settings_payload().await);
     }
@@ -150,10 +195,14 @@ pub(super) async fn handle_status_settings_route(
         let mut next_ingress: Option<IngressMode> = None;
         let mut next_tunnel_url: Option<Option<String>> = None;
         let mut next_cmd_policy: Option<CommandPolicySpec> = None;
+        let mut next_retention_days: Option<u32> = None;
 
         if let Some(v) = body_map.get("shell") {
             let Some(s) = v.as_str() else {
-                return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "shell 必须是字符串" }));
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "shell 必须是字符串" }),
+                );
             };
             if let Err(e) = validate_shell(s) {
                 return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
@@ -238,9 +287,25 @@ pub(super) async fn handle_status_settings_route(
                     .map_err(|e| format!("commandPolicy 格式非法: {e}")),
             };
             match parsed_pol {
-                Ok(p) => next_cmd_policy = Some(p),
+                Ok(mut p) => {
+                    p.approval_timeout_sec = p.approval_timeout_sec.clamp(15, 600);
+                    next_cmd_policy = Some(p);
+                }
                 Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
             }
+        }
+        if let Some(v) = body_map.get("historyRetentionDays") {
+            let Some(days) = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&d| d <= 365)
+            else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "historyRetentionDays 必须是 0-365 的整数（默认 7 天）" }),
+                );
+            };
+            next_retention_days = Some(days);
         }
 
         {
@@ -267,6 +332,13 @@ pub(super) async fn handle_status_settings_route(
             if let Some(cp) = next_cmd_policy {
                 cfg.command_policy = cp;
             }
+            if let Some(days) = next_retention_days {
+                cfg.history_retention_days = days;
+                deps.sessions.set_retention_days(days);
+                if days > 0 {
+                    deps.history_db.enqueue_retention_sweep(days);
+                }
+            }
             if let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -281,6 +353,7 @@ pub(super) async fn handle_status_settings_route(
                     ("shell", json!(cfg.shell)),
                     ("logLevel", json!(cfg.log_level.as_str())),
                     ("ingressMode", json!(cfg.ingress_mode.as_str())),
+                    ("retentionDays", json!(cfg.history_retention_days)),
                 ],
             );
         }
@@ -292,7 +365,6 @@ pub(super) async fn handle_status_settings_route(
         return panel_json(StatusCode::OK, &status);
     }
 
-    // 9. 自定义外部公网入口（/api/public-url）
     if method == Method::GET && pathname == "/api/public-url" {
         let cfg = deps.config.read().await;
         return panel_json(

@@ -1,10 +1,17 @@
 use std::time::Duration;
 
+use nexus_executor::{redact_command, redact_command_summary};
 use serde_json::{Map, Value, json};
 
 use crate::config::resolve_shell_spec;
+use crate::history_db::{PersistedJobRow, make_job_history_key};
+use crate::log_store::redact_with_secrets;
+use crate::oauth::now_ms;
+use crate::panel::collect_config_secrets;
+use crate::router::split_namespaced_job_id;
 
 use super::BuiltinToolsEnv;
+use super::command_gate::enforce_hub_command_gate;
 use super::formatting::{
     check_allowed_keys, fail_result, format_elapsed_ms, lexical_resolve_cross_os, ok_result,
     opt_bool, opt_str, opt_u64_range, req_str, resolve_access_root, resolve_execution_target,
@@ -12,7 +19,10 @@ use super::formatting::{
 };
 use super::schemas::{DEFAULT_JOB_WAIT_MS, MAX_BASH_TIMEOUT_MS, MIN_BASH_TIMEOUT_MS};
 
-pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Value>) -> (Value, Option<String>) {
+pub(super) async fn exec_bash(
+    env: &BuiltinToolsEnv<'_>,
+    args: &Map<String, Value>,
+) -> (Value, Option<String>) {
     if let Err(e) = check_allowed_keys(
         args,
         &["command", "cwd", "timeout_ms", "kill_on_timeout", "target_id"],
@@ -31,11 +41,11 @@ pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Ok(None) => None,
         Err(e) => return (fail_result(e), None),
     };
-    let timeout_ms = match opt_u64_range(args, "timeout_ms", MIN_BASH_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS)
-    {
-        Ok(v) => v.unwrap_or(env.config.default_timeout_ms),
-        Err(e) => return (fail_result(e), None),
-    };
+    let timeout_ms =
+        match opt_u64_range(args, "timeout_ms", MIN_BASH_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS) {
+            Ok(v) => v.unwrap_or(env.config.default_timeout_ms),
+            Err(e) => return (fail_result(e), None),
+        };
     let kill_on_timeout = match opt_bool(args, "kill_on_timeout") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return (fail_result(e), None),
@@ -62,12 +72,28 @@ pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Err(e) => return (fail_result(e), tid),
     };
 
+    // 主控侧预闸门：节点在线检查 + 三态策略判定 + 客户端弹窗授权（等待时长不计入命令执行超时）
+    let approved_by_user = match enforce_hub_command_gate(
+        env,
+        "bash",
+        command,
+        &resolved,
+        &effective_root,
+        &dir,
+    )
+    .await
+    {
+        Ok(flag) => flag,
+        Err(e) => return (fail_result(e), tid),
+    };
+
     let shell_spec = if resolved.node_id == "local" {
         serde_json::to_value(resolve_shell_spec(&env.config.shell)).unwrap_or_default()
     } else {
         json!({ "kind": "auto", "program": "" })
     };
 
+    let started_approx_ms = now_ms();
     let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(15_000));
     let resp = match unwrap_exec_response(
         env.router
@@ -85,6 +111,7 @@ pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
                     "policy": env.config.command_policy,
                     "scope": resolved.scope,
                     "session_id": env.session.session_id(),
+                    "approved_by_user": approved_by_user,
                 }),
                 rpc_timeout,
             )
@@ -102,9 +129,59 @@ pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     };
 
     if resp.get("promoted_to_job").and_then(Value::as_bool) == Some(true) {
-        let status = resp.get("status").and_then(Value::as_str).unwrap_or("running");
+        let status = resp
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("running");
         let job_id = resp.get("job_id").and_then(Value::as_str).unwrap_or("");
         let next_offset = resp.get("next_offset").and_then(Value::as_u64).unwrap_or(0);
+
+        if let Some(db) = env.history_db
+            && !job_id.is_empty()
+        {
+            let secrets = collect_config_secrets(env.config);
+            let (_, inner_jid) = split_namespaced_job_id(job_id, &resolved.node_id);
+            let node_label = if resolved.node_id == "local" {
+                "本机主控".to_string()
+            } else {
+                env.config
+                    .nodes
+                    .get(&resolved.node_id)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| resolved.node_id.clone())
+            };
+            let target_label = tid
+                .as_ref()
+                .and_then(|t| env.config.targets.get(t))
+                .and_then(|t| t.label.clone());
+            let now = now_ms();
+            db.upsert_job(PersistedJobRow {
+                job_key: make_job_history_key(&resolved.node_id, inner_jid, started_approx_ms),
+                job_id: inner_jid.to_string(),
+                node_id: resolved.node_id.clone(),
+                node_label,
+                pid: None,
+                origin: "promoted_bash".into(),
+                status: status.to_string(),
+                exit_code: None,
+                terminated_reason: None,
+                started_at_ms: started_approx_ms,
+                updated_at_ms: now,
+                elapsed_ms: resp.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+                total_bytes: resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
+                omitted_bytes: 0,
+                spill_capped: false,
+                cwd: Some(dir.replace('\\', "/")),
+                scope: Some(resolved.scope.clone()),
+                target_id: tid.clone(),
+                target_label,
+                session_id: env.session.session_id(),
+                command_summary: redact_with_secrets(&redact_command_summary(command), &secrets),
+                command: redact_with_secrets(&redact_command(command), &secrets),
+                output: Some(redact_with_secrets(output, &secrets)),
+            });
+        }
+
         let mut head = vec![
             format!("status: {status}"),
             "promoted_to_job: true".to_string(),
@@ -150,7 +227,9 @@ pub(super) async fn exec_bash(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            head.push(format!("当前运行中任务（可用 job_kill 终止）：\n{active_txt}"));
+            head.push(format!(
+                "当前运行中任务（可用 job_kill 终止）：\n{active_txt}"
+            ));
         }
         return (ok_result(format!("{}{body}", head.join("\n"))), tid);
     }

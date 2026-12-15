@@ -374,7 +374,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "web_chat_id": {
                         "type": "string",
-                        "description": "Optional short web conversation ID. 可选：关联的网页对话短 ID"
+                        "description": "Optional short web conversation ID (e.g. pass \"c_<16hex>\" from /working_dir/c_<16hex> in main Gemini sessions to auto-synthesize the Gemini app link; omit in subagents). 可选：关联的网页对话短 ID（如 Gemini 主会话传 c_<16hex> 自动合成直达链接，子代理勿传）"
                     },
                     "web_title": {
                         "type": "string",

@@ -3,7 +3,9 @@
 //! 进程内 0ms 本地执行器、反向 WebSocket 多节点调度中心、零落盘 HTTP 流式数据管道、
 //! 客户端自托管分发与 UDP 局域网自动发现、内置公网隧道编排与内嵌单文件 WebUI 面板。
 
+pub mod approvals;
 pub mod config;
+pub mod history_db;
 pub mod ingress;
 pub mod log_store;
 pub mod mcp;

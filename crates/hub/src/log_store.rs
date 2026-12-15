@@ -1,10 +1,11 @@
-//! 结构化脱敏日志与环形缓冲存储（严守 AGENTS.md 凭据与 `Authorization` 零入日志红线）。
+//! 结构化脱敏日志与环形缓冲 + SQLite `history.db` 压缩归档存储（严守凭据与 `Authorization` 零入日志红线）。
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -12,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::LogLevel;
+use crate::history_db::{HistoryDb, LogQueryOutput, PersistedLogRow};
+use crate::oauth::now_ms;
 
 const MAX_RING_LINES: usize = 2_000;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -19,6 +22,7 @@ const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Debug, Clone)]
 struct Entry {
     level: LogLevel,
+    sid: Option<String>,
     line: String,
 }
 
@@ -26,6 +30,7 @@ struct LoggerInner {
     threshold: LogLevel,
     secrets: Vec<String>,
     log_dir: Option<PathBuf>,
+    history_db: Option<Arc<HistoryDb>>,
     ring: VecDeque<Entry>,
 }
 
@@ -37,7 +42,6 @@ fn secret_patterns() -> &'static (Regex, Regex, Regex, Regex, Regex) {
     static PATS: OnceLock<(Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
     PATS.get_or_init(|| {
         let bearer_re = Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+").unwrap();
-        // 不依赖前导 Unicode \b，防止中文或下划线紧贴前缀（如“配对码nxp1_...”）时漏脱敏
         let token_prefix_re = Regex::new(
             r"(?:nexus_(?:at|rt|secret|code|node)_|nxp1_|nxn_|nxs_|nxprobe_|ps_|ksec_)[A-Za-z0-9._~+/=-]+",
         )
@@ -48,11 +52,16 @@ fn secret_patterns() -> &'static (Regex, Regex, Regex, Regex, Regex) {
         )
         .unwrap();
         let auth_word_re = Regex::new(r"(?i)authorization").unwrap();
-        (bearer_re, token_prefix_re, media_link_re, kv_secret_re, auth_word_re)
+        (
+            bearer_re,
+            token_prefix_re,
+            media_link_re,
+            kv_secret_re,
+            auth_word_re,
+        )
     })
 }
 
-/// 脱敏任意文本：抹除显式注册的 secret（按长度降序优先替换长串）、Bearer 凭据、全部内置令牌前缀、一次性媒体短链及 `Authorization` 字样。
 pub fn redact_with_secrets(raw: &str, secrets: &[String]) -> String {
     if raw.is_empty() {
         return String::new();
@@ -92,7 +101,13 @@ pub fn sanitize_single_line(raw: &str, max_chars: usize, secrets: &[String]) -> 
     let redacted = redact_with_secrets(raw, secrets);
     let collapsed: String = redacted
         .chars()
-        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = collapsed.trim();
     let mut chars = trimmed.chars();
@@ -104,15 +119,18 @@ pub fn sanitize_single_line(raw: &str, max_chars: usize, secrets: &[String]) -> 
 }
 
 fn format_kv_value(val: &str) -> String {
-    if val.is_empty()
-        || val
-            .chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '=')
-    {
+    if val.is_empty() || val.chars().any(|c| c.is_whitespace() || c == '"' || c == '=') {
         format!("{val:?}")
     } else {
         val.to_string()
     }
+}
+
+fn extract_sid_from_line(line: &str) -> Option<String> {
+    let pos = line.find(" sid=")?;
+    let rest = &line[pos + 5..];
+    let token = rest.split_whitespace().next()?.trim_matches('"');
+    (!token.is_empty()).then(|| token.chars().take(8).collect())
 }
 
 impl Default for LogStore {
@@ -132,8 +150,43 @@ impl LogStore {
                 threshold,
                 secrets: clean_secrets,
                 log_dir,
+                history_db: None,
                 ring: VecDeque::with_capacity(MAX_RING_LINES),
             }),
+        }
+    }
+
+    /// 绑定 SQLite `history.db` 并预热最近日志缓存；启用 SQLite 后停用冗余明文 `nexus-mcp.log` 双写并清理遗留明文日志。
+    pub fn attach_history_db(&self, db: Arc<HistoryDb>, seed_logs: &[(LogLevel, String)]) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref dir) = guard.log_dir {
+                let _ = fs::remove_file(dir.join("nexus-mcp.log"));
+                let _ = fs::remove_file(dir.join("nexus-mcp.1.log"));
+            }
+            let current_entries: Vec<Entry> = guard.ring.drain(..).collect();
+            for (lvl, line) in seed_logs {
+                if guard.ring.len() >= MAX_RING_LINES {
+                    guard.ring.pop_front();
+                }
+                guard.ring.push_back(Entry {
+                    level: *lvl,
+                    sid: extract_sid_from_line(line),
+                    line: line.clone(),
+                });
+            }
+            for e in current_entries {
+                if guard.ring.len() >= MAX_RING_LINES {
+                    guard.ring.pop_front();
+                }
+                guard.ring.push_back(e);
+            }
+            guard.history_db = Some(db);
+        }
+    }
+
+    pub fn clear_ring(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.ring.clear();
         }
     }
 
@@ -166,57 +219,85 @@ impl LogStore {
     }
 
     pub fn log_event(&self, level: LogLevel, event: &str, fields: &[(&str, Value)]) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if level < guard.threshold {
-            return;
-        }
-
-        let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let safe_event = sanitize_single_line(event, 64, &guard.secrets);
-        let mut kv_parts: Vec<String> = Vec::with_capacity(fields.len());
-        for (k, v) in fields {
-            if v.is_null() {
-                continue;
-            }
-            let safe_k = sanitize_single_line(k, 40, &guard.secrets);
-            let formatted_v = match v {
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                Value::String(s) => {
-                    let clean = sanitize_single_line(s, 200, &guard.secrets);
-                    format_kv_value(&clean)
-                }
-                other => {
-                    let clean = sanitize_single_line(&other.to_string(), 200, &guard.secrets);
-                    format_kv_value(&clean)
-                }
+        let (line, safe_event, sid_opt, db_opt, fallback_dir) = {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
             };
-            kv_parts.push(format!("{safe_k}={formatted_v}"));
-        }
+            if level < guard.threshold {
+                return;
+            }
 
-        let line = if kv_parts.is_empty() {
-            format!("{ts} [{}] [{safe_event}]", level.upper_label())
-        } else {
-            format!(
-                "{ts} [{}] [{safe_event}] {}",
-                level.upper_label(),
-                kv_parts.join(" ")
-            )
+            let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            let safe_event = sanitize_single_line(event, 64, &guard.secrets);
+            let mut sid_found: Option<String> = None;
+            let mut kv_parts: Vec<String> = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                if v.is_null() {
+                    continue;
+                }
+                if *k == "sid"
+                    && let Some(s) = v.as_str()
+                {
+                    let clean_sid: String = s.trim().chars().take(8).collect();
+                    if !clean_sid.is_empty() {
+                        sid_found = Some(clean_sid);
+                    }
+                }
+                let safe_k = sanitize_single_line(k, 40, &guard.secrets);
+                let formatted_v = match v {
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    Value::String(s) => {
+                        let clean = sanitize_single_line(s, 200, &guard.secrets);
+                        format_kv_value(&clean)
+                    }
+                    other => {
+                        let clean = sanitize_single_line(&other.to_string(), 200, &guard.secrets);
+                        format_kv_value(&clean)
+                    }
+                };
+                kv_parts.push(format!("{safe_k}={formatted_v}"));
+            }
+
+            let line = if kv_parts.is_empty() {
+                format!("{ts} [{}] [{safe_event}]", level.upper_label())
+            } else {
+                format!(
+                    "{ts} [{}] [{safe_event}] {}",
+                    level.upper_label(),
+                    kv_parts.join(" ")
+                )
+            };
+
+            if guard.ring.len() >= MAX_RING_LINES {
+                guard.ring.pop_front();
+            }
+            guard.ring.push_back(Entry {
+                level,
+                sid: sid_found.clone(),
+                line: line.clone(),
+            });
+
+            let db_opt = guard.history_db.clone();
+            let fallback_dir = if db_opt.is_none() {
+                guard.log_dir.clone()
+            } else {
+                None
+            };
+            (line, safe_event, sid_found, db_opt, fallback_dir)
         };
 
-        if guard.ring.len() >= MAX_RING_LINES {
-            guard.ring.pop_front();
-        }
-        guard.ring.push_back(Entry {
-            level,
-            line: line.clone(),
-        });
-
-        if let Some(ref dir) = guard.log_dir {
-            append_rolling_file(dir, &line);
+        if let Some(db) = db_opt {
+            db.append_log(PersistedLogRow {
+                ts_ms: now_ms(),
+                level: level.as_str().to_string(),
+                sid: sid_opt,
+                event: safe_event,
+                line,
+            });
+        } else if let Some(dir) = fallback_dir {
+            append_rolling_file(&dir, &line);
         }
     }
 
@@ -236,12 +317,60 @@ impl LogStore {
         self.log_event(LogLevel::Debug, event, fields);
     }
 
-    pub fn query(&self, min_level: Option<LogLevel>, limit: Option<usize>, q: Option<&str>) -> Vec<String> {
+    pub fn query(
+        &self,
+        min_level: Option<LogLevel>,
+        limit: Option<usize>,
+        q: Option<&str>,
+    ) -> Vec<String> {
+        self.query_ext(min_level, None, q, None, limit).lines
+    }
+
+    pub fn query_ext(
+        &self,
+        min_level: Option<LogLevel>,
+        sids: Option<&[String]>,
+        q: Option<&str>,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> LogQueryOutput {
+        let (db_opt, secrets) = match self.inner.lock() {
+            Ok(g) => (g.history_db.clone(), g.secrets.clone()),
+            Err(_) => {
+                return LogQueryOutput {
+                    lines: Vec::new(),
+                    next_seq: 0,
+                    cursor_reset: false,
+                };
+            }
+        };
+
+        if let Some(db) = db_opt {
+            db.flush_sync(Duration::from_millis(60));
+            return db.query_logs(
+                min_level,
+                sids,
+                q,
+                after_seq,
+                limit.unwrap_or(400).clamp(1, 3_000),
+                &secrets,
+            );
+        }
+
         let Ok(guard) = self.inner.lock() else {
-            return Vec::new();
+            return LogQueryOutput {
+                lines: Vec::new(),
+                next_seq: 0,
+                cursor_reset: false,
+            };
         };
         let cap = limit.unwrap_or(400).clamp(1, MAX_RING_LINES);
         let needle = q.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let short_sids: Option<Vec<String>> = sids.map(|list| {
+            list.iter()
+                .map(|s| s.chars().take(8).collect::<String>())
+                .collect()
+        });
 
         let mut matched: Vec<String> = guard
             .ring
@@ -253,7 +382,15 @@ impl LogStore {
                 {
                     return None;
                 }
-                // 先脱敏再做关键字检索，杜绝通过 ?q=<secret_fragment> 逐字符盲注探测动态更新前残留串
+                if let Some(ref shorts) = short_sids
+                    && !shorts.is_empty()
+                    && !entry
+                        .sid
+                        .as_ref()
+                        .is_some_and(|es| shorts.iter().any(|s| s == es))
+                {
+                    return None;
+                }
                 let redacted = redact_with_secrets(&entry.line, &guard.secrets);
                 if let Some(ref n) = needle
                     && !redacted.to_lowercase().contains(n)
@@ -265,7 +402,11 @@ impl LogStore {
             .take(cap)
             .collect();
         matched.reverse();
-        matched
+        LogQueryOutput {
+            lines: matched,
+            next_seq: 0,
+            cursor_reset: false,
+        }
     }
 }
 
@@ -330,7 +471,6 @@ mod tests {
         assert!(!line.contains("my_super_secret_tok"));
         assert!(!line.to_lowercase().contains("authorization"));
         assert!(!line.contains("nxp1_abcdef12345"));
-        // 验证通过 ?q= 搜索已脱敏凭据片段不会泄露匹配
         assert!(store.query(None, Some(10), Some("my_super_secret_tok")).is_empty());
         assert!(store.query(None, Some(10), Some("nxp1_abcdef")).is_empty());
     }

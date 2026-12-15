@@ -13,7 +13,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 
+use crate::approvals::ApprovalBroker;
 use crate::config::{AppConfig, get_runtime_identity};
+use crate::history_db::HistoryDb;
 use crate::ingress::{IngressGuard, extract_client_ip, handle_icon_request, is_public_request};
 use crate::log_store::LogStore;
 use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp, try_unauthenticated_delete};
@@ -35,6 +37,8 @@ pub(crate) struct MainHttpState {
     pub(crate) config: Arc<RwLock<AppConfig>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) logs: Arc<LogStore>,
+    pub(crate) history_db: Arc<HistoryDb>,
+    pub(crate) approvals: Arc<ApprovalBroker>,
     pub(crate) ingress: Arc<IngressGuard>,
     pub(crate) oauth: Arc<OAuthProvider>,
     pub(crate) sessions: Arc<SessionRegistry>,
@@ -347,6 +351,8 @@ pub(crate) async fn handle_main_port_request(
             media_store: Arc::clone(&state.media_store),
             tool_calls: Arc::clone(&state.tool_calls),
             logs: Arc::clone(&state.logs),
+            approvals: Arc::clone(&state.approvals),
+            history_db: Some(Arc::clone(&state.history_db)),
         };
 
         if let Some(unauth_del) = try_unauthenticated_delete(&mcp_deps, &method, &headers).await {

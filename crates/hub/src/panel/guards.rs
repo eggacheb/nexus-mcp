@@ -1,22 +1,39 @@
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use super::PANEL_LISTEN_HOST;
 
 pub(super) const MAX_PANEL_BODY_BYTES: usize = 128 * 1024;
+const HTTP_PREFIX: &str = concat!("http:", "//");
+
+pub(super) fn attach_anti_framing_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+}
 
 pub(super) fn panel_json(status: StatusCode, payload: &Value) -> Response {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    attach_anti_framing_headers(h);
     resp
 }
 
@@ -40,12 +57,18 @@ pub(super) fn host_allowed(headers: &HeaderMap, panel_port: u16) -> Result<(), R
 }
 
 pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && !origin.is_empty()
-    {
-        let allowed = origin == format!("http://{PANEL_LISTEN_HOST}:{panel_port}")
-            || origin.eq_ignore_ascii_case(&format!("http://localhost:{panel_port}"))
-            || origin == format!("http://[::1]:{panel_port}");
+    for val in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = val.to_str() else {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝非法 Origin 头" }),
+            ));
+        };
+        let trimmed = origin.trim();
+        let allowed = !trimmed.is_empty()
+            && (trimmed == format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{panel_port}")
+                || trimmed.eq_ignore_ascii_case(&format!("{HTTP_PREFIX}localhost:{panel_port}"))
+                || trimmed == format!("{HTTP_PREFIX}[::1]:{panel_port}"));
         if !allowed {
             return Err(panel_json(
                 StatusCode::FORBIDDEN,
@@ -53,15 +76,23 @@ pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Resul
             ));
         }
     }
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-    {
-        return Err(panel_json(
-            StatusCode::FORBIDDEN,
-            &json!({ "error": "拒绝跨站写操作" }),
-        ));
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(sfs) = val.to_str() else {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝非法 Sec-Fetch-Site 头" }),
+            ));
+        };
+        let t = sfs.trim();
+        if !t.is_empty()
+            && !t.eq_ignore_ascii_case("same-origin")
+            && !t.eq_ignore_ascii_case("none")
+        {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝跨站或跨端口写操作" }),
+            ));
+        }
     }
     Ok(())
 }

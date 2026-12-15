@@ -193,6 +193,10 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         "commandPolicy".into(),
         serde_json::to_value(&config.command_policy).unwrap_or_else(|_| json!({})),
     );
+    map.insert(
+        "historyRetentionDays".into(),
+        json!(config.history_retention_days),
+    );
 
     let set_or_remove = |m: &mut Map<String, Value>, key: &str, opt: Option<Value>| {
         if let Some(v) = opt {

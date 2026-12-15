@@ -58,6 +58,7 @@ pub(super) async fn handle_oauth_route(
         }
         let revoked = deps.oauth.revoke_all();
         let revoked_sessions = deps.sessions.revoke_all();
+        deps.approvals.clear_all_grants();
         let secrets = {
             let cfg = deps.config.read().await;
             collect_config_secrets(&cfg)

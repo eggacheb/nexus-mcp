@@ -1,7 +1,7 @@
-//! MCP 内置工具集（10 个既有核心工具 + `file_transfer` 跨节点零落盘流式对拷工具）。
-//! 严格保持与既有工具 JSON Schema、未知参数拦截、`allowedPaths` 外部授权与中文输出话术 100% 字符级一致。
+//! MCP 内置工具集（10 个核心工具 + `file_transfer` 跨节点零落盘流式对拷工具 + 高危命令客户端弹窗闸门）。
 
 mod bash_tool;
+mod command_gate;
 mod exec_job_tools;
 mod file_transfer;
 mod formatting;
@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use crate::approvals::ApprovalBroker;
 use crate::config::AppConfig;
+use crate::history_db::HistoryDb;
 use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
 use crate::router::ExecutorRouter;
@@ -47,6 +49,15 @@ pub struct BuiltinToolsEnv<'a> {
     pub active_public_origin: Option<String>,
     pub logs: &'a LogStore,
     pub session: &'a dyn SessionBindingContext,
+    pub approvals: &'a Arc<ApprovalBroker>,
+    pub interactive_approvals: bool,
+    pub history_db: Option<&'a Arc<HistoryDb>>,
+}
+
+impl<'a> BuiltinToolsEnv<'a> {
+    pub(super) fn approvals_opt(&self) -> Option<&'a Arc<ApprovalBroker>> {
+        self.interactive_approvals.then_some(self.approvals)
+    }
 }
 
 #[derive(Debug, Clone)]

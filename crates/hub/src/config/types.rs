@@ -263,6 +263,7 @@ pub struct AppConfig {
     pub log_level: LogLevel,
     pub ingress_mode: IngressMode,
     pub command_policy: CommandPolicySpec,
+    pub history_retention_days: u32,
     pub tunnel_url: Option<String>,
     pub tailscale_url: Option<String>,
     pub tunnel_mode: Option<TunnelMode>,

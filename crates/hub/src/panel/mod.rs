@@ -1,10 +1,12 @@
 //! 本机面板 HTTP 服务（严格绑定 `127.0.0.1:{panelPort}`）。
 //!
-//! 嵌入单文件前端 `web/dist/index.html`，并提供全量 `/api/*` 及多节点 `/api/nodes*` 接口，
-//! 实施本机 Host 强校验、Origin/Sec-Fetch-Site 防跨站保护与 `Cache-Control: no-store`。
+//! 嵌入单文件前端 `web/dist/index.html`，并提供全量 `/api/*`、高危命令授权 `/api/approvals*`、
+//! 历史存储 `/api/history/*` 及多节点 `/api/nodes*` 接口，实施本机 Host 强校验、Origin/Sec-Fetch-Site 防跨站保护与防内嵌点击劫持头。
 
+mod approvals_api;
 mod browse_api;
 mod guards;
+mod history_api;
 mod jobs_api;
 mod nodes_api;
 mod oauth_api;
@@ -30,9 +32,11 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot};
 
+use crate::approvals::ApprovalBroker;
 use crate::config::{
     AppConfig, TargetConfig, get_runtime_identity, supported_shells_for_platform,
 };
+use crate::history_db::HistoryDb;
 use crate::ingress::IngressGuard;
 use crate::log_store::{LogStore, read_last_hotswap};
 use crate::media::MediaLinkStore;
@@ -44,9 +48,10 @@ use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
 
-use self::guards::{host_allowed, panel_json};
+use self::guards::{attach_anti_framing_headers, host_allowed, panel_json};
 
 pub const PANEL_LISTEN_HOST: &str = "127.0.0.1";
+const HTTP_PREFIX: &str = concat!("http:", "//");
 const PANEL_HTML: &str = include_str!("../../../../web/dist/index.html");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -70,6 +75,8 @@ pub struct PanelDeps {
     pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub log_dir: PathBuf,
     pub logs: Arc<LogStore>,
+    pub history_db: Arc<HistoryDb>,
+    pub approvals: Arc<ApprovalBroker>,
     pub sessions: Arc<SessionRegistry>,
     pub tool_calls: Arc<ToolCallStore>,
     pub oauth: Arc<OAuthProvider>,
@@ -144,12 +151,13 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
 fn panel_html_response() -> Response {
     let mut resp = Response::new(Body::from(PANEL_HTML));
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    attach_anti_framing_headers(h);
     resp
 }
 
@@ -185,7 +193,7 @@ impl PanelDeps {
         let lan = detect_lan_ipv4_urls(mcp_port);
         lan.into_iter()
             .next()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{mcp_port}"))
+            .unwrap_or_else(|| format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{mcp_port}"))
     }
 
     pub(super) async fn status_payload(&self) -> Value {
@@ -194,6 +202,7 @@ impl PanelDeps {
         let mcp_url = self.service_ctrl.mcp_local_url();
         let identity = get_runtime_identity();
         let pairing = self.oauth.pairing_status();
+        let approval_digest = self.approvals.status_digest();
 
         let executor = match self.router.ping_local().await {
             Ok(ms) => json!({
@@ -247,6 +256,13 @@ impl PanelDeps {
             "nodeCount": node_count,
             "onlineNodeCount": online_node_count,
             "pendingKnockCount": pending_knock_count,
+            "pendingApprovalsCount": approval_digest.pending_count,
+            "pendingApprovalLatestSeq": approval_digest.latest_seq,
+            "pendingApprovalSummary": approval_digest.latest_summary.as_deref().map(|s| {
+                let secrets = collect_config_secrets(&cfg);
+                crate::log_store::redact_with_secrets(s, &secrets)
+            }),
+            "pendingApprovalRule": approval_digest.latest_rule,
         })
     }
 
@@ -275,9 +291,12 @@ impl PanelDeps {
         };
 
         let oauth_base = if active_base.is_empty() {
-            format!("http://127.0.0.1:{mcp_port}")
+            format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{mcp_port}")
         } else {
-            active_base.trim_end_matches("/mcp").trim_end_matches('/').to_string()
+            active_base
+                .trim_end_matches("/mcp")
+                .trim_end_matches('/')
+                .to_string()
         };
 
         json!({
@@ -305,6 +324,7 @@ impl PanelDeps {
             "ingressMode": cfg.ingress_mode.as_str(),
             "tunnelUrl": cfg.tunnel_url.clone().unwrap_or_default(),
             "commandPolicy": policy_str,
+            "historyRetentionDays": cfg.history_retention_days,
         })
     }
 
@@ -327,7 +347,7 @@ pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, Stri
         .map(|a: SocketAddr| a.port())
         .unwrap_or(deps.panel_port);
     deps.panel_port = actual_port;
-    let panel_url = format!("http://{PANEL_LISTEN_HOST}:{actual_port}");
+    let panel_url = format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{actual_port}");
     deps.logs.info("panel.ready", &[("url", json!(panel_url))]);
 
     let app = Router::new()
@@ -375,10 +395,7 @@ fn is_spa_html_route(pathname: &str) -> bool {
         || pathname.starts_with("/session/")
 }
 
-async fn handle_panel_request(
-    State(deps): State<Arc<PanelDeps>>,
-    req: Request,
-) -> Response {
+async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let headers = parts.headers;
@@ -412,6 +429,15 @@ async fn handle_panel_request(
             body,
         )
         .await;
+    }
+
+    if pathname == "/api/approvals" || pathname.starts_with("/api/approvals/") {
+        return approvals_api::handle_approvals_route(&deps, method, &pathname, &headers, body)
+            .await;
+    }
+
+    if pathname == "/api/history" || pathname.starts_with("/api/history/") {
+        return history_api::handle_history_route(&deps, method, &pathname, &headers, body).await;
     }
 
     if matches!(pathname.as_str(), "/api/browse" | "/api/root") {

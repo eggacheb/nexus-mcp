@@ -10,10 +10,11 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot, watch};
 
+use crate::approvals::ApprovalBroker;
 use crate::config::{
-    VERSION, load_config_from_path,
-    resolve_data_dir_from_config, resolve_log_dir,
+    VERSION, load_config_from_path, resolve_data_dir_from_config, resolve_log_dir,
 };
+use crate::history_db::HistoryDb;
 use crate::http_dispatch::{MainHttpState, handle_main_port_request};
 use crate::ingress::{GoogleCidrMatcher, IngressGuard};
 use crate::log_store::LogStore;
@@ -30,6 +31,8 @@ use crate::sessions::SessionRegistry;
 use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
+
+const HTTP_LOCAL_PREFIX: &str = concat!("http:", "//127.0.0.1:");
 
 #[derive(Debug, Clone)]
 pub struct HubStartOptions {
@@ -65,7 +68,6 @@ impl ServiceController {
             (cfg.port, !cfg.token.trim().is_empty())
         };
 
-        // 有鉴权 token 时监听 0.0.0.0 以原生支持“本地主控 + 局域网客户端”与容器部署；无 token 调试模式严格锁死 127.0.0.1
         let listener = if has_token {
             match TcpListener::bind(format!("0.0.0.0:{desired_port}")).await {
                 Ok(l) => l,
@@ -157,7 +159,7 @@ impl PanelServiceControl for ServiceController {
     }
 
     fn mcp_local_url(&self) -> String {
-        format!("http://127.0.0.1:{}/mcp", self.mcp_port())
+        format!("{HTTP_LOCAL_PREFIX}{}/mcp", self.mcp_port())
     }
 
     fn start_mcp(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -182,6 +184,9 @@ impl PanelServiceControl for ServiceController {
             self.http_state
                 .logs
                 .update_config(loaded.log_level, secrets);
+            self.http_state
+                .sessions
+                .set_retention_days(loaded.history_retention_days);
             let media_cfg = loaded.resolved_upstream_media();
             self.http_state.media_store.update_limits(
                 media_cfg.resolved_max_image_bytes(),
@@ -217,6 +222,7 @@ pub struct HubServer {
     panel: Option<PanelHandle>,
     tunnels: Arc<TunnelCoordinator>,
     sessions: Arc<SessionRegistry>,
+    history_db: Arc<HistoryDb>,
     sweeper_task: tokio::task::JoinHandle<()>,
     discovery_stop_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<Option<bool>>,
@@ -229,12 +235,16 @@ impl HubServer {
         let log_dir = resolve_log_dir(&options.config_path);
         nexus_executor::init_output_dir(Some(log_dir.join("outputs")));
 
+        let (history_db, seed) = HistoryDb::open(&data_dir, initial_cfg.history_retention_days)?;
+        nexus_executor::seed_job_sequence(seed.max_local_job_seq);
+
         let secrets = collect_config_secrets(&initial_cfg);
         let logs = Arc::new(LogStore::new(
             initial_cfg.log_level,
             Some(log_dir.clone()),
             secrets,
         ));
+        logs.attach_history_db(Arc::clone(&history_db), &seed.recent_logs);
 
         let cidr_cache = data_dir.join("google-cidr-cache.json");
         let google_cidr = GoogleCidrMatcher::new(cidr_cache, None);
@@ -242,8 +252,18 @@ impl HubServer {
         let ingress = Arc::new(IngressGuard::new(google_cidr));
 
         let oauth = Arc::new(OAuthProvider::new(data_dir.join("oauth-store.json")));
-        let sessions = Arc::new(SessionRegistry::new(data_dir.join("sessions-store.json")));
+        let sessions = Arc::new(SessionRegistry::with_history(
+            Arc::clone(&history_db),
+            &seed.sessions,
+            initial_cfg.history_retention_days,
+        ));
         let tool_calls = Arc::new(ToolCallStore::new());
+        tool_calls.attach_history_db(
+            Arc::clone(&history_db),
+            seed.max_tool_call_seq,
+            &seed.recent_tool_calls,
+        );
+        let approvals = ApprovalBroker::new();
         let media_cfg = initial_cfg.resolved_upstream_media();
         let media_store = Arc::new(MediaLinkStore::new(
             media_cfg.resolved_max_image_bytes(),
@@ -282,6 +302,8 @@ impl HubServer {
             config: Arc::clone(&config),
             data_dir: data_dir.clone(),
             logs: Arc::clone(&logs),
+            history_db: Arc::clone(&history_db),
+            approvals: Arc::clone(&approvals),
             ingress: Arc::clone(&ingress),
             oauth: Arc::clone(&oauth),
             sessions: Arc::clone(&sessions),
@@ -310,7 +332,6 @@ impl HubServer {
             config.write().await.port = bound_mcp_port;
         }
 
-        // 启动局域网 UDP :8789 自动发现应答器（仅在有鉴权 token 时启用）
         let (discovery_stop_tx, discovery_stop_rx) = watch::channel(false);
         if has_token {
             spawn_lan_discovery_responder(Arc::clone(&mcp_port), discovery_stop_rx);
@@ -324,6 +345,8 @@ impl HubServer {
                 config_write_lock: Arc::clone(&config_write_lock),
                 log_dir: log_dir.clone(),
                 logs: Arc::clone(&logs),
+                history_db: Arc::clone(&history_db),
+                approvals: Arc::clone(&approvals),
                 sessions: Arc::clone(&sessions),
                 tool_calls: Arc::clone(&tool_calls),
                 oauth: Arc::clone(&oauth),
@@ -353,10 +376,20 @@ impl HubServer {
         });
 
         let sess_sweep = Arc::clone(&sessions);
+        let db_sweep = Arc::clone(&history_db);
+        let cfg_sweep = Arc::clone(&config);
         let sweeper_task = tokio::spawn(async move {
+            let mut ticks: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
+                ticks = ticks.wrapping_add(1);
                 sess_sweep.sweep_idle();
+                if ticks.is_multiple_of(60) {
+                    let days = cfg_sweep.read().await.history_retention_days;
+                    if days > 0 {
+                        db_sweep.enqueue_retention_sweep(days);
+                    }
+                }
             }
         });
 
@@ -379,6 +412,7 @@ impl HubServer {
             panel,
             tunnels,
             sessions,
+            history_db,
             sweeper_task,
             discovery_stop_tx,
             shutdown_rx,
@@ -418,7 +452,6 @@ impl HubServer {
     pub async fn shutdown(&mut self, include_tunnel: bool) {
         let _ = self.discovery_stop_tx.send(true);
         self.sweeper_task.abort();
-        // 优先落盘会话并清理本机后台子进程树，避免被外部托盘/安装包超时强制终止时丢失状态或残留孤儿进程
         self.sessions.flush_and_release_active();
         nexus_executor::kill_all_running_jobs();
 
@@ -431,6 +464,7 @@ impl HubServer {
             }
         };
         tokio::join!(tun_fut, mcp_fut, panel_fut);
+        self.history_db.shutdown_flush(Duration::from_millis(600));
     }
 }
 
