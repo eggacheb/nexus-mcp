@@ -1,20 +1,17 @@
 //! `nexus-node` 零门槛安装、局域网 UDP 自动发现、剪贴板自动识码与无黑框后台常驻/开机自启管理。
 
 use std::fs;
-use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-use nexus_executor::wire::decode_pair_code;
-use serde_json::Value;
+use std::time::Duration;
 
 use crate::{NodeCredentials, save_node_credentials};
 
-pub const DISCOVERY_PORT: u16 = 8789;
-pub const DISCOVERY_REQ_MAGIC: &[u8] = b"NEXUS_NODE_DISCOVER_V1";
-pub const DISCOVERY_RES_MAGIC: &str = "NEXUS_HUB_HERE_V1";
+pub use crate::lan_knock::{
+    DISCOVERY_PORT, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC, detect_pair_code_from_clipboard,
+    discover_lan_hub, discover_lan_hub_on_port, extract_pair_code_from_text,
+    prompt_interactive_pair_input,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -83,127 +80,6 @@ pub fn canonical_node_config_path() -> PathBuf {
 
 pub fn canonical_node_pid_path() -> PathBuf {
     canonical_node_home_dir().join("node.pid")
-}
-
-pub fn discover_lan_hub(timeout: Duration) -> Option<String> {
-    discover_lan_hub_on_port(DISCOVERY_PORT, timeout)
-}
-
-pub fn discover_lan_hub_on_port(port: u16, timeout: Duration) -> Option<String> {
-    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-
-    let targets = [
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)),
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
-    ];
-
-    let started = Instant::now();
-    let mut buf = [0u8; 1024];
-    let mut sent_rounds = 0;
-
-    while started.elapsed() < timeout {
-        if sent_rounds < 2 {
-            for addr in &targets {
-                let _ = sock.send_to(DISCOVERY_REQ_MAGIC, addr);
-            }
-            sent_rounds += 1;
-        }
-        if let Ok((n, peer)) = sock.recv_from(&mut buf)
-            && let Ok(val) = serde_json::from_slice::<Value>(&buf[..n])
-            && val.get("magic").and_then(Value::as_str) == Some(DISCOVERY_RES_MAGIC)
-            && let Some(mcp_port) = val.get("port").and_then(Value::as_u64)
-            && (1..=65535).contains(&mcp_port)
-        {
-            let host = match peer.ip() {
-                std::net::IpAddr::V4(v4) => v4.to_string(),
-                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-            };
-            return Some(format!("http://{host}:{mcp_port}"));
-        }
-    }
-    None
-}
-
-pub fn extract_pair_code_from_text(raw: &str) -> Option<String> {
-    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>')) {
-        let trimmed = token.trim();
-        if trimmed.starts_with("nxp1_") && trimmed.len() >= 20 && decode_pair_code(trimmed).is_ok() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-pub fn detect_pair_code_from_clipboard() -> Option<String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        for prog in ["powershell.exe", "pwsh.exe"] {
-            let out = Command::new(prog)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    "Get-Clipboard",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if let Ok(o) = out
-                && o.status.success()
-            {
-                let text = String::from_utf8_lossy(&o.stdout);
-                if let Some(code) = extract_pair_code_from_text(&text) {
-                    return Some(code);
-                }
-                break;
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("/usr/bin/pbpaste")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        extract_pair_code_from_text(&String::from_utf8_lossy(&out.stdout))
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        None
-    }
-}
-
-pub fn prompt_interactive_pair_input() -> Result<String, String> {
-    eprintln!();
-    eprintln!("========================================================");
-    eprintln!("  Nexus MCP 客户端节点向导（零配置接入）");
-    eprintln!("========================================================");
-    eprintln!("未在剪贴板或当前局域网自动发现主控。");
-    eprint!("请粘贴主控面板生成的 nxp1_ 配对码（或主控地址如 http://192.168.1.10:8787）并按回车: ");
-    let _ = io::stderr().flush();
-
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("读取终端输入失败: {e}"))?;
-    let trimmed = line.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("未输入配对码或主控地址，已退出。".to_string());
-    }
-    Ok(trimmed)
 }
 
 pub fn write_daemon_pid_file(pid_path: &Path) {
@@ -605,37 +481,4 @@ pub fn uninstall_daemon() -> Result<(), String> {
 
     stop_existing_daemon_by_pid_file(&canonical_node_pid_path());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nexus_executor::wire::encode_pair_code;
-
-    #[test]
-    fn extract_pair_code_finds_valid_code_inside_dirty_clipboard_text() {
-        let code = encode_pair_code("https://mcp.example.com", "ps_test_secret_123456");
-        let dirty = format!("请运行以下命令接入:\r\n  irm \"https://x\" ; {code}  \n谢谢");
-        assert_eq!(extract_pair_code_from_text(&dirty), Some(code));
-        assert_eq!(extract_pair_code_from_text("nxp1_not_valid_base64_json"), None);
-    }
-
-    #[test]
-    fn udp_lan_discovery_roundtrip_on_ephemeral_port() {
-        let hub_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = hub_sock.local_addr().unwrap().port();
-        let responder = std::thread::spawn(move || {
-            let mut buf = [0u8; 256];
-            if let Ok((n, peer)) = hub_sock.recv_from(&mut buf)
-                && &buf[..n] == DISCOVERY_REQ_MAGIC
-            {
-                let reply = r#"{"magic":"NEXUS_HUB_HERE_V1","port":18787,"version":"0.7.0"}"#;
-                let _ = hub_sock.send_to(reply.as_bytes(), peer);
-            }
-        });
-
-        let found = discover_lan_hub_on_port(port, Duration::from_secs(2));
-        let _ = responder.join();
-        assert_eq!(found.as_deref(), Some("http://127.0.0.1:18787"));
-    }
 }

@@ -1,0 +1,272 @@
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::jobs::{
+    JobOutputRequest, JobRegistry, handle_kill, handle_output, handle_start, redact_command_summary,
+};
+use super::{kill_request, output_request, spawn_lock, start_request, wait_exited};
+
+#[test]
+fn kill_all_running_terminates_jobs() {
+    let _guard = spawn_lock();
+    let mut registry = JobRegistry::new();
+    let start = registry.start(&start_request("sleep 30", 4096));
+    let job_id = start["job_id"].as_str().unwrap().to_string();
+    let response = registry.output(&output_request(&job_id, None, 4096));
+    assert_eq!(response["status"], "running");
+
+    registry.kill_all_running();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = registry.output(&output_request(&job_id, None, 4096));
+        if response["status"] == "exited" {
+            // Windows taskkill /F 退出码非 0，Unix 信号终止为 null，关键是任务死了且非 0
+            assert_ne!(
+                response["exit_code"].as_i64(),
+                Some(0),
+                "被杀任务不应拿到 0 退出码: {response}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "kill_all 后任务没有退出");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn kill_running_job_returns_receipt_then_converges_to_exited() {
+    let _guard = spawn_lock();
+    let mut registry = JobRegistry::new();
+    let start = registry.start(&start_request("echo keep-me; sleep 30", 4096));
+    assert_eq!(start["ok"], Value::Bool(true));
+    let job_id = start["job_id"].as_str().unwrap().to_string();
+
+    // 等首段输出出现：确认任务确实在跑，输出缓冲里有既有内容
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = registry.output(&output_request(&job_id, None, 4096));
+        assert_eq!(response["status"], "running");
+        if response["output"].as_str().unwrap().contains("keep-me") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "首段输出迟迟没出现");
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // 回执式：立刻返回 killed=true，status 仍是 running（退出确认靠后续轮询）
+    let receipt = registry.kill(&kill_request(&job_id));
+    assert_eq!(receipt["ok"], Value::Bool(true));
+    assert_eq!(receipt["job_id"], job_id);
+    assert_eq!(receipt["killed"], Value::Bool(true));
+    assert_eq!(receipt["status"], "running");
+    assert_eq!(receipt["exit_code"], Value::Null);
+
+    // 监控线程收敛：任务死亡、退出码非 0（Unix 信号终止为 null），既有输出照旧可读
+    let final_response = wait_exited(&mut registry, &job_id, 4096, 10_000);
+    assert_ne!(
+        final_response["exit_code"].as_i64(),
+        Some(0),
+        "被杀任务不应拿到 0 退出码: {final_response}"
+    );
+    assert!(
+        final_response["output"].as_str().unwrap().contains("keep-me"),
+        "杀后既有输出不能丢: {final_response}"
+    );
+}
+
+#[test]
+fn kill_finished_job_returns_recorded_exit_code() {
+    let _guard = spawn_lock();
+    let mut registry = JobRegistry::new();
+    let start = registry.start(&start_request("echo done-already", 4096));
+    let job_id = start["job_id"].as_str().unwrap().to_string();
+    wait_exited(&mut registry, &job_id, 4096, 10_000);
+
+    // 幂等：不报错，killed=false + 已记录退出码，模型能区分「本来结束了」
+    let receipt = registry.kill(&kill_request(&job_id));
+    assert_eq!(receipt["ok"], Value::Bool(true));
+    assert_eq!(receipt["killed"], Value::Bool(false));
+    assert_eq!(receipt["status"], "exited");
+    assert_eq!(receipt["exit_code"], 0);
+}
+
+#[test]
+fn kill_unknown_job_id_is_a_clear_error() {
+    let mut registry = JobRegistry::new();
+    let response = registry.kill(&kill_request("job-99999"));
+    assert_eq!(response["ok"], Value::Bool(false));
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("不存在"), "报错要指明不存在: {error}");
+    assert!(error.contains("job-99999"), "报错要带上原始 id: {error}");
+    // 与 job_output 同形状：只有 id/ok/error 三个字段
+    assert_eq!(response["id"], 3);
+}
+
+#[test]
+fn kill_malformed_job_id_is_a_clear_error() {
+    let mut registry = JobRegistry::new();
+    let response = registry.kill(&kill_request("not-a-job"));
+    assert_eq!(response["ok"], Value::Bool(false));
+    assert!(response["error"].as_str().unwrap().contains("格式"));
+}
+
+#[test]
+fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
+    let _guard = spawn_lock();
+    let mut registry = JobRegistry::new();
+    // 1) 已有输出时传 wait_ms 也应立刻返回（不空等 200ms 防抖或 5000ms 上限）
+    let start1 = registry.start(&start_request("echo ready-now; sleep 10", 4096));
+    let id1 = start1["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let probe = registry.output(&output_request(&id1, Some(0), 4096));
+        if probe["output"].as_str().unwrap_or("").contains("ready-now") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let t0 = Instant::now();
+    let immediate = registry.output(&JobOutputRequest {
+        id: 10,
+        job_id: Some(id1.clone()),
+        offset: Some(0),
+        max_output_bytes: 4096,
+        wait_ms: Some(5_000),
+        wait_for_exit: false,
+        scope: None,
+    });
+    assert!(
+        t0.elapsed() < Duration::from_millis(150),
+        "已有新字节时不应进入防抖等待，实际耗时 {:?}",
+        t0.elapsed()
+    );
+    assert!(immediate["output"].as_str().unwrap().contains("ready-now"));
+    registry.kill(&kill_request(&id1));
+
+    // 2) 尚无输出时进入等待，任务提前退出立即唤醒
+    let start2 = registry.start(&start_request("sleep 0.25; echo wake-exit", 4096));
+    let id2 = start2["job_id"].as_str().unwrap().to_string();
+    let t1 = Instant::now();
+    let woke = registry.output(&JobOutputRequest {
+        id: 11,
+        job_id: Some(id2),
+        offset: Some(0),
+        max_output_bytes: 4096,
+        wait_ms: Some(5_000),
+        wait_for_exit: false,
+        scope: None,
+    });
+    assert_eq!(woke["status"], "exited");
+    assert_eq!(woke["exit_code"], 0);
+    assert!(woke["output"].as_str().unwrap().contains("wake-exit"));
+    assert!(t1.elapsed() < Duration::from_secs(3));
+
+    // 3) wait_for_exit=true 不被中途输出提前打断，等到任务退出后一次返回全量输出
+    let start3 = registry.start(&start_request("echo part-1; sleep 0.5; echo part-2", 4096));
+    let id3 = start3["job_id"].as_str().unwrap().to_string();
+    let waited = registry.output(&JobOutputRequest {
+        id: 12,
+        job_id: Some(id3.clone()),
+        offset: Some(0),
+        max_output_bytes: 4096,
+        wait_ms: Some(5_000),
+        wait_for_exit: true,
+        scope: None,
+    });
+    assert_eq!(waited["status"], "exited");
+    assert_eq!(waited["exit_code"], 0);
+    let out3 = waited["output"].as_str().unwrap();
+    assert!(out3.contains("part-1") && out3.contains("part-2"));
+    let elapsed3 = waited["elapsed_ms"]
+        .as_u64()
+        .expect("job_output 应返回 elapsed_ms");
+    assert!(elapsed3 >= 400, "sleep 0.5 后 elapsed_ms 应 >= 400，实际 {elapsed3}");
+    thread::sleep(Duration::from_millis(60));
+    let reread = registry.output(&output_request(&id3, Some(0), 4096));
+    assert_eq!(
+        reread["elapsed_ms"].as_u64(),
+        Some(elapsed3),
+        "退出后 elapsed_ms 应冻结，不随时间继续增长"
+    );
+}
+
+#[test]
+fn wait_for_job_progress_wakes_immediately_on_cancel() {
+    struct KillOnDrop(String);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = handle_kill(&kill_request(&self.0));
+        }
+    }
+
+    let _guard = spawn_lock();
+    let started = handle_start(&start_request("sleep 10", 4096));
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    let _cleanup = KillOnDrop(job_id.clone());
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = std::sync::Arc::clone(&cancel);
+    let trigger = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        cancel_trigger.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let started_wait = Instant::now();
+    let resp = handle_output(
+        &JobOutputRequest {
+            id: 99,
+            job_id: Some(job_id.clone()),
+            offset: Some(0),
+            max_output_bytes: 4096,
+            wait_ms: Some(5_000),
+            wait_for_exit: true,
+            scope: None,
+        },
+        &cancel,
+    );
+    let elapsed = started_wait.elapsed();
+    trigger.join().unwrap();
+
+    assert_eq!(resp["ok"], true);
+    assert_eq!(
+        resp["status"], "running",
+        "应由 cancel 令牌唤醒返回仍在运行状态，而非子进程异常提前退出"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "cancel 置位后 wait_for_job_progress 应立即唤醒而不死等 5 秒，实际耗时 {elapsed:?}"
+    );
+}
+
+#[test]
+fn redact_command_summary_masks_secrets_and_authorization() {
+    let s1 = redact_command_summary("TOKEN=super-secret-value   sleep\n3");
+    assert!(!s1.contains("super-secret-value"));
+    assert!(s1.contains("TOKEN=[REDACTED]"));
+    assert!(s1.contains("sleep 3"));
+
+    let s2 = redact_command_summary("curl -H 'Authorization: Bearer tok_xyz_999' https://example.com");
+    assert!(!s2.to_ascii_lowercase().contains("authorization"));
+    assert!(!s2.contains("tok_xyz_999"));
+    assert!(s2.contains("[REDACTED]"));
+
+    let s_flags = redact_command_summary("cli --token sec_flag_1 --password sec_pwd_2 -u admin:pass3");
+    assert!(!s_flags.contains("sec_flag_1"));
+    assert!(!s_flags.contains("sec_pwd_2"));
+    assert!(!s_flags.contains("admin:pass3"));
+
+    let s_url = redact_command_summary("curl https://alice:secret4@example.com/api");
+    assert!(!s_url.contains("alice:secret4"));
+    assert!(s_url.contains("https://[REDACTED]@example.com/api"));
+
+    // 路径中的 @ 不属于 authority 凭证段，不应被误脱敏
+    let s_url_path_at = redact_command_summary("curl https://example.com/u/a@b");
+    assert_eq!(s_url_path_at, "curl https://example.com/u/a@b");
+
+    let long_cmd = "echo ".to_string() + &"a".repeat(120);
+    let s3 = redact_command_summary(&long_cmd);
+    assert!(s3.ends_with("..."));
+    assert!(s3.chars().count() <= 83);
+}

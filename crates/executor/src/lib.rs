@@ -54,14 +54,6 @@ pub fn truncate_middle_utf8(s: &str, max_bytes: usize) -> String {
     string::truncate_middle_utf8(s, max_bytes)
 }
 
-#[cfg(test)]
-use runtime::is_control_request;
-#[cfg(test)]
-use shell_ops::{
-    augment_unix_path, build_shell_command, extract_probed_path, has_pwsh_named_block,
-    unix_utf8_lang_fallback, wrap_pwsh_command,
-};
-
 pub(crate) fn error_response(id: Option<u64>, message: impl Into<String>) -> Value {
     let raw = message.into();
     let bounded = string::truncate_middle_utf8(&raw, string::MAX_ERROR_BYTES);
@@ -196,5 +188,4 @@ pub fn run_stdio_main() {
 }
 
 #[cfg(test)]
-#[path = "main_tests.rs"]
-mod tests;
+mod main_tests;
