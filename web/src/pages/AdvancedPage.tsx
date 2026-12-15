@@ -234,11 +234,18 @@ export function AdvancedPage({
 
   return (
     <div
-      className={useExternalHead ? "st-stage-body st-stage-in" : "st-page-container"}
-      style={active ? undefined : { display: "none" }}
+      className={useExternalHead ? "st-stage-body" : "st-page-container"}
+      style={!useExternalHead && !active ? { display: "none" } : undefined}
     >
-      {active && headMetaSlot && createPortal(headMetaContent, headMetaSlot)}
-      {active && headActionsSlot && createPortal(headActionsContent, headActionsSlot)}
+      {active &&
+        headMetaSlot &&
+        createPortal(<div className="nx-row vgo-fade-in">{headMetaContent}</div>, headMetaSlot)}
+      {active &&
+        headActionsSlot &&
+        createPortal(
+          <div className="nx-row vgo-fade-in">{headActionsContent}</div>,
+          headActionsSlot
+        )}
 
       {!useExternalHead && (
         <PageHead

@@ -1,14 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiDelete, apiGet, apiPost, formatRelativeTime } from "../lib/api";
-import type {
-  KnockItem,
-  NodeGrantItem,
-  NodeItem,
-  NodesSnapshot,
-  PairCodePayload,
-  StatusPayload,
-} from "../lib/api";
+import type { KnockItem, NodeItem, NodesSnapshot, StatusPayload } from "../lib/api";
 import {
   IconCheck,
   IconEdit,
@@ -22,51 +15,13 @@ import {
   Button,
   CodeTag,
   ConfirmDialog,
-  CopyButton,
-  Modal,
   PageHead,
-  Segmented,
-  SettingRow,
   StatusIndicator,
-  Switch,
   TableCard,
-  TextInput,
   useToast,
 } from "../components/ui";
-import { RemoteDirBrowserModal } from "../components/RemoteDirBrowserModal";
-
-type PairTab = "code" | "lan";
-type InstallOs = "windows" | "macos" | "linux";
-type InstallArch = "x86_64" | "aarch64";
-
-function formatPath(p: string): string {
-  const s = p.replace(/\\/g, "/");
-  if (/^[A-Za-z]:$/.test(s)) {
-    return `${s}/`;
-  }
-  return s;
-}
-
-function detectClientOs(): InstallOs {
-  if (typeof navigator === "undefined") return "windows";
-  const ua = navigator.userAgent;
-  if (/Mac/i.test(ua)) return "macos";
-  if (/Linux/i.test(ua) && !/Android/i.test(ua)) return "linux";
-  return "windows";
-}
-
-function detectClientArch(): InstallArch {
-  if (typeof navigator === "undefined") return "x86_64";
-  const ua = navigator.userAgent;
-  if (/ARM64|aarch64|Apple/i.test(ua) && /Mac|ARM64|aarch64/i.test(ua)) {
-    return /Mac/i.test(ua) && !/Intel/i.test(ua)
-      ? "aarch64"
-      : /ARM64|aarch64/i.test(ua)
-        ? "aarch64"
-        : "x86_64";
-  }
-  return "x86_64";
-}
+import { AddNodeModal } from "../features/nodes/AddNodeModal";
+import { EditNodeGrantsModal } from "../features/nodes/EditNodeGrantsModal";
 
 export function NodesPage({
   active = true,
@@ -93,29 +48,8 @@ export function NodesPage({
     lanUrls: [],
   });
   const [loading, setLoading] = useState(false);
-
-  // 添加设备节点弹窗
   const [addOpen, setAddOpen] = useState(false);
-  const [pairTab, setPairTab] = useState<PairTab>("code");
-  const [installOs, setInstallOs] = useState<InstallOs>(detectClientOs);
-  const [installArch, setInstallArch] = useState<InstallArch>(detectClientArch);
-  const [pairLabel, setPairLabel] = useState("");
-  const [pairData, setPairData] = useState<PairCodePayload | null>(null);
-  const [pairLoading, setPairLoading] = useState(false);
-  const lastIssuedLabelRef = useRef<string>("");
-
-  // 编辑节点与目录白名单弹窗
-  const [editNode, setEditNode] = useState<{
-    node: NodeItem;
-    label: string;
-    restricted: boolean;
-    grants: NodeGrantItem[];
-    newPath: string;
-    newReadonly: boolean;
-    saving: boolean;
-  } | null>(null);
-
-  const [browseForEdit, setBrowseForEdit] = useState(false);
+  const [editingNode, setEditingNode] = useState<NodeItem | null>(null);
   const [deleteNode, setDeleteNode] = useState<NodeItem | null>(null);
   const [knockBusyId, setKnockBusyId] = useState<string | null>(null);
 
@@ -142,10 +76,10 @@ export function NodesPage({
 
   useEffect(() => {
     if (!active) return;
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       void loadNodes(true);
     }, 4000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [active, loadNodes]);
 
   const hasKnocks = snapshot.knocks.length > 0;
@@ -154,43 +88,6 @@ export function NodesPage({
       onFusedChange?.(!hasKnocks);
     }
   }, [active, hasKnocks, onFusedChange]);
-
-  const issuePairCode = useCallback(
-    async (customLabel?: string) => {
-      const normalized = customLabel?.trim() || "";
-      lastIssuedLabelRef.current = normalized;
-      setPairLoading(true);
-      try {
-        const res = await apiPost<PairCodePayload>("/api/nodes/pair-code", {
-          label: normalized || undefined,
-        });
-        setPairData(res);
-      } catch (err) {
-        toast((err as Error).message, "error");
-      } finally {
-        setPairLoading(false);
-      }
-    },
-    [toast]
-  );
-
-  useEffect(() => {
-    if (!addOpen || pairTab !== "code") return;
-    const normalized = pairLabel.trim();
-    if (normalized === lastIssuedLabelRef.current) return;
-    const timer = setTimeout(() => {
-      void issuePairCode(normalized);
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [addOpen, pairTab, pairLabel, issuePairCode]);
-
-  const openAddModal = () => {
-    setAddOpen(true);
-    setPairTab("code");
-    setPairLabel("");
-    lastIssuedLabelRef.current = "";
-    void issuePairCode("");
-  };
 
   const handleApproveKnock = async (k: KnockItem) => {
     setKnockBusyId(k.id);
@@ -219,57 +116,6 @@ export function NodesPage({
     }
   };
 
-  const openEditModal = (node: NodeItem) => {
-    setEditNode({
-      node,
-      label: node.label,
-      restricted: Boolean(node.restricted),
-      grants: (node.grants ?? []).map((g) => ({
-        ...g,
-        path: formatPath(g.path),
-      })),
-      newPath: "",
-      newReadonly: false,
-      saving: false,
-    });
-  };
-
-  const handleAddGrant = () => {
-    if (!editNode) return;
-    const cleaned = formatPath(editNode.newPath.trim());
-    if (!cleaned) {
-      toast("请填写或浏览要授权的节点目录路径", "error");
-      return;
-    }
-    if (editNode.grants.some((g) => g.path.toLowerCase() === cleaned.toLowerCase())) {
-      toast("该目录已在授权列表中", "info");
-      return;
-    }
-    setEditNode({
-      ...editNode,
-      grants: [...editNode.grants, { path: cleaned, readonly: editNode.newReadonly }],
-      newPath: "",
-    });
-  };
-
-  const handleSaveNode = async () => {
-    if (!editNode || editNode.saving) return;
-    setEditNode({ ...editNode, saving: true });
-    try {
-      await apiPost(`/api/nodes/${encodeURIComponent(editNode.node.id)}/update`, {
-        label: editNode.label.trim() || editNode.node.id,
-        restricted: editNode.restricted,
-        grants: editNode.grants,
-      });
-      toast("节点设置已更新", "success");
-      setEditNode(null);
-      await loadNodes(true);
-    } catch (err) {
-      toast((err as Error).message, "error");
-      setEditNode((prev) => (prev ? { ...prev, saving: false } : null));
-    }
-  };
-
   const handleDeleteNode = async () => {
     if (!deleteNode) return;
     const target = deleteNode;
@@ -289,27 +135,6 @@ export function NodesPage({
   const totalOnline = onlineCount + (execOk ? 1 : 0);
   const totalDevices = snapshot.nodes.length + 1;
   const mcpPort = status?.service.port ?? 8787;
-  const browserHost = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
-  const browserIsLan =
-    Boolean(browserHost) &&
-    browserHost !== "localhost" &&
-    browserHost !== "127.0.0.1" &&
-    browserHost !== "::1" &&
-    browserHost !== "[::1]";
-  const hubIsNonLoopback =
-    Boolean(snapshot.hubUrl) &&
-    !/(^https?:\/\/)(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(snapshot.hubUrl);
-  const detectedLanUrl =
-    snapshot.lanUrls[0] ||
-    (browserIsLan ? `http://${browserHost}:${mcpPort}` : "") ||
-    (hubIsNonLoopback ? snapshot.hubUrl : "");
-  const lanCmdBaseUrl = detectedLanUrl || `http://<本机局域网IP>:${mcpPort}`;
-  const lanDownloadBaseUrl = detectedLanUrl || `http://127.0.0.1:${mcpPort}`;
-  const maskedPairCode = pairData?.code
-    ? pairData.code.length > 18
-      ? `${pairData.code.slice(0, 10)}…${pairData.code.slice(-6)}`
-      : pairData.code
-    : "正在签发…";
 
   const headMetaContent = (
     <span className="nx-muted">
@@ -329,7 +154,7 @@ export function NodesPage({
         <IconRefresh size={15} className={loading ? "is-spinning" : ""} />
         刷新
       </Button>
-      <Button variant="primary" onClick={openAddModal}>
+      <Button variant="primary" onClick={() => setAddOpen(true)}>
         <IconPlus size={16} />
         添加设备
       </Button>
@@ -340,11 +165,18 @@ export function NodesPage({
 
   return (
     <div
-      className={useExternalHead ? "st-stage-body st-stage-in" : "st-page-container"}
-      style={active ? undefined : { display: "none" }}
+      className={useExternalHead ? "st-stage-body" : "st-page-container"}
+      style={!useExternalHead && !active ? { display: "none" } : undefined}
     >
-      {active && headMetaSlot && createPortal(headMetaContent, headMetaSlot)}
-      {active && headActionsSlot && createPortal(headActionsContent, headActionsSlot)}
+      {active &&
+        headMetaSlot &&
+        createPortal(<div className="nx-row vgo-fade-in">{headMetaContent}</div>, headMetaSlot)}
+      {active &&
+        headActionsSlot &&
+        createPortal(
+          <div className="nx-row vgo-fade-in">{headActionsContent}</div>,
+          headActionsSlot
+        )}
 
       {!useExternalHead && (
         <PageHead
@@ -359,7 +191,6 @@ export function NodesPage({
         />
       )}
 
-      {/* 局域网免码敲门提醒条（置于顶栏下方，永不顶飞 64px 顶栏对齐线） */}
       {snapshot.knocks.map((k) => {
         const busy = knockBusyId === k.id;
         return (
@@ -400,7 +231,6 @@ export function NodesPage({
         );
       })}
 
-      {/* study 3.0 标准零边距数据表 (.st-table-card) */}
       <TableCard fusedTop={!hasKnocks}>
         <div className="st-table-wrap">
           <table className="st-table">
@@ -425,11 +255,7 @@ export function NodesPage({
                 <td>
                   <StatusIndicator
                     tone={execOk ? "success" : "error"}
-                    label={
-                      execOk
-                        ? `在线 · ${status?.executor?.ms ?? 0}ms`
-                        : "执行器异常"
-                    }
+                    label={execOk ? `在线 · ${status?.executor?.ms ?? 0}ms` : "执行器异常"}
                   />
                 </td>
                 <td>
@@ -465,9 +291,7 @@ export function NodesPage({
                     <td>
                       <div className="nx-row" style={{ gap: 8 }}>
                         <span className="nx-strong">{node.label || node.id}</span>
-                        {node.label && node.label !== node.id && (
-                          <CodeTag>{node.id}</CodeTag>
-                        )}
+                        {node.label && node.label !== node.id && <CodeTag>{node.id}</CodeTag>}
                       </div>
                     </td>
                     <td>
@@ -504,7 +328,7 @@ export function NodesPage({
                         <Button
                           size="xs"
                           variant="ghost"
-                          onClick={() => openEditModal(node)}
+                          onClick={() => setEditingNode(node)}
                         >
                           <IconEdit size={13} />
                           设置
@@ -530,378 +354,26 @@ export function NodesPage({
         {snapshot.nodes.length === 0 && (
           <div className="st-table-foot-hint">
             <span>尚未接入其他电脑 · 支持同局域网免码自动发现，或跨网一次性配对码接入</span>
-            <button type="button" className="st-cell-link" onClick={openAddModal}>
+            <button type="button" className="st-cell-link" onClick={() => setAddOpen(true)}>
               添加第一台远端设备
             </button>
           </div>
         )}
       </TableCard>
 
-      {/* 添加设备节点弹窗（study 3.0 扁平无套娃弹窗结构） */}
-      <Modal
+      <AddNodeModal
         open={addOpen}
-        width={560}
-        title="添加设备节点"
+        mcpPort={mcpPort}
+        hubUrl={snapshot.hubUrl}
+        lanUrls={snapshot.lanUrls}
         onClose={() => setAddOpen(false)}
-      >
-        <div className="nx-row-between">
-          <Segmented
-            size="sm"
-            value={pairTab}
-            onChange={setPairTab}
-            options={[
-              { value: "code", label: "跨网配对接入" },
-              { value: "lan", label: "局域网免码接入" },
-            ]}
-          />
-          <Segmented
-            size="sm"
-            value={installOs}
-            onChange={(os) => {
-              setInstallOs(os);
-              if (os === "macos") setInstallArch("aarch64");
-              else if (os === "windows") setInstallArch("x86_64");
-            }}
-            options={[
-              { value: "windows", label: "Windows" },
-              { value: "macos", label: "macOS" },
-              { value: "linux", label: "Linux" },
-            ]}
-          />
-        </div>
+      />
 
-        {pairTab === "code" ? (
-          <>
-            <div className="vgo-field">
-              <label className="vgo-field-label" htmlFor="pair-label-input">
-                预设设备备注名（可选）
-              </label>
-              <div className="nx-row" style={{ flexWrap: "nowrap" }}>
-                <div className="nx-flex-1">
-                  <TextInput
-                    id="pair-label-input"
-                    autoFocus
-                    size="sm"
-                    value={pairLabel}
-                    onChange={setPairLabel}
-                    placeholder="例如：书房台式机 / MacBook Pro"
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                        e.preventDefault();
-                        void issuePairCode(pairLabel);
-                      }
-                    }}
-                  />
-                </div>
-                <Button
-                  size="sm"
-                  disabled={pairLoading}
-                  title="重新签发一次性配对码"
-                  onClick={() => void issuePairCode(pairLabel)}
-                >
-                  <IconRefresh size={14} className={pairLoading ? "is-spinning" : ""} />
-                  换码
-                </Button>
-              </div>
-            </div>
-
-            <div className="vgo-field">
-              <div className="nx-row-between">
-                <div className="nx-row" style={{ gap: 6 }}>
-                  <span className="vgo-field-label">
-                    {installOs === "windows" ? "PowerShell 一行安装命令" : "终端一行安装命令"}
-                  </span>
-                  <Badge tone="success">推荐</Badge>
-                </div>
-                <CopyButton
-                  size="xs"
-                  variant="tonal"
-                  label="复制命令"
-                  text={
-                    installOs === "windows"
-                      ? pairData?.installWin || ""
-                      : pairData?.installUnix || ""
-                  }
-                />
-              </div>
-              <pre className="st-code-block">
-                {pairLoading
-                  ? "正在生成安装命令…"
-                  : installOs === "windows"
-                    ? pairData?.installWin || "-"
-                    : pairData?.installUnix || "-"}
-              </pre>
-              <p className="st-dlg-tip">
-                自动拉取客户端（SHA-256 校验）、兑换配对凭证并注册开机静默自启。
-              </p>
-            </div>
-
-            <div className="st-dlg-divider-list">
-              <SettingRow
-                title="免命令行双击运行"
-                desc="自动复制配对码并下载单文件客户端，双击即可自动识码常驻"
-              >
-                <Segmented
-                  size="sm"
-                  value={installArch}
-                  onChange={setInstallArch}
-                  options={[
-                    { value: "x86_64", label: "x64" },
-                    { value: "aarch64", label: "ARM64" },
-                  ]}
-                />
-                {pairData?.downloadUrl && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() => {
-                      if (pairData.code && navigator.clipboard) {
-                        void navigator.clipboard.writeText(pairData.code);
-                      }
-                      const sep = pairData.downloadUrl!.includes("?") ? "&" : "?";
-                      window.open(
-                        `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`,
-                        "_blank",
-                        "noopener"
-                      );
-                      toast("已复制配对码并开始下载客户端", "success");
-                    }}
-                  >
-                    复制并下载
-                  </Button>
-                )}
-              </SettingRow>
-
-              <SettingRow
-                title="已有客户端？"
-                desc={`一次性配对码：${maskedPairCode}`}
-              >
-                <CopyButton size="xs" text={pairData?.code ?? ""} label="仅复制配对码" />
-              </SettingRow>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="vgo-field">
-              <div className="nx-row-between">
-                <span className="vgo-field-label">
-                  {installOs === "windows" ? "PowerShell 局域网免码安装" : "终端局域网免码安装"}
-                </span>
-                <CopyButton
-                  size="xs"
-                  variant="tonal"
-                  label="复制命令"
-                  text={
-                    installOs === "windows"
-                      ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
-                      : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`
-                  }
-                />
-              </div>
-              <pre className="st-code-block">
-                {installOs === "windows"
-                  ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
-                  : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`}
-              </pre>
-              <p className="st-dlg-tip">
-                在同局域网电脑执行后自动发现主控并敲门，随后在本页顶部点击「允许接入」即可。
-              </p>
-            </div>
-
-            <div className="st-dlg-divider-list">
-              <SettingRow
-                title="免命令行双击运行"
-                desc="下载单文件客户端放到局域网电脑双击，经 UDP 广播毫秒级自动发现主控"
-              >
-                <Segmented
-                  size="sm"
-                  value={installArch}
-                  onChange={setInstallArch}
-                  options={[
-                    { value: "x86_64", label: "x64" },
-                    { value: "aarch64", label: "ARM64" },
-                  ]}
-                />
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => {
-                    window.open(
-                      `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`,
-                      "_blank",
-                      "noopener"
-                    );
-                  }}
-                >
-                  下载客户端
-                </Button>
-              </SettingRow>
-            </div>
-          </>
-        )}
-      </Modal>
-
-      {/* 编辑节点与目录白名单弹窗 */}
-      <Modal
-        open={Boolean(editNode)}
-        width={540}
-        title={`节点设置 · ${editNode?.node.id ?? ""}`}
-        onClose={() => setEditNode(null)}
-        footer={
-          <>
-            <Button size="sm" onClick={() => setEditNode(null)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={editNode?.saving}
-              onClick={() => void handleSaveNode()}
-            >
-              {editNode?.saving ? "保存中…" : "保存"}
-            </Button>
-          </>
-        }
-      >
-        {editNode && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSaveNode();
-            }}
-          >
-            <div className="vgo-field">
-              <label className="vgo-field-label" htmlFor="edit-node-label-input">
-                设备显示名称
-              </label>
-              <TextInput
-                id="edit-node-label-input"
-                autoFocus
-                selectOnFocus
-                size="sm"
-                value={editNode.label}
-                onChange={(val) => setEditNode({ ...editNode, label: val })}
-                placeholder="例如：客厅 Mac Studio"
-              />
-            </div>
-
-            <SettingRow
-              title="启用节点目录白名单限制"
-              desc="开启后仅允许主控访问下方授权列表内的目录；关闭时按项目沙箱根隔离"
-            >
-              <Switch
-                checked={editNode.restricted}
-                label="启用节点目录白名单限制"
-                onChange={(next) => setEditNode({ ...editNode, restricted: next })}
-              />
-            </SettingRow>
-
-            {editNode.restricted && (
-              <div className="nx-stack">
-                <div className="vgo-field">
-                  <label className="vgo-field-label" htmlFor="edit-node-grant-input">
-                    新增授权目录
-                  </label>
-                  <div className="nx-row" style={{ flexWrap: "nowrap" }}>
-                    <div className="nx-flex-1">
-                      <TextInput
-                        id="edit-node-grant-input"
-                        mono
-                        size="sm"
-                        value={editNode.newPath}
-                        onChange={(val) => setEditNode({ ...editNode, newPath: val })}
-                        placeholder="D:/Workspace 或 /home/dev/projects"
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                            e.preventDefault();
-                            if (editNode.newPath.trim()) {
-                              handleAddGrant();
-                            } else {
-                              void handleSaveNode();
-                            }
-                          }
-                        }}
-                      />
-                    </div>
-                    {editNode.node.online && (
-                      <Button size="sm" onClick={() => setBrowseForEdit(true)}>
-                        浏览
-                      </Button>
-                    )}
-                    <Button
-                      size="sm"
-                      variant={editNode.newReadonly ? "tonal" : "standard"}
-                      onClick={() =>
-                        setEditNode({ ...editNode, newReadonly: !editNode.newReadonly })
-                      }
-                    >
-                      {editNode.newReadonly ? "只读" : "读写"}
-                    </Button>
-                    <Button size="sm" variant="primary" onClick={handleAddGrant}>
-                      添加
-                    </Button>
-                  </div>
-                </div>
-
-                {editNode.grants.length === 0 ? (
-                  <p className="st-dlg-tip">
-                    尚未添加授权目录（当前将拒绝一切文件与命令访问）
-                  </p>
-                ) : (
-                  <div className="vgo-list">
-                    {editNode.grants.map((g, idx) => (
-                      <div key={g.path} className="vgo-list-row">
-                        <CodeTag>{g.path}</CodeTag>
-                        <div className="nx-row">
-                          <Button
-                            size="xs"
-                            variant={g.readonly ? "tonal" : "standard"}
-                            onClick={() => {
-                              const next = [...editNode.grants];
-                              next[idx] = { ...g, readonly: !g.readonly };
-                              setEditNode({ ...editNode, grants: next });
-                            }}
-                          >
-                            {g.readonly ? "只读" : "读写"}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="vgo-btn--hover-danger"
-                            onClick={() =>
-                              setEditNode({
-                                ...editNode,
-                                grants: editNode.grants.filter((_, i) => i !== idx),
-                              })
-                            }
-                          >
-                            <IconTrash size={14} />
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-            <button type="submit" hidden aria-hidden="true" />
-          </form>
-        )}
-      </Modal>
-
-      {editNode && (
-        <RemoteDirBrowserModal
-          open={browseForEdit}
-          nodeId={editNode.node.id}
-          nodeLabel={editNode.label || editNode.node.id}
-          initialPath={editNode.newPath}
-          bypassGrants
-          onSelect={(picked) =>
-            setEditNode((prev) => (prev ? { ...prev, newPath: picked } : null))
-          }
-          onClose={() => setBrowseForEdit(false)}
-        />
-      )}
+      <EditNodeGrantsModal
+        node={editingNode}
+        onClose={() => setEditingNode(null)}
+        onSaved={() => loadNodes(true)}
+      />
 
       <ConfirmDialog
         open={Boolean(deleteNode)}

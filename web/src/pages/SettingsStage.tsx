@@ -1,0 +1,102 @@
+import { useEffect, useState } from "react";
+import type { StatusPayload } from "../lib/api";
+import {
+  PageHead,
+  Segmented,
+  TabKeepAlivePanel,
+  useTabDirection,
+} from "../components/ui";
+import {
+  SETTINGS_TABS,
+  SETTINGS_TAB_ORDER,
+  type SettingsSubTab,
+} from "../features/workspace/workspaceTypes";
+import { AccessPage } from "./AccessPage";
+import { AdvancedPage } from "./AdvancedPage";
+import { NodesPage } from "./NodesPage";
+
+export interface SettingsStageProps {
+  initialSettingsTab: SettingsSubTab;
+  settingsTab: SettingsSubTab;
+  setSettingsTab: (tab: SettingsSubTab) => void;
+  status: StatusPayload | null;
+  onRefreshStatus: () => void;
+}
+
+export function SettingsStage({
+  initialSettingsTab,
+  settingsTab,
+  setSettingsTab,
+  status,
+  onRefreshStatus,
+}: SettingsStageProps) {
+  const [settingsMetaSlot, setSettingsMetaSlot] = useState<HTMLDivElement | null>(null);
+  const [settingsActionsSlot, setSettingsActionsSlot] = useState<HTMLDivElement | null>(null);
+  const [nodesHeadFused, setNodesHeadFused] = useState(true);
+  const [visitedSettingsTabs, setVisitedSettingsTabs] = useState<Record<SettingsSubTab, boolean>>(
+    () => ({
+      nodes: initialSettingsTab === "nodes",
+      access: initialSettingsTab === "access",
+      advanced: initialSettingsTab === "advanced",
+    })
+  );
+  const settingsDir = useTabDirection(settingsTab, SETTINGS_TAB_ORDER);
+
+  useEffect(() => {
+    setVisitedSettingsTabs((prev) =>
+      prev[settingsTab] ? prev : { ...prev, [settingsTab]: true }
+    );
+  }, [settingsTab]);
+
+  return (
+    <div className="st-page-container">
+      <PageHead
+        fused={settingsTab === "nodes" && nodesHeadFused}
+        meta={
+          <>
+            <Segmented
+              value={settingsTab}
+              options={SETTINGS_TABS}
+              onChange={(v) => setSettingsTab(v as SettingsSubTab)}
+            />
+            <div ref={setSettingsMetaSlot} className="st-head-slot-meta" />
+          </>
+        }
+        actions={<div ref={setSettingsActionsSlot} className="st-page-head__actions" />}
+      />
+      {(visitedSettingsTabs.nodes || settingsTab === "nodes") && (
+        <TabKeepAlivePanel active={settingsTab === "nodes"} dir={settingsDir}>
+          <NodesPage
+            active={settingsTab === "nodes"}
+            status={status}
+            onRefresh={onRefreshStatus}
+            headMetaSlot={settingsMetaSlot}
+            headActionsSlot={settingsActionsSlot}
+            onFusedChange={setNodesHeadFused}
+          />
+        </TabKeepAlivePanel>
+      )}
+      {(visitedSettingsTabs.access || settingsTab === "access") && (
+        <TabKeepAlivePanel active={settingsTab === "access"} dir={settingsDir}>
+          <AccessPage
+            active={settingsTab === "access"}
+            status={status}
+            onRefresh={onRefreshStatus}
+            headMetaSlot={settingsMetaSlot}
+            headActionsSlot={settingsActionsSlot}
+          />
+        </TabKeepAlivePanel>
+      )}
+      {(visitedSettingsTabs.advanced || settingsTab === "advanced") && (
+        <TabKeepAlivePanel active={settingsTab === "advanced"} dir={settingsDir}>
+          <AdvancedPage
+            active={settingsTab === "advanced"}
+            onRefresh={onRefreshStatus}
+            headMetaSlot={settingsMetaSlot}
+            headActionsSlot={settingsActionsSlot}
+          />
+        </TabKeepAlivePanel>
+      )}
+    </div>
+  );
+}
