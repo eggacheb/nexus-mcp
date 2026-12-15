@@ -293,12 +293,15 @@ export function CommandApprovalModal({
               </div>
             </div>
 
-            <ShellCode
-              code={current.command}
-              label="待确认的完整命令（敏感凭据已脱敏）"
-              copyable
-              maxHeight={220}
-            />
+            <div className="appr-cmd-section">
+              <ShellCode
+                frameless
+                code={current.command}
+                label="待确认的完整命令（敏感凭据已脱敏）"
+                copyable
+                maxHeight={220}
+              />
+            </div>
 
             <div className="appr-note-row">
               <TextInput

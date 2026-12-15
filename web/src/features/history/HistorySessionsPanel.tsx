@@ -195,13 +195,15 @@ export function HistorySessionsPanel({
       ) : (
         <div className="hist-bucket-stack">
           {buckets.map((bucket) => (
-            <section key={bucket.key} className="hist-bucket">
-              <div className="hist-bucket__head">
-                <span className="hist-bucket__title">{bucket.label}</span>
-                <span className="hist-bucket__count">{bucket.items.length}</span>
+            <section key={bucket.key} className="st-group-section">
+              <div className="st-group-label">
+                <span className="st-group-label__left">
+                  <span>{bucket.label}</span>
+                  <span className="st-group-count">{bucket.items.length}</span>
+                </span>
               </div>
 
-              <div className="hist-card-list">
+              <div className="st-group-card hist-group-card">
                 {bucket.items.map((s) => {
                   const title = resolveSessionTitle(s);
                   const pinned = isSessionPinned(s);

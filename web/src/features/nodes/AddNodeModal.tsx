@@ -234,7 +234,11 @@ export function AddNodeModal({
                   }
                 />
               </div>
-              <pre key={installOs} className="st-code-block vgo-fade-in">
+              <pre
+                key={installOs}
+                className="st-code-block vgo-fade-in"
+                style={{ border: 0, background: "var(--vgo-surface2)" }}
+              >
                 {pairLoading
                   ? "正在生成安装命令…"
                   : installOs === "windows"
@@ -305,7 +309,11 @@ export function AddNodeModal({
                   }
                 />
               </div>
-              <pre key={installOs} className="st-code-block vgo-fade-in">
+              <pre
+                key={installOs}
+                className="st-code-block vgo-fade-in"
+                style={{ border: 0, background: "var(--vgo-surface2)" }}
+              >
                 {installOs === "windows"
                   ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
                   : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`}

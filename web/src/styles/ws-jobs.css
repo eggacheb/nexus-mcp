@@ -1,5 +1,6 @@
 /* ============================================================================
- * Background Processes & Subagent Collaboration Workbench (SSO 3.0 Hierarchy)
+ * Background Processes & Subagent Collaboration Workbench
+ * Scheme A — Single Aggregated Card + 1px Hairline Rows + Frameless Flush Stream
  * ============================================================================ */
 
 @keyframes ws-live-breathe {
@@ -74,7 +75,7 @@
 .job-fold-btn:hover { background: #e6ebf6; border-color: rgba(81, 101, 194, 0.25); color: #243152; }
 .job-fold-btn.is-open { background: rgba(81, 101, 194, 0.10); color: var(--vgo-primary, #5165c2); border-color: rgba(81, 101, 194, 0.28); }
 .job-fold-btn.is-open:hover { background: rgba(81, 101, 194, 0.16); border-color: rgba(81, 101, 194, 0.40); }
-.job-fold-btn:focus-visible, .job-drawer-foot-fold:focus-visible { outline: 2px solid var(--vgo-primary, #5165c2); outline-offset: 1px; }
+.job-fold-btn:focus-visible { outline: 2px solid var(--vgo-primary, #5165c2); outline-offset: 1px; }
 .job-fold-btn__caret { font-size: 11px; line-height: 1; }
 
 [data-theme="dark"] .job-fold-btn { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.14); color: var(--vgo-text2); }
@@ -82,206 +83,90 @@
 [data-theme="dark"] .job-fold-btn.is-open { background: rgba(81, 101, 194, 0.20); border-color: rgba(122, 144, 238, 0.38); color: #9db0ff; }
 [data-theme="dark"] .job-fold-btn.is-open:hover { background: rgba(81, 101, 194, 0.28); border-color: rgba(122, 144, 238, 0.50); }
 
-/* 3. Three-Layer Depth Hierarchy: Drawer Container, Sub-Panels & Foot Fold Pill */
-.job-drawer-rail {
+/* 3. Scheme A — Aggregated Hairline Job List Containers & Rows (Zero Nested Boxes) */
+.jobs-table-list,
+.ws-tool-feed.ws-jobs-feed {
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  min-width: 0;
+  padding: 0;
+  gap: 0;
+  background: transparent;
 }
 
-.job-cmd-panel > * {
-  border: 1px solid rgba(26, 36, 64, 0.12) !important;
-  border-radius: 9px !important;
-  background: #ffffff !important;
+.jobs-row-item,
+.ws-tool-card.ws-job-card,
+.ws-tool-card.ws-job-card.is-running,
+.ws-tool-card.ws-job-card.is-error {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  border-bottom: 1px solid var(--vgo-border);
   overflow: hidden;
 }
-.job-cmd-panel > * > :first-child {
-  background: #e8ecf5 !important;
-  border-bottom: 1px solid rgba(26, 36, 64, 0.10) !important;
-}
-.job-cmd-panel > * > :nth-child(2) { background: #ffffff !important; }
 
-[data-theme="dark"] .job-cmd-panel > * {
-  border-color: rgba(255, 255, 255, 0.11) !important;
-  background: #0d121f !important;
+.jobs-row-item:hover,
+.ws-tool-card.ws-job-card:hover {
+  border-color: var(--vgo-border);
 }
-[data-theme="dark"] .job-cmd-panel > * > :first-child {
-  background: rgba(255, 255, 255, 0.05) !important;
-  border-bottom-color: rgba(255, 255, 255, 0.08) !important;
-}
-[data-theme="dark"] .job-cmd-panel > * > :nth-child(2) { background: #0d121f !important; }
 
-.job-subpanel {
-  border: 1px solid rgba(26, 36, 64, 0.12);
-  border-radius: 9px;
-  background: #fbfcfe;
-  overflow: hidden;
+.jobs-row-item.is-open,
+.jobs-row-item.is-expanded,
+.ws-tool-card.ws-job-card.is-open,
+.ws-tool-card.ws-job-card.is-expanded,
+.ws-tool-card.ws-job-card.is-error.is-open,
+.ws-tool-card.ws-job-card.is-error.is-expanded {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--vgo-border);
+  box-shadow: none;
+  background: transparent;
 }
-[data-theme="dark"] .job-subpanel {
-  border-color: rgba(255, 255, 255, 0.11);
-  background: #0d121f;
+
+.jobs-row-item:last-child,
+.ws-tool-card.ws-job-card:last-child,
+.jobs-row-item.is-open:last-child,
+.jobs-row-item.is-expanded:last-child,
+.ws-tool-card.ws-job-card.is-open:last-child,
+.ws-tool-card.ws-job-card.is-expanded:last-child,
+.ws-tool-card.ws-job-card.is-error.is-open:last-child,
+.ws-tool-card.ws-job-card.is-error.is-expanded:last-child {
+  border-bottom: 0;
 }
-.job-subpanel__head {
+
+.jobs-row-item__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 6px 12px;
-  background: #e8ecf5;
-  border-bottom: 1px solid rgba(26, 36, 64, 0.10);
-}
-[data-theme="dark"] .job-subpanel__head {
-  background: rgba(255, 255, 255, 0.05);
-  border-bottom-color: rgba(255, 255, 255, 0.08);
-}
-.job-subpanel__title-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.job-subpanel__title { font-size: 12px; font-weight: 600; color: #3a4663; }
-[data-theme="dark"] .job-subpanel__title { color: var(--vgo-text2); }
-
-.job-subpanel__meta {
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: rgba(26, 36, 64, 0.07);
-  color: #4b5878;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 550;
-}
-[data-theme="dark"] .job-subpanel__meta {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--vgo-text2);
-}
-.job-subpanel__timeline { gap: 6px; }
-.job-subpanel__acts,
-.ws-job-drawer__acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-}
-
-.job-subpanel pre.st-code-block.job-term-pre,
-.job-subpanel pre.ws-job-pre.job-term-pre {
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: #fbfcfe;
-  color: var(--vgo-text);
-  padding: 11px 14px;
-}
-[data-theme="dark"] .job-subpanel pre.st-code-block.job-term-pre,
-[data-theme="dark"] .job-subpanel pre.ws-job-pre.job-term-pre {
-  background: #0d121f;
-}
-
-.job-drawer-foot-fold {
-  height: 25px;
-  width: auto;
-  align-self: center;
-  padding: 0 12px;
-  margin-top: 2px;
-  border-radius: 999px;
-  border: 1px solid transparent;
+  gap: 16px;
+  padding: 13px 20px;
   background: transparent;
-  color: var(--vgo-text3);
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 560;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
   cursor: pointer;
-  transition: background var(--vgo-fast) var(--vgo-ease), border-color var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
-}
-.job-drawer-foot-fold:hover {
-  border-color: rgba(81, 101, 194, 0.28);
-  background: rgba(81, 101, 194, 0.10);
-  color: var(--vgo-primary, #5165c2);
-}
-[data-theme="dark"] .job-drawer-foot-fold {
-  color: var(--vgo-text3);
-}
-[data-theme="dark"] .job-drawer-foot-fold:hover {
-  border-color: rgba(122, 144, 238, 0.36);
-  background: rgba(81, 101, 194, 0.20);
-  color: #9db0ff;
-}
-
-/* 4. Shared Card Elevation, Top Bar Hover & Drawer Well */
-.ws-tool-card.ws-job-card,
-.jobs-row-item {
-  position: relative;
-  background: #ffffff;
-  overflow: hidden;
-  transition: border-color var(--vgo-fast) var(--vgo-ease), box-shadow var(--vgo-fast) var(--vgo-ease);
-}
-[data-theme="dark"] .ws-tool-card.ws-job-card,
-[data-theme="dark"] .jobs-row-item { background: var(--vgo-surface); }
-
-.ws-tool-card.ws-job-card.is-expanded,
-.ws-tool-card.ws-job-card.is-open,
-.jobs-row-item.is-expanded,
-.jobs-row-item.is-open {
-  border-color: rgba(81, 101, 194, 0.28);
-  box-shadow: 0 4px 14px rgba(26, 36, 64, 0.06);
-}
-[data-theme="dark"] .ws-tool-card.ws-job-card.is-expanded,
-[data-theme="dark"] .ws-tool-card.ws-job-card.is-open,
-[data-theme="dark"] .jobs-row-item.is-expanded,
-[data-theme="dark"] .jobs-row-item.is-open {
-  border-color: rgba(114, 136, 230, 0.36);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-}
-
-.ws-tool-card__head.ws-job-card__head,
-.jobs-row-item__head {
-  background: #ffffff;
   user-select: none;
   transition: background var(--vgo-fast) var(--vgo-ease);
 }
-[data-theme="dark"] .ws-tool-card__head.ws-job-card__head,
-[data-theme="dark"] .jobs-row-item__head { background: var(--vgo-surface); }
 
-.ws-tool-card__head.ws-job-card__head:hover,
-.jobs-row-item__head:hover { background: #f6f8fd; }
+.ws-tool-card__head.ws-job-card__head {
+  box-sizing: border-box;
+  padding: 9px 20px;
+  background: transparent;
+  user-select: none;
+  transition: background var(--vgo-fast) var(--vgo-ease);
+}
 
-[data-theme="dark"] .ws-tool-card__head.ws-job-card__head:hover,
-[data-theme="dark"] .jobs-row-item__head:hover { background: rgba(81, 101, 194, 0.12); }
+.jobs-row-item__head:hover,
+.ws-tool-card__head.ws-job-card__head:hover {
+  background: var(--vgo-surface2);
+}
 
-.ws-job-card__head:focus-visible,
-.jobs-row-item__head:focus-visible {
+.jobs-row-item__head:focus-visible,
+.ws-job-card__head:focus-visible {
   outline: 2px solid var(--vgo-accent);
   outline-offset: -2px;
 }
 
-.ws-tool-card__body.ws-job-drawer,
-.jobs-row-item__drawer {
-  border-top: 1px solid rgba(26, 36, 64, 0.10);
-  background: #f1f4fa;
-  box-shadow: inset 0 2px 4px rgba(26, 36, 64, 0.035);
-}
-[data-theme="dark"] .ws-tool-card__body.ws-job-drawer,
-[data-theme="dark"] .jobs-row-item__drawer {
-  border-top-color: rgba(255, 255, 255, 0.08);
-  background: rgba(9, 13, 22, 0.55);
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.28);
-}
-
-/* 5. Inspector Session Background Job Cards (SessionJobsPanel) */
-.ws-jobs-feed { gap: 10px; }
-.ws-tool-card__head.ws-job-card__head { box-sizing: border-box; }
-.ws-tool-card.ws-job-card.is-running:not(.is-expanded) {
-  border-color: color-mix(in srgb, var(--vgo-status-success) 32%, transparent);
-}
+/* 4. Inspector Session Background Job Badges & Controls (SessionJobsPanel) */
 .ws-job-id-chip {
   padding: 1px 8px;
   border-radius: 6px;
@@ -353,51 +238,11 @@
 }
 .ws-job-kill-btn:hover:not(:disabled) { background: var(--vgo-danger-soft-hover); }
 .ws-job-kill-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.ws-tool-card__body.ws-job-drawer { padding: 12px 14px; gap: 10px; }
 .ws-job-capped { color: var(--vgo-warning); }
 .ws-tool-pane__copy.is-accent { background: var(--vgo-accent-soft); color: var(--vgo-accent); }
 .ws-tool-pane__copy.is-accent:hover:not(:disabled) { background: var(--vgo-accent-soft-hover); }
-.ws-job-pre {
-  margin: 0;
-  padding: 11px 13px;
-  min-height: 96px;
-  max-height: 360px;
-  overflow: auto;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 
-/* 6. /jobs Page Expandable Job Cards (JobsPage) */
-.jobs-table-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  background: #f7f9fd;
-}
-[data-theme="dark"] .jobs-table-list { background: rgba(9, 13, 22, 0.28); }
-.jobs-row-item { border: 1px solid rgba(26, 36, 64, 0.10); border-radius: 10px; }
-[data-theme="dark"] .jobs-row-item { border-color: var(--vgo-border); }
-.jobs-row-item.is-running:not(.is-expanded) {
-  border-color: color-mix(in srgb, var(--vgo-status-success) 30%, rgba(26, 36, 64, 0.10));
-}
-.jobs-row-item__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 13px 18px;
-  cursor: pointer;
-}
-.jobs-row-item__drawer {
-  padding: 14px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-}
+/* 5. /jobs & History Lifecycle Row Typography (.jobs-card__*) */
 .jobs-card__main {
   display: flex;
   align-items: flex-start;

@@ -105,9 +105,9 @@
 }
 
 .appr-alert-box {
-  padding: 10px 13px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--vgo-warning) 28%, var(--vgo-border));
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 0;
   background: color-mix(in srgb, var(--vgo-warning) 7%, var(--vgo-surface));
   display: flex;
   flex-direction: column;
@@ -152,10 +152,11 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  padding: 10px 0;
+  border-top: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--vgo-border);
+  background: transparent;
+  border-radius: 0;
 }
 
 .appr-meta-item {
@@ -180,6 +181,11 @@
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.appr-cmd-section {
+  padding: 2px 0 10px;
+  border-bottom: 1px solid var(--vgo-border);
 }
 
 .appr-footer {
@@ -279,12 +285,18 @@
   font-weight: 600;
 }
 
-/* Settings Policy Rule Chips & History Storage Stats */
+/* Settings Policy Rule Chips */
 .pol-rule-editor {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 0 4px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.pol-rule-editor:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
 }
 
 .pol-rule-chips {
@@ -323,39 +335,4 @@
 .pol-rule-chip__rm:hover {
   background: var(--vgo-danger-soft);
   color: var(--vgo-danger);
-}
-
-.hist-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.hist-stat-box {
-  padding: 11px 14px;
-  border-radius: 11px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.hist-stat-box__k {
-  font-size: 12px;
-  color: var(--vgo-text3);
-}
-
-.hist-stat-box__v {
-  font-size: 17px;
-  font-weight: 650;
-  color: var(--vgo-text);
-  font-variant-numeric: tabular-nums;
-}
-
-.hist-stat-box__sub {
-  font-size: 11.5px;
-  color: var(--vgo-text3);
-  font-variant-numeric: tabular-nums;
 }

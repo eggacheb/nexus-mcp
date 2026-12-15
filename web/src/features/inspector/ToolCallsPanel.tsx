@@ -150,11 +150,44 @@ export function ToolCallsPanel({
             ...prev,
             [tc.id]: !prev[tc.id],
           }));
-        const collapseCard = () =>
-          setExpandedCards((prev) => ({
-            ...prev,
-            [tc.id]: false,
-          }));
+
+        const resultBlock = (
+          <div className={`st-flush-block ${isErr ? "is-err" : ""}`.trim()}>
+            <div className="st-flush-head">
+              <div className="st-flush-head__left">
+                <span className="st-flush-title">
+                  {isRunning ? "等待返回…" : isErr ? "错误返回" : "返回结果"}
+                  {tc.resultTruncated ? " · 已截断至 16KB" : ""}
+                </span>
+              </div>
+              {tc.resultPreview && (
+                <div className="st-flush-head__acts">
+                  <button
+                    type="button"
+                    className={`ws-tool-pane__copy ${copiedKey === `tc-res-${tc.id}` ? "is-copied" : ""}`.trim()}
+                    onClick={() =>
+                      onCopyText(
+                        tc.resultPreview ?? "",
+                        "已复制返回结果",
+                        `tc-res-${tc.id}`
+                      )
+                    }
+                  >
+                    {copiedKey === `tc-res-${tc.id}` ? (
+                      <IconCheck size={12} />
+                    ) : (
+                      <IconCopy size={12} />
+                    )}
+                    {copiedKey === `tc-res-${tc.id}` ? "已复制" : "复制"}
+                  </button>
+                </div>
+              )}
+            </div>
+            <pre className="st-flush-pre">
+              {isRunning ? "命令正在执行中…" : tc.resultPreview || "(无文本输出)"}
+            </pre>
+          </div>
+        );
 
         return (
           <div
@@ -211,31 +244,30 @@ export function ToolCallsPanel({
 
             <Collapse open={isOpen}>
               {everOpened ? (
-                <div className="ws-tool-card__body">
-                  <div className="ws-tool-card__rail">
-                    <div className="ws-tool-timeline">
-                      <span>▶ 开始 {formatHHMMSS(tc.startedAt)}</span>
-                      {tc.endedAt && (
-                        <span>
-                          → {isErr ? "✕ 失败" : "✓ 完成"} {formatHHMMSS(tc.endedAt)}
-                        </span>
-                      )}
-                      {tc.durationMs !== undefined && (
-                        <span>· 耗时 {formatDuration(tc.durationMs)}</span>
-                      )}
-                      <span>· sid={tc.sid}</span>
-                      {tc.upstreamId && <span>· upstream={tc.upstreamId}</span>}
-                    </div>
+                <div className="st-flush-band">
+                  <div className="st-flush-meta">
+                    <span>▶ 开始 {formatHHMMSS(tc.startedAt)}</span>
+                    {tc.endedAt && (
+                      <span>
+                        → {isErr ? "✕ 失败" : "✓ 完成"} {formatHHMMSS(tc.endedAt)}
+                      </span>
+                    )}
+                    {tc.durationMs !== undefined && (
+                      <span>· 耗时 {formatDuration(tc.durationMs)}</span>
+                    )}
+                    <span>· sid={tc.sid}</span>
+                    {tc.upstreamId && <span>· upstream={tc.upstreamId}</span>}
+                  </div>
 
-                    <div
-                      className={`ws-tool-panes ${shellInfo ? "ws-tool-panes--stacked" : ""}`.trim()}
-                    >
-                      {shellInfo ? (
+                  {shellInfo ? (
+                    <>
+                      <div className="st-flush-block">
                         <ShellCode
+                          frameless
                           code={shellInfo.command}
                           label={
                             <>
-                              <span>完整执行命令 (Command)</span>
+                              <span>完整命令</span>
                               {tc.argsTruncated && <span> · 已截断至 16KB</span>}
                             </>
                           }
@@ -249,19 +281,32 @@ export function ToolCallsPanel({
                                   timeout={shellInfo.timeoutMs}ms
                                 </span>
                               )}
+                              {shellInfo.targetId && (
+                                <span className="ws-tool-timeline">
+                                  target={shellInfo.targetId}
+                                </span>
+                              )}
                             </>
                           }
                           copyable
-                          maxHeight={260}
-                          onCopy={(txt) => onCopyText(txt, "已复制执行命令", `tc-args-${tc.id}`)}
+                          maxHeight={240}
+                          onCopy={(txt) =>
+                            onCopyText(txt, "已复制执行命令", `tc-args-${tc.id}`)
+                          }
                         />
-                      ) : (
-                        <div className="ws-tool-pane">
-                          <div className="ws-tool-pane__head">
-                            <span className="ws-tool-pane__title">
-                              原始参数 (Arguments)
-                              {tc.argsTruncated ? " · 已截断至 16KB" : ""}
+                      </div>
+                      {resultBlock}
+                    </>
+                  ) : (
+                    <div className="st-flush-split">
+                      <div className="st-flush-block">
+                        <div className="st-flush-head">
+                          <div className="st-flush-head__left">
+                            <span className="st-flush-title">
+                              调用参数{tc.argsTruncated ? " · 已截断至 16KB" : ""}
                             </span>
+                          </div>
+                          <div className="st-flush-head__acts">
                             <button
                               type="button"
                               className={`ws-tool-pane__copy ${copiedKey === `tc-args-${tc.id}` ? "is-copied" : ""}`.trim()}
@@ -277,57 +322,12 @@ export function ToolCallsPanel({
                               {copiedKey === `tc-args-${tc.id}` ? "已复制" : "复制"}
                             </button>
                           </div>
-                          <pre className="ws-tool-pane__pre">{tc.args || "{}"}</pre>
                         </div>
-                      )}
-
-                      <div className={`ws-tool-pane ${isErr ? "is-err" : ""}`}>
-                        <div className="ws-tool-pane__head">
-                          <span className="ws-tool-pane__title">
-                            {isRunning
-                              ? "等待返回…"
-                              : isErr
-                                ? "错误返回 (Error)"
-                                : "返回结果 (Result)"}
-                            {tc.resultTruncated ? " · 已截断至 16KB" : ""}
-                          </span>
-                          {tc.resultPreview && (
-                            <button
-                              type="button"
-                              className={`ws-tool-pane__copy ${copiedKey === `tc-res-${tc.id}` ? "is-copied" : ""}`.trim()}
-                              onClick={() =>
-                                onCopyText(
-                                  tc.resultPreview ?? "",
-                                  "已复制返回结果",
-                                  `tc-res-${tc.id}`
-                                )
-                              }
-                            >
-                              {copiedKey === `tc-res-${tc.id}` ? (
-                                <IconCheck size={12} />
-                              ) : (
-                                <IconCopy size={12} />
-                              )}
-                              {copiedKey === `tc-res-${tc.id}` ? "已复制" : "复制"}
-                            </button>
-                          )}
-                        </div>
-                        <pre className="ws-tool-pane__pre">
-                          {isRunning ? "命令正在执行中…" : tc.resultPreview || "(无文本输出)"}
-                        </pre>
+                        <pre className="st-flush-pre">{tc.args || "{}"}</pre>
                       </div>
+                      {resultBlock}
                     </div>
-                  </div>
-
-                  <div className="ws-tool-card__foot">
-                    <button
-                      type="button"
-                      className="ws-tool-collapse-bar"
-                      onClick={collapseCard}
-                    >
-                      ▴ 收起调用详情
-                    </button>
-                  </div>
+                  )}
                 </div>
               ) : null}
             </Collapse>

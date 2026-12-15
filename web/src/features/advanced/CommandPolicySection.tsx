@@ -43,18 +43,25 @@ function RulePatternListEditor({
   };
 
   return (
-    <div className="pol-rule-editor">
-      <div className="nx-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <div>
-          <div className="nx-strong" style={{ fontSize: 13.5 }}>
-            {title}
-          </div>
-          <div className="nx-muted" style={{ fontSize: 12.5 }}>
-            {desc}
-          </div>
+    <div
+      className="st-setting-row"
+      style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "10px 20px",
+          flexWrap: "wrap",
+        }}
+      >
+        <div className="st-setting-row__info">
+          <div className="st-setting-row__title">{title}</div>
+          {desc && <div className="st-setting-row__desc">{desc}</div>}
         </div>
 
-        <div className="nx-row" style={{ gap: 6 }}>
+        <div className="st-setting-row__ctrl">
           <TextInput
             size="sm"
             mono

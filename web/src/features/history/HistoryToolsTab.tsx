@@ -77,51 +77,49 @@ export function HistoryToolsTab({
 
   return (
     <div className="nx-stack">
-      <Card className="hist-filter-card">
-        <div className="hist-filter-row">
-          <div className="hist-filter-search">
-            <TextInput
-              size="sm"
-              value={search}
-              onChange={setSearch}
-              placeholder="搜索历史 bash 命令、文件路径、工具名、报错输出或子代理角色…"
-              prefix={<IconSearch size={14} />}
-            />
-          </div>
-
-          <Segmented
+      <div className="hist-toolbar">
+        <div className="hist-filter-search">
+          <TextInput
             size="sm"
-            value={category}
-            options={CATEGORY_OPTIONS}
-            onChange={setCategory}
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索历史 bash 命令、文件路径、工具名、报错输出或子代理角色…"
+            prefix={<IconSearch size={14} />}
           />
-
-          <Segmented
-            size="sm"
-            value={status}
-            options={STATUS_OPTIONS}
-            onChange={setStatus}
-          />
-
-          <Select
-            size="sm"
-            minWidth={158}
-            value={targetFilter}
-            options={workspaceOptions}
-            onChange={setTargetFilter}
-          />
-
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={loading}
-            onClick={() => void reload()}
-            title="刷新检索结果"
-          >
-            <IconRefresh size={14} className={loading ? "is-spinning" : ""} />
-          </Button>
         </div>
-      </Card>
+
+        <Segmented
+          size="sm"
+          value={category}
+          options={CATEGORY_OPTIONS}
+          onChange={setCategory}
+        />
+
+        <Segmented
+          size="sm"
+          value={status}
+          options={STATUS_OPTIONS}
+          onChange={setStatus}
+        />
+
+        <Select
+          size="sm"
+          minWidth={158}
+          value={targetFilter}
+          options={workspaceOptions}
+          onChange={setTargetFilter}
+        />
+
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={loading}
+          onClick={() => void reload()}
+          title="刷新检索结果"
+        >
+          <IconRefresh size={14} className={loading ? "is-spinning" : ""} />
+        </Button>
+      </div>
 
       {error ? (
         <Card>
@@ -164,7 +162,7 @@ export function HistoryToolsTab({
           />
         </Card>
       ) : (
-        <div className="hist-tools-list">
+        <div className="st-group-card hist-tools-list">
           {calls.map((tc) => (
             <HistoryToolCallCard
               key={tc.id}
@@ -177,7 +175,7 @@ export function HistoryToolsTab({
           ))}
 
           {hasMore && (
-            <div className="hist-load-more">
+            <div className="st-group-foot">
               <Button
                 size="sm"
                 variant="standard"

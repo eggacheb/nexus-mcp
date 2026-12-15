@@ -344,15 +344,26 @@ export function HistoryStage(props: HistoryStageProps) {
     <div className="st-page-container">
       <PageHead
         meta={
-          <div className="hist-page-head-titles">
-            <h2 className="st-page-head__title">历史归档</h2>
+          <>
+            <Segmented
+              value={historyTab}
+              onChange={setHistoryTab}
+              options={[
+                { value: "sessions", label: "历史会话" },
+                { value: "agents", label: "历史总代理" },
+                { value: "tools", label: "历史工具调用" },
+                { value: "jobs", label: "自动清理与任务" },
+              ]}
+            />
             {logicalHistory.length > 0 && (
               <span className="nx-muted">
-                {logicalHistory.length} 个会话
-                {archivedLogicalCount > 0 ? ` · ${archivedLogicalCount} 个已归档` : ""}
+                共 <strong>{logicalHistory.length}</strong> 个会话
+                {archivedLogicalCount > 0 ? (
+                  <> · <strong>{archivedLogicalCount}</strong> 个已归档</>
+                ) : null}
               </span>
             )}
-          </div>
+          </>
         }
         actions={
           <Button
@@ -366,19 +377,6 @@ export function HistoryStage(props: HistoryStageProps) {
           </Button>
         }
       />
-
-      <div className="hist-subnav-bar">
-        <Segmented
-          value={historyTab}
-          onChange={setHistoryTab}
-          options={[
-            { value: "sessions", label: "历史会话" },
-            { value: "agents", label: "历史总代理" },
-            { value: "tools", label: "历史工具调用" },
-            { value: "jobs", label: "自动清理与任务" },
-          ]}
-        />
-      </div>
 
       <TabStage activeKey={historyTab} order={HISTORY_TAB_ORDER} className="st-stage-body">
         {historyTab === "sessions" ? (

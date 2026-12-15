@@ -21,6 +21,7 @@ import {
   Segmented,
   Select,
   SettingRow,
+  TableCard,
   TextInput,
   useToast,
 } from "../components/ui";
@@ -325,39 +326,40 @@ export function AdvancedPage({
 
       <UpstreamsSection upstreams={upstreams} setUpstreams={setUpstreams} />
 
-      <Card>
-        <CardHead
-          title="服务运行日志"
-          meta={
-            filteredLogs.filter(Boolean).length > 0
-              ? `${filteredLogs.filter(Boolean).length} 行`
-              : undefined
-          }
-          trailing={
-            <>
-              <TextInput
-                size="sm"
-                prefix={<IconSearch size={14} />}
-                placeholder="筛选日志…"
-                value={logQuery}
-                onChange={setLogQuery}
-              />
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={refreshingLogs}
-                onClick={() => void loadAll(true)}
-              >
-                <IconRefresh size={14} className={refreshingLogs ? "is-spinning" : ""} />
-                刷新
-              </Button>
-            </>
-          }
-        />
-        <pre className="st-code-block" style={{ maxHeight: 380 }}>
+      <TableCard
+        barLeft={
+          <>
+            <strong>服务运行日志</strong>
+            {filteredLogs.filter(Boolean).length > 0 && (
+              <span className="nx-muted">{filteredLogs.filter(Boolean).length} 行</span>
+            )}
+          </>
+        }
+        barRight={
+          <>
+            <TextInput
+              size="sm"
+              prefix={<IconSearch size={14} />}
+              placeholder="筛选日志…"
+              value={logQuery}
+              onChange={setLogQuery}
+            />
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={refreshingLogs}
+              onClick={() => void loadAll(true)}
+            >
+              <IconRefresh size={14} className={refreshingLogs ? "is-spinning" : ""} />
+              刷新
+            </Button>
+          </>
+        }
+      >
+        <pre className="st-flush-pre" style={{ padding: "14px 20px", maxHeight: 380 }}>
           {filteredLogs.filter(Boolean).length > 0 ? filteredLogs.join("\n") : "暂无日志输出"}
         </pre>
-      </Card>
+      </TableCard>
 
       <ConfirmDialog
         open={confirmShutdown}
@@ -368,6 +370,6 @@ export function AdvancedPage({
         onConfirm={() => void handleShutdown()}
         onCancel={() => setConfirmShutdown(false)}
       />
-    </div >
+    </div>
   );
 }

@@ -294,106 +294,94 @@ export function HistoryLifecyclePanel({
                   </div>
 
                   <Collapse open={isOpen}>
-                    <div className="jobs-row-item__drawer">
-                      <div className="job-drawer-rail">
-                        <div className="job-cmd-panel">
-                          <ShellCode
-                            code={fullCommand}
-                            label="执行的完整命令 (Command)"
-                            meta={
-                              job.cwd ? (
-                                <span className="nx-muted nx-mono">
-                                  cwd={formatPath(job.cwd)}
-                                </span>
-                              ) : undefined
-                            }
-                            copyable
-                            maxHeight={200}
-                            onCopy={(txt) => {
-                              void navigator.clipboard.writeText(txt).then(
-                                () => toast("已复制完整命令", "success"),
-                                () => toast("复制失败", "error")
-                              );
-                            }}
-                          />
-                        </div>
-
-                        <div className="job-subpanel">
-                          <div className="job-subpanel__head">
-                            <div className="job-subpanel__title-wrap">
-                              <span className="job-subpanel__title">
-                                标准输出 / 错误流 (stdout &amp; stderr)
+                    <div className="st-flush-band">
+                      <div className="st-flush-block">
+                        <ShellCode
+                          frameless
+                          code={fullCommand}
+                          label="完整命令"
+                          meta={
+                            job.cwd ? (
+                              <span className="nx-muted nx-mono">
+                                cwd={formatPath(job.cwd)}
                               </span>
-                              {totalBytes > 0 && (
-                                <span className="job-subpanel__meta">
-                                  {formatByteSize(totalBytes)}
-                                </span>
-                              )}
-                              {stream?.spillCapped && (
-                                <Badge tone="warning">已达 10 MB 落盘上限</Badge>
-                              )}
-                            </div>
-
-                            <div className="job-subpanel__acts">
-                              {stream && !stream.followBottom && (
-                                <Button
-                                  size="xs"
-                                  variant="tonal"
-                                  onClick={() => setJobFollowBottom(job.jobId, true, true)}
-                                >
-                                  <IconChevronDown size={13} />
-                                  贴底跟随
-                                </Button>
-                              )}
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                disabled={Boolean(stream?.loading)}
-                                onClick={() => void pullJobOutput(job.jobId, stream?.nextOffset ?? 0)}
-                              >
-                                <IconRefresh
-                                  size={13}
-                                  className={stream?.loading ? "is-spinning" : ""}
-                                />
-                                刷新
-                              </Button>
-                              {stream?.text && (
-                                <CopyButton size="xs" text={stream.text} label="复制输出" />
-                              )}
-                            </div>
-                          </div>
-
-                          <pre
-                            ref={(el) => {
-                              jobPreRefs.current[job.jobId] = el;
-                            }}
-                            className="st-code-block job-term-pre"
-                            style={{ maxHeight: 320 }}
-                            onScroll={(e) => {
-                              const el = e.currentTarget;
-                              setJobFollowBottom(
-                                job.jobId,
-                                el.scrollHeight - el.scrollTop - el.clientHeight <= 24
-                              );
-                            }}
-                          >
-                            {stream?.text
-                              ? stream.text
-                              : stream?.loading
-                                ? "正在加载任务输出…"
-                                : "该后台任务未产生文本输出"}
-                          </pre>
-                        </div>
+                            ) : undefined
+                          }
+                          copyable
+                          maxHeight={200}
+                          onCopy={(txt) => {
+                            void navigator.clipboard.writeText(txt).then(
+                              () => toast("已复制完整命令", "success"),
+                              () => toast("复制失败", "error")
+                            );
+                          }}
+                        />
                       </div>
 
-                      <button
-                        type="button"
-                        className="job-drawer-foot-fold"
-                        onClick={() => toggleJobExpand(job)}
-                      >
-                        <span aria-hidden="true">▴</span>
-                        <span>收起任务详情</span>
-                      </button>
+                      <div className="st-flush-block">
+                        <div className="st-flush-head">
+                          <div className="st-flush-head__left">
+                            <span className="st-flush-title">标准输出</span>
+                            {totalBytes > 0 && (
+                              <span className="nx-muted nx-mono">
+                                {formatByteSize(totalBytes)}
+                              </span>
+                            )}
+                            {stream?.spillCapped && (
+                              <Badge tone="warning">已达 10 MB 落盘上限</Badge>
+                            )}
+                          </div>
+
+                          <div className="st-flush-head__acts">
+                            {stream && !stream.followBottom && (
+                              <Button
+                                size="xs"
+                                variant="tonal"
+                                onClick={() => setJobFollowBottom(job.jobId, true, true)}
+                              >
+                                <IconChevronDown size={13} />
+                                贴底跟随
+                              </Button>
+                            )}
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={Boolean(stream?.loading)}
+                              onClick={() => void pullJobOutput(job.jobId, stream?.nextOffset ?? 0)}
+                            >
+                              <IconRefresh
+                                size={13}
+                                className={stream?.loading ? "is-spinning" : ""}
+                              />
+                              刷新
+                            </Button>
+                            {stream?.text && (
+                              <CopyButton size="xs" text={stream.text} label="复制输出" />
+                            )}
+                          </div>
+                        </div>
+
+                        <pre
+                          ref={(el) => {
+                            jobPreRefs.current[job.jobId] = el;
+                          }}
+                          className="st-flush-pre"
+                          style={{ maxHeight: 320 }}
+                          onScroll={(e) => {
+                            const el = e.currentTarget;
+                            setJobFollowBottom(
+                              job.jobId,
+                              el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+                            );
+                          }}
+                        >
+                          {stream?.text
+                            ? stream.text
+                            : stream?.loading
+                              ? "正在加载任务输出…"
+                              : "该后台任务未产生文本输出"}
+                        </pre>
+                      </div>
                     </div>
                   </Collapse>
                 </div>

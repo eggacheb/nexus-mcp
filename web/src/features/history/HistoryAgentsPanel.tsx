@@ -182,7 +182,7 @@ export function HistoryAgentsPanel({
             />
           </Card>
         ) : (
-          <div className="hist-flat-sub-list">
+          <div className="st-group-card hist-flat-sub-list">
             {filteredFlat.map((entry) => {
               const { node } = entry;
               const wsLabel = resolveWorkspaceLabel(entry.targetId, targetMap);
@@ -249,7 +249,7 @@ export function HistoryAgentsPanel({
           />
         </Card>
       ) : (
-        <div className="hist-genealogy-list">
+        <div className="st-group-card hist-genealogy-list">
           {filteredTrees.map((g, idx) => {
             const open = isTreeExpanded(g, idx);
             const stMeta = lifecycleBadgeMeta(g.session.lifecycleStatus);
@@ -263,10 +263,19 @@ export function HistoryAgentsPanel({
               >
                 <div className="hist-tree-card__head">
                   <div
+                    role="button"
+                    tabIndex={0}
                     className="hist-tree-card__info"
                     onClick={() => {
                       if (g.subagents.length > 0) toggleTree(g.primarySid, open);
                       else onOpenReplay(g.primarySid);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        if (g.subagents.length > 0) toggleTree(g.primarySid, open);
+                        else onOpenReplay(g.primarySid);
+                      }
                     }}
                   >
                     <span className="hist-tree-icon">
@@ -360,7 +369,7 @@ export function HistoryAgentsPanel({
 
                 {g.subagents.length > 0 && (
                   <Collapse open={open}>
-                    <div className="hist-sub-branches">
+                    <div className="st-flush-band hist-sub-branches">
                       {g.subagents.map((node, sIdx) => {
                         const isLast = sIdx === g.subagents.length - 1;
                         const isSearchHit =

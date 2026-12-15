@@ -1,18 +1,13 @@
-/* View A: Tool Call Cards Feed (SSO 3.0 3-Tier Depth & Fold Pill) */
+/* View A: Tool Call Hairline Rows Feed (Scheme A — Single Container + 1px Rows + Frameless Flush Stream) */
 :root {
   --tc-brand: #5165c2;
   --tc-card-bg: #ffffff;
   --tc-head-hover: #f6f8fd;
   --tc-open-border: rgba(81, 101, 194, 0.38);
-  --tc-open-shadow: 0 4px 14px rgba(28, 42, 82, 0.08);
   --tc-pill-bg: #f1f3f9;
   --tc-pill-border: #d8dfee;
   --tc-pill-open-bg: rgba(81, 101, 194, 0.10);
   --tc-pill-open-fg: #5165c2;
-  --tc-well-bg: #f1f4fa;
-  --tc-well-border: #dde3f1;
-  --tc-well-shadow: inset 0 2px 5px rgba(24, 36, 74, 0.05);
-  --tc-rail-line: rgba(81, 101, 194, 0.22);
   --tc-pane-bg: #ffffff;
   --tc-pane-border: #d6deed;
   --tc-pane-head-bg: #e8ecf5;
@@ -26,15 +21,10 @@
   --tc-card-bg: var(--vgo-surface);
   --tc-head-hover: rgba(128, 150, 255, 0.08);
   --tc-open-border: rgba(128, 150, 255, 0.36);
-  --tc-open-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
   --tc-pill-bg: rgba(255, 255, 255, 0.06);
   --tc-pill-border: rgba(255, 255, 255, 0.14);
   --tc-pill-open-bg: rgba(81, 101, 194, 0.22);
   --tc-pill-open-fg: #9cb0ff;
-  --tc-well-bg: rgba(9, 13, 22, 0.55);
-  --tc-well-border: var(--vgo-border);
-  --tc-well-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.35);
-  --tc-rail-line: rgba(128, 150, 255, 0.26);
   --tc-pane-bg: rgba(18, 24, 38, 0.86);
   --tc-pane-border: var(--vgo-border-strong);
   --tc-pane-head-bg: rgba(255, 255, 255, 0.055);
@@ -48,48 +38,45 @@
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
-  padding: 14px 16px 20px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
 
 .ws-tool-card {
-  border-radius: 11px;
-  background: var(--tc-card-bg);
-  border: 1px solid var(--vgo-border);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border-bottom: 1px solid var(--vgo-border);
   overflow: hidden;
   flex-shrink: 0;
-  transition: border-color var(--vgo-fast) var(--vgo-ease), box-shadow var(--vgo-fast) var(--vgo-ease);
 }
 
-.ws-tool-card:hover { border-color: var(--vgo-border-strong); }
+.ws-tool-card:last-child {
+  border-bottom: 0;
+}
 
 .ws-tool-card.is-open,
 .ws-tool-card.is-expanded {
-  border-color: var(--tc-open-border);
-  box-shadow: var(--tc-open-shadow);
+  box-shadow: none;
 }
 
-/* Opaque mix against solid --vgo-danger prevents dark-mode rgba alpha dilution */
+/* Soft subtle row tint on error without nested card borders or shadows */
 .ws-tool-card.is-error {
-  border-color: color-mix(in srgb, var(--vgo-danger) 36%, var(--vgo-border));
-  background: color-mix(in srgb, var(--vgo-danger) 5%, var(--tc-card-bg));
+  background: color-mix(in srgb, var(--vgo-danger) 4%, transparent);
 }
 
 .ws-tool-card.is-error.is-open,
 .ws-tool-card.is-error.is-expanded {
-  box-shadow: var(--tc-open-shadow);
-}
-
-.ws-tool-card.is-running {
-  border-color: color-mix(in srgb, var(--vgo-accent) 42%, var(--vgo-border));
+  box-shadow: none;
 }
 
 .ws-tool-card__head {
   width: 100%;
   min-height: 40px;
-  padding: 7px 13px;
+  padding: 9px 20px;
   border: none;
   background: transparent;
   color: var(--vgo-text);
@@ -215,80 +202,14 @@
   color: var(--tc-pill-open-fg);
 }
 
-.ws-tool-card__body {
-  background: var(--tc-well-bg);
-  border-top: 1px solid var(--tc-well-border);
-  box-shadow: var(--tc-well-shadow);
-  padding: 12px 14px 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.ws-tool-card__rail {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
 .ws-tool-timeline {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--vgo-text3);
-}
-
-.ws-tool-panes {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px;
-}
-
-.ws-tool-panes--stacked { grid-template-columns: minmax(0, 1fr); }
-
-.ws-tool-pane {
-  display: flex;
-  flex-direction: column;
-  border-radius: 8px;
-  border: 1px solid var(--tc-pane-border);
-  background: var(--tc-pane-bg);
-  overflow: hidden;
-  min-width: 0;
-}
-
-.ws-tool-pane.is-err {
-  border-color: color-mix(in srgb, var(--vgo-danger) 36%, var(--tc-pane-border));
-  background: color-mix(in srgb, var(--vgo-danger) 5%, var(--tc-pane-bg));
-}
-
-.ws-tool-pane__head {
-  height: 30px;
-  padding: 0 11px;
-  background: var(--tc-pane-head-bg);
-  border-bottom: 1px solid var(--tc-pane-border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--vgo-text2);
-}
-
-.ws-tool-pane.is-err .ws-tool-pane__head {
-  background: color-mix(in srgb, var(--vgo-danger) 11%, var(--tc-pane-head-bg));
-  border-bottom-color: color-mix(in srgb, var(--vgo-danger) 28%, var(--tc-pane-border));
-  color: var(--vgo-danger);
-}
-
-.ws-tool-pane__title {
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ws-tool-pane__copy {
@@ -310,50 +231,6 @@
 .ws-tool-pane__copy:disabled { opacity: 0.45; cursor: not-allowed; }
 .ws-tool-pane__copy.is-copied,
 .ws-tool-pane__copy.is-copied:hover:not(:disabled) { background: var(--vgo-success-soft); color: var(--vgo-success); }
-
-.ws-tool-pane__pre {
-  margin: 0;
-  padding: 10px 12px;
-  max-height: 240px;
-  overflow: auto;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--vgo-text);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.ws-tool-pane.is-err .ws-tool-pane__pre { color: var(--vgo-danger); }
-
-.ws-tool-card__foot { display: flex; justify-content: center; padding-top: 2px; }
-
-.ws-tool-collapse-bar {
-  width: auto;
-  height: 24px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--vgo-text3);
-  font-family: var(--font-sans, system-ui, sans-serif);
-  font-size: 12px;
-  font-weight: 560;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  transition: background var(--vgo-fast) var(--vgo-ease), border-color var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
-}
-
-.ws-tool-collapse-bar:hover {
-  background: var(--tc-pill-open-bg);
-  border-color: color-mix(in srgb, var(--tc-pill-open-fg) 36%, transparent);
-  color: var(--tc-pill-open-fg);
-}
-
-.ws-tool-collapse-bar:focus-visible { outline: 2px solid var(--vgo-accent); outline-offset: 1px; }
 
 /* View B: Syntax-Colored Structured Log Stream */
 .ws-log-stream {
@@ -484,6 +361,23 @@
 }
 
 .sh-card__pre code { font-family: inherit; background: transparent; padding: 0; }
+
+.sh-card.is-frameless {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.sh-card.is-frameless .sh-card__head {
+  min-height: 24px;
+  padding: 0 0 6px;
+  background: transparent;
+  border-bottom: 0;
+}
+
+.sh-card.is-frameless .sh-card__pre {
+  padding: 0;
+}
 
 .sh-tok.sh-cmd { color: var(--sh-cmd); font-weight: 600; }
 .sh-tok.sh-cmd-danger,

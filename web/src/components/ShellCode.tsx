@@ -324,6 +324,7 @@ export function tokenizeShellCommand(input: string, singleLine = false): ShellTo
 export interface ShellCodeProps {
   code: string;
   inline?: boolean;
+  frameless?: boolean;
   label?: React.ReactNode;
   meta?: React.ReactNode;
   copyable?: boolean;
@@ -335,6 +336,7 @@ export interface ShellCodeProps {
 export function ShellCode({
   code,
   inline = false,
+  frameless = false,
   label,
   meta,
   copyable = false,
@@ -387,7 +389,7 @@ export function ShellCode({
   const showHead = Boolean(label || meta || copyable);
 
   return (
-    <div className={`sh-card ${className}`.trim()}>
+    <div className={`sh-card ${frameless ? "is-frameless" : ""} ${className}`.trim()}>
       {showHead && (
         <div className="sh-card__head">
           <div className="sh-card__meta">
