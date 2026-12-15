@@ -1,268 +1,48 @@
-import { createHash } from "node:crypto";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
-import { CircuitBreaker } from "./circuitBreaker.js";
-import type { UpstreamHealthState } from "./circuitBreaker.js";
+import { CircuitBreaker, type UpstreamHealthState } from "./circuitBreaker.js";
 import type { AppConfig, UpstreamConfig } from "./config.js";
-import { logDebug, logInfo, logWarn, redactText, sanitizeErrorText, sanitizeUrlForLog } from "./log.js";
-import { createDirectFetch, createNoRedirectFetch, isLoopbackUrl } from "./proxy.js";
-import { TOOL_SUMMARY } from "./tools.js";
-import { VERSION } from "./version.js";
+import { logDebug, logInfo, logWarn, sanitizeUrlForLog } from "./log.js";
+import {
+  withUpstreamSessionRetry,
+  type ConnectionHost,
+} from "./upstream/connection.js";
+import {
+  BUILTIN_TOOL_NAMES,
+  CLOSE_TIMEOUT_MS,
+  DEFAULT_LIST_TIMEOUT_MS,
+  MAX_TOOLS_PER_UPSTREAM,
+  UPSTREAM_CALL_TOOL_RESULT_SCHEMA,
+  closeClientWithTimeout,
+  computeExposedToolName,
+  extractErrorMessage,
+  formatAggregatedToolDescription,
+  isNonRetryableUpstreamError,
+  isUpstreamInvalidParamsError,
+  isUpstreamToolAllowed,
+  needsClientRebuild,
+  needsRouteRebuild,
+  normalizeInputSchema,
+  withTimeout,
+  type AggregatedToolSummary,
+  type ConnectedHandle,
+  type ReconcileResult,
+  type ToolRoute,
+  type UpstreamEntry,
+  type UpstreamManagerOptions,
+  type UpstreamStatusSnapshot,
+} from "./upstream/helpers.js";
 
-const MAX_TOOLS_PER_UPSTREAM = 500;
-const MAX_EXPOSED_TOOL_NAME_CHARS = 48;
-const DEFAULT_LIST_TIMEOUT_MS = 4_000;
-const CLOSE_TIMEOUT_MS = 3_000;
-const STREAMABLE_MAX_RETRIES = 10;
-
-/** 宽松透传上游 tools/call 结果，避免畸形 Base64 在 SDK 校验层直接整次报错而跳过优雅降级 */
-const UPSTREAM_CALL_TOOL_RESULT_SCHEMA = z
-  .object({
-    content: z.array(z.any()).optional(),
-    isError: z.boolean().optional(),
-    structuredContent: z.unknown().optional(),
-  })
-  .passthrough();
-
-export const BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set(TOOL_SUMMARY.map((t) => t.name));
-
-export interface UpstreamStatusSnapshot {
-  id: string;
-  enabled: boolean;
-  health: UpstreamHealthState;
-  lastSyncedAt: number | null;
-  toolCount: number;
-  lastError: string | null;
-}
-
-export interface AggregatedToolSummary {
-  name: string;
-  upstreamId: string;
-  originalName: string;
-  description?: string;
-}
-
-export interface ReconcileResult {
-  changed: boolean;
-  toolsChanged: boolean;
-  generation: number;
-}
-
-export interface UpstreamManagerOptions {
-  /** 上游目录变化或刷新后通知下游活跃会话扇出 list_changed */
-  onToolsChanged?: () => void;
-  /** 可注入时钟 */
-  now?: () => number;
-  /** 覆盖单上游 tools/list 短超时（毫秒，默认 4000） */
-  listTimeoutMs?: number;
-}
-
-interface ToolRoute {
-  upstreamId: string;
-  originalName: string;
-  tool: Tool;
-}
-
-interface ConnectedHandle {
-  client: Client;
-  transport: StreamableHTTPClientTransport | SSEClientTransport;
-}
-
-interface UpstreamEntry {
-  id: string;
-  config: UpstreamConfig;
-  breaker: CircuitBreaker;
-  client: Client | null;
-  transport: StreamableHTTPClientTransport | SSEClientTransport | null;
-  connectPromise: Promise<ConnectedHandle> | null;
-  connectAbort: AbortController | null;
-  resetState: {
-    transport: StreamableHTTPClientTransport | SSEClientTransport;
-    promise: Promise<void>;
-  } | null;
-  refreshPromise: Promise<boolean> | null;
-  refreshSeq: number;
-  rawTools: Tool[];
-  lastSyncedAt: number | null;
-  lastError: string | null;
-  retired: boolean;
-}
-
-/** 大小写敏感的 * 通配匹配 */
-export function matchesWildcard(pattern: string, value: string): boolean {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`).test(value);
-}
-
-/** 按上游原始工具名判定是否允许暴露/调用：deny 优先于 allow，allow 省略或空数组不限制 */
-export function isUpstreamToolAllowed(originalName: string, upstream: UpstreamConfig): boolean {
-  if (upstream.deny && upstream.deny.some((p) => matchesWildcard(p, originalName))) {
-    return false;
-  }
-  if (upstream.allow && upstream.allow.length > 0) {
-    return upstream.allow.some((p) => matchesWildcard(p, originalName));
-  }
-  return true;
-}
-
-/** 计算上游工具的暴露名：拼接前缀、清洗非 [a-zA-Z0-9_-] 为 _、超 48 字符截断并拼 6 位确定性 SHA-256 hex 短哈希 */
-export function computeExposedToolName(
-  upstreamId: string,
-  upstream: Pick<UpstreamConfig, "prefix">,
-  originalName: string,
-): string {
-  const effectivePrefix = upstream.prefix === undefined ? upstreamId : upstream.prefix;
-  const combined = effectivePrefix !== "" ? `${effectivePrefix}__${originalName}` : originalName;
-  const sanitized = combined.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (sanitized.length <= MAX_EXPOSED_TOOL_NAME_CHARS) {
-    return sanitized;
-  }
-  const hash = createHash("sha256")
-    .update(`${upstreamId}:${originalName}`)
-    .digest("hex")
-    .slice(0, 6);
-  return `${sanitized.slice(0, MAX_EXPOSED_TOOL_NAME_CHARS - 7)}_${hash}`;
-}
-
-function normalizeInputSchema(raw: unknown): Tool["inputSchema"] | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return null;
-  }
-  const obj = raw as Record<string, unknown>;
-  if (obj.type === undefined) {
-    return { type: "object", ...obj } as Tool["inputSchema"];
-  }
-  if (obj.type !== "object") {
-    return null;
-  }
-  return { ...obj } as Tool["inputSchema"];
-}
-
-function extractErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return sanitizeErrorText(redactText(raw));
-}
-
-/** 识别上游 MCP 协议参数错误（JSON-RPC -32602 InvalidParams），不误判为瞬时故障或熔断 */
-function isUpstreamInvalidParamsError(err: unknown): boolean {
-  if (typeof err === "object" && err !== null) {
-    const code = (err as { code?: unknown }).code;
-    if (code === -32602) return true;
-  }
-  const raw = err instanceof Error ? err.message : String(err);
-  return /\b-32602\b/.test(raw);
-}
-
-/** 识别不可通过重试解决的上游不可用错误（如鉴权拒绝 401/403、上游已停止） */
-function isNonRetryableUpstreamError(err: unknown, sanitizedMsg: string): boolean {
-  if (typeof err === "object" && err !== null) {
-    const code = (err as { code?: unknown }).code;
-    if (code === 401 || code === 403) return true;
-  }
-  return /\b(401|403)\b/.test(sanitizedMsg) || /已停止|已禁用/.test(sanitizedMsg);
-}
-
-function isSessionExpired404(err: unknown): boolean {
-  if (typeof err === "object" && err !== null) {
-    const code = (err as { code?: unknown }).code;
-    if (code === 404) return true;
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b404\b/.test(msg) || /session not found/i.test(msg);
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`${label} 超时 (${timeoutMs}ms)`));
-        }, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function closeClientWithTimeout(
-  client: Client | null,
-  transport: StreamableHTTPClientTransport | SSEClientTransport | null,
-  timeoutMs = CLOSE_TIMEOUT_MS,
-): Promise<void> {
-  const work = async () => {
-    if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
-      await transport.terminateSession().catch(() => undefined);
-    }
-    if (client) {
-      await client.close().catch(() => undefined);
-    } else if (transport) {
-      await transport.close().catch(() => undefined);
-    }
-  };
-  await withTimeout(work(), timeoutMs, "关闭上游客户端").catch(() => undefined);
-}
-
-function headersEqual(a?: Record<string, string>, b?: Record<string, string>): boolean {
-  const keysA = a ? Object.keys(a) : [];
-  const keysB = b ? Object.keys(b) : [];
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (!b || !Object.prototype.hasOwnProperty.call(b, key) || a![key] !== b[key]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function stringArrayEqual(a?: string[], b?: string[]): boolean {
-  const listA = a ?? [];
-  const listB = b ?? [];
-  if (listA.length !== listB.length) return false;
-  for (let i = 0; i < listA.length; i += 1) {
-    if (listA[i] !== listB[i]) return false;
-  }
-  return true;
-}
-
-function needsClientRebuild(prev: UpstreamConfig, next: UpstreamConfig): boolean {
-  return (
-    prev.url !== next.url ||
-    prev.transport !== next.transport ||
-    prev.enabled !== next.enabled ||
-    !headersEqual(prev.headers, next.headers)
-  );
-}
-
-function needsRouteRebuild(prev: UpstreamConfig, next: UpstreamConfig): boolean {
-  return (
-    prev.prefix !== next.prefix ||
-    prev.descriptionHint !== next.descriptionHint ||
-    !stringArrayEqual(prev.allow, next.allow) ||
-    !stringArrayEqual(prev.deny, next.deny)
-  );
-}
-
-/** 聚合暴露上游工具描述：末尾附加来源与可选运行边界提示 */
-export function formatAggregatedToolDescription(
-  upstreamId: string,
-  rawDescription: string | undefined,
-  descriptionHint?: string,
-): string {
-  const base = typeof rawDescription === "string" ? rawDescription.trim() : "";
-  const hint = typeof descriptionHint === "string" ? descriptionHint.trim() : "";
-  if (hint) {
-    return base ? `${base}（上游: ${upstreamId}｜${hint}）` : `[上游: ${upstreamId}] ${hint}`;
-  }
-  return base ? `${base}（上游: ${upstreamId}）` : `[上游: ${upstreamId}]`;
-}
+export {
+  BUILTIN_TOOL_NAMES,
+  computeExposedToolName,
+  formatAggregatedToolDescription,
+  isUpstreamToolAllowed,
+  matchesWildcard,
+  type AggregatedToolSummary,
+  type ReconcileResult,
+  type UpstreamManagerOptions,
+  type UpstreamStatusSnapshot,
+} from "./upstream/helpers.js";
 
 /**
  * 协议层 HTTP 上游 MCP 管理器：
@@ -922,109 +702,11 @@ export class UpstreamManager {
     this.routes = nextRoutes;
   }
 
-  private async withSessionRetry<T>(
-    entry: UpstreamEntry,
-    timeoutMs: number,
-    signal: AbortSignal | undefined,
-    op: (handle: ConnectedHandle) => Promise<T>,
-  ): Promise<T> {
-    const handle = await this.ensureConnected(entry, timeoutMs);
-    const hadSessionBefore =
-      handle.transport instanceof StreamableHTTPClientTransport && Boolean(handle.transport.sessionId);
-    try {
-      return await op(handle);
-    } catch (firstErr) {
-      if (signal?.aborted) throw firstErr;
-      const hadSession =
-        hadSessionBefore ||
-        (handle.transport instanceof StreamableHTTPClientTransport && Boolean(handle.transport.sessionId));
-      if (hadSession && isSessionExpired404(firstErr)) {
-        await this.resetClientOn404(entry, handle);
-        if (entry.retired || this.stopped) {
-          throw new Error(`上游 MCP "${entry.id}" 已停止`);
-        }
-        const freshHandle = await this.ensureConnected(entry, timeoutMs);
-        return await op(freshHandle);
-      }
-      throw firstErr;
-    }
-  }
 
-  private async ensureConnected(entry: UpstreamEntry, timeoutMs: number): Promise<ConnectedHandle> {
-    if (entry.retired || this.stopped) {
-      throw new Error(`上游 MCP "${entry.id}" 已停止`);
-    }
-    if (entry.client && entry.transport) {
-      return { client: entry.client, transport: entry.transport };
-    }
-    if (entry.connectPromise) return entry.connectPromise;
-
-    const connectAbort = new AbortController();
-    entry.connectAbort = connectAbort;
-
-    const connectWork = (async (): Promise<ConnectedHandle> => {
-      const targetUrl = new URL(entry.config.url);
-      const customFetch = isLoopbackUrl(targetUrl) ? createDirectFetch() : createNoRedirectFetch();
-      const requestInit: RequestInit = {
-        ...(entry.config.headers ? { headers: { ...entry.config.headers } } : {}),
-        redirect: "error",
-      };
-
-      const transport =
-        entry.config.transport === "sse"
-          ? new SSEClientTransport(targetUrl, {
-              fetch: customFetch,
-              requestInit,
-            })
-          : new StreamableHTTPClientTransport(targetUrl, {
-              fetch: customFetch,
-              requestInit,
-              reconnectionOptions: {
-                maxRetries: STREAMABLE_MAX_RETRIES,
-                initialReconnectionDelay: 1_000,
-                maxReconnectionDelay: 30_000,
-                reconnectionDelayGrowFactor: 1.5,
-              },
-            });
-
-      const client = new Client({
-        name: "nexus-mcp-upstream-client",
-        version: VERSION,
-      });
-
-      const onAbortConnect = () => {
-        void closeClientWithTimeout(client, transport, 500);
-      };
-      connectAbort.signal.addEventListener("abort", onAbortConnect, { once: true });
-
-      transport.onerror = (error) => {
-        if (entry.retired || this.stopped) return;
-        const msg = extractErrorMessage(error);
-        logWarn("upstream.transport_error", {
-          upstream: entry.id,
-          url: sanitizeUrlForLog(entry.config.url),
-          err: msg,
-        });
-        // 规避 StreamableHTTPClientTransport 重连耗尽后的断流假活：计 1 次熔断失败并清理客户端引用促使下次重建
-        if (/maximum reconnection attempts/i.test(msg)) {
-          entry.lastError = msg;
-          entry.breaker.recordFailure();
-          if (entry.transport === transport) {
-            entry.client = null;
-            entry.transport = null;
-          }
-          void closeClientWithTimeout(client, transport, CLOSE_TIMEOUT_MS);
-        }
-      };
-
-      transport.onclose = () => {
-        if (entry.transport === transport) {
-          entry.client = null;
-          entry.transport = null;
-        }
-      };
-
-      client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+  private connectionHost(): ConnectionHost {
+    return {
+      isStopped: () => this.stopped,
+      onListChanged: async (entry) => {
         if (entry.retired || this.stopped || !entry.config.enabled) return;
         logInfo("upstream.tools_list_changed", { upstream: entry.id });
         const ok = await this.refreshEntry(entry);
@@ -1032,81 +714,16 @@ export class UpstreamManager {
           this.rebuildRoutes();
           this.onToolsChanged?.();
         }
-      });
-
-      try {
-        await withTimeout(client.connect(transport), timeoutMs, `连接上游 ${entry.id}`);
-      } catch (err) {
-        await closeClientWithTimeout(client, transport, 1_000);
-        throw err;
-      } finally {
-        connectAbort.signal.removeEventListener("abort", onAbortConnect);
-        if (entry.connectAbort === connectAbort) {
-          entry.connectAbort = null;
-        }
-      }
-
-      if (entry.retired || this.stopped) {
-        await closeClientWithTimeout(client, transport, 1_000);
-        throw new Error(`上游 MCP "${entry.id}" 已停止`);
-      }
-
-      if (entry.client && entry.transport && entry.client !== client) {
-        void closeClientWithTimeout(client, transport, 1_000);
-        return { client: entry.client, transport: entry.transport };
-      }
-
-      entry.client = client;
-      entry.transport = transport;
-      logInfo("upstream.connected", {
-        upstream: entry.id,
-        transport: entry.config.transport,
-        url: sanitizeUrlForLog(entry.config.url),
-      });
-      return { client, transport };
-    })();
-
-    entry.connectPromise = connectWork;
-    try {
-      return await connectWork;
-    } finally {
-      if (entry.connectPromise === connectWork) {
-        entry.connectPromise = null;
-      }
-    }
+      },
+    };
   }
 
-  /** 对同一失效 transport 做 single-flight 会话重建，避免并发 404 误杀已新建连接或跳过重试 */
-  private async resetClientOn404(entry: UpstreamEntry, failedHandle: ConnectedHandle): Promise<void> {
-    if (entry.resetState?.transport === failedHandle.transport) {
-      return entry.resetState.promise;
-    }
-    if (entry.transport !== failedHandle.transport) {
-      return;
-    }
-
-    logWarn("upstream.session_expired_404", {
-      upstream: entry.id,
-      url: sanitizeUrlForLog(entry.config.url),
-    });
-
-    entry.client = null;
-    entry.transport = null;
-
-    const resetPromise = closeClientWithTimeout(
-      failedHandle.client,
-      failedHandle.transport,
-      CLOSE_TIMEOUT_MS,
-    ).finally(() => {
-      if (entry.resetState?.promise === resetPromise) {
-        entry.resetState = null;
-      }
-    });
-
-    entry.resetState = {
-      transport: failedHandle.transport,
-      promise: resetPromise,
-    };
-    await resetPromise;
+  private async withSessionRetry<T>(
+    entry: UpstreamEntry,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    op: (handle: ConnectedHandle) => Promise<T>,
+  ): Promise<T> {
+    return withUpstreamSessionRetry(this.connectionHost(), entry, timeoutMs, signal, op);
   }
 }
