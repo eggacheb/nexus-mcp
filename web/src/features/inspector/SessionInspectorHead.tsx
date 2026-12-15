@@ -1,24 +1,33 @@
 import React from "react";
-import { formatLiveElapsed } from "../../lib/api";
+import { formatLiveElapsed, formatRelativeTime } from "../../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../../lib/api";
 import {
   IconActivity,
+  IconArrowLeft,
   IconCheck,
   IconEdit,
   IconExternalLink,
   IconFolder,
   IconLink,
   IconMoreHorizontal,
+  IconRestore,
+  IconTrash,
 } from "../../components/Icons";
 import {
   Badge,
+  Button,
   CodeTag,
   PageHead,
   StatusIndicator,
 } from "../../components/ui";
-import type { ContextMenuState, LogicalSession } from "../workspace/workspaceTypes";
+import {
+  DEFAULT_WORKSPACE_ID,
+  type ContextMenuState,
+  type LogicalSession,
+} from "../workspace/workspaceTypes";
 import {
   computeJobLiveElapsed,
+  isExternalWebUrl,
   projectDisplayName,
   providerDisplayLabel,
   shortSid,
@@ -43,6 +52,10 @@ export interface SessionInspectorHeadProps {
     menu: NonNullable<ContextMenuState>
   ) => void;
   jumpToRunningJobs: (preferGlobalStage?: boolean) => void;
+  replayMode?: boolean;
+  onBackToHistory?: () => void;
+  onRestoreSession?: () => void;
+  onDeletePermanent?: () => void;
 }
 
 export function SessionInspectorHead({
@@ -61,13 +74,119 @@ export function SessionInspectorHead({
   openWebLinkModal,
   openAnchorMenu,
   jumpToRunningJobs,
+  replayMode = false,
+  onBackToHistory,
+  onRestoreSession,
+  onDeletePermanent,
 }: SessionInspectorHeadProps) {
   const sessionProviderMeta = providerDisplayLabel(
     selectedSession.webProvider,
     selectedSession.clientName
   );
   const activeSubCount = selectedSession.subagents.filter((sa) => sa.active).length;
-  const wsPath = resolveSessionWorkspacePath(selectedSession);
+  const isRemovedProject = Boolean(
+    selectedSession.targetId &&
+      selectedSession.targetId !== DEFAULT_WORKSPACE_ID &&
+      !selectedWorkspaceProject
+  );
+  const wsPath = isRemovedProject ? "" : resolveSessionWorkspacePath(selectedSession);
+  const workspaceDisplayText = isRemovedProject
+    ? `已移除项目 (${selectedSession.targetId})`
+    : selectedWorkspaceProject
+      ? `${projectDisplayName(selectedWorkspaceProject)} · ${wsPath || "-"}`
+      : wsPath || "-";
+  const handleCopyWorkspaceTag = () => {
+    if (isRemovedProject && selectedSession.targetId) {
+      onCopyText(selectedSession.targetId, "已复制已移除项目 ID");
+    } else {
+      onCopyText(wsPath, "已复制工作路径");
+    }
+  };
+  const hasWebUrl = isExternalWebUrl(selectedSession.webUrl);
+
+  if (replayMode) {
+    const timeRef = selectedSession.archived
+      ? selectedSession.archivedAt || selectedSession.lastSeen
+      : selectedSession.lastSeen;
+    return (
+      <PageHead
+        meta={
+          <>
+            {onBackToHistory && (
+              <Button size="sm" variant="ghost" onClick={onBackToHistory}>
+                <IconArrowLeft size={14} />
+                <span>历史归档</span>
+              </Button>
+            )}
+            <h2 className="st-page-head__title">{resolveSessionTitle(selectedSession)}</h2>
+            {selectedSession.archived ? (
+              <Badge tone="neutral">已归档</Badge>
+            ) : selectedSession.active ? (
+              <StatusIndicator tone="success" label="运行中" />
+            ) : selectedSession.lifecycleStatus === "dormant" ? (
+              <Badge tone="neutral">休眠</Badge>
+            ) : (
+              <Badge tone="neutral">已结束</Badge>
+            )}
+            {timeRef > 0 && (
+              <span className="nx-muted">
+                {selectedSession.archived ? "归档于 " : "更新于 "}
+                {formatRelativeTime(timeRef)}
+              </span>
+            )}
+            {selectedSession.subagents.length > 0 && (
+              <Badge tone={activeSubCount > 0 ? "brand" : "neutral"}>
+                {selectedSession.subagents.length} 子代理
+              </Badge>
+            )}
+            <CodeTag
+              title={
+                isRemovedProject
+                  ? "该项目已从工作区移除，点击复制原项目 ID"
+                  : "点击复制历史会话工作路径"
+              }
+              onClick={handleCopyWorkspaceTag}
+            >
+              <IconFolder size={13} />
+              <span>{workspaceDisplayText}</span>
+            </CodeTag>
+          </>
+        }
+        actions={
+          <>
+            {hasWebUrl && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  window.open(selectedSession.webUrl!, "_blank", "noopener,noreferrer")
+                }
+              >
+                <span>网页对话</span>
+                <IconExternalLink size={13} />
+              </Button>
+            )}
+            {selectedSession.archived && onRestoreSession && (
+              <Button size="sm" variant="tonal" onClick={onRestoreSession}>
+                <IconRestore size={14} />
+                <span>恢复到工作区</span>
+              </Button>
+            )}
+            {onDeletePermanent && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="vgo-btn--hover-danger"
+                onClick={onDeletePermanent}
+              >
+                <IconTrash size={14} />
+                <span>彻底删除…</span>
+              </Button>
+            )}
+          </>
+        }
+      />
+    );
+  }
 
   return (
     <PageHead
@@ -86,16 +205,15 @@ export function SessionInspectorHead({
             </Badge>
           )}
           <CodeTag
-            title="点击复制当前工作路径"
-            onClick={() => onCopyText(wsPath, "已复制工作路径")}
+            title={
+              isRemovedProject
+                ? "该项目已从工作区移除，点击复制原项目 ID"
+                : "点击复制当前工作路径"
+            }
+            onClick={handleCopyWorkspaceTag}
           >
             <IconFolder size={13} />
-            <span>
-              {selectedWorkspaceProject
-                ? `${projectDisplayName(selectedWorkspaceProject)} · `
-                : ""}
-              {wsPath || "-"}
-            </span>
+            <span>{workspaceDisplayText}</span>
           </CodeTag>
           <div className="nx-row" style={{ gap: 2 }}>
             <button
@@ -165,9 +283,7 @@ export function SessionInspectorHead({
                   ? `网页会话：${selectedSession.webUrl}（点击修改关联）`
                   : "点击关联浏览器中的网页会话链接或 ID"
               }
-              onClick={() => {
-                void openWebLinkModal(selectedSession);
-              }}
+              onClick={() => void openWebLinkModal(selectedSession)}
             >
               <span
                 className={`ws-web-capsule__dot ${selectedSession.webUrl ? "is-bound" : ""}`}
@@ -176,9 +292,7 @@ export function SessionInspectorHead({
                 {sessionProviderMeta.label}
               </span>
               <span className="ws-web-capsule__id">
-                {selectedSession.webChatId
-                  ? selectedSession.webChatId
-                  : `#${shortSid(selectedSession.id)}`}
+                {selectedSession.webChatId || `#${shortSid(selectedSession.id)}`}
               </span>
             </button>
 
@@ -212,11 +326,8 @@ export function SessionInspectorHead({
                   : "尚未关联链接，点击设置网页直达地址"
               }
               onClick={() => {
-                if (
-                  selectedSession.webUrl &&
-                  /^https?:\/\//i.test(selectedSession.webUrl)
-                ) {
-                  window.open(selectedSession.webUrl, "_blank", "noopener,noreferrer");
+                if (hasWebUrl) {
+                  window.open(selectedSession.webUrl!, "_blank", "noopener,noreferrer");
                 } else {
                   void openWebLinkModal(selectedSession);
                 }

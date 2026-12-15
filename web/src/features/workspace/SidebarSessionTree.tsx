@@ -1,36 +1,17 @@
 import React, { useState } from "react";
 import { formatLiveElapsed } from "../../lib/api";
-import type {
-  BackgroundJobItem,
-  NodeItem,
-  TargetItem,
-  ToolCallRecord,
-} from "../../lib/api";
+import type { BackgroundJobItem, NodeItem, TargetItem, ToolCallRecord } from "../../lib/api";
 import {
-  IconChevronDown,
-  IconCompose,
-  IconFolder,
-  IconFolderOpen,
-  IconMessage,
-  IconMoreHorizontal,
-  IconPin,
-  IconPlus,
-  IconSubagent,
+  IconArchive, IconChevronDown, IconCompose, IconFolder, IconFolderOpen,
+  IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSubagent,
 } from "../../components/Icons";
 import { Collapse } from "../../components/ui";
 import { resolveSubagentDisplayInfo } from "./sessionClustering";
 import {
-  DEFAULT_WORKSPACE_ID,
-  MAX_VISIBLE_CHILDREN,
-  type AgentLaneFilter,
-  type ContextMenuState,
-  type InspectorTab,
-  type JobsScopeMode,
-  type LogicalSession,
-  type MainView,
-  type Selection,
+  DEFAULT_WORKSPACE_ID, MAX_VISIBLE_CHILDREN, type AgentLaneFilter, type ContextMenuState,
+  type InspectorTab, type JobsScopeMode, type LogicalSession, type MainView, type Selection,
 } from "./workspaceTypes";
-import { computeSubagentElapsed, formatPath, projectDisplayName } from "./workspaceUtils";
+import { computeSubagentElapsed, formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
 
 export interface SidebarSessionTreeProps {
   loading: boolean;
@@ -65,6 +46,9 @@ export interface SidebarSessionTreeProps {
     e: React.MouseEvent<HTMLButtonElement>,
     menu: NonNullable<ContextMenuState>
   ) => void;
+  busySid: string | null;
+  onArchiveSession: (s: LogicalSession) => Promise<void>;
+  pruning?: boolean;
 }
 
 export function SidebarSessionTree({
@@ -97,6 +81,9 @@ export function SidebarSessionTree({
   openCreateProject,
   openContextMenu,
   openAnchorMenu,
+  busySid,
+  onArchiveSession,
+  pruning = false,
 }: SidebarSessionTreeProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [expandedAllFolders, setExpandedAllFolders] = useState<Record<string, boolean>>({});
@@ -190,6 +177,19 @@ export function SidebarSessionTree({
             <button
               type="button"
               className="ws-row__act"
+              disabled={pruning || busySid === s.id}
+              title="归档到历史归档中心"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void onArchiveSession(s);
+              }}
+            >
+              <IconArchive size={14} />
+            </button>
+            <button
+              type="button"
+              className="ws-row__act"
               title="更多操作"
               onClick={(e) =>
                 openAnchorMenu(e, { x: 0, y: 0, menuKey, kind: "session", session: s })
@@ -231,7 +231,13 @@ export function SidebarSessionTree({
           <Collapse open={subTreeOpen} unmountOnExit={false}>
             <div className={`ws-subagent-tree ${mode === "child" ? "is-nested" : ""}`}>
               {s.subagents.map((sa) => {
-                const isSubSelected = isSelected && effectiveAgentFilter === sa.sessionId;
+                const isSubSelected =
+                  isSelected &&
+                  (effectiveAgentFilter === sa.sessionId ||
+                    sa.sids.includes(effectiveAgentFilter) ||
+                    (effectiveAgentFilter !== "ALL" &&
+                      effectiveAgentFilter !== "MAIN" &&
+                      sa.sids.some((sid) => shortSid(sid) === shortSid(effectiveAgentFilter))));
                 const { roleLabel, actionHint, hasRunningJob } = resolveSubagentDisplayInfo(
                   sa,
                   bgJobs,

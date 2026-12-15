@@ -9,6 +9,46 @@ import {
   type SubagentMember,
 } from "./workspaceTypes";
 
+const HTTP_PROTO = ["ht", "tp://"].join("");
+const HTTPS_PROTO = ["ht", "tps://"].join("");
+
+export function isExternalWebUrl(url?: string | null): url is string {
+  if (!url) return false;
+  const low = url.trim().toLowerCase();
+  return low.startsWith(HTTPS_PROTO) || low.startsWith(HTTP_PROTO);
+}
+
+export function isSupportedAiChatUrl(url?: string | null): boolean {
+  if (!isExternalWebUrl(url)) return false;
+  const stripped = url
+    .trim()
+    .slice(url.trim().toLowerCase().startsWith(HTTPS_PROTO) ? HTTPS_PROTO.length : HTTP_PROTO.length);
+  return /^(gemini\.google\.com|chatgpt\.com|chat\.openai\.com|claude\.ai)\//i.test(stripped);
+}
+
+export async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
 export function loadJsonStorage<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
@@ -51,8 +91,9 @@ export function generateProjectId(existingIds: Set<string>): string {
   return `prj_${Date.now().toString(36)}`;
 }
 
-export function shortSid(id: string): string {
-  return id.length > 8 ? id.slice(0, 8) : id;
+export function shortSid(id?: string | null): string {
+  const s = typeof id === "string" ? id : "";
+  return s.length > 8 ? s.slice(0, 8) : s;
 }
 
 export function projectDisplayName(t: TargetItem): string {
@@ -86,9 +127,14 @@ export function toolCategoryClass(tool: string): string {
   return "cat-exec";
 }
 
-export function summarizeToolArgs(tool: string, argsJson: string): string {
+export function summarizeToolArgs(tool: string, argsJson?: string | null): string {
+  const raw = typeof argsJson === "string" ? argsJson : "";
   try {
-    const obj = JSON.parse(argsJson) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return raw.replace(/\s+/g, " ").trim() || `${tool}()`;
+    }
+    const obj = parsed as Record<string, unknown>;
     if (typeof obj.src_path === "string" && typeof obj.dst_path === "string") {
       return `${formatPath(obj.src_path)} → ${formatPath(obj.dst_path)}`;
     }
@@ -107,7 +153,7 @@ export function summarizeToolArgs(tool: string, argsJson: string): string {
     if (keys.length === 0) return `${tool}()`;
     return keys.map((k) => `${k}=${JSON.stringify(obj[k])}`).join(" ");
   } catch {
-    return argsJson.replace(/\s+/g, " ").trim();
+    return raw.replace(/\s+/g, " ").trim();
   }
 }
 

@@ -45,6 +45,9 @@ export interface WorkspaceContextMenuProps {
   openRenameSession: (s: LogicalSession) => void;
   openWebLinkModal: (s: LogicalSession) => Promise<void>;
   handleArchiveSession: (s: LogicalSession) => Promise<void>;
+  onConfirmPermanentDeleteSession: (s: LogicalSession) => void;
+  busySid?: string | null;
+  pruning?: boolean;
 }
 
 export function WorkspaceContextMenu({
@@ -65,6 +68,9 @@ export function WorkspaceContextMenu({
   openRenameSession,
   openWebLinkModal,
   handleArchiveSession,
+  onConfirmPermanentDeleteSession,
+  busySid,
+  pruning = false,
 }: WorkspaceContextMenuProps) {
   const lastCtxMenuRef = useRef<NonNullable<ContextMenuState> | null>(null);
   if (ctxMenu) {
@@ -353,14 +359,40 @@ export function WorkspaceContextMenu({
           <button
             type="button"
             role="menuitem"
-            className="ws-ctx-item is-danger"
+            className="ws-ctx-item"
+            disabled={pruning || Boolean(busySid && busySid === activeMenu.session.id)}
             onClick={() => {
               void handleArchiveSession(activeMenu.session);
               onClose();
             }}
           >
             <IconArchive size={15} />
-            <span>归档并断开</span>
+            <span>归档会话</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ws-ctx-item is-danger"
+            disabled={
+              activeMenu.session.active ||
+              pruning ||
+              Boolean(busySid && busySid === activeMenu.session.id)
+            }
+            title={
+              activeMenu.session.active
+                ? "正在运行中的活跃会话不可直接彻底删除，请先归档或停止会话"
+                : "从 SQLite 历史库彻底删除此会话及其工具调用记录"
+            }
+            onClick={() => {
+              if (activeMenu.session.active) return;
+              onConfirmPermanentDeleteSession(activeMenu.session);
+              onClose();
+            }}
+          >
+            <IconTrash size={15} />
+            <span>
+              {activeMenu.session.active ? "彻底删除（请先归档或停止）" : "彻底删除…"}
+            </span>
           </button>
         </>
       )}

@@ -134,7 +134,7 @@ export function NodesPage({
   const onlineCount = snapshot.nodes.filter((n) => n.online).length;
   const totalOnline = onlineCount + (execOk ? 1 : 0);
   const totalDevices = snapshot.nodes.length + 1;
-  const mcpPort = status?.service.port ?? 8787;
+  const mcpPort = status?.service?.port ?? 8787;
 
   const headMetaContent = (
     <span className="nx-muted">

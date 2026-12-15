@@ -161,8 +161,8 @@ export function buildVisibleToolCalls(opts: {
   const filtered = kw
     ? laneFiltered.filter(
         (c) =>
-          c.tool.toLowerCase().includes(kw) ||
-          c.args.toLowerCase().includes(kw) ||
+          (c.tool ?? "").toLowerCase().includes(kw) ||
+          (typeof c.args === "string" ? c.args : "").toLowerCase().includes(kw) ||
           (c.resultPreview ?? "").toLowerCase().includes(kw)
       )
     : laneFiltered;

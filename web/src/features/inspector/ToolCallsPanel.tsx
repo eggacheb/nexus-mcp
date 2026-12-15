@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type { BackgroundJobItem, ToolCallRecord } from "../../lib/api";
 import { IconCheck, IconChevronDown, IconCopy } from "../../components/Icons";
 import { ShellCode } from "../../components/ShellCode";
@@ -28,6 +28,8 @@ export interface ToolCallsPanelProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   onScroll: React.UIEventHandler<HTMLDivElement>;
   onWheel: React.WheelEventHandler<HTMLDivElement>;
+  loading?: boolean;
+  hasKeywordFilter?: boolean;
 }
 
 interface ExtractedShellCall {
@@ -37,21 +39,25 @@ interface ExtractedShellCall {
   targetId?: string;
 }
 
-function extractShellCall(tool: string, argsJson: string): ExtractedShellCall | null {
+function extractShellCall(tool: string, argsJson?: string | null): ExtractedShellCall | null {
   if (tool !== "bash" && tool !== "job_start") return null;
+  const raw = typeof argsJson === "string" ? argsJson : "";
   try {
-    const obj = JSON.parse(argsJson) as Record<string, unknown>;
-    if (typeof obj.command === "string") {
-      return {
-        command: obj.command,
-        cwd: typeof obj.cwd === "string" && obj.cwd ? formatPath(obj.cwd) : undefined,
-        timeoutMs: typeof obj.timeout_ms === "number" ? obj.timeout_ms : undefined,
-        targetId: typeof obj.target_id === "string" && obj.target_id ? obj.target_id : undefined,
-      };
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.command === "string") {
+        return {
+          command: obj.command,
+          cwd: typeof obj.cwd === "string" && obj.cwd ? formatPath(obj.cwd) : undefined,
+          timeoutMs: typeof obj.timeout_ms === "number" ? obj.timeout_ms : undefined,
+          targetId: typeof obj.target_id === "string" && obj.target_id ? obj.target_id : undefined,
+        };
+      }
     }
   } catch {
     // 若超大参数在 16 KiB 处截断导致 JSON 末尾未闭合，用 JSON 字符串转义回退提取完整可见段
-    const m = /"command"\s*:\s*"((?:\\.|[^"\\])*)/.exec(argsJson);
+    const m = /"command"\s*:\s*"((?:\\.|[^"\\])*)/.exec(raw);
     if (m) {
       let decoded = m[1];
       try {
@@ -77,17 +83,31 @@ export function ToolCallsPanel({
   viewportRef,
   onScroll,
   onWheel,
+  loading = false,
+  hasKeywordFilter = false,
 }: ToolCallsPanelProps) {
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const subRoleMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const sa of selectedSession.subagents) {
+      const role = resolveSubagentDisplayInfo(sa, bgJobs, allToolCalls).roleLabel;
+      m.set(sa.sessionId, role);
+      m.set(sa.shortId, role);
+    }
+    return m;
+  }, [selectedSession.subagents, bgJobs, allToolCalls]);
 
   if (visibleToolCalls.length === 0) {
-    return (
-      <div className="ws-term-empty">
-        {effectiveAgentFilter !== "ALL"
-          ? "该代理泳道暂无匹配的工具调用记录；可切回「全部」查看完整协作时间线。"
-          : "暂无工具调用记录；当 AI 调用读写、搜索或命令工具后，每条调用会持久化在历史库并展示在这里。"}
-      </div>
-    );
+    let emptyHint =
+      "暂无工具调用记录；当 AI 调用读写、搜索或命令工具后，每条调用会持久化在历史库并展示在这里。";
+    if (loading) {
+      emptyHint = "正在加载工具调用记录…";
+    } else if (hasKeywordFilter) {
+      emptyHint = "未找到匹配当前筛选关键词的工具调用记录；可清空筛选框查看全部。";
+    } else if (effectiveAgentFilter !== "ALL") {
+      emptyHint = "该代理泳道暂无匹配的工具调用记录；可切回「全部」查看完整协作时间线。";
+    }
+    return <div className="ws-term-empty">{emptyHint}</div>;
   }
 
   return (
@@ -99,6 +119,7 @@ export function ToolCallsPanel({
     >
       {visibleToolCalls.map((tc) => {
         const isOpen = !!expandedCards[tc.id];
+        const everOpened = isOpen || Object.prototype.hasOwnProperty.call(expandedCards, tc.id);
         const isErr = tc.status === "error" || tc.isError;
         const isRunning = tc.status === "running";
         const durText = isRunning ? "执行中…" : formatDuration(tc.durationMs);
@@ -115,9 +136,14 @@ export function ToolCallsPanel({
             ? subagentLookup.get(tc.sessionId) ?? subagentLookup.get(tc.sid)
             : undefined;
         const tcSubRole = tcSub
-          ? resolveSubagentDisplayInfo(tcSub.sa, bgJobs, allToolCalls).roleLabel
+          ? (subRoleMap.get(tcSub.sa.sessionId) ??
+            resolveSubagentDisplayInfo(tcSub.sa, bgJobs, allToolCalls).roleLabel)
           : "";
         const shellInfo = extractShellCall(tc.tool, tc.args);
+        const inlineShellSummary =
+          shellInfo && shellInfo.command.length > 240
+            ? `${shellInfo.command.slice(0, 240)}…`
+            : shellInfo?.command;
 
         return (
           <div
@@ -150,8 +176,8 @@ export function ToolCallsPanel({
               <span className="ws-tool-time">{formatHHMMSS(tc.startedAt)}</span>
               <span className={`ws-tool-chip ${toolCategoryClass(tc.tool)}`}>{tc.tool}</span>
               <span className="ws-tool-summary">
-                {shellInfo ? (
-                  <ShellCode code={shellInfo.command} inline />
+                {inlineShellSummary !== undefined ? (
+                  <ShellCode code={inlineShellSummary} inline />
                 ) : (
                   summarizeToolArgs(tc.tool, tc.args)
                 )}
@@ -176,7 +202,8 @@ export function ToolCallsPanel({
             </button>
 
             <Collapse open={isOpen}>
-              <div className="ws-tool-card__body">
+              {everOpened ? (
+                <div className="ws-tool-card__body">
                 <div className="ws-tool-timeline">
                   <span>▶ 开始 {formatHHMMSS(tc.startedAt)}</span>
                   {tc.endedAt && (
@@ -282,6 +309,7 @@ export function ToolCallsPanel({
                   </div>
                 </div>
               </div>
+              ) : null}
             </Collapse>
           </div>
         );

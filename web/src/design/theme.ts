@@ -22,7 +22,10 @@ interface ViewTransitionDoc {
 let activeTransition: Promise<void> | null = null;
 
 function getSystemTheme(): "light" | "dark" {
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-color-scheme: dark)")?.matches
+    ? "dark"
+    : "light";
 }
 
 export function readStoredTheme(): ThemeMode {
@@ -48,7 +51,9 @@ async function playThemeTransition(
   origin?: ThemeTransitionOrigin
 ): Promise<void> {
   const doc = document as unknown as ViewTransitionDoc;
-  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const reduceMotion = Boolean(
+    window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+  );
   if (!doc.startViewTransition || reduceMotion || activeTransition) {
     apply();
     return;
@@ -118,15 +123,22 @@ export function useTheme() {
   };
 
   useEffect(() => {
-    if (mode !== "system") return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mode !== "system" || typeof window === "undefined") return;
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!mq) return;
     const onChange = () => {
       const nr = getSystemTheme();
       setResolved(nr);
       applyPaletteToRoot(nr);
     };
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener?.("change", onChange);
+    }
+    if (typeof mq.addListener === "function") {
+      mq.addListener(onChange);
+      return () => mq.removeListener?.(onChange);
+    }
   }, [mode]);
 
   return { mode, resolved, setMode };

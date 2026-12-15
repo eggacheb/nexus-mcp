@@ -15,12 +15,21 @@ export const MAX_CLIENT_JOB_STREAM_CHARS = 360_000;
 export const PINNED_STORAGE_KEY = "nexus.pinnedSessions.v1";
 export const TITLES_STORAGE_KEY = "nexus.sessionTitles.v1";
 
-export type MainView = "workspace" | "jobs" | "dashboard" | "settings";
+export type MainView = "workspace" | "jobs" | "history" | "dashboard" | "settings";
+export type HistorySubTab = "sessions" | "agents" | "tools" | "jobs";
 export type SettingsSubTab = "nodes" | "access" | "advanced";
 export type InspectorTab = "tools" | "jobs" | "logs";
 export type JobsScopeMode = "session" | "global";
 export type AgentLaneFilter = "ALL" | "MAIN" | string;
 export type LogLevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
+export type SessionLifecycleStatus = "active" | "dormant" | "ended" | "archived";
+
+export const HISTORY_TAB_ORDER: readonly HistorySubTab[] = [
+  "sessions",
+  "agents",
+  "tools",
+  "jobs",
+];
 
 export const SETTINGS_TAB_ORDER: readonly SettingsSubTab[] = [
   "nodes",
@@ -42,23 +51,37 @@ export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
 
 export interface SubagentMember {
   sessionId: string;
+  primarySid: string;
   sids: string[];
   shortId: string;
   index: number;
   active: boolean;
   createdAt: number;
+  startedAt: number;
   lastSeen: number;
+  status: string;
+  toolCallCount: number;
+  errorCount: number;
   agentRole?: string;
   colorIndex: number;
 }
 
 export interface LogicalSession {
   id: string;
+  primarySid: string;
   sids: string[];
+  allSids: string[];
   mainSids: string[];
   subagents: SubagentMember[];
   targetId: string | null;
   active: boolean;
+  archived: boolean;
+  archivedAt?: number | null;
+  pinned: boolean;
+  lifecycleStatus: SessionLifecycleStatus;
+  totalToolCalls: number;
+  mainToolCalls: number;
+  errorCount: number;
   startedAt: number;
   lastSeen: number;
   rawTitle?: string;

@@ -16,13 +16,21 @@ import "./styles/ws-compose.css";
 import "./styles/ws-jobs.css";
 import "./styles/ws-dir-browser.css";
 import "./styles/ws-approvals.css";
+import "./styles/ws-history.css";
 
 import { App } from "./App";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
 
-initTheme();
+try {
+  initTheme();
+} catch {
+  // ignore theme bootstrap failure
+}
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <AppErrorBoundary>
+      <App />
+    </AppErrorBoundary>
   </StrictMode>
 );

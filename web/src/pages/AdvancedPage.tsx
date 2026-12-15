@@ -5,30 +5,28 @@ import {
   apiPost,
   parseCommandPolicyJson,
   serializeCommandPolicyJson,
+  type SettingsPayload,
+  type UpstreamItem,
+  type UpstreamsSnapshot,
 } from "../lib/api";
-import type { SettingsPayload, UpstreamItem, UpstreamsSnapshot } from "../lib/api";
-import { IconPlus, IconPower, IconRefresh, IconSearch, IconTrash } from "../components/Icons";
+import { IconPower, IconRefresh, IconSearch } from "../components/Icons";
 import {
   Badge,
   Button,
   Card,
   CardHead,
-  CodeTag,
   ConfirmDialog,
-  Modal,
   NumberStepper,
   PageHead,
   Segmented,
   Select,
   SettingRow,
-  StatusIndicator,
-  Switch,
-  TableCard,
   TextInput,
   useToast,
 } from "../components/ui";
 import { CommandPolicySection } from "../features/advanced/CommandPolicySection";
-import { HistoryRetentionSection } from "../features/advanced/HistoryRetentionSection";
+import { UpstreamsSection } from "../features/advanced/UpstreamsSection";
+import { HistoryRetentionSection } from "../features/settings/HistoryRetentionSection";
 
 const LOG_LEVEL_OPTIONS = [
   { value: "info", label: "标准 (info)", hint: "常规运行日志" },
@@ -51,6 +49,8 @@ function serializeEditableSettings(s: SettingsPayload | null): string {
     defaultTimeoutMs: s.defaultTimeoutMs,
     commandPolicy: serializeCommandPolicyJson(parseCommandPolicyJson(s.commandPolicy)),
     historyRetentionDays: s.historyRetentionDays ?? 7,
+    logRetentionDays: s.logRetentionDays ?? 7,
+    autoArchiveIdleHours: s.autoArchiveIdleHours ?? 24,
   });
 }
 
@@ -77,14 +77,6 @@ export function AdvancedPage({
   const [logQuery, setLogQuery] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const [refreshingLogs, setRefreshingLogs] = useState(false);
-  const [refreshingUpstreams, setRefreshingUpstreams] = useState(false);
-  const [togglingUpstreamIds, setTogglingUpstreamIds] = useState<Record<string, boolean>>({});
-
-  const [upModal, setUpModal] = useState(false);
-  const [upId, setUpId] = useState("");
-  const [upUrl, setUpUrl] = useState("");
-  const [upPrefix, setUpPrefix] = useState("");
-  const [creatingUpstream, setCreatingUpstream] = useState(false);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
 
   const loadAll = useCallback(
@@ -97,7 +89,9 @@ export function AdvancedPage({
           apiGet<{ lines?: string[]; text?: string }>("/api/logs"),
         ]);
         const curSnap = savedSnapshotRef.current;
-        setSettings((prev) => (prev && curSnap && serializeEditableSettings(prev) !== curSnap ? prev : st));
+        setSettings((prev) =>
+          prev && curSnap && serializeEditableSettings(prev) !== curSnap ? prev : st
+        );
         if (!curSnap) {
           const nextSnap = serializeEditableSettings(st);
           savedSnapshotRef.current = nextSnap;
@@ -134,81 +128,34 @@ export function AdvancedPage({
     setSavingSettings(true);
     try {
       const normalizedPolicy = serializeCommandPolicyJson(parsedPolicy);
+      const historyRetentionDays = settings.historyRetentionDays ?? 7;
+      const logRetentionDays = settings.logRetentionDays ?? 7;
+      const autoArchiveIdleHours = settings.autoArchiveIdleHours ?? 24;
       await apiPost("/api/settings", {
         shell: settings.shell,
         logLevel: settings.logLevel,
         ingressMode: settings.ingressMode,
         defaultTimeoutMs: settings.defaultTimeoutMs,
         commandPolicy: normalizedPolicy,
-        historyRetentionDays: settings.historyRetentionDays ?? 7,
+        historyRetentionDays,
+        logRetentionDays,
+        autoArchiveIdleHours,
       });
-      const updated = {
+      const updated: SettingsPayload = {
         ...settings,
         commandPolicy: normalizedPolicy,
-        historyRetentionDays: settings.historyRetentionDays ?? 7,
+        historyRetentionDays,
+        logRetentionDays,
+        autoArchiveIdleHours,
       };
       setSettings(updated);
       setSavedSnapshot(serializeEditableSettings(updated));
-      toast("运行参数、命令策略与清理周期已保存", "success");
+      toast("运行参数、命令策略与自动治理周期已保存", "success");
       onRefresh();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
       setSavingSettings(false);
-    }
-  };
-
-  const handleCreateUpstream = async () => {
-    if (creatingUpstream) return;
-    if (!upId.trim() || !upUrl.trim()) {
-      toast("ID 和 URL 不能为空", "error");
-      return;
-    }
-    setCreatingUpstream(true);
-    try {
-      const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/create", {
-        id: upId.trim(),
-        url: upUrl.trim(),
-        ...(upPrefix.trim() ? { prefix: upPrefix.trim() } : {}),
-        enabled: true,
-      });
-      setUpstreams(res.upstreams ?? res.servers ?? []);
-      setUpModal(false);
-      setUpId("");
-      setUpUrl("");
-      setUpPrefix("");
-      toast("已添加上游 MCP", "success");
-    } catch (err) {
-      toast((err as Error).message, "error");
-    } finally {
-      setCreatingUpstream(false);
-    }
-  };
-
-  const handleToggleUpstream = async (id: string, enabled: boolean) => {
-    setTogglingUpstreamIds((prev) => ({ ...prev, [id]: true }));
-    try {
-      const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/toggle", { id, enabled });
-      setUpstreams(res.upstreams ?? res.servers ?? []);
-      toast(enabled ? `已启用 ${id}` : `已停用 ${id}`, "success");
-    } catch (err) {
-      toast((err as Error).message, "error");
-    } finally {
-      setTogglingUpstreamIds((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-    }
-  };
-
-  const handleDeleteUpstream = async (id: string) => {
-    try {
-      const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/delete", { id });
-      setUpstreams(res.upstreams ?? res.servers ?? []);
-      toast(`已删除上游 ${id}`, "success");
-    } catch (err) {
-      toast((err as Error).message, "error");
     }
   };
 
@@ -286,15 +233,11 @@ export function AdvancedPage({
         />
       )}
 
-      {/* 固定占位卡片，消除异步加载完成后插入卡片推跳下方表格的 CLS 抖动 */}
       <Card>
         <CardHead title="执行与安全参数" />
         {settings ? (
           <div className="st-setting-list">
-            <SettingRow
-              title="入站来源限制"
-              desc="限制允许通过公网接入主控的 MCP 客户端来源"
-            >
+            <SettingRow title="入站来源限制" desc="限制允许通过公网接入主控的 MCP 客户端来源">
               <Segmented
                 size="sm"
                 value={settings.ingressMode === "any" ? "any" : "google"}
@@ -303,10 +246,7 @@ export function AdvancedPage({
               />
             </SettingRow>
 
-            <SettingRow
-              title="默认解释器 (Shell)"
-              desc="命令执行与后台进程默认使用的终端环境"
-            >
+            <SettingRow title="默认解释器 (Shell)" desc="命令执行与后台进程默认使用的终端环境">
               <Select
                 size="sm"
                 minWidth={168}
@@ -330,10 +270,7 @@ export function AdvancedPage({
               />
             </SettingRow>
 
-            <SettingRow
-              title="日志输出级别"
-              desc="控制服务端运行日志记录粒度"
-            >
+            <SettingRow title="日志输出级别" desc="控制服务端运行日志记录粒度">
               <Select
                 size="sm"
                 minWidth={168}
@@ -344,7 +281,10 @@ export function AdvancedPage({
             </SettingRow>
           </div>
         ) : (
-          <div className="nx-muted" style={{ minHeight: 224, display: "flex", alignItems: "center" }}>
+          <div
+            className="nx-muted"
+            style={{ minHeight: 224, display: "flex", alignItems: "center" }}
+          >
             正在加载运行参数…
           </div>
         )}
@@ -363,123 +303,28 @@ export function AdvancedPage({
           />
 
           <HistoryRetentionSection
-            retentionDays={settings.historyRetentionDays ?? 7}
-            onChangeRetentionDays={(days) =>
-              setSettings({
-                ...settings,
-                historyRetentionDays: days,
-              })
-            }
+            policy={{
+              autoArchiveIdleHours: settings.autoArchiveIdleHours ?? 24,
+              logRetentionDays: settings.logRetentionDays ?? 7,
+              historyRetentionDays: settings.historyRetentionDays ?? 7,
+            }}
+            onChangePolicy={(patch) => setSettings((prev) => (prev ? { ...prev, ...patch } : prev))}
+            onPolicySaved={(saved) => {
+              setSettings((prev) => {
+                if (!prev) return prev;
+                const next = { ...prev, ...saved };
+                setSavedSnapshot(serializeEditableSettings(next));
+                return next;
+              });
+              onRefresh();
+            }}
             onAfterHistoryMutate={() => void loadAll(false)}
           />
         </>
       )}
 
-      {/* 上游 MCP 聚合表格卡片 */}
-      <TableCard
-        barLeft={
-          <>
-            <strong>上游 MCP 聚合</strong>
-            <span className="nx-muted">
-              {upstreams.length > 0
-                ? `已配置 ${upstreams.length} 个外部上游`
-                : "未配置外部上游，可将其他 MCP 服务聚合至本主控统一暴露"}
-            </span>
-          </>
-        }
-        barRight={
-          <>
-            {upstreams.length > 0 && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={refreshingUpstreams}
-                onClick={async () => {
-                  setRefreshingUpstreams(true);
-                  try {
-                    const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/refresh", {});
-                    setUpstreams(res.upstreams ?? res.servers ?? []);
-                    toast("已刷新全部上游", "success");
-                  } catch (err) {
-                    toast((err as Error).message, "error");
-                  } finally {
-                    setRefreshingUpstreams(false);
-                  }
-                }}
-              >
-                <IconRefresh size={13} className={refreshingUpstreams ? "is-spinning" : ""} />
-                刷新
-              </Button>
-            )}
-            <Button
-              size="xs"
-              variant={upstreams.length > 0 ? "primary" : "standard"}
-              onClick={() => setUpModal(true)}
-            >
-              <IconPlus size={14} />
-              添加上游
-            </Button>
-          </>
-        }
-      >
-        {upstreams.length > 0 && (
-          <div className="st-table-wrap">
-            <table className="st-table">
-              <thead>
-                <tr>
-                  <th>上游 ID</th>
-                  <th>连接状态</th>
-                  <th>工具数</th>
-                  <th>端点 URL</th>
-                  <th className="is-right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {upstreams.map((u) => (
-                  <tr key={u.id} className={u.enabled ? "" : "is-muted"}>
-                    <td>
-                      <span className="nx-strong">{u.id}</span>
-                    </td>
-                    <td>
-                      <StatusIndicator
-                        tone={u.enabled ? (u.error ? "error" : "success") : "neutral"}
-                        label={u.enabled ? (u.error ? u.error : "已连接") : "已停用"}
-                      />
-                    </td>
-                    <td>
-                      <Badge>{u.toolCount ?? 0} 个</Badge>
-                    </td>
-                    <td>
-                      <CodeTag title={u.url}>{u.url}</CodeTag>
-                    </td>
-                    <td className="is-right">
-                      <div className="st-table-actions" style={{ gap: 10 }}>
-                        <Switch
-                          checked={u.enabled}
-                          busy={Boolean(togglingUpstreamIds[u.id])}
-                          onChange={(v) => void handleToggleUpstream(u.id, v)}
-                          label={`切换 ${u.id}`}
-                        />
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="vgo-btn--hover-danger"
-                          title={`删除上游 ${u.id}`}
-                          onClick={() => void handleDeleteUpstream(u.id)}
-                        >
-                          <IconTrash size={14} />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </TableCard>
+      <UpstreamsSection upstreams={upstreams} setUpstreams={setUpstreams} />
 
-      {/* 服务运行日志卡片 */}
       <Card>
         <CardHead
           title="服务运行日志"
@@ -510,82 +355,9 @@ export function AdvancedPage({
           }
         />
         <pre className="st-code-block" style={{ maxHeight: 380 }}>
-          {filteredLogs.filter(Boolean).length > 0
-            ? filteredLogs.join("\n")
-            : "暂无日志输出"}
+          {filteredLogs.filter(Boolean).length > 0 ? filteredLogs.join("\n") : "暂无日志输出"}
         </pre>
       </Card>
-
-      <Modal
-        open={upModal}
-        width={480}
-        title="添加上游 MCP 服务器"
-        onClose={() => setUpModal(false)}
-        footer={
-          <>
-            <Button size="sm" onClick={() => setUpModal(false)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={creatingUpstream}
-              onClick={() => void handleCreateUpstream()}
-            >
-              {creatingUpstream ? "添加中…" : "添加"}
-            </Button>
-          </>
-        }
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleCreateUpstream();
-          }}
-        >
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-id-input">
-              上游 ID
-            </label>
-            <TextInput
-              id="up-id-input"
-              autoFocus
-              size="sm"
-              mono
-              value={upId}
-              onChange={setUpId}
-              placeholder="github"
-            />
-          </div>
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-url-input">
-              端点 URL
-            </label>
-            <TextInput
-              id="up-url-input"
-              size="sm"
-              mono
-              value={upUrl}
-              onChange={setUpUrl}
-              placeholder="https://mcp.example.com/mcp"
-            />
-          </div>
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-prefix-input">
-              工具名前缀（可选）
-            </label>
-            <TextInput
-              id="up-prefix-input"
-              size="sm"
-              mono
-              value={upPrefix}
-              onChange={setUpPrefix}
-              placeholder="默认使用上游 ID"
-            />
-          </div>
-          <button type="submit" hidden aria-hidden="true" />
-        </form>
-      </Modal>
 
       <ConfirmDialog
         open={confirmShutdown}
@@ -596,6 +368,6 @@ export function AdvancedPage({
         onConfirm={() => void handleShutdown()}
         onCancel={() => setConfirmShutdown(false)}
       />
-    </div>
+    </div >
   );
 }

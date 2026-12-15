@@ -1,29 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { formatLiveElapsed } from "../../lib/api";
-import type {
-  BackgroundJobItem,
-  TargetItem,
-  ToolCallRecord,
-} from "../../lib/api";
-import {
-  IconChevronDown,
-  IconRefresh,
-  IconSearch,
-  IconSubagent,
-  IconX,
-} from "../../components/Icons";
-import {
-  Button,
-  Segmented,
-  TabStage,
-  TextInput,
-} from "../../components/ui";
+import type { BackgroundJobItem, TargetItem, ToolCallRecord } from "../../lib/api";
+import { IconChevronDown, IconRefresh, IconSearch } from "../../components/Icons";
+import { Button, Segmented, TabStage, TextInput } from "../../components/ui";
 import { buildStructuredTerminalRows, buildVisibleToolCalls } from "../workspace/logParser";
-import {
-  matchesAgentLane,
-  resolveSubagentDisplayInfo,
-  type SubagentLookupMap,
-} from "../workspace/sessionClustering";
+import { matchesAgentLane, type SubagentLookupMap } from "../workspace/sessionClustering";
 import type { JobStreamsController } from "../workspace/useJobStreams";
 import {
   INSPECTOR_TAB_ORDER,
@@ -35,7 +15,8 @@ import {
   type LogicalSession,
   type SubagentMember,
 } from "../workspace/workspaceTypes";
-import { computeSubagentElapsed } from "../workspace/workspaceUtils";
+import { shortSid } from "../workspace/workspaceUtils";
+import { AgentSwimlaneBar } from "./AgentSwimlaneBar";
 import { SessionInspectorHead } from "./SessionInspectorHead";
 import { SessionJobsPanel } from "./SessionJobsPanel";
 import { SessionLogsPanel } from "./SessionLogsPanel";
@@ -69,58 +50,39 @@ export interface SessionInspectorProps {
   onCopyText: (text: string, msg: string, inlineKey?: string) => void;
   openRenameSession: (s: LogicalSession) => void;
   openWebLinkModal: (s: LogicalSession) => Promise<void>;
-  openAnchorMenu: (
-    e: React.MouseEvent<HTMLButtonElement>,
-    menu: NonNullable<ContextMenuState>
-  ) => void;
+  openAnchorMenu: (e: React.MouseEvent<HTMLButtonElement>, menu: NonNullable<ContextMenuState>) => void;
   jumpToRunningJobs: (preferGlobalStage?: boolean) => void;
   onTerminateSubagent: (sa: SubagentMember, e?: React.MouseEvent) => Promise<void>;
   onRefreshInspector: () => void;
   onMouseEngagedChange: (engaged: boolean) => void;
+  replayMode?: boolean;
+  initialAgentFilter?: AgentLaneFilter;
+  onAgentFilterChange?: (lane: AgentLaneFilter) => void;
+  onBackToHistory?: () => void;
+  onRestoreSession?: () => void;
+  onDeletePermanent?: () => void;
 }
 
-export function SessionInspector({
-  selectedSession,
-  selectedWorkspaceProject,
-  inspectorTab,
-  setInspectorTab,
-  jobsScope,
-  setJobsScope,
-  effectiveAgentFilter,
-  setAgentFilter,
-  toolCalls,
-  logsText,
-  logBusy,
-  busySid,
-  bgJobs,
-  globalRunningJobs,
-  sessionAllJobs,
-  sessionRunningJobs,
-  longestGlobalRunningMs,
-  nowTick,
-  jobsFetchedAt,
-  subagentLookup,
-  jobController,
-  copiedKey,
-  resolveSessionTitle,
-  resolveSessionWorkspacePath,
-  onCopyText,
-  openRenameSession,
-  openWebLinkModal,
-  openAnchorMenu,
-  jumpToRunningJobs,
-  onTerminateSubagent,
-  onRefreshInspector,
-  onMouseEngagedChange,
-}: SessionInspectorProps) {
+export function SessionInspector(props: SessionInspectorProps) {
+  const {
+    selectedSession, selectedWorkspaceProject, inspectorTab, setInspectorTab,
+    jobsScope, setJobsScope, effectiveAgentFilter, setAgentFilter,
+    toolCalls, logsText, logBusy, busySid, bgJobs, globalRunningJobs,
+    sessionAllJobs, sessionRunningJobs, longestGlobalRunningMs, nowTick,
+    jobsFetchedAt, subagentLookup, jobController, copiedKey, resolveSessionTitle,
+    resolveSessionWorkspacePath, onCopyText, openRenameSession, openWebLinkModal,
+    openAnchorMenu, jumpToRunningJobs, onTerminateSubagent, onRefreshInspector,
+    onMouseEngagedChange, replayMode = false, initialAgentFilter,
+    onAgentFilterChange, onBackToHistory, onRestoreSession, onDeletePermanent,
+  } = props;
+
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("ALL");
   const [logFilter, setLogFilter] = useState("");
   const termViewportRef = useRef<HTMLDivElement | null>(null);
-  const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const [pinnedToBottom, setPinnedToBottom] = useState(!replayMode);
   const [mouseInTerminal, setMouseInTerminal] = useState(false);
   const [pointerDownInTerminal, setPointerDownInTerminal] = useState(false);
-  const forceScrollBottomRef = useRef(true);
-
+  const forceScrollBottomRef = useRef(!replayMode);
   const mouseEngaged = mouseInTerminal || pointerDownInTerminal;
 
   useEffect(() => {
@@ -128,9 +90,73 @@ export function SessionInspector({
   }, [mouseEngaged, onMouseEngagedChange]);
 
   useEffect(() => {
+    setLogFilter("");
+    setLevelFilter("ALL");
+  }, [selectedSession.id]);
+
+  const resolvedAgentFilter: AgentLaneFilter = useMemo(() => {
+    if (effectiveAgentFilter === "ALL") return "ALL";
+    if (effectiveAgentFilter === "MAIN") {
+      return selectedSession.mainSids.length > 0 ? "MAIN" : "ALL";
+    }
+    const targetShort = shortSid(effectiveAgentFilter);
+    const matched = selectedSession.subagents.find(
+      (sa) =>
+        sa.sessionId === effectiveAgentFilter ||
+        sa.sids.some((sid) => sid === effectiveAgentFilter || shortSid(sid) === targetShort)
+    );
+    return matched ? matched.sessionId : "ALL";
+  }, [effectiveAgentFilter, selectedSession.mainSids.length, selectedSession.subagents]);
+
+  useEffect(() => {
+    if (effectiveAgentFilter === "MAIN" && selectedSession.mainSids.length === 0) {
+      setAgentFilter("ALL");
+    }
+  }, [effectiveAgentFilter, selectedSession.mainSids.length, setAgentFilter]);
+
+  useEffect(() => {
+    if (initialAgentFilter === undefined) return;
+    if (initialAgentFilter === "ALL") {
+      setAgentFilter("ALL");
+      return;
+    }
+    if (initialAgentFilter === "MAIN") {
+      setAgentFilter(selectedSession.mainSids.length > 0 ? "MAIN" : "ALL");
+      return;
+    }
+    const targetShort = shortSid(initialAgentFilter);
+    const matched = selectedSession.subagents.find(
+      (sa) =>
+        sa.sessionId === initialAgentFilter ||
+        sa.sids.some((sid) => sid === initialAgentFilter || shortSid(sid) === targetShort)
+    );
+    setAgentFilter(matched ? matched.sessionId : "ALL");
+  }, [
+    initialAgentFilter,
+    selectedSession.id,
+    selectedSession.mainSids.length,
+    selectedSession.subagents,
+    setAgentFilter,
+  ]);
+
+  const handleSelectLane = useCallback(
+    (next: AgentLaneFilter) => {
+      setAgentFilter(next);
+      onAgentFilterChange?.(next);
+    },
+    [onAgentFilterChange, setAgentFilter]
+  );
+
+  useEffect(() => {
+    if (replayMode) {
+      forceScrollBottomRef.current = false;
+      setPinnedToBottom(false);
+      if (termViewportRef.current) termViewportRef.current.scrollTop = 0;
+      return;
+    }
     forceScrollBottomRef.current = true;
     setPinnedToBottom(true);
-  }, [selectedSession.id, inspectorTab]);
+  }, [selectedSession.id, inspectorTab, replayMode]);
 
   useEffect(() => {
     if (!pointerDownInTerminal) return;
@@ -146,9 +172,9 @@ export function SessionInspector({
   const sessionLaneJobs = useMemo(
     () =>
       sessionAllJobs.filter((j) =>
-        matchesAgentLane(selectedSession, effectiveAgentFilter, j.sessionId)
+        matchesAgentLane(selectedSession, resolvedAgentFilter, j.sessionId)
       ),
-    [sessionAllJobs, selectedSession, effectiveAgentFilter]
+    [sessionAllJobs, selectedSession, resolvedAgentFilter]
   );
 
   const visibleInspectorJobs = useMemo(() => {
@@ -174,9 +200,9 @@ export function SessionInspector({
         toolCalls,
         logsText,
         logFilter,
-        effectiveAgentFilter,
+        effectiveAgentFilter: resolvedAgentFilter,
       }),
-    [selectedSession, toolCalls, logsText, logFilter, effectiveAgentFilter]
+    [selectedSession, toolCalls, logsText, logFilter, resolvedAgentFilter]
   );
 
   const structuredTerminalRows = useMemo(
@@ -187,13 +213,13 @@ export function SessionInspector({
         toolCalls,
         logFilter,
         levelFilter,
-        effectiveAgentFilter,
+        effectiveAgentFilter: resolvedAgentFilter,
       }),
-    [selectedSession, logsText, toolCalls, logFilter, levelFilter, effectiveAgentFilter]
+    [selectedSession, logsText, toolCalls, logFilter, levelFilter, resolvedAgentFilter]
   );
 
   useLayoutEffect(() => {
-    if (inspectorTab === "jobs") return;
+    if (replayMode || inspectorTab === "jobs") return;
     const el = termViewportRef.current;
     if (!el) return;
     if (forceScrollBottomRef.current || (pinnedToBottom && !mouseEngaged)) {
@@ -201,32 +227,24 @@ export function SessionInspector({
       forceScrollBottomRef.current = false;
     }
   }, [
-    visibleToolCalls,
-    structuredTerminalRows,
-    inspectorTab,
-    selectedSession.id,
-    pinnedToBottom,
-    mouseEngaged,
+    replayMode, visibleToolCalls, structuredTerminalRows,
+    inspectorTab, selectedSession.id, pinnedToBottom, mouseEngaged,
   ]);
 
   const handleTerminalScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setPinnedToBottom(distFromBottom <= 24);
+    setPinnedToBottom(el.scrollHeight - el.scrollTop - el.clientHeight <= 24);
   }, []);
 
   const handleTerminalWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY < 0) {
-      setPinnedToBottom(false);
-    }
+    if (e.deltaY < 0) setPinnedToBottom(false);
   }, []);
 
   const scrollToLatest = useCallback(() => {
     forceScrollBottomRef.current = true;
     setPinnedToBottom(true);
-    const el = termViewportRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
+    if (termViewportRef.current) {
+      termViewportRef.current.scrollTop = termViewportRef.current.scrollHeight;
     }
   }, []);
 
@@ -248,6 +266,10 @@ export function SessionInspector({
         openWebLinkModal={openWebLinkModal}
         openAnchorMenu={openAnchorMenu}
         jumpToRunningJobs={jumpToRunningJobs}
+        replayMode={replayMode}
+        onBackToHistory={onBackToHistory}
+        onRestoreSession={onRestoreSession}
+        onDeletePermanent={onDeletePermanent}
       />
 
       <div key={selectedSession.id} className="ws-terminal-wrap st-stage-in">
@@ -257,16 +279,13 @@ export function SessionInspector({
               <Segmented
                 value={inspectorTab}
                 onChange={(next) => {
-                  if (next === "jobs" && sessionAllJobs.length === 0 && bgJobs.length > 0) {
+                  if (!replayMode && next === "jobs" && sessionAllJobs.length === 0 && bgJobs.length > 0) {
                     setJobsScope("global");
                   }
                   setInspectorTab(next as InspectorTab);
                 }}
                 options={[
-                  {
-                    value: "tools",
-                    label: `工具调用 (${visibleToolCalls.length})`,
-                  },
+                  { value: "tools", label: `工具调用 (${visibleToolCalls.length})` },
                   {
                     value: "jobs",
                     label: `后台进程 (${jobsScope === "global" ? bgJobs.length : sessionLaneJobs.length})`,
@@ -276,14 +295,11 @@ export function SessionInspector({
                         <span className="ws-term-tab__live-dot" />
                       ) : undefined,
                   },
-                  {
-                    value: "logs",
-                    label: `运行日志 (${structuredTerminalRows.length})`,
-                  },
+                  { value: "logs", label: `运行日志 (${structuredTerminalRows.length})` },
                 ]}
               />
 
-              {inspectorTab === "jobs" && (
+              {inspectorTab === "jobs" && !replayMode && (
                 <div className="ws-lvl-pills vgo-fade-in">
                   <button
                     type="button"
@@ -319,7 +335,7 @@ export function SessionInspector({
             </div>
 
             <div className="nx-row">
-              {inspectorTab !== "jobs" && (mouseEngaged || !pinnedToBottom) && (
+              {!replayMode && inspectorTab !== "jobs" && (mouseEngaged || !pinnedToBottom) && (
                 <span className="ws-term-paused vgo-fade-in">
                   {mouseEngaged ? "鼠标悬停 · 已暂停滚动" : "已暂停自动跟随"}
                 </span>
@@ -328,7 +344,7 @@ export function SessionInspector({
                 <TextInput
                   size="sm"
                   value={logFilter}
-                  onChange={(val) => setLogFilter(val)}
+                  onChange={setLogFilter}
                   placeholder={
                     inspectorTab === "tools"
                       ? "筛选工具、路径或命令…"
@@ -339,94 +355,23 @@ export function SessionInspector({
                   prefix={<IconSearch size={14} />}
                 />
               </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={logBusy}
-                title="刷新"
-                onClick={onRefreshInspector}
-              >
+              <Button size="sm" variant="ghost" disabled={logBusy} title="刷新" onClick={onRefreshInspector}>
                 <IconRefresh size={14} className={logBusy ? "is-spinning" : ""} />
               </Button>
             </div>
           </div>
 
-          {selectedSession.subagents.length > 0 && (
-            <div className="ws-agent-lanes" role="toolbar" aria-label="主控与子代理泳道筛选">
-              <button
-                type="button"
-                className={`ws-lane-pill ${effectiveAgentFilter === "ALL" ? "is-active" : ""}`}
-                onClick={() => setAgentFilter("ALL")}
-              >
-                <IconSubagent size={13} />
-                <span>全部 ({selectedSession.subagents.length + 1})</span>
-              </button>
-
-              <button
-                type="button"
-                className={`ws-lane-pill ${effectiveAgentFilter === "MAIN" ? "is-active" : ""}`}
-                onClick={() => setAgentFilter("MAIN")}
-              >
-                <span className="ws-lane-pill__dot is-main" />
-                <span>主控</span>
-              </button>
-
-              {selectedSession.subagents.map((sa) => {
-                const isLaneActive = effectiveAgentFilter === sa.sessionId;
-                const { roleLabel, actionHint } = resolveSubagentDisplayInfo(
-                  sa,
-                  bgJobs,
-                  toolCalls
-                );
-                const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick), true);
-
-                return (
-                  <div
-                    key={sa.sessionId}
-                    className={`ws-lane-pill ws-lane-pill--sub hue-${sa.colorIndex} ${
-                      isLaneActive ? "is-active" : ""
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      className="ws-lane-pill__btn"
-                      title={
-                        actionHint
-                          ? `子代理 #${sa.index} (${sa.shortId})\n${actionHint}`
-                          : `子代理 #${sa.index} (${sa.shortId})`
-                      }
-                      onClick={() =>
-                        setAgentFilter((prev) => (prev === sa.sessionId ? "ALL" : sa.sessionId))
-                      }
-                    >
-                      <span
-                        className={`ws-subagent-dot hue-${sa.colorIndex} ${
-                          sa.active ? "is-active" : ""
-                        }`}
-                      />
-                      <span className="ws-lane-pill__name">
-                        #{sa.index} {roleLabel}
-                      </span>
-                      <span className="ws-lane-pill__time">{elapsed}</span>
-                    </button>
-                    {sa.active && (
-                      <button
-                        type="button"
-                        className="ws-lane-pill__kill"
-                        disabled={busySid === sa.sessionId}
-                        title={`中断子代理 #${sa.index} (${sa.shortId}) 的连接`}
-                        onClick={(e) => {
-                          void onTerminateSubagent(sa, e);
-                        }}
-                      >
-                        <IconX size={12} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <AgentSwimlaneBar
+            selectedSession={selectedSession}
+            effectiveAgentFilter={resolvedAgentFilter}
+            onSelectLane={handleSelectLane}
+            bgJobs={bgJobs}
+            toolCalls={toolCalls}
+            nowTick={nowTick}
+            busySid={busySid}
+            replayMode={replayMode}
+            onTerminateSubagent={onTerminateSubagent}
+          />
 
           <div
             className="ws-term-viewport-wrap"
@@ -434,24 +379,22 @@ export function SessionInspector({
             onMouseLeave={() => setMouseInTerminal(false)}
             onPointerDown={() => setPointerDownInTerminal(true)}
           >
-            <TabStage
-              activeKey={inspectorTab}
-              order={INSPECTOR_TAB_ORDER}
-              className="ws-term-stage"
-            >
+            <TabStage activeKey={inspectorTab} order={INSPECTOR_TAB_ORDER} className="ws-term-stage">
               {inspectorTab === "tools" ? (
                 <ToolCallsPanel
                   selectedSession={selectedSession}
                   visibleToolCalls={visibleToolCalls}
                   allToolCalls={toolCalls}
                   bgJobs={bgJobs}
-                  effectiveAgentFilter={effectiveAgentFilter}
+                  effectiveAgentFilter={resolvedAgentFilter}
                   subagentLookup={subagentLookup}
                   copiedKey={copiedKey}
                   onCopyText={onCopyText}
                   viewportRef={termViewportRef}
                   onScroll={handleTerminalScroll}
                   onWheel={handleTerminalWheel}
+                  loading={logBusy}
+                  hasKeywordFilter={Boolean(logFilter.trim())}
                 />
               ) : inspectorTab === "jobs" ? (
                 <SessionJobsPanel
@@ -459,7 +402,7 @@ export function SessionInspector({
                   allJobs={bgJobs}
                   toolCalls={toolCalls}
                   emptyHint={
-                    jobsScope === "session" && bgJobs.length > 0 ? (
+                    jobsScope === "session" && !replayMode && bgJobs.length > 0 ? (
                       <span>
                         当前会话暂无匹配的后台进程（全部节点共有 {bgJobs.length} 条记录，可切换至{" "}
                         <button
@@ -471,10 +414,10 @@ export function SessionInspector({
                         </button>{" "}
                         查看）。
                       </span>
-                    ) : effectiveAgentFilter !== "ALL" && sessionAllJobs.length > 0 ? (
+                    ) : resolvedAgentFilter !== "ALL" && sessionAllJobs.length > 0 ? (
                       "该代理泳道暂无后台进程；可切回「全部」查看会话内其他进程。"
                     ) : (
-                      "暂无后台进程；当 AI 启动长耗时任务或前台命令超过默认超时自动转入后台时，进程与实时输出流会展示在这里。"
+                      "该会话暂无后台进程记录。"
                     )
                   }
                   showProjectBadge={jobsScope === "global"}
@@ -495,12 +438,8 @@ export function SessionInspector({
               )}
             </TabStage>
 
-            {inspectorTab !== "jobs" && !pinnedToBottom && (
-              <button
-                type="button"
-                className="ws-jump-latest vgo-fade-in"
-                onClick={scrollToLatest}
-              >
+            {!replayMode && inspectorTab !== "jobs" && !pinnedToBottom && (
+              <button type="button" className="ws-jump-latest vgo-fade-in" onClick={scrollToLatest}>
                 <IconChevronDown size={14} />
                 <span>回到底部跟随</span>
               </button>

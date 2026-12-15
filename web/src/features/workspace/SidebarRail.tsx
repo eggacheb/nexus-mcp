@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ThemeMode } from "../../design/theme";
-import { apiPost, formatLiveElapsed } from "../../lib/api";
+import { archiveSessions, formatLiveElapsed } from "../../lib/api";
 import type {
   BackgroundJobItem,
   NodeItem,
@@ -12,6 +12,7 @@ import {
   IconActivity,
   IconArchive,
   IconFilter,
+  IconHistory,
   IconMonitor,
   IconMoon,
   IconNavDashboard,
@@ -34,7 +35,7 @@ import {
   type Selection,
   type SettingsSubTab,
 } from "./workspaceTypes";
-import { formatPath, projectDisplayName } from "./workspaceUtils";
+import { formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
 
 export interface SidebarRailProps {
   loading: boolean;
@@ -80,6 +81,12 @@ export interface SidebarRailProps {
   ) => void;
   onExpandTopRunningJob: () => void;
   onReloadAll: (silent?: boolean) => Promise<void>;
+  archivedSessionsCount: number;
+  busySid: string | null;
+  onOpenHistory: () => void;
+  onArchiveSession: (s: LogicalSession) => Promise<void>;
+  onAfterSessionLifecycleMutate?: () => void;
+  onSelectAgentFilter?: (filter: AgentLaneFilter) => void;
 }
 
 export function SidebarRail({
@@ -123,6 +130,12 @@ export function SidebarRail({
   openAnchorMenu,
   onExpandTopRunningJob,
   onReloadAll,
+  archivedSessionsCount,
+  busySid,
+  onOpenHistory,
+  onArchiveSession,
+  onAfterSessionLifecycleMutate,
+  onSelectAgentFilter,
 }: SidebarRailProps) {
   const toast = useToast();
   const [showSearch, setShowSearch] = useState(false);
@@ -200,11 +213,53 @@ export function SidebarRail({
   const handlePruneDormant = async () => {
     if (dormantSessions.length === 0) return;
     const count = dormantSessions.length;
-    const sessionIds = Array.from(new Set(dormantSessions.flatMap((s) => s.sids)));
+    const archivedLogicalIds = new Set(dormantSessions.map((s) => s.id));
+    const sessionIds = Array.from(new Set(dormantSessions.flatMap((s) => s.allSids)));
+    const archivedSidSet = new Set(sessionIds);
+    const archivedShortSet = new Set(sessionIds.map(shortSid));
+
+    const hitCurrentSession =
+      (selectedSession &&
+      (archivedLogicalIds.has(selectedSession.id) ||
+        selectedSession.allSids.some((sid) => archivedSidSet.has(sid)))
+        ? selectedSession
+        : null) ??
+      (selection?.kind === "session"
+        ? dormantSessions.find(
+            (s) =>
+              s.id === selection.id ||
+              s.allSids.includes(selection.id) ||
+              archivedShortSet.has(shortSid(selection.id))
+          ) ?? null
+        : null);
+
     setPruning(true);
     try {
-      await apiPost<{ pruned?: number }>("/api/sessions/prune", { sessionIds });
-      toast(`已清理 ${count} 个休眠会话`, "success");
+      await archiveSessions(sessionIds, true);
+      toast(`已归档 ${count} 个休眠会话`, "success");
+      if (hitCurrentSession) {
+        const resolveFolderKey = (s: LogicalSession) =>
+          s.targetId && targetMap.has(s.targetId) ? s.targetId : DEFAULT_WORKSPACE_ID;
+        const folderKey = resolveFolderKey(hitCurrentSession);
+        const remaining = logicalSessions.filter(
+          (s) =>
+            !archivedLogicalIds.has(s.id) &&
+            !s.allSids.some((sid) => archivedSidSet.has(sid))
+        );
+        const nextSession =
+          remaining.find((s) => s.active && resolveFolderKey(s) === folderKey) ??
+          (!focusActive
+            ? remaining.find((s) => resolveFolderKey(s) === folderKey)
+            : undefined);
+        setAgentFilter("ALL");
+        onSelectAgentFilter?.("ALL");
+        setSelection(
+          nextSession
+            ? { kind: "session", id: nextSession.id }
+            : { kind: "workspace", id: folderKey }
+        );
+      }
+      onAfterSessionLifecycleMutate?.();
       await onReloadAll(true);
     } catch (err) {
       toast((err as Error).message, "error");
@@ -237,6 +292,8 @@ export function SidebarRail({
             type="button"
             className="uni-brand"
             onClick={() => {
+              setAgentFilter("ALL");
+              onSelectAgentFilter?.("ALL");
               setMainView("workspace");
               if (logicalSessions.length > 0) {
                 setSelection({ kind: "session", id: logicalSessions[0].id });
@@ -318,6 +375,18 @@ export function SidebarRail({
 
           <button
             type="button"
+            className={`ws-row ws-row--nav ${mainView === "history" ? "is-selected" : ""}`}
+            onClick={onOpenHistory}
+          >
+            <IconHistory size={17} className="ws-row__icon" />
+            <span className="ws-row__text">历史归档</span>
+            {archivedSessionsCount > 0 && (
+              <span className="ws-rail-job-pill">{archivedSessionsCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`ws-row ws-row--nav ${mainView === "dashboard" ? "is-selected" : ""}`}
             onClick={() => setMainView("dashboard")}
           >
@@ -359,35 +428,19 @@ export function SidebarRail({
 
         <div className="ws-pane__body">
           <SidebarSessionTree
-            loading={loading}
-            mainView={mainView}
-            setMainView={setMainView}
-            inspectorTab={inspectorTab}
-            setInspectorTab={setInspectorTab}
-            setJobsScope={setJobsScope}
-            effectiveAgentFilter={effectiveAgentFilter}
-            setAgentFilter={setAgentFilter}
-            selection={selection}
-            setSelection={setSelection}
-            selectedSession={selectedSession}
-            pinnedList={pinnedList}
-            sessionsByFolder={sessionsByFolder}
-            showDefaultFolder={showDefaultFolder}
-            visibleProjects={visibleProjects}
-            nodeMap={nodeMap}
-            defaultRoot={defaultRoot}
-            activeLogicalCount={activeLogicalCount}
-            focusActive={focusActive}
-            bgJobs={bgJobs}
-            toolCalls={toolCalls}
-            nowTick={nowTick}
-            ctxMenu={ctxMenu}
-            resolveSessionTitle={resolveSessionTitle}
-            isSessionPinned={isSessionPinned}
-            openNewChatView={openNewChatView}
-            openCreateProject={openCreateProject}
-            openContextMenu={openContextMenu}
-            openAnchorMenu={openAnchorMenu}
+            loading={loading} mainView={mainView} setMainView={setMainView}
+            inspectorTab={inspectorTab} setInspectorTab={setInspectorTab}
+            setJobsScope={setJobsScope} effectiveAgentFilter={effectiveAgentFilter}
+            setAgentFilter={setAgentFilter} selection={selection} setSelection={setSelection}
+            selectedSession={selectedSession} pinnedList={pinnedList}
+            sessionsByFolder={sessionsByFolder} showDefaultFolder={showDefaultFolder}
+            visibleProjects={visibleProjects} nodeMap={nodeMap} defaultRoot={defaultRoot}
+            activeLogicalCount={activeLogicalCount} focusActive={focusActive}
+            bgJobs={bgJobs} toolCalls={toolCalls} nowTick={nowTick} ctxMenu={ctxMenu}
+            resolveSessionTitle={resolveSessionTitle} isSessionPinned={isSessionPinned}
+            openNewChatView={openNewChatView} openCreateProject={openCreateProject}
+            openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
+            busySid={busySid} onArchiveSession={onArchiveSession} pruning={pruning}
           />
         </div>
 
@@ -402,7 +455,7 @@ export function SidebarRail({
             <span className="uni-rail__status-text">
               <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
               <small>
-                :{status?.service.port ?? 8787} · v{status?.version ?? "0.7.0"}
+                :{status?.service?.port ?? 8787} · v{status?.version ?? "0.7.0"}
               </small>
             </span>
           </button>
@@ -413,7 +466,7 @@ export function SidebarRail({
                 type="button"
                 className="ws-tool-btn"
                 disabled={pruning}
-                title={`清理 ${dormantSessions.length} 个未置顶休眠会话`}
+                title={`归档 ${dormantSessions.length} 个未置顶休眠会话`}
                 onClick={() => void handlePruneDormant()}
               >
                 <IconArchive size={14} />

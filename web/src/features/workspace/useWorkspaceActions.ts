@@ -1,31 +1,71 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { apiDelete, apiPost } from "../../lib/api";
-import type { TargetItem } from "../../lib/api";
 import {
-  DEFAULT_WORKSPACE_ID,
-  PINNED_STORAGE_KEY,
-  TITLES_STORAGE_KEY,
-  type AgentLaneFilter,
-  type LogicalSession,
-  type MainView,
-  type ProjectModalState,
-  type RenameModalState,
-  type Selection,
-  type SubagentMember,
-  type WebLinkModalState,
+  apiDelete, apiPost, archiveSessions, deleteSessionsPermanent,
+  pinSessions, terminateSession, type SessionItem, type TargetItem,
+} from "../../lib/api";
+import { buildLogicalSessions } from "./sessionClustering";
+import {
+  DEFAULT_WORKSPACE_ID, PINNED_STORAGE_KEY, TITLES_STORAGE_KEY,
+  type AgentLaneFilter, type LogicalSession, type MainView, type ProjectModalState,
+  type RenameModalState, type Selection, type SubagentMember, type WebLinkModalState,
 } from "./workspaceTypes";
 import {
-  formatPath,
-  generateProjectId,
-  inferProjectName,
-  loadJsonStorage,
-  projectDisplayName,
-  resolveSessionTitleText,
-  saveJsonStorage,
+  formatPath, generateProjectId, inferProjectName, isSupportedAiChatUrl, loadJsonStorage,
+  projectDisplayName, resolveSessionTitleText, saveJsonStorage, shortSid, writeClipboardText,
 } from "./workspaceUtils";
+
+const LEGACY_PIN_SYNC_EVENT = "nexus:legacy-pins-updated";
+
+function loadLegacyPinnedArray(): string[] {
+  const raw = loadJsonStorage<unknown>(PINNED_STORAGE_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((v): v is string => typeof v === "string")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function loadCustomTitlesMap(): Record<string, string> {
+  const raw = loadJsonStorage<unknown>(TITLES_STORAGE_KEY, {});
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function stripPinnedSids(list: string[], sids: string[]): string[] {
+  if (list.length === 0 || sids.length === 0) return list;
+  const drop = new Set<string>();
+  for (const raw of sids) {
+    const t = raw?.trim();
+    if (t) {
+      drop.add(t);
+      drop.add(shortSid(t));
+    }
+  }
+  if (drop.size === 0) return list;
+  const next = list.filter((id) => !drop.has(id) && !drop.has(shortSid(id)));
+  return next.length === list.length ? list : next;
+}
+
+export function clearLegacyPinnedSids(sids: string[]): string[] {
+  const cur = loadLegacyPinnedArray();
+  const next = stripPinnedSids(cur, sids);
+  if (next !== cur) {
+    saveJsonStorage(PINNED_STORAGE_KEY, next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent<string[]>(LEGACY_PIN_SYNC_EVENT, { detail: next }));
+    }
+  }
+  return next;
+}
 
 export function useWorkspaceActions(opts: {
   targets: TargetItem[];
+  rawSessions: SessionItem[];
+  loading: boolean;
   mainView: MainView;
   setMainView: (v: MainView) => void;
   selection: Selection;
@@ -33,49 +73,112 @@ export function useWorkspaceActions(opts: {
   agentFilter: AgentLaneFilter;
   setAgentFilter: React.Dispatch<React.SetStateAction<AgentLaneFilter>>;
   loadAll: (silent?: boolean) => Promise<void>;
+  onAfterSessionLifecycleMutate?: () => void;
   toast: (msg: string, tone?: "info" | "success" | "error") => void;
 }) {
   const {
-    targets,
-    mainView,
-    setMainView,
-    selection,
-    setSelection,
-    agentFilter,
-    setAgentFilter,
-    loadAll,
-    toast,
+    targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
+    agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate, toast,
   } = opts;
 
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
-    loadJsonStorage<string[]>(PINNED_STORAGE_KEY, [])
-  );
-  const [customTitles, setCustomTitles] = useState<Record<string, string>>(() =>
-    loadJsonStorage<Record<string, string>>(TITLES_STORAGE_KEY, {})
-  );
+  const [legacyPinnedIds, setLegacyPinnedIds] = useState<string[]>(loadLegacyPinnedArray);
+  const [optimisticPins, setOptimisticPins] = useState<Record<string, boolean>>({});
+  const migratedIdsRef = useRef<Set<string>>(new Set());
+  const [customTitles, setCustomTitles] = useState<Record<string, string>>(loadCustomTitlesMap);
   const [busySid, setBusySid] = useState<string | null>(null);
 
   const [renameModal, setRenameModal] = useState<RenameModalState>({
-    open: false,
-    session: null,
-    value: "",
+    open: false, session: null, value: "",
   });
   const [webLinkModal, setWebLinkModal] = useState<WebLinkModalState>({
-    open: false,
-    session: null,
-    webUrl: "",
-    webChatId: "",
-    saving: false,
+    open: false, session: null, webUrl: "", webChatId: "", saving: false,
   });
   const [projectModal, setProjectModal] = useState<ProjectModalState>({
-    open: false,
-    editingId: null,
-    nodeId: "local",
-    path: "",
-    label: "",
-    saving: false,
+    open: false, editingId: null, nodeId: "local", path: "", label: "", saving: false,
   });
   const [deleteConfirm, setDeleteConfirm] = useState<TargetItem | null>(null);
+  const [permanentDeleteSession, setPermanentDeleteSession] = useState<LogicalSession | null>(null);
+
+  useEffect(() => {
+    const onSync = (e: Event) => {
+      const detail = (e as CustomEvent<string[]>).detail;
+      setLegacyPinnedIds(Array.isArray(detail) ? detail : loadLegacyPinnedArray());
+    };
+    window.addEventListener(LEGACY_PIN_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(LEGACY_PIN_SYNC_EVENT, onSync);
+  }, []);
+
+  const clearLegacyPinned = useCallback((sids: string[]) => {
+    if (sids.length === 0) return;
+    clearLegacyPinnedSids(sids);
+    setLegacyPinnedIds((prev) => {
+      const next = stripPinnedSids(prev, sids);
+      if (next !== prev) saveJsonStorage(PINNED_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+
+  // 按成功 ID 增量迁移 localStorage 遗留置顶，失败回滚允许重试，恢复归档会话亦可增量同步
+  useEffect(() => {
+    if (loading || rawSessions.length === 0 || legacyPinnedIds.length === 0) return;
+    const localSet = new Set(legacyPinnedIds);
+    const toMigrateSids: string[] = [];
+    const alreadySyncedSids: string[] = [];
+
+    for (const s of rawSessions) {
+      const sShort = shortSid(s.sessionId);
+      if (!localSet.has(s.sessionId) && !localSet.has(sShort)) continue;
+      if (s.pinned) {
+        alreadySyncedSids.push(s.sessionId);
+      } else if (!migratedIdsRef.current.has(s.sessionId)) {
+        migratedIdsRef.current.add(s.sessionId);
+        toMigrateSids.push(s.sessionId);
+      }
+    }
+
+    if (toMigrateSids.length > 0) {
+      void pinSessions(toMigrateSids, true)
+        .then(() => {
+          clearLegacyPinned([...alreadySyncedSids, ...toMigrateSids]);
+          onAfterSessionLifecycleMutate?.();
+          return loadAll(true);
+        })
+        .catch(() => {
+          for (const sid of toMigrateSids) migratedIdsRef.current.delete(sid);
+        });
+    } else if (alreadySyncedSids.length > 0) {
+      clearLegacyPinned(alreadySyncedSids);
+    }
+  }, [loading, rawSessions, legacyPinnedIds, clearLegacyPinned, loadAll, onAfterSessionLifecycleMutate]);
+
+  // 当服务端会话刷新后，清理已对齐的乐观置顶覆盖
+  useEffect(() => {
+    setOptimisticPins((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      const byId = new Map(rawSessions.map((s) => [s.sessionId, Boolean(s.pinned)]));
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const k of keys) {
+        if (byId.has(k) && byId.get(k) === prev[k]) changed = true;
+        else next[k] = prev[k];
+      }
+      return changed ? next : prev;
+    });
+  }, [rawSessions]);
+
+  const isSessionPinned = useCallback(
+    (s: LogicalSession): boolean => {
+      for (const sid of s.allSids) {
+        if (sid in optimisticPins) return optimisticPins[sid];
+      }
+      if (s.pinned) return true;
+      if (legacyPinnedIds.length === 0) return false;
+      const legacySet = new Set(legacyPinnedIds);
+      return s.allSids.some((sid) => legacySet.has(sid) || legacySet.has(shortSid(sid)));
+    },
+    [optimisticPins, legacyPinnedIds]
+  );
 
   const resolveSessionTitle = useCallback(
     (s: LogicalSession) => resolveSessionTitleText(s, customTitles),
@@ -84,26 +187,36 @@ export function useWorkspaceActions(opts: {
 
   const togglePinSession = useCallback(
     (s: LogicalSession) => {
-      setPinnedIds((prev) => {
-        const currentlyPinned = s.sids.some((sid) => prev.includes(sid));
-        const cleaned = prev.filter((id) => !s.sids.includes(id));
-        const next = currentlyPinned ? cleaned : [s.id, ...cleaned];
-        saveJsonStorage(PINNED_STORAGE_KEY, next);
-        toast(currentlyPinned ? "已取消置顶" : "已置顶会话", "info");
+      const nextPinned = !isSessionPinned(s);
+      setOptimisticPins((prev) => {
+        const next = { ...prev };
+        for (const sid of s.allSids) next[sid] = nextPinned;
         return next;
       });
+      if (!nextPinned) clearLegacyPinned(s.allSids);
+      void pinSessions(s.allSids, nextPinned)
+        .then(async () => {
+          clearLegacyPinned(s.allSids);
+          toast(nextPinned ? "已置顶会话" : "已取消置顶", "info");
+          onAfterSessionLifecycleMutate?.();
+          await loadAll(true);
+        })
+        .catch((err: unknown) => {
+          setOptimisticPins((prev) => {
+            const rollback = { ...prev };
+            for (const sid of s.allSids) delete rollback[sid];
+            return rollback;
+          });
+          toast((err as Error).message, "error");
+        });
     },
-    [toast]
+    [clearLegacyPinned, isSessionPinned, loadAll, onAfterSessionLifecycleMutate, toast]
   );
 
   const openRenameSession = useCallback(
     (s: LogicalSession) => {
       const existingCustom = s.sids.map((sid) => customTitles[sid]).find((v) => v?.trim()) ?? "";
-      setRenameModal({
-        open: true,
-        session: s,
-        value: existingCustom || resolveSessionTitle(s),
-      });
+      setRenameModal({ open: true, session: s, value: existingCustom || resolveSessionTitle(s) });
     },
     [customTitles, resolveSessionTitle]
   );
@@ -119,14 +232,17 @@ export function useWorkspaceActions(opts: {
       saveJsonStorage(TITLES_STORAGE_KEY, next);
       return next;
     });
+    const targetSids =
+      targetSession.mainSids.length > 0 ? targetSession.mainSids : [targetSession.id];
     try {
       await Promise.all(
-        targetSession.mainSids.map((sid) =>
+        targetSids.map((sid) =>
           apiPost(`/api/sessions/${encodeURIComponent(sid)}/meta`, {
             webTitle: trimmed || null,
           }).catch(() => undefined)
         )
       );
+      onAfterSessionLifecycleMutate?.();
       await loadAll(true);
     } catch {
       // local title already applied
@@ -140,23 +256,13 @@ export function useWorkspaceActions(opts: {
     if (!initialUrl) {
       try {
         const clip = (await navigator.clipboard.readText()).trim();
-        if (
-          /^https?:\/\/(gemini\.google\.com|chatgpt\.com|chat\.openai\.com|claude\.ai)\//i.test(
-            clip
-          )
-        ) {
-          initialUrl = clip;
-        }
+        if (isSupportedAiChatUrl(clip)) initialUrl = clip;
       } catch {
         // ignore clipboard permission refusal
       }
     }
     setWebLinkModal({
-      open: true,
-      session: s,
-      webUrl: initialUrl,
-      webChatId: s.webChatId ?? "",
-      saving: false,
+      open: true, session: s, webUrl: initialUrl, webChatId: s.webChatId ?? "", saving: false,
     });
   }, []);
 
@@ -166,20 +272,19 @@ export function useWorkspaceActions(opts: {
     setWebLinkModal((prev) => ({ ...prev, saving: true }));
     try {
       const clear = !webLinkModal.webUrl.trim() && !webLinkModal.webChatId.trim();
+      const targetSids = s.mainSids.length > 0 ? s.mainSids : [s.id];
+      const payload = clear
+        ? { webUrl: null, webChatId: null, webProvider: null }
+        : {
+            webUrl: webLinkModal.webUrl.trim() || null,
+            webChatId: webLinkModal.webChatId.trim() || null,
+          };
       await Promise.all(
-        s.mainSids.map((sid) =>
-          apiPost(`/api/sessions/${encodeURIComponent(sid)}/meta`, {
-            ...(clear
-              ? { webUrl: null, webChatId: null, webProvider: null }
-              : {
-                  webUrl: webLinkModal.webUrl.trim() || null,
-                  webChatId: webLinkModal.webChatId.trim() || null,
-                }),
-          }).catch(() => undefined)
-        )
+        targetSids.map((sid) => apiPost(`/api/sessions/${encodeURIComponent(sid)}/meta`, payload))
       );
       toast(clear ? "已清除网页会话链接" : "已关联网页会话链接", "success");
       setWebLinkModal({ open: false, session: null, webUrl: "", webChatId: "", saving: false });
+      onAfterSessionLifecycleMutate?.();
       await loadAll(true);
     } catch (err) {
       toast((err as Error).message, "error");
@@ -189,23 +294,14 @@ export function useWorkspaceActions(opts: {
 
   const openCreateProject = useCallback(() => {
     setProjectModal({
-      open: true,
-      editingId: null,
-      nodeId: "local",
-      path: "",
-      label: "",
-      saving: false,
+      open: true, editingId: null, nodeId: "local", path: "", label: "", saving: false,
     });
   }, []);
 
   const openEditProject = useCallback((t: TargetItem) => {
     setProjectModal({
-      open: true,
-      editingId: t.id,
-      nodeId: t.nodeId || "local",
-      path: formatPath(t.path),
-      label: t.label ?? "",
-      saving: false,
+      open: true, editingId: t.id, nodeId: t.nodeId || "local",
+      path: formatPath(t.path), label: t.label ?? "", saving: false,
     });
   }, []);
 
@@ -222,22 +318,14 @@ export function useWorkspaceActions(opts: {
     setProjectModal((prev) => ({ ...prev, saving: true }));
     try {
       await apiPost("/api/targets", {
-        id,
-        path: p,
-        label: inferredLabel || undefined,
-        nodeId: projectModal.nodeId || "local",
+        id, path: p, label: inferredLabel || undefined, nodeId: projectModal.nodeId || "local",
       });
       toast(
         projectModal.editingId ? "已更新项目" : `已创建项目「${inferredLabel || id}」`,
         "success"
       );
       setProjectModal({
-        open: false,
-        editingId: null,
-        nodeId: "local",
-        path: "",
-        label: "",
-        saving: false,
+        open: false, editingId: null, nodeId: "local", path: "", label: "", saving: false,
       });
       await loadAll(true);
       setMainView("workspace");
@@ -266,19 +354,57 @@ export function useWorkspaceActions(opts: {
     }
   };
 
+  const transitionFromRemovedSession = useCallback(
+    (removing: LogicalSession, nextRaw?: SessionItem[]) => {
+      if (!selection || selection.kind !== "session") return;
+      const selShort = shortSid(selection.id);
+      const isCurrent =
+        selection.id === removing.id ||
+        removing.allSids.includes(selection.id) ||
+        selShort === shortSid(removing.id) ||
+        removing.allSids.some((sid) => shortSid(sid) === selShort);
+      if (!isCurrent) return;
+
+      const validTargetIds = new Set(targets.map((t) => t.id));
+      const folderOf = (item: LogicalSession) =>
+        item.targetId && validTargetIds.has(item.targetId) ? item.targetId : DEFAULT_WORKSPACE_ID;
+      const folderId = folderOf(removing);
+      const removingSids = new Set(removing.allSids);
+      const survivingRawIds = nextRaw ? new Set(nextRaw.map((r) => r.sessionId)) : null;
+
+      const currentList = buildLogicalSessions(
+        rawSessions, validTargetIds, customTitles, new Set(legacyPinnedIds), new Map()
+      );
+      const sameFolder = currentList.filter((item) => folderOf(item) === folderId);
+      const curIdx = sameFolder.findIndex(
+        (item) => item.id === removing.id || item.allSids.some((sid) => removingSids.has(sid))
+      );
+      const remaining = sameFolder.filter((item) => {
+        if (item.id === removing.id || item.allSids.some((sid) => removingSids.has(sid))) {
+          return false;
+        }
+        return !survivingRawIds || item.allSids.some((sid) => survivingRawIds.has(sid));
+      });
+
+      setAgentFilter("ALL");
+      if (remaining.length > 0) {
+        const nextIdx = curIdx < 0 ? 0 : Math.min(curIdx, remaining.length - 1);
+        setSelection({ kind: "session", id: remaining[nextIdx].id });
+      } else {
+        setSelection({ kind: "workspace", id: folderId });
+      }
+    },
+    [customTitles, legacyPinnedIds, rawSessions, selection, setAgentFilter, setSelection, targets]
+  );
+
   const handleArchiveSession = useCallback(
     async (s: LogicalSession) => {
       setBusySid(s.id);
       try {
-        await Promise.all(
-          s.sids.map((sid) =>
-            apiDelete(`/api/sessions/${encodeURIComponent(sid)}`).catch(() => undefined)
-          )
-        );
-        toast("已归档并断开会话", "success");
-        if (selection?.kind === "session" && selection.id === s.id) {
-          setSelection(null);
-        }
+        const res = await archiveSessions(s.allSids, true);
+        toast("已归档到历史归档中心", "success");
+        transitionFromRemovedSession(s, res?.sessions);
+        onAfterSessionLifecycleMutate?.();
         await loadAll(true);
       } catch (err) {
         toast((err as Error).message, "error");
@@ -286,8 +412,30 @@ export function useWorkspaceActions(opts: {
         setBusySid(null);
       }
     },
-    [loadAll, selection, setSelection, toast]
+    [loadAll, onAfterSessionLifecycleMutate, toast, transitionFromRemovedSession]
   );
+
+  const handleConfirmPermanentDeleteSession = useCallback(async () => {
+    if (!permanentDeleteSession) return;
+    const target = permanentDeleteSession;
+    setPermanentDeleteSession(null);
+    setBusySid(target.id);
+    try {
+      const res = await deleteSessionsPermanent(target.allSids, true);
+      clearLegacyPinned(target.allSids);
+      toast("已彻底删除会话记录", "success");
+      transitionFromRemovedSession(target, res?.sessions);
+      onAfterSessionLifecycleMutate?.();
+      await loadAll(true);
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setBusySid(null);
+    }
+  }, [
+    clearLegacyPinned, loadAll, onAfterSessionLifecycleMutate,
+    permanentDeleteSession, toast, transitionFromRemovedSession,
+  ]);
 
   const handleTerminateSubagent = useCallback(
     async (sa: SubagentMember, e?: React.MouseEvent) => {
@@ -295,14 +443,13 @@ export function useWorkspaceActions(opts: {
       setBusySid(sa.sessionId);
       try {
         await Promise.all(
-          sa.sids.map((sid) =>
-            apiDelete(`/api/sessions/${encodeURIComponent(sid)}`).catch(() => undefined)
-          )
+          sa.sids.map((sid) => terminateSession(sid, false).catch(() => undefined))
         );
-        toast(`已中断子代理 #${sa.index} (${sa.shortId})`, "info");
+        toast(`已结束子代理 #${sa.index} (${sa.shortId})，执行轨迹已保留`, "info");
         if (agentFilter === sa.sessionId || sa.sids.includes(agentFilter)) {
           setAgentFilter("ALL");
         }
+        onAfterSessionLifecycleMutate?.();
         await loadAll(true);
       } catch (err) {
         toast((err as Error).message, "error");
@@ -310,7 +457,7 @@ export function useWorkspaceActions(opts: {
         setBusySid(null);
       }
     },
-    [agentFilter, loadAll, setAgentFilter, toast]
+    [agentFilter, loadAll, onAfterSessionLifecycleMutate, setAgentFilter, toast]
   );
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -327,26 +474,7 @@ export function useWorkspaceActions(opts: {
         toast("暂无可复制的内容", "error");
         return false;
       }
-      let ok = false;
-      try {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      } catch {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.setAttribute("readonly", "");
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          ta.style.pointerEvents = "none";
-          document.body.appendChild(ta);
-          ta.select();
-          ok = document.execCommand("copy");
-          document.body.removeChild(ta);
-        } catch {
-          ok = false;
-        }
-      }
+      const ok = await writeClipboardText(text);
       if (!ok) {
         toast("复制失败，请检查剪贴板权限", "error");
         return false;
@@ -363,7 +491,9 @@ export function useWorkspaceActions(opts: {
   );
 
   return {
-    pinnedIds,
+    pinnedIds: legacyPinnedIds,
+    clearLegacyPinnedSids: clearLegacyPinned,
+    isSessionPinned,
     customTitles,
     busySid,
     copiedKey,
@@ -376,6 +506,9 @@ export function useWorkspaceActions(opts: {
     setProjectModal,
     deleteConfirm,
     setDeleteConfirm,
+    permanentDeleteSession,
+    setPermanentDeleteSession,
+    handleConfirmPermanentDeleteSession,
     resolveSessionTitle,
     togglePinSession,
     openRenameSession,

@@ -146,9 +146,9 @@ export function NewChatPage({
     status?.tunnel?.publicUrl?.trim() ||
     "";
   const localMcpUrl =
-    creds?.url?.trim() || `${HTTP_PROTO}127.0.0.1:${status?.service.port ?? 8787}/mcp`;
+    creds?.url?.trim() || `${HTTP_PROTO}127.0.0.1:${status?.service?.port ?? 8787}/mcp`;
   const svcLoading = status === null;
-  const svcRunning = status?.service.state === "running";
+  const svcRunning = status?.service?.state === "running";
 
   const pageTitle = selectedProject
     ? `新建会话 · ${projectDisplayName(selectedProject)}`

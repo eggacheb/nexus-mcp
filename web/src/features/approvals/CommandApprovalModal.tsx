@@ -243,9 +243,9 @@ export function CommandApprovalModal({
                 <Badge tone="warning">拦截规则：{current.matchedRule}</Badge>
                 <span className="appr-alert-box__why">{current.reason}</span>
               </div>
-              {current.hits.length > 1 && (
+              {(current.hits?.length ?? 0) > 1 && (
                 <div className="appr-hits">
-                  {current.hits.map((h, idx) => (
+                  {(current.hits ?? []).map((h, idx) => (
                     <span key={idx} className="appr-hit-chip" title={h.why}>
                       <code>{h.executable}</code> · {h.rule}
                     </span>

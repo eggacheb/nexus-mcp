@@ -1,0 +1,325 @@
+/* ============================================================================
+ * History Archive Center (/history*) — 1:1 SSO 3.0 Minimal Restrained Design
+ * Strict adherence to --vgo-bg, --vgo-surface, --vgo-border, --vgo-ink,
+ * --vgo-primary, --lane-0..5, and [data-theme="dark"] natural CSS variables.
+ * ============================================================================ */
+
+:root {
+  --vgo-primary: var(--vgo-accent);
+  --lane-0: #4c64c7;
+  --lane-1: #2b839e;
+  --lane-2: #249166;
+  --lane-3: #c07a1d;
+  --lane-4: #c84b61;
+  --lane-5: #2c887e;
+}
+
+[data-theme="dark"] {
+  --vgo-primary: var(--vgo-accent);
+  --lane-0: #8fa2ea;
+  --lane-1: #5cb9d4;
+  --lane-2: #57c494;
+  --lane-3: #e3ad5b;
+  --lane-4: #eb8497;
+  --lane-5: #5cc5ba;
+}
+
+.hue-0 { --cur-lane: var(--lane-0); }
+.hue-1 { --cur-lane: var(--lane-1); }
+.hue-2 { --cur-lane: var(--lane-2); }
+.hue-3 { --cur-lane: var(--lane-3); }
+.hue-4 { --cur-lane: var(--lane-4); }
+.hue-5 { --cur-lane: var(--lane-5); }
+
+/* ---------------- Page Header, Sub-Tab & Filter Bar ---------------- */
+.hist-page-head-titles {
+  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; min-width: 0;
+}
+.hist-subnav-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.hist-filter-card { padding: 12px 16px; }
+.hist-filter-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hist-filter-search { flex: 1 1 260px; min-width: 220px; }
+.hist-loading-hint { padding: 28px 16px; text-align: center; }
+
+/* ---------------- Shared Low-Saturation Semantic Pills & Dots ---------------- */
+.hist-lane-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--cur-lane, var(--vgo-primary)); flex-shrink: 0;
+}
+.hist-status-pill {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  border-radius: 999px; font-size: 12px; font-weight: 550;
+  border: 1px solid var(--vgo-border); background: var(--vgo-surface2);
+  color: var(--vgo-text2); white-space: nowrap; flex-shrink: 0;
+}
+.hist-status-pill.is-active {
+  background: var(--vgo-success-soft);
+  border-color: color-mix(in srgb, var(--vgo-success) 26%, transparent);
+  color: var(--vgo-success);
+}
+.hist-status-pill.is-archived {
+  background: var(--vgo-surface3); border-color: var(--vgo-border); color: var(--vgo-text2);
+}
+.hist-status-pill.is-dormant,
+.hist-status-pill.is-ended { background: var(--vgo-surface2); color: var(--vgo-text3); }
+
+.hist-ws-tag {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px;
+  border-radius: 6px; background: var(--vgo-surface2); border: 1px solid var(--vgo-border);
+  color: var(--vgo-text2); font-size: 12px; max-width: 210px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0;
+}
+.hist-ws-tag.is-historical {
+  border-style: dashed;
+  color: var(--vgo-text3);
+}
+.hist-ws-tag > span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.hist-metric-pill {
+  font-size: 12.5px; color: var(--vgo-text2); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.hist-metric-pill strong { color: var(--vgo-ink); font-weight: 600; }
+
+.hist-err-chip {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 6px; background: var(--vgo-danger-soft); color: var(--vgo-danger);
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+}
+.hist-pool-chip {
+  display: inline-flex; align-items: center; height: 19px; padding: 0 6px;
+  border-radius: 5px; background: var(--vgo-surface3); color: var(--vgo-text3);
+  font-family: var(--font-mono); font-size: 11px; white-space: nowrap; flex-shrink: 0;
+}
+.hist-time-text, .hist-span-text, .hist-chat-id {
+  font-size: 12px; color: var(--vgo-text3); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- Tab 1: History Sessions & Archive Library ---------------- */
+.hist-bucket-stack { display: flex; flex-direction: column; gap: 16px; }
+.hist-bucket, .hist-card-list { display: flex; flex-direction: column; gap: 8px; }
+.hist-bucket__head { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+.hist-bucket__title { font-size: 12.5px; font-weight: 600; color: var(--vgo-text2); }
+.hist-bucket__count {
+  font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+  background: var(--vgo-surface3); color: var(--vgo-text3); font-variant-numeric: tabular-nums;
+}
+
+.hist-sess-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 13px 16px; border-radius: 12px; background: var(--vgo-surface);
+  border: 1px solid var(--vgo-border);
+  transition: border-color var(--vgo-fast) var(--vgo-ease);
+}
+.hist-sess-card:hover { border-color: var(--vgo-border-hover); }
+.hist-sess-card.is-archived { background: var(--vgo-surface); }
+.hist-sess-card__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.hist-sess-card__title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.hist-sess-card__meta-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hist-sess-card__actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
+
+.hist-pin-btn {
+  width: 24px; height: 24px; padding: 0; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--vgo-text3);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
+  transition: color var(--vgo-fast) var(--vgo-ease), background var(--vgo-fast) var(--vgo-ease);
+}
+.hist-pin-btn:hover { background: var(--vgo-hover); color: var(--vgo-ink); }
+.hist-pin-btn.is-pinned { color: var(--vgo-primary); background: var(--vgo-accent-soft); }
+
+.hist-sess-card__title {
+  border: none; background: transparent; padding: 0; font-size: 14.5px; font-weight: 600;
+  color: var(--vgo-ink); cursor: pointer; text-align: left; max-width: min(520px, 56vw);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-sess-card__title:hover { color: var(--vgo-primary); }
+
+.hist-role-pills { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.hist-role-summary { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--vgo-text2); }
+.hist-role-pill, .hist-role-more {
+  display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--cur-lane, var(--vgo-border)) 26%, var(--vgo-border));
+  background: color-mix(in srgb, var(--cur-lane, var(--vgo-surface2)) 8%, var(--vgo-surface));
+  color: var(--vgo-ink); font-size: 12px; cursor: pointer; max-width: 170px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: border-color var(--vgo-fast) var(--vgo-ease);
+}
+.hist-role-pill > span:last-child {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-role-pill:hover, .hist-role-more:hover { border-color: var(--cur-lane, var(--vgo-primary)); }
+
+/* ---------------- Tab 2: Orchestrator & Subagent Hive Genealogy ---------------- */
+.hist-genealogy-list, .hist-flat-sub-list { display: flex; flex-direction: column; gap: 10px; }
+.hist-tree-card {
+  border-radius: 12px; background: var(--vgo-surface); border: 1px solid var(--vgo-border); overflow: hidden;
+}
+.hist-tree-card__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 16px; flex-wrap: wrap;
+}
+.hist-tree-card__info {
+  flex: 1; min-width: 240px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer;
+}
+.hist-tree-chev {
+  width: 24px; height: 24px; padding: 0; border: none; border-radius: 6px;
+  background: transparent; color: var(--vgo-text3);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  transform: rotate(-90deg);
+  transition: transform var(--vgo-fast) var(--vgo-ease), background var(--vgo-fast) var(--vgo-ease);
+}
+.hist-tree-chev:hover { background: var(--vgo-hover); color: var(--vgo-ink); }
+.hist-tree-chev.is-open { transform: rotate(0deg); }
+.hist-tree-icon {
+  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; color: var(--vgo-text3);
+}
+.hist-tree-card__title {
+  font-size: 14.5px; font-weight: 600; color: var(--vgo-ink);
+  max-width: min(460px, 50vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-mode-pill {
+  height: 21px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 560;
+  display: inline-flex; align-items: center;
+}
+.hist-mode-pill.is-parallel { background: var(--vgo-accent-soft); color: var(--vgo-primary); }
+.hist-mode-pill.is-serial { background: var(--vgo-surface3); color: var(--vgo-text2); }
+.hist-tree-card__actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.hist-sub-branches {
+  border-top: 1px solid var(--vgo-border); background: var(--vgo-surface2);
+  padding: 6px 12px 8px 20px; display: flex; flex-direction: column; gap: 2px;
+}
+.hist-branch-row {
+  position: relative; width: 100%; min-height: 36px; padding: 5px 10px 5px 20px;
+  border: 1px solid transparent; border-radius: 8px; background: transparent;
+  color: var(--vgo-ink); display: flex; align-items: center; gap: 9px;
+  cursor: pointer; text-align: left;
+  transition: background var(--vgo-fast) var(--vgo-ease), border-color var(--vgo-fast) var(--vgo-ease);
+}
+.hist-branch-row:hover { background: var(--vgo-surface); border-color: var(--vgo-border); }
+.hist-branch-row.is-search-hit {
+  background: var(--vgo-accent-soft);
+  border-color: color-mix(in srgb, var(--vgo-primary) 34%, var(--vgo-border));
+}
+
+.hist-branch-guide {
+  position: absolute; left: 4px; top: 0; bottom: 0; width: 10px; pointer-events: none;
+}
+.hist-branch-guide::before {
+  content: ""; position: absolute; left: 0; top: -4px; bottom: -4px; width: 1px;
+  background: var(--vgo-border-strong);
+}
+.hist-branch-row.is-last .hist-branch-guide::before { bottom: 50%; }
+.hist-branch-guide::after {
+  content: ""; position: absolute; left: 0; top: 50%; width: 9px; height: 1px;
+  background: var(--vgo-border-strong);
+}
+
+.hist-branch-idx { font-family: var(--font-mono); font-size: 11.5px; color: var(--vgo-text3); flex-shrink: 0; }
+.hist-branch-role {
+  font-size: 13px; font-weight: 550; color: var(--vgo-ink);
+  min-width: 120px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* 3px Relative Time Wave Progress Bar */
+.hist-wave-track {
+  position: relative; flex: 1; min-width: 90px; height: 3px;
+  border-radius: 999px; background: var(--vgo-border); overflow: hidden;
+}
+.hist-wave-fill {
+  position: absolute; top: 0; bottom: 0; border-radius: 999px;
+  background: var(--cur-lane, var(--vgo-primary));
+}
+
+.hist-branch-metrics {
+  display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0;
+  font-family: var(--font-mono); font-size: 12px; color: var(--vgo-text2); font-variant-numeric: tabular-nums;
+}
+.hist-branch-calls { color: var(--vgo-text2); }
+.hist-branch-dur { color: var(--vgo-text3); min-width: 52px; text-align: right; }
+
+.hist-flat-sub-row {
+  width: 100%; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--vgo-border); background: var(--vgo-surface);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; cursor: pointer; text-align: left;
+  transition: border-color var(--vgo-fast) var(--vgo-ease);
+}
+.hist-flat-sub-row:hover { border-color: var(--vgo-border-hover); }
+.hist-flat-sub-row__left, .hist-flat-sub-row__right {
+  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.hist-flat-sub-row__role { font-weight: 600; color: var(--vgo-ink); font-size: 13.5px; }
+.hist-orch-badge {
+  height: 22px; padding: 0 8px; border-radius: 6px; background: var(--vgo-surface2);
+  border: 1px solid var(--vgo-border); color: var(--vgo-text2); font-size: 12px;
+  display: inline-flex; align-items: center; max-width: 260px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-replay-link {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 550; color: var(--vgo-primary);
+}
+
+/* ---------------- Tab 3: Cross-Session Global Tool Calls ---------------- */
+.hist-tools-list { display: flex; flex-direction: column; gap: 8px; }
+.hist-tool-card { background: var(--vgo-surface); }
+.hist-tool-card__head { padding: 10px 14px; display: flex; flex-direction: column; gap: 7px; cursor: pointer; }
+.hist-tool-card__top {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.hist-tool-card__left, .hist-tool-card__right {
+  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.hist-tool-card__preview { min-width: 0; }
+.hist-tool-card__preview:empty { display: none; }
+.hist-attr-pill {
+  height: 23px; padding: 0 8px; border-radius: 6px;
+  border: 1px solid var(--vgo-border); background: var(--vgo-surface2); color: var(--vgo-text2);
+  font-family: var(--font-sans); font-size: 12px; font-weight: 540;
+  display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  max-width: min(380px, 48vw);
+  transition: border-color var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease), background var(--vgo-fast) var(--vgo-ease);
+}
+.hist-attr-pill.is-sub, .hist-attr-pill.is-main { background: var(--vgo-surface2); }
+.hist-attr-pill:hover {
+  border-color: var(--vgo-accent-line); background: var(--vgo-accent-soft); color: var(--vgo-primary);
+}
+.hist-attr-pill__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-shell-preview .sh-card { border-radius: 8px; border-color: var(--vgo-border); }
+.hist-shell-preview .sh-card__pre {
+  padding: 7px 10px; font-size: 12.5px; line-height: 1.48; overflow: hidden;
+}
+.hist-shell-expanded { margin-bottom: 10px; }
+.hist-file-summary {
+  font-family: var(--font-mono); font-size: 12.5px; color: var(--vgo-ink);
+  padding-left: 27px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-load-more { padding: 10px 0 4px; display: flex; justify-content: center; }
+
+/* ---------------- Tab 4 & Settings: 6-Grid Metrics & Governance Actions ---------------- */
+.hist-metrics-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
+}
+@media (max-width: 960px) {
+  .hist-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.hist-metric-tile {
+  padding: 11px 13px; border-radius: 10px; background: var(--vgo-surface2);
+  border: 1px solid var(--vgo-border); display: flex; flex-direction: column; gap: 3px; min-width: 0;
+}
+.hist-metric-tile__k { font-size: 12px; color: var(--vgo-text3); }
+.hist-metric-tile__v {
+  font-size: 15.5px; font-weight: 650; color: var(--vgo-ink); font-variant-numeric: tabular-nums;
+}
+.hist-metric-tile__sub {
+  font-size: 11.5px; color: var(--vgo-text3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hist-gov-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--vgo-border);
+}

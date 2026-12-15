@@ -29,9 +29,12 @@ export function useWorkspacePolling(opts: {
   const [remoteNodes, setRemoteNodes] = useState<NodeItem[]>([]);
   const [pendingKnocksCount, setPendingKnocksCount] = useState(0);
   const mouseEngagedRef = useRef(false);
+  const reqSeqRef = useRef(0);
+  const inspectorSeqRef = useRef(0);
 
   const loadAll = useCallback(
     async (silent = false) => {
+      const seq = ++reqSeqRef.current;
       try {
         const [tRes, sRes, nRes, jRes] = await Promise.all([
           apiGet<TargetsResponse>("/api/targets"),
@@ -47,40 +50,46 @@ export function useWorkspacePolling(opts: {
             jobs: [],
           })),
         ]);
+        if (seq !== reqSeqRef.current) return;
         const now = Date.now();
-        setTargets(tRes.targets ?? []);
-        setDefaultRoot(tRes.defaultRoot ?? "");
-        setRawSessions(sRes.sessions ?? []);
-        setRemoteNodes(nRes.nodes ?? []);
-        setPendingKnocksCount((nRes.knocks ?? []).length);
-        setBgJobs(jRes.jobs ?? []);
+        setTargets(Array.isArray(tRes?.targets) ? tRes.targets : []);
+        setDefaultRoot(typeof tRes?.defaultRoot === "string" ? tRes.defaultRoot : "");
+        setRawSessions(Array.isArray(sRes?.sessions) ? sRes.sessions : []);
+        setRemoteNodes(Array.isArray(nRes?.nodes) ? nRes.nodes : []);
+        setPendingKnocksCount(Array.isArray(nRes?.knocks) ? nRes.knocks.length : 0);
+        setBgJobs(Array.isArray(jRes?.jobs) ? jRes.jobs : []);
         setJobsFetchedAt(now);
         setNowTick(now);
       } catch (err) {
+        if (seq !== reqSeqRef.current) return;
         if (!silent) toast((err as Error).message, "error");
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [toast]
   );
 
   const loadInspectorData = useCallback(async (sids: string[], silent = false) => {
+    const seq = ++inspectorSeqRef.current;
     if (!silent) setLogBusy(true);
     try {
       const sidsParam = sids.length > 0 ? `&sids=${encodeURIComponent(sids.join(","))}` : "";
       const [logsRes, callsRes] = await Promise.all([
         apiGet<{ lines?: string[]; text?: string }>(`/api/logs?limit=800${sidsParam}`),
-        apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=500${sidsParam}`).catch(
+        apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=1200${sidsParam}`).catch(
           () => ({ calls: [] })
         ),
       ]);
+      if (seq !== inspectorSeqRef.current) return;
       setLogsText(logsRes.lines ? logsRes.lines.join("\n") : (logsRes.text ?? ""));
       setToolCalls(callsRes.calls ?? []);
     } catch {
       // ignore transient polling failure
     } finally {
-      if (!silent) setLogBusy(false);
+      if (!silent && seq === inspectorSeqRef.current) setLogBusy(false);
     }
   }, []);
 

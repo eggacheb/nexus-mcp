@@ -338,6 +338,27 @@ export const IconDatabase = ({ size = 19, className }: IconProps) => (
   </svg>
 );
 
+export const IconHistory = ({ size = 16, className }: IconProps) => (
+  <svg {...base(size, className)} strokeWidth={1.75}>
+    <path d="M3.6 12a8.4 8.4 0 1 0 2.35-5.85L3.6 8.5" />
+    <path d="M3.6 4.1v4.4H8" />
+    <path d="M12 7.6v4.6l3.1 1.9" />
+  </svg>
+);
+
+export const IconArrowLeft = ({ size = 16, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M19 12H5.5M11 6.5 5.5 12l5.5 5.5" />
+  </svg>
+);
+
+export const IconRestore = ({ size = 16, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M4 9.5h10.5a5 5 0 0 1 0 10H9" />
+    <path d="M8 5.5 4 9.5l4 4" />
+  </svg>
+);
+
 export const IconNexusLogo = ({
   size = 18,
   className,

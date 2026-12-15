@@ -12,6 +12,7 @@ import {
   useToast,
 } from "../../components/ui";
 import type {
+  LogicalSession,
   ProjectModalState,
   RenameModalState,
   WebLinkModalState,
@@ -33,6 +34,10 @@ export interface WorkspaceModalsProps {
   deleteConfirm: TargetItem | null;
   setDeleteConfirm: React.Dispatch<React.SetStateAction<TargetItem | null>>;
   onConfirmDeleteProject: () => Promise<void>;
+  permanentDeleteSession: LogicalSession | null;
+  setPermanentDeleteSession: React.Dispatch<React.SetStateAction<LogicalSession | null>>;
+  onConfirmPermanentDeleteSession: () => Promise<void>;
+  resolveSessionTitle: (s: LogicalSession) => string;
 }
 
 export function WorkspaceModals({
@@ -50,6 +55,10 @@ export function WorkspaceModals({
   deleteConfirm,
   setDeleteConfirm,
   onConfirmDeleteProject,
+  permanentDeleteSession,
+  setPermanentDeleteSession,
+  onConfirmPermanentDeleteSession,
+  resolveSessionTitle,
 }: WorkspaceModalsProps) {
   const toast = useToast();
   const [remoteBrowseOpen, setRemoteBrowseOpen] = useState(false);
@@ -334,6 +343,20 @@ export function WorkspaceModals({
         confirmLabel="删除"
         onConfirm={() => void onConfirmDeleteProject()}
         onCancel={() => setDeleteConfirm(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(permanentDeleteSession)}
+        danger
+        title="彻底删除会话"
+        message={
+          permanentDeleteSession
+            ? `确定从 SQLite 历史库中彻底删除会话「${resolveSessionTitle(permanentDeleteSession)}」及其关联子代理与工具调用记录吗？此操作不可撤销。`
+            : ""
+        }
+        confirmLabel="彻底删除"
+        onConfirm={() => void onConfirmPermanentDeleteSession()}
+        onCancel={() => setPermanentDeleteSession(null)}
       />
     </>
   );
