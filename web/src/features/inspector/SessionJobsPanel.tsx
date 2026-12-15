@@ -8,6 +8,7 @@ import {
   IconRefresh,
   IconStop,
 } from "../../components/Icons";
+import { ShellCode } from "../../components/ShellCode";
 import { Collapse } from "../../components/ui";
 import {
   resolveSubagentDisplayInfo,
@@ -33,6 +34,18 @@ export interface SessionJobsPanelProps {
   jobsFetchedAt: number;
   copiedKey: string | null;
   onCopyText: (text: string, msg: string, inlineKey?: string) => void;
+}
+
+function formatExitLabel(
+  isKilled: boolean,
+  isRestarted: boolean,
+  exitCode?: number | null,
+  reason?: string | null
+): string {
+  if (isKilled) return "已终止";
+  if (isRestarted) return "服务重启中断";
+  if (exitCode !== null && exitCode !== undefined) return `exit ${exitCode}`;
+  return reason || "已退出";
 }
 
 export function SessionJobsPanel({
@@ -68,6 +81,8 @@ export function SessionJobsPanel({
       {jobs.map((job) => {
         const isOpen = !!expandedJobs[job.jobId];
         const stream = jobStreams[job.jobId];
+        const fullCommand =
+          stream?.command || job.command || job.commandSummary || "(后台命令)";
         const effStatus = stream?.status === "exited" ? "exited" : job.status;
         const isRunning = effStatus === "running";
         const effExitCode = stream?.exitCode !== undefined ? stream.exitCode : job.exitCode;
@@ -76,9 +91,11 @@ export function SessionJobsPanel({
             ? stream.terminatedReason
             : job.terminatedReason;
         const isKilled = effReason === "killed";
+        const isRestarted = effReason === "server_restarted";
         const isErr =
           !isRunning &&
           (isKilled ||
+            isRestarted ||
             (effExitCode !== null && effExitCode !== undefined && effExitCode !== 0) ||
             Boolean(effReason && effExitCode === null));
         const liveMs = computeJobLiveElapsed(job, nowTick, jobsFetchedAt);
@@ -97,7 +114,7 @@ export function SessionJobsPanel({
 
         return (
           <div
-            key={job.jobId}
+            key={`${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
             className={[
               "ws-tool-card",
               "ws-job-card",
@@ -129,8 +146,8 @@ export function SessionJobsPanel({
 
               <span className="ws-job-id-chip">{job.jobId}</span>
 
-              <span className="ws-tool-summary ws-job-cmd" title={job.commandSummary}>
-                {job.commandSummary || "(后台命令)"}
+              <span className="ws-tool-summary ws-job-cmd">
+                <ShellCode code={fullCommand} inline />
               </span>
 
               <span className="ws-tool-meta ws-job-meta">
@@ -159,14 +176,10 @@ export function SessionJobsPanel({
                 {!isRunning && (
                   <span
                     className={`ws-job-exit ${
-                      isKilled ? "is-warn" : isErr ? "is-err" : "is-ok"
+                      isKilled || isRestarted ? "is-warn" : isErr ? "is-err" : "is-ok"
                     }`}
                   >
-                    {isKilled
-                      ? "已终止"
-                      : effExitCode !== null && effExitCode !== undefined
-                        ? `exit ${effExitCode}`
-                        : effReason || "已退出"}
+                    {formatExitLabel(isKilled, isRestarted, effExitCode, effReason)}
                   </span>
                 )}
 
@@ -197,11 +210,25 @@ export function SessionJobsPanel({
 
             <Collapse open={isOpen}>
               <div className="ws-tool-card__body ws-job-drawer">
+                <ShellCode
+                  code={fullCommand}
+                  label="完整执行命令 (Command)"
+                  meta={
+                    job.cwd ? (
+                      <span className="ws-tool-timeline">cwd={formatPath(job.cwd)}</span>
+                    ) : undefined
+                  }
+                  copyable
+                  maxHeight={210}
+                  onCopy={(txt) => onCopyText(txt, "已复制完整命令")}
+                />
+
                 <div className="ws-job-drawer__bar">
                   <div className="ws-tool-timeline">
                     {job.startedAtMs ? <span>▶ 启动 {formatHHMMSS(job.startedAtMs)}</span> : null}
                     {job.cwd && <span>· 目录 {formatPath(job.cwd)}</span>}
                     <span>· 输出 {formatByteSize(totalBytes)}</span>
+                    {job.fromHistory && <span>· 历史库持久化</span>}
                     {stream?.spillCapped && (
                       <span className="ws-job-capped">· 已达 10 MB 落盘上限</span>
                     )}

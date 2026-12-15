@@ -71,7 +71,7 @@ export interface SidebarRailProps {
   ctxMenu: ContextMenuState;
   resolveSessionTitle: (s: LogicalSession) => string;
   isSessionPinned: (s: LogicalSession) => boolean;
-  openNewChatView: (proj: TargetItem | null) => void;
+  openNewChatView: (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => void;
   openCreateProject: () => void;
   openContextMenu: (e: React.MouseEvent, menu: NonNullable<ContextMenuState>) => void;
   openAnchorMenu: (
@@ -210,7 +210,10 @@ export function SidebarRail({
     }
   };
 
-  const isComposeSelected = mainView === "workspace" && selection?.kind === "compose";
+  const isGlobalComposeSelected =
+    mainView === "workspace" && selection?.kind === "compose" && selection.targetId === null;
+  const isFolderComposeActive =
+    mainView === "workspace" && selection?.kind === "compose" && selection.targetId !== null;
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const svcRunning = status?.service?.state === "running";
   const healthy = execOk && svcRunning;
@@ -240,7 +243,7 @@ export function SidebarRail({
             }}
           >
             <span className="uni-brand__mark">
-              <IconNexusLogo size={20} theme={resolvedTheme} />
+              <IconNexusLogo size={18} theme={resolvedTheme} />
             </span>
             <strong className="uni-brand__title">Nexus MCP</strong>
           </button>
@@ -275,7 +278,13 @@ export function SidebarRail({
         <nav className="uni-rail__quick" aria-label="快捷入口">
           <button
             type="button"
-            className={`ws-row ws-row--nav ${isComposeSelected ? "is-selected" : ""}`}
+            className={`ws-row ws-row--nav ${
+              isGlobalComposeSelected
+                ? "is-selected"
+                : isFolderComposeActive
+                  ? "is-parent-active"
+                  : ""
+            }`.trim()}
             onClick={() => openNewChatView(null)}
           >
             <IconNavNewChat size={17} className="ws-row__icon" />

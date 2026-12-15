@@ -46,6 +46,7 @@ function ensureGlobalEscapeListener() {
   window.addEventListener(
     "keydown",
     (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape" || escapeLayerStack.length === 0) return;
       const top = escapeLayerStack[escapeLayerStack.length - 1];
       if (!top) return;
@@ -361,20 +362,32 @@ export function Modal({
   children,
   footer,
   width = 520,
+  closeOnBackdrop = true,
+  onEscape,
+  headerExtra,
+  hideCloseButton = false,
+  zIndex,
+  className = "",
 }: {
   open: boolean;
-  title: string;
+  title: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
   width?: number;
+  closeOnBackdrop?: boolean;
+  onEscape?: () => void;
+  headerExtra?: React.ReactNode;
+  hideCloseButton?: boolean;
+  zIndex?: number;
+  className?: string;
 }) {
   const { mounted, state } = usePresence(open, 150);
   const mouseDownOnBackdropRef = useRef(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEscapeLayer(open, onClose);
+  useEscapeLayer(open, onEscape ?? onClose);
 
   useEffect(() => {
     if (open) {
@@ -397,12 +410,13 @@ export function Modal({
     <div
       data-state={state}
       className="vgo-modal-backdrop"
+      style={zIndex !== undefined ? { zIndex } : undefined}
       onMouseDown={(e) => {
         mouseDownOnBackdropRef.current = e.target === e.currentTarget;
       }}
       onClick={(e) => {
         const endedOnBackdrop = e.target === e.currentTarget;
-        if (mouseDownOnBackdropRef.current && endedOnBackdrop) {
+        if (closeOnBackdrop && mouseDownOnBackdropRef.current && endedOnBackdrop) {
           onClose();
         }
         mouseDownOnBackdropRef.current = false;
@@ -411,21 +425,26 @@ export function Modal({
       <div
         ref={dialogRef}
         data-state={state}
-        className="app-dialog"
+        className={`app-dialog ${className}`.trim()}
         style={{ maxWidth: width }}
         role="dialog"
         aria-modal="true"
       >
         <div className="app-dialog__header">
           <h3 className="app-dialog__title">{title}</h3>
-          <button
-            type="button"
-            className="app-dialog__close"
-            aria-label="关闭"
-            onClick={onClose}
-          >
-            <IconX size={16} />
-          </button>
+          <div className="nx-row" style={{ gap: 8 }}>
+            {headerExtra}
+            {!hideCloseButton && (
+              <button
+                type="button"
+                className="app-dialog__close"
+                aria-label="关闭"
+                onClick={onClose}
+              >
+                <IconX size={16} />
+              </button>
+            )}
+          </div>
         </div>
         <div className="app-dialog__body">{children}</div>
         {footer && <div className="app-dialog__footer">{footer}</div>}

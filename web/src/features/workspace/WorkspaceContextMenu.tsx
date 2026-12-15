@@ -14,7 +14,11 @@ import {
   IconTrash,
 } from "../../components/Icons";
 import { useEscapeLayer, usePresence } from "../../components/ui";
-import type { ContextMenuState, LogicalSession } from "./workspaceTypes";
+import {
+  DEFAULT_WORKSPACE_ID,
+  type ContextMenuState,
+  type LogicalSession,
+} from "./workspaceTypes";
 import {
   buildBindSessionPrompt,
   buildNewDefaultChatPrompt,
@@ -33,7 +37,7 @@ export interface WorkspaceContextMenuProps {
   isSessionPinned: (s: LogicalSession) => boolean;
   resolveSessionWorkspacePath: (s: LogicalSession) => string;
   onCopyText: (text: string, msg: string) => void;
-  openNewChatView: (proj: TargetItem | null) => void;
+  openNewChatView: (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => void;
   openCreateProject: () => void;
   openEditProject: (proj: TargetItem) => void;
   onConfirmDeleteProject: (proj: TargetItem) => void;
@@ -160,7 +164,7 @@ export function WorkspaceContextMenu({
             role="menuitem"
             className="ws-ctx-item"
             onClick={() => {
-              openNewChatView(null);
+              openNewChatView(DEFAULT_WORKSPACE_ID);
               onClose();
             }}
           >

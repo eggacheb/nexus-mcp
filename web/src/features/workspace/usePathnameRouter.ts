@@ -57,7 +57,7 @@ export function parseRouteFromPathname(pathname: string): ParsedRouteState {
       inspectorTab: "tools",
       selection: {
         kind: "compose",
-        targetId: !tid || tid === "default" ? null : tid,
+        targetId: !tid ? null : tid === "default" ? DEFAULT_WORKSPACE_ID : tid,
       },
     };
   }
@@ -103,7 +103,10 @@ export function buildPathnameFromState(opts: {
 
   if (!selection) return null;
   if (selection.kind === "compose") {
-    return selection.targetId ? `/new/${encodeURIComponent(selection.targetId)}` : "/new";
+    if (!selection.targetId) return "/new";
+    return selection.targetId === DEFAULT_WORKSPACE_ID
+      ? "/new/default"
+      : `/new/${encodeURIComponent(selection.targetId)}`;
   }
   if (selection.kind === "workspace") {
     return selection.id === DEFAULT_WORKSPACE_ID
@@ -223,7 +226,13 @@ export function usePathnameDocumentSync(opts: {
       const tabLabel = SETTINGS_TABS.find((t) => t.value === settingsTab)?.label ?? "系统设置";
       document.title = `${tabLabel} · Nexus`;
     } else if (selection?.kind === "compose") {
-      document.title = "新聊天 · Nexus";
+      if (selectedWorkspaceProject) {
+        document.title = `新聊天 · ${projectDisplayName(selectedWorkspaceProject)} · Nexus`;
+      } else if (selection.targetId === DEFAULT_WORKSPACE_ID) {
+        document.title = "新聊天 · 默认工作区 · Nexus";
+      } else {
+        document.title = "新聊天 · Nexus";
+      }
     } else if (selectedSession) {
       document.title = `${resolveSessionTitle(selectedSession)} · Nexus`;
     } else if (selectedWorkspaceProject) {
@@ -234,7 +243,7 @@ export function usePathnameDocumentSync(opts: {
   }, [
     mainView,
     settingsTab,
-    selection?.kind,
+    selection,
     selectedSession,
     selectedWorkspaceProject,
     resolveSessionTitle,

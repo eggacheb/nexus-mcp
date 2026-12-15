@@ -15,6 +15,7 @@ import "./styles/ws-tools-logs.css";
 import "./styles/ws-compose.css";
 import "./styles/ws-jobs.css";
 import "./styles/ws-dir-browser.css";
+import "./styles/ws-approvals.css";
 
 import { App } from "./App";
 

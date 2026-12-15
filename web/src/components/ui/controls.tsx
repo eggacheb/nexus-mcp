@@ -205,6 +205,7 @@ export interface TextInputProps {
   suffix?: React.ReactNode;
   size?: "sm" | "md";
   onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
   className?: string;
 }
 
@@ -223,6 +224,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
     suffix,
     size = "md",
     onKeyDown,
+    onBlur,
     className = "",
   },
   forwardedRef
@@ -260,6 +262,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
         placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={onKeyDown}
+        onBlur={onBlur}
       />
       {suffix && <span className="vgo-input-affix">{suffix}</span>}
     </div>
@@ -318,7 +321,15 @@ export function NumberStepper({
         value={draft}
         disabled={disabled}
         onChange={(e) => {
-          if (/^\d*$/.test(e.target.value)) setDraft(e.target.value);
+          const raw = e.target.value;
+          if (!/^\d*$/.test(raw)) return;
+          setDraft(raw);
+          if (raw !== "") {
+            const parsed = Number(raw);
+            if (Number.isFinite(parsed) && parsed >= min && parsed <= max && parsed !== value) {
+              onChange(Math.round(parsed));
+            }
+          }
         }}
         onBlur={() => commit(draft)}
         onKeyDown={(e) => {

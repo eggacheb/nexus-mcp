@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import type { BackgroundJobItem, ToolCallRecord } from "../../lib/api";
 import { IconCheck, IconChevronDown, IconCopy } from "../../components/Icons";
+import { ShellCode } from "../../components/ShellCode";
 import { Collapse } from "../../components/ui";
 import {
   resolveSubagentDisplayInfo,
@@ -10,6 +11,7 @@ import type { AgentLaneFilter, LogicalSession } from "../workspace/workspaceType
 import {
   formatDuration,
   formatHHMMSS,
+  formatPath,
   summarizeToolArgs,
   toolCategoryClass,
 } from "../workspace/workspaceUtils";
@@ -26,6 +28,41 @@ export interface ToolCallsPanelProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   onScroll: React.UIEventHandler<HTMLDivElement>;
   onWheel: React.WheelEventHandler<HTMLDivElement>;
+}
+
+interface ExtractedShellCall {
+  command: string;
+  cwd?: string;
+  timeoutMs?: number;
+  targetId?: string;
+}
+
+function extractShellCall(tool: string, argsJson: string): ExtractedShellCall | null {
+  if (tool !== "bash" && tool !== "job_start") return null;
+  try {
+    const obj = JSON.parse(argsJson) as Record<string, unknown>;
+    if (typeof obj.command === "string") {
+      return {
+        command: obj.command,
+        cwd: typeof obj.cwd === "string" && obj.cwd ? formatPath(obj.cwd) : undefined,
+        timeoutMs: typeof obj.timeout_ms === "number" ? obj.timeout_ms : undefined,
+        targetId: typeof obj.target_id === "string" && obj.target_id ? obj.target_id : undefined,
+      };
+    }
+  } catch {
+    // 若超大参数在 16 KiB 处截断导致 JSON 末尾未闭合，用 JSON 字符串转义回退提取完整可见段
+    const m = /"command"\s*:\s*"((?:\\.|[^"\\])*)/.exec(argsJson);
+    if (m) {
+      let decoded = m[1];
+      try {
+        decoded = JSON.parse(`"${m[1]}"`) as string;
+      } catch {
+        decoded = m[1].replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"');
+      }
+      return { command: decoded };
+    }
+  }
+  return null;
 }
 
 export function ToolCallsPanel({
@@ -48,7 +85,7 @@ export function ToolCallsPanel({
       <div className="ws-term-empty">
         {effectiveAgentFilter !== "ALL"
           ? "该代理泳道暂无匹配的工具调用记录；可切回「全部」查看完整协作时间线。"
-          : "暂无工具调用记录；当 AI 调用读写、搜索或命令工具后，每条命令会以独立起止行展示在这里。"}
+          : "暂无工具调用记录；当 AI 调用读写、搜索或命令工具后，每条调用会持久化在历史库并展示在这里。"}
       </div>
     );
   }
@@ -80,6 +117,7 @@ export function ToolCallsPanel({
         const tcSubRole = tcSub
           ? resolveSubagentDisplayInfo(tcSub.sa, bgJobs, allToolCalls).roleLabel
           : "";
+        const shellInfo = extractShellCall(tc.tool, tc.args);
 
         return (
           <div
@@ -111,7 +149,13 @@ export function ToolCallsPanel({
               </span>
               <span className="ws-tool-time">{formatHHMMSS(tc.startedAt)}</span>
               <span className={`ws-tool-chip ${toolCategoryClass(tc.tool)}`}>{tc.tool}</span>
-              <span className="ws-tool-summary">{summarizeToolArgs(tc.tool, tc.args)}</span>
+              <span className="ws-tool-summary">
+                {shellInfo ? (
+                  <ShellCode code={shellInfo.command} inline />
+                ) : (
+                  summarizeToolArgs(tc.tool, tc.args)
+                )}
+              </span>
               <span className="ws-tool-meta">
                 {selectedSession.subagents.length > 0 &&
                   (tcSub ? (
@@ -147,30 +191,59 @@ export function ToolCallsPanel({
                   {tc.upstreamId && <span>· upstream={tc.upstreamId}</span>}
                 </div>
 
-                <div className="ws-tool-panes">
-                  <div className="ws-tool-pane">
-                    <div className="ws-tool-pane__head">
-                      <span>
-                        原始参数 (Arguments)
-                        {tc.argsTruncated ? " · 已截断至 4KB" : ""}
-                      </span>
-                      <button
-                        type="button"
-                        className={`ws-tool-pane__copy ${copiedKey === `tc-args-${tc.id}` ? "is-copied" : ""}`.trim()}
-                        onClick={() =>
-                          onCopyText(tc.args, "已复制调用参数", `tc-args-${tc.id}`)
-                        }
-                      >
-                        {copiedKey === `tc-args-${tc.id}` ? (
-                          <IconCheck size={12} />
-                        ) : (
-                          <IconCopy size={12} />
-                        )}
-                        {copiedKey === `tc-args-${tc.id}` ? "已复制" : "复制"}
-                      </button>
+                <div
+                  className={`ws-tool-panes ${shellInfo ? "ws-tool-panes--stacked" : ""}`.trim()}
+                >
+                  {shellInfo ? (
+                    <ShellCode
+                      code={shellInfo.command}
+                      label={
+                        <>
+                          <span>完整执行命令 (Command)</span>
+                          {tc.argsTruncated && <span> · 已截断至 16KB</span>}
+                        </>
+                      }
+                      meta={
+                        <>
+                          {shellInfo.cwd && (
+                            <span className="ws-tool-timeline">cwd={shellInfo.cwd}</span>
+                          )}
+                          {shellInfo.timeoutMs !== undefined && (
+                            <span className="ws-tool-timeline">
+                              timeout={shellInfo.timeoutMs}ms
+                            </span>
+                          )}
+                        </>
+                      }
+                      copyable
+                      maxHeight={260}
+                      onCopy={(txt) => onCopyText(txt, "已复制执行命令", `tc-args-${tc.id}`)}
+                    />
+                  ) : (
+                    <div className="ws-tool-pane">
+                      <div className="ws-tool-pane__head">
+                        <span>
+                          原始参数 (Arguments)
+                          {tc.argsTruncated ? " · 已截断至 16KB" : ""}
+                        </span>
+                        <button
+                          type="button"
+                          className={`ws-tool-pane__copy ${copiedKey === `tc-args-${tc.id}` ? "is-copied" : ""}`.trim()}
+                          onClick={() =>
+                            onCopyText(tc.args, "已复制调用参数", `tc-args-${tc.id}`)
+                          }
+                        >
+                          {copiedKey === `tc-args-${tc.id}` ? (
+                            <IconCheck size={12} />
+                          ) : (
+                            <IconCopy size={12} />
+                          )}
+                          {copiedKey === `tc-args-${tc.id}` ? "已复制" : "复制"}
+                        </button>
+                      </div>
+                      <pre className="ws-tool-pane__pre">{tc.args || "{}"}</pre>
                     </div>
-                    <pre className="ws-tool-pane__pre">{tc.args || "{}"}</pre>
-                  </div>
+                  )}
 
                   <div className={`ws-tool-pane ${isErr ? "is-err" : ""}`}>
                     <div className="ws-tool-pane__head">
@@ -180,7 +253,7 @@ export function ToolCallsPanel({
                           : isErr
                             ? "错误返回 (Error)"
                             : "返回结果 (Result)"}
-                        {tc.resultTruncated ? " · 已截断至 4KB" : ""}
+                        {tc.resultTruncated ? " · 已截断至 16KB" : ""}
                       </span>
                       {tc.resultPreview && (
                         <button

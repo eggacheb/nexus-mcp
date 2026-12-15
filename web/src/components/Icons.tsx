@@ -1,5 +1,4 @@
 import React from "react";
-import { NEXUS_LOGO_DARK, NEXUS_LOGO_LIGHT } from "../assets/nexusLogo";
 
 interface IconProps {
   size?: number;
@@ -323,18 +322,28 @@ export const IconNavGear = ({ size = 17, className }: IconProps) => (
   </svg>
 );
 
+export const IconShieldAlert = ({ size = 19, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M12 3.4 4.5 6.5v5.1c0 4.6 3.2 8 7.5 9.1 4.3-1.1 7.5-4.5 7.5-9.1V6.5L12 3.4Z" />
+    <path d="M12 8.4v4.1" />
+    <circle cx="12" cy="15.5" r="0.85" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconDatabase = ({ size = 19, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <ellipse cx="12" cy="6" rx="7.5" ry="2.7" />
+    <path d="M4.5 6v6c0 1.5 3.36 2.7 7.5 2.7s7.5-1.2 7.5-2.7V6" />
+    <path d="M4.5 12v6c0 1.5 3.36 2.7 7.5 2.7s7.5-1.2 7.5-2.7v-6" />
+  </svg>
+);
+
 export const IconNexusLogo = ({
-  size = 32,
-  theme = "light",
+  size = 18,
   className,
 }: IconProps & { theme?: "light" | "dark" }) => (
-  <img
-    src={theme === "dark" ? NEXUS_LOGO_DARK : NEXUS_LOGO_LIGHT}
-    width={size}
-    height={size}
-    alt="nexus-mcp"
-    draggable={false}
-    className={className}
-    style={{ display: "block", objectFit: "contain", flexShrink: 0 }}
-  />
+  <svg {...base(size, className)} strokeWidth={2.25}>
+    <path d="M6.8 8.2 11.4 12l-4.6 3.8" />
+    <path d="M13.2 15.8h4" opacity={0.84} />
+  </svg>
 );

@@ -161,12 +161,12 @@ export function computeSubagentElapsed(sa: SubagentMember, nowTick: number): num
 }
 
 export function buildNewDefaultChatPrompt(): string {
-  return `${DEFAULT_MENTION} 在默认工作区开启新会话。分析我的需求后，请调用 target_bind 传入 web_title 同步简短会话标题，并保持网页会话标题一致。我的需求：`;
+  return `${DEFAULT_MENTION} 在默认工作区开启新会话。请先调用 target_bind 传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
 }
 
 export function buildNewProjectChatPrompt(project: TargetItem): string {
   const name = projectDisplayName(project);
-  return `${DEFAULT_MENTION} 请调用 target_bind(target_id="${project.id}") 绑定项目「${name}」，并根据我的需求传入 web_title 同步简短会话标题（同时保持网页会话标题一致）。我的需求：`;
+  return `${DEFAULT_MENTION} 请调用 target_bind(target_id="${project.id}") 绑定项目「${name}」，传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
 }
 
 export function buildBindSessionPrompt(

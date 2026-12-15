@@ -33,21 +33,29 @@ export function useJobStreams({
   const [killingJobs, setKillingJobs] = useState<Record<string, boolean>>({});
   const jobStreamsRef = useRef<Record<string, JobStreamState>>({});
   jobStreamsRef.current = jobStreams;
+  const bgJobsRef = useRef<BackgroundJobItem[]>(bgJobs);
+  bgJobsRef.current = bgJobs;
   const jobPreRefs = useRef<Record<string, HTMLPreElement | null>>({});
 
   const pullJobOutput = useCallback(async (jobId: string, fromOffset?: number) => {
     const cur = jobStreamsRef.current[jobId];
     if (cur?.loading) return;
     const reqOffset = fromOffset !== undefined ? fromOffset : (cur?.nextOffset ?? 0);
+    const meta = bgJobsRef.current.find((j) => j.jobId === jobId);
+    const initialStatus: "running" | "exited" = meta?.status === "running" ? "running" : "exited";
+
     setJobStreams((prev) => ({
       ...prev,
       [jobId]: prev[jobId]
         ? { ...prev[jobId], loading: true }
         : {
             text: "",
+            command: meta?.command,
             nextOffset: 0,
-            totalBytes: 0,
-            status: "running",
+            totalBytes: meta?.totalBytes ?? 0,
+            status: initialStatus,
+            exitCode: meta?.exitCode,
+            terminatedReason: meta?.terminatedReason,
             spillCapped: false,
             loading: true,
             followBottom: true,
@@ -74,13 +82,21 @@ export function useJobStreams({
             if (pre) pre.scrollTop = pre.scrollHeight;
           });
         }
+        const nextOffset = res.nextOffset ?? reqOffset;
+        const resolvedStatus = res.status ?? "exited";
+        const noMoreExitedData =
+          resolvedStatus !== "running" && nextOffset === reqOffset && !(res.output ?? "");
+        const resolvedTotalBytes = noMoreExitedData
+          ? nextOffset
+          : (res.totalBytes ?? nextOffset);
         return {
           ...prev,
           [jobId]: {
             text: combined,
-            nextOffset: res.nextOffset ?? reqOffset,
-            totalBytes: res.totalBytes ?? 0,
-            status: res.status ?? "exited",
+            command: res.command || existing?.command || meta?.command,
+            nextOffset,
+            totalBytes: resolvedTotalBytes,
+            status: resolvedStatus,
             exitCode: res.exitCode,
             terminatedReason: res.terminatedReason,
             spillCapped: Boolean(res.spillCapped),
@@ -90,9 +106,20 @@ export function useJobStreams({
         };
       });
     } catch {
-      setJobStreams((prev) =>
-        prev[jobId] ? { ...prev, [jobId]: { ...prev[jobId], loading: false } } : prev
-      );
+      // 进程已被回收或节点离线（404/502）时立即收敛为 exited，彻底消除 1.2s 无限轮询风暴
+      setJobStreams((prev) => {
+        const existing = prev[jobId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [jobId]: {
+            ...existing,
+            status: "exited",
+            totalBytes: existing.nextOffset,
+            loading: false,
+          },
+        };
+      });
     }
   }, []);
 
@@ -184,21 +211,18 @@ export function useJobStreams({
     const timer = window.setInterval(() => {
       for (const jid of openIds) {
         const st = jobStreamsRef.current[jid];
-        const meta = bgJobs.find((j) => j.jobId === jid);
         if (!st) {
           void pullJobOutput(jid, 0);
         } else if (
           !st.loading &&
-          (st.status === "running" ||
-            meta?.status === "running" ||
-            st.nextOffset < st.totalBytes)
+          (st.status === "running" || st.nextOffset < st.totalBytes)
         ) {
           void pullJobOutput(jid, st.nextOffset);
         }
       }
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [expandedJobIdsKey, bgJobs, pullJobOutput]);
+  }, [expandedJobIdsKey, pullJobOutput]);
 
   return {
     expandedJobs,

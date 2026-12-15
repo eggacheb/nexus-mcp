@@ -5,7 +5,7 @@ import type {
   LogicalSession,
   StructuredLogRow,
 } from "./workspaceTypes";
-import { matchesAgentLane } from "./sessionClustering";
+import { matchesAgentLane, resolveLaneSids } from "./sessionClustering";
 import { formatHHMMSS, formatPath, shortSid, summarizeToolArgs } from "./workspaceUtils";
 
 const LOG_LINE_RE =
@@ -188,12 +188,7 @@ export function buildStructuredTerminalRows(opts: {
   } = opts;
   if (!selectedSession) return [];
   const kw = logFilter.trim().toLowerCase();
-  const activeLaneSids =
-    effectiveAgentFilter === "ALL"
-      ? selectedSession.sids
-      : effectiveAgentFilter === "MAIN"
-        ? selectedSession.mainSids
-        : [effectiveAgentFilter];
+  const activeLaneSids = resolveLaneSids(selectedSession, effectiveAgentFilter);
   const prefixes = activeLaneSids.map((sid) => shortSid(sid));
   const fullIds = activeLaneSids;
 

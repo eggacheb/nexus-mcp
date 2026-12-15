@@ -1,6 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { apiGet, apiPost } from "../lib/api";
+import {
+  apiGet,
+  apiPost,
+  parseCommandPolicyJson,
+  serializeCommandPolicyJson,
+} from "../lib/api";
 import type { SettingsPayload, UpstreamItem, UpstreamsSnapshot } from "../lib/api";
 import { IconPlus, IconPower, IconRefresh, IconSearch, IconTrash } from "../components/Icons";
 import {
@@ -22,6 +27,8 @@ import {
   TextInput,
   useToast,
 } from "../components/ui";
+import { CommandPolicySection } from "../features/advanced/CommandPolicySection";
+import { HistoryRetentionSection } from "../features/advanced/HistoryRetentionSection";
 
 const LOG_LEVEL_OPTIONS = [
   { value: "info", label: "标准 (info)", hint: "常规运行日志" },
@@ -42,6 +49,8 @@ function serializeEditableSettings(s: SettingsPayload | null): string {
     logLevel: s.logLevel,
     ingressMode: s.ingressMode,
     defaultTimeoutMs: s.defaultTimeoutMs,
+    commandPolicy: serializeCommandPolicyJson(parseCommandPolicyJson(s.commandPolicy)),
+    historyRetentionDays: s.historyRetentionDays ?? 7,
   });
 }
 
@@ -61,6 +70,8 @@ export function AdvancedPage({
   const toast = useToast();
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
+  const savedSnapshotRef = useRef("");
+  savedSnapshotRef.current = savedSnapshot;
   const [upstreams, setUpstreams] = useState<UpstreamItem[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
   const [logQuery, setLogQuery] = useState("");
@@ -85,10 +96,12 @@ export function AdvancedPage({
           apiGet<UpstreamsSnapshot>("/api/upstreams"),
           apiGet<{ lines?: string[]; text?: string }>("/api/logs"),
         ]);
-        setSettings((prev) => (prev && serializeEditableSettings(prev) !== savedSnapshot ? prev : st));
-        if (!savedSnapshot) {
-          setSettings(st);
-          setSavedSnapshot(serializeEditableSettings(st));
+        const curSnap = savedSnapshotRef.current;
+        setSettings((prev) => (prev && curSnap && serializeEditableSettings(prev) !== curSnap ? prev : st));
+        if (!curSnap) {
+          const nextSnap = serializeEditableSettings(st);
+          savedSnapshotRef.current = nextSnap;
+          setSavedSnapshot(nextSnap);
         }
         setUpstreams(up.upstreams ?? up.servers ?? []);
         if (Array.isArray(lg.lines)) setLogs(lg.lines);
@@ -99,7 +112,7 @@ export function AdvancedPage({
         if (manual) setRefreshingLogs(false);
       }
     },
-    [savedSnapshot, toast]
+    [toast]
   );
 
   useEffect(() => {
@@ -111,18 +124,32 @@ export function AdvancedPage({
     [settings, savedSnapshot]
   );
 
+  const parsedPolicy = useMemo(
+    () => parseCommandPolicyJson(settings?.commandPolicy),
+    [settings?.commandPolicy]
+  );
+
   const handleSaveSettings = async () => {
     if (!settings) return;
     setSavingSettings(true);
     try {
+      const normalizedPolicy = serializeCommandPolicyJson(parsedPolicy);
       await apiPost("/api/settings", {
         shell: settings.shell,
         logLevel: settings.logLevel,
         ingressMode: settings.ingressMode,
         defaultTimeoutMs: settings.defaultTimeoutMs,
+        commandPolicy: normalizedPolicy,
+        historyRetentionDays: settings.historyRetentionDays ?? 7,
       });
-      setSavedSnapshot(serializeEditableSettings(settings));
-      toast("运行参数已保存", "success");
+      const updated = {
+        ...settings,
+        commandPolicy: normalizedPolicy,
+        historyRetentionDays: settings.historyRetentionDays ?? 7,
+      };
+      setSettings(updated);
+      setSavedSnapshot(serializeEditableSettings(updated));
+      toast("运行参数、命令策略与清理周期已保存", "success");
       onRefresh();
     } catch (err) {
       toast((err as Error).message, "error");
@@ -322,6 +349,31 @@ export function AdvancedPage({
           </div>
         )}
       </Card>
+
+      {settings && (
+        <>
+          <CommandPolicySection
+            policy={parsedPolicy}
+            onChange={(nextPolicy) =>
+              setSettings({
+                ...settings,
+                commandPolicy: serializeCommandPolicyJson(nextPolicy),
+              })
+            }
+          />
+
+          <HistoryRetentionSection
+            retentionDays={settings.historyRetentionDays ?? 7}
+            onChangeRetentionDays={(days) =>
+              setSettings({
+                ...settings,
+                historyRetentionDays: days,
+              })
+            }
+            onAfterHistoryMutate={() => void loadAll(false)}
+          />
+        </>
+      )}
 
       {/* 上游 MCP 聚合表格卡片 */}
       <TableCard

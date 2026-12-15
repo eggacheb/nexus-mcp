@@ -42,6 +42,7 @@ export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
 
 export interface SubagentMember {
   sessionId: string;
+  sids: string[];
   shortId: string;
   index: number;
   active: boolean;
@@ -71,6 +72,7 @@ export interface LogicalSession {
 
 export interface JobStreamState {
   text: string;
+  command?: string;
   nextOffset: number;
   totalBytes: number;
   status: "running" | "exited";

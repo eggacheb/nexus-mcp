@@ -294,9 +294,15 @@ export function useWorkspaceActions(opts: {
       if (e) e.stopPropagation();
       setBusySid(sa.sessionId);
       try {
-        await apiDelete(`/api/sessions/${encodeURIComponent(sa.sessionId)}`);
+        await Promise.all(
+          sa.sids.map((sid) =>
+            apiDelete(`/api/sessions/${encodeURIComponent(sid)}`).catch(() => undefined)
+          )
+        );
         toast(`已中断子代理 #${sa.index} (${sa.shortId})`, "info");
-        if (agentFilter === sa.sessionId) setAgentFilter("ALL");
+        if (agentFilter === sa.sessionId || sa.sids.includes(agentFilter)) {
+          setAgentFilter("ALL");
+        }
         await loadAll(true);
       } catch (err) {
         toast((err as Error).message, "error");

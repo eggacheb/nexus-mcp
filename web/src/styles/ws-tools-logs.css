@@ -358,3 +358,135 @@
 .ws-kv__v.v-err { color: var(--vgo-danger); }
 .ws-kv__v.v-sid { color: var(--vgo-text3); }
 
+/* ============================================================================
+ * ShellCode Syntax Highlighting (SSO 3.0 Restrained Light & Dark Palette)
+ * ============================================================================ */
+:root {
+  --sh-cmd: #3b4fb8;
+  --sh-cmd-danger: #c93545;
+  --sh-kw: #7a42b8;
+  --sh-subcmd: #0d7490;
+  --sh-flag: #52607a;
+  --sh-str: #16794c;
+  --sh-op: #8b5c15;
+  --sh-redir: #b45309;
+  --sh-env: #9345a8;
+  --sh-path: #2c5ea8;
+  --sh-num: #0f766e;
+  --sh-comment: #8590a6;
+}
+
+[data-theme="dark"] {
+  --sh-cmd: #9cb0ff;
+  --sh-cmd-danger: #ff7b88;
+  --sh-kw: #c9a0ff;
+  --sh-subcmd: #67d4ef;
+  --sh-flag: #9aa7c2;
+  --sh-str: #6ee2a8;
+  --sh-op: #f5b963;
+  --sh-redir: #fbbf24;
+  --sh-env: #e09ef4;
+  --sh-path: #86b7ff;
+  --sh-num: #5eead4;
+  --sh-comment: #6e7a94;
+}
+
+.sh-inline {
+  font-family: var(--font-mono);
+  font-size: inherit;
+  line-height: 1.45;
+  background: transparent;
+  padding: 0;
+  color: var(--vgo-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sh-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 9px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface2);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.sh-card__head {
+  min-height: 30px;
+  padding: 4px 11px;
+  background: color-mix(in srgb, var(--vgo-text) 3%, transparent);
+  border-bottom: 1px solid var(--vgo-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--vgo-text2);
+}
+
+.sh-card__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sh-card__label {
+  font-weight: 600;
+  color: var(--vgo-text2);
+}
+
+.sh-card__pre {
+  margin: 0;
+  padding: 10px 13px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--vgo-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.sh-card__pre code {
+  font-family: inherit;
+  background: transparent;
+  padding: 0;
+}
+
+.sh-tok.sh-cmd { color: var(--sh-cmd); font-weight: 600; }
+.sh-tok.sh-cmd-danger,
+.sh-tok.sh-subcmd-danger {
+  color: var(--sh-cmd-danger);
+  font-weight: 650;
+  background: color-mix(in srgb, var(--sh-cmd-danger) 11%, transparent);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.sh-tok.sh-kw { color: var(--sh-kw); font-weight: 560; }
+.sh-tok.sh-subcmd { color: var(--sh-subcmd); font-weight: 560; }
+.sh-tok.sh-flag { color: var(--sh-flag); }
+.sh-tok.sh-str { color: var(--sh-str); }
+.sh-tok.sh-op { color: var(--sh-op); font-weight: 600; }
+.sh-tok.sh-redir { color: var(--sh-redir); font-weight: 600; }
+.sh-tok.sh-env { color: var(--sh-env); }
+.sh-tok.sh-path { color: var(--sh-path); }
+.sh-tok.sh-num { color: var(--sh-num); }
+.sh-tok.sh-comment { color: var(--sh-comment); font-style: italic; }
+.sh-tok.sh-redacted {
+  color: var(--vgo-warning);
+  background: var(--vgo-warning-soft);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.sh-tok.sh-plain { color: var(--vgo-text); }
+
+.ws-tool-panes--stacked {
+  grid-template-columns: minmax(0, 1fr);
+}
+

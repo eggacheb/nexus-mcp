@@ -58,7 +58,7 @@ export interface SidebarSessionTreeProps {
   ctxMenu: ContextMenuState;
   resolveSessionTitle: (s: LogicalSession) => string;
   isSessionPinned: (s: LogicalSession) => boolean;
-  openNewChatView: (proj: TargetItem | null) => void;
+  openNewChatView: (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => void;
   openCreateProject: () => void;
   openContextMenu: (e: React.MouseEvent, menu: NonNullable<ContextMenuState>) => void;
   openAnchorMenu: (
@@ -292,7 +292,7 @@ export function SidebarSessionTree({
     const isComposeTargetingFolder =
       mainView === "workspace" &&
       selection?.kind === "compose" &&
-      (selection.targetId ?? DEFAULT_WORKSPACE_ID) === folderId;
+      selection.targetId === folderId;
     const hasChildSelected =
       mainView === "workspace" &&
       selection?.kind === "session" &&
@@ -334,7 +334,7 @@ export function SidebarSessionTree({
           className={[
             "ws-row",
             "ws-row--folder",
-            isFolderSelected ? "is-selected" : "",
+            isFolderSelected || isComposeTargetingFolder ? "is-selected" : "",
             isMenuOpen ? "is-menu-open" : "",
           ]
             .filter(Boolean)
@@ -380,7 +380,7 @@ export function SidebarSessionTree({
               title={`在「${name}」新建会话`}
               onClick={(e) => {
                 e.stopPropagation();
-                openNewChatView(project);
+                openNewChatView(project ?? DEFAULT_WORKSPACE_ID);
               }}
             >
               <IconCompose size={15} />
@@ -394,7 +394,7 @@ export function SidebarSessionTree({
               <button
                 type="button"
                 className="ws-empty-hint"
-                onClick={() => openNewChatView(project)}
+                onClick={() => openNewChatView(project ?? DEFAULT_WORKSPACE_ID)}
               >
                 暂无会话 · 点击新建
               </button>

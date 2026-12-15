@@ -294,16 +294,6 @@
   font-weight: 550;
 }
 
-.ws-row.is-parent-active {
-  background: color-mix(in srgb, var(--vgo-text) 4%, transparent);
-  color: var(--vgo-text);
-  font-weight: 510;
-}
-
-[data-theme="dark"] .ws-row.is-parent-active {
-  background: rgb(255 255 255 / 4.5%);
-}
-
 .ws-sub-pill {
   position: relative;
   z-index: 2;

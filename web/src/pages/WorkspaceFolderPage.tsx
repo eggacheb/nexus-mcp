@@ -18,7 +18,11 @@ import {
   StatusIndicator,
   TableCard,
 } from "../components/ui";
-import type { ContextMenuState, LogicalSession } from "../features/workspace/workspaceTypes";
+import {
+  DEFAULT_WORKSPACE_ID,
+  type ContextMenuState,
+  type LogicalSession,
+} from "../features/workspace/workspaceTypes";
 import {
   formatPath,
   projectDisplayName,
@@ -36,7 +40,7 @@ export interface WorkspaceFolderPageProps {
   onCopyText: (text: string, msg: string) => void;
   onEditProject: (proj: TargetItem) => void;
   onDeleteProject: (proj: TargetItem) => void;
-  onOpenNewChat: (proj: TargetItem | null) => void;
+  onOpenNewChat: (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => void;
   onEnterSession: (sessionId: string) => void;
   onJumpToRunningJobs: () => void;
   openContextMenu: (e: React.MouseEvent, menu: NonNullable<ContextMenuState>) => void;
@@ -112,7 +116,10 @@ export function WorkspaceFolderPage({
                 </Button>
               </>
             )}
-            <Button variant="primary" onClick={() => onOpenNewChat(selectedProject)}>
+            <Button
+              variant="primary"
+              onClick={() => onOpenNewChat(selectedProject ?? DEFAULT_WORKSPACE_ID)}
+            >
               <IconCompose size={15} />
               新建会话
             </Button>
@@ -131,7 +138,7 @@ export function WorkspaceFolderPage({
                 <Button
                   size="sm"
                   variant="primary"
-                  onClick={() => onOpenNewChat(selectedProject)}
+                  onClick={() => onOpenNewChat(selectedProject ?? DEFAULT_WORKSPACE_ID)}
                 >
                   <IconCompose size={14} />
                   新建会话

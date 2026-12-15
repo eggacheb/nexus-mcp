@@ -70,8 +70,8 @@ export function useWorkspacePolling(opts: {
     try {
       const sidsParam = sids.length > 0 ? `&sids=${encodeURIComponent(sids.join(","))}` : "";
       const [logsRes, callsRes] = await Promise.all([
-        apiGet<{ lines?: string[]; text?: string }>("/api/logs?limit=600"),
-        apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=200${sidsParam}`).catch(
+        apiGet<{ lines?: string[]; text?: string }>(`/api/logs?limit=800${sidsParam}`),
+        apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=500${sidsParam}`).catch(
           () => ({ calls: [] })
         ),
       ]);

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { sessionCreatedAtMs } from "../lib/api";
 import type { TargetItem } from "../lib/api";
 import { useToast } from "../components/ui";
+import { CommandApprovalModal } from "../features/approvals/CommandApprovalModal";
+import { useApprovalAttention } from "../features/approvals/useApprovalAttention";
 import { SessionInspector } from "../features/inspector/SessionInspector";
 import { SidebarRail } from "../features/workspace/SidebarRail";
 import { WorkspaceContextMenu } from "../features/workspace/WorkspaceContextMenu";
@@ -97,6 +99,15 @@ export function WorkspacePage({
     toast,
   });
 
+  const approvalController = useApprovalAttention({
+    status,
+    toast,
+    onAfterDecision: () => {
+      onRefreshStatus();
+      void loadAll(true);
+    },
+  });
+
   const nodeMap = useMemo(() => new Map(remoteNodes.map((n) => [n.id, n])), [remoteNodes]);
   const targetMap = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets]);
   const validTargetIds = useMemo(() => new Set(targets.map((t) => t.id)), [targets]);
@@ -182,7 +193,16 @@ export function WorkspacePage({
   useEffect(() => {
     if (loading) return;
     if (selection) {
-      if (selection.kind === "compose") return;
+      if (selection.kind === "compose") {
+        if (
+          selection.targetId !== null &&
+          selection.targetId !== DEFAULT_WORKSPACE_ID &&
+          !targets.some((t) => t.id === selection.targetId)
+        ) {
+          setSelection({ kind: "compose", targetId: null });
+        }
+        return;
+      }
       if (selection.kind === "workspace") {
         if (
           selection.id === DEFAULT_WORKSPACE_ID ||
@@ -216,8 +236,10 @@ export function WorkspacePage({
     if (selection?.kind === "workspace") {
       return selection.id === DEFAULT_WORKSPACE_ID ? null : targetMap.get(selection.id) ?? null;
     }
-    if (selection?.kind === "compose" && selection.targetId) {
-      return targetMap.get(selection.targetId) ?? null;
+    if (selection?.kind === "compose") {
+      return selection.targetId && selection.targetId !== DEFAULT_WORKSPACE_ID
+        ? targetMap.get(selection.targetId) ?? null
+        : null;
     }
     if (selectedSession?.targetId) {
       return targetMap.get(selectedSession.targetId) ?? null;
@@ -241,9 +263,10 @@ export function WorkspacePage({
     if (!selectedSession || agentFilter === "ALL" || agentFilter === "MAIN") {
       return agentFilter;
     }
-    return selectedSession.subagents.some((sa) => sa.sessionId === agentFilter)
-      ? agentFilter
-      : "ALL";
+    const matched = selectedSession.subagents.find(
+      (sa) => sa.sessionId === agentFilter || sa.sids.includes(agentFilter)
+    );
+    return matched ? matched.sessionId : "ALL";
   }, [selectedSession, agentFilter]);
 
   const subagentLookup = useMemo(() => buildSubagentLookup(logicalSessions), [logicalSessions]);
@@ -321,9 +344,12 @@ export function WorkspacePage({
   const { copiedKey, copyText } = actions;
 
   const openNewChatView = useCallback(
-    (proj: TargetItem | null) => {
+    (proj: TargetItem | typeof DEFAULT_WORKSPACE_ID | null) => {
       setMainView("workspace");
-      setSelection({ kind: "compose", targetId: proj ? proj.id : null });
+      setSelection({
+        kind: "compose",
+        targetId: proj === null ? null : typeof proj === "string" ? proj : proj.id,
+      });
     },
     [setMainView, setSelection]
   );
@@ -470,11 +496,10 @@ export function WorkspacePage({
           <NewChatPage
             status={status}
             targets={targets}
+            composeTargetId={selection.targetId}
             selectedProject={selectedWorkspaceProject}
             defaultRoot={defaultRoot}
-            remoteNodes={remoteNodes}
             nodeMap={nodeMap}
-            logicalSessions={logicalSessions}
             onSelectTarget={(targetId) => setSelection({ kind: "compose", targetId })}
             onOpenCreateProject={actions.openCreateProject}
             onOpenSettingsTab={(tab) => {
@@ -580,6 +605,8 @@ export function WorkspacePage({
         setDeleteConfirm={actions.setDeleteConfirm}
         onConfirmDeleteProject={actions.handleDeleteProject}
       />
+
+      <CommandApprovalModal controller={approvalController} />
     </div>
   );
 }

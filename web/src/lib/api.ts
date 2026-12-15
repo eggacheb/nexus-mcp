@@ -23,6 +23,8 @@ export type WebSessionProvider = "gemini" | "chatgpt" | "claude" | "custom";
 export interface SessionItem {
   sessionId: string;
   active: boolean;
+  resumable?: boolean;
+  toolCallCount?: number;
   createdAt?: number;
   lastSeen?: number;
   lastSeenAt?: string;
@@ -53,6 +55,8 @@ export interface BackgroundJobItem {
   elapsedMs: number;
   totalBytes: number;
   commandSummary: string;
+  command?: string;
+  fromHistory?: boolean;
   cwd?: string | null;
   scope?: string | null;
   targetId?: string | null;
@@ -71,6 +75,8 @@ export interface JobOutputResponse {
   pid?: number | null;
   origin?: BackgroundJobOrigin;
   commandSummary?: string;
+  command?: string;
+  fromHistory?: boolean;
   cwd?: string | null;
   scope?: string | null;
   sessionId?: string | null;
@@ -186,6 +192,10 @@ export interface StatusPayload {
   nodeCount?: number;
   onlineNodeCount?: number;
   pendingKnockCount?: number;
+  pendingApprovalsCount?: number;
+  pendingApprovalLatestSeq?: number;
+  pendingApprovalSummary?: string;
+  pendingApprovalRule?: string;
 }
 
 export interface NodeGrantItem {
@@ -265,6 +275,15 @@ export interface CredentialsPayload {
   oauth: { url: string; available: boolean };
 }
 
+export interface CommandPolicyConfig {
+  allow: string[];
+  ask: string[];
+  deny: string[];
+  onUnmatched: "deny" | "allow";
+  builtinAskEnabled: boolean;
+  approvalTimeoutSec: number;
+}
+
 export interface SettingsPayload {
   shell: string;
   supportedShells: string[];
@@ -274,6 +293,7 @@ export interface SettingsPayload {
   ingressMode: string;
   tunnelUrl: string;
   commandPolicy: string;
+  historyRetentionDays?: number;
 }
 
 export interface UpstreamItem {
@@ -297,15 +317,156 @@ export interface UpstreamsSnapshot {
   };
 }
 
+export type ApprovalDecisionKind = "allow_once" | "allow_session" | "deny";
+
+export interface AskHitItem {
+  rule: string;
+  grantKey?: string;
+  grant_key?: string;
+  executable: string;
+  why: string;
+  segment: string;
+}
+
+export interface PendingApprovalItem {
+  id: string;
+  seq: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  remainingMs: number;
+  toolName: string;
+  sessionId: string;
+  sid: string;
+  agentRole?: string;
+  isSubagent: boolean;
+  nodeId: string;
+  nodeLabel: string;
+  targetId?: string;
+  targetLabel?: string;
+  cwd: string;
+  shellKind: string;
+  command: string;
+  commandSummary: string;
+  matchedRule: string;
+  reason: string;
+  hits: AskHitItem[];
+}
+
+export interface ResolvedApprovalItem {
+  id: string;
+  seq: number;
+  decidedAtMs: number;
+  outcome: string;
+  toolName: string;
+  sid: string;
+  nodeId: string;
+  cwd: string;
+  commandSummary: string;
+  matchedRule: string;
+  note?: string;
+}
+
+export interface ApprovalsSnapshot {
+  ok?: boolean;
+  pending: PendingApprovalItem[];
+  recent: ResolvedApprovalItem[];
+  activeGrants: number;
+}
+
+export type HistoryClearCategory = "logs" | "tool_calls" | "jobs" | "sessions" | "all";
+
+export interface HistoryStatsData {
+  dbBytes: number;
+  walBytes: number;
+  totalBytes: number;
+  freeBytes: number;
+  uncompressedPayloadBytes: number;
+  compressedBlobBytes: number;
+  savedBytes: number;
+  sessionsCount: number;
+  toolCallsCount: number;
+  jobsCount: number;
+  logsCount: number;
+  retentionDays: number;
+  oldestTsMs?: number;
+}
+
+export interface PruneReportData {
+  deletedSessions: number;
+  deletedToolCalls: number;
+  deletedJobs: number;
+  deletedLogs: number;
+}
+
+export function parseCommandPolicyJson(
+  raw?: string | Partial<CommandPolicyConfig> | null
+): CommandPolicyConfig {
+  const fallback: CommandPolicyConfig = {
+    allow: [],
+    ask: [],
+    deny: [],
+    onUnmatched: "deny",
+    builtinAskEnabled: true,
+    approvalTimeoutSec: 120,
+  };
+  if (!raw) return fallback;
+  try {
+    const parsed: Partial<CommandPolicyConfig> =
+      typeof raw === "string"
+        ? raw.trim()
+          ? (JSON.parse(raw) as Partial<CommandPolicyConfig>)
+          : fallback
+        : raw;
+    return {
+      allow: Array.isArray(parsed.allow)
+        ? parsed.allow.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      ask: Array.isArray(parsed.ask)
+        ? parsed.ask.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      deny: Array.isArray(parsed.deny)
+        ? parsed.deny.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      onUnmatched: parsed.onUnmatched === "allow" ? "allow" : "deny",
+      builtinAskEnabled:
+        typeof parsed.builtinAskEnabled === "boolean" ? parsed.builtinAskEnabled : true,
+      approvalTimeoutSec:
+        typeof parsed.approvalTimeoutSec === "number" && Number.isFinite(parsed.approvalTimeoutSec)
+          ? Math.min(600, Math.max(15, Math.round(parsed.approvalTimeoutSec)))
+          : 120,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function serializeCommandPolicyJson(cfg: CommandPolicyConfig): string {
+  return JSON.stringify({
+    allow: cfg.allow,
+    ask: cfg.ask,
+    deny: cfg.deny,
+    onUnmatched: cfg.onUnmatched,
+    builtinAskEnabled: cfg.builtinAskEnabled,
+    approvalTimeoutSec: Math.min(600, Math.max(15, Math.round(cfg.approvalTimeoutSec))),
+  });
+}
+
 async function parseResp<T>(res: Response): Promise<T> {
   const text = await res.text();
   let data: unknown = {};
   if (text) {
-    try { data = JSON.parse(text); } catch { data = { error: text }; }
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
   }
   if (!res.ok) {
     const errMsg =
-      typeof data === "object" && data !== null && "error" in data && typeof (data as { error?: unknown }).error === "string"
+      typeof data === "object" &&
+      data !== null &&
+      "error" in data &&
+      typeof (data as { error?: unknown }).error === "string"
         ? (data as { error: string }).error
         : `请求失败 (HTTP ${res.status})`;
     throw new Error(errMsg);
@@ -331,6 +492,36 @@ export async function apiDelete<T>(url: string): Promise<T> {
   const res = await fetch(url, { method: "DELETE" });
   return parseResp<T>(res);
 }
+
+export const fetchApprovals = () => apiGet<ApprovalsSnapshot>("/api/approvals");
+
+export const decideApproval = (
+  id: string,
+  decision: ApprovalDecisionKind,
+  note?: string
+) =>
+  apiPost<ApprovalsSnapshot>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+    decision,
+    ...(note && note.trim() ? { note: note.trim() } : {}),
+  });
+
+export const clearApprovalGrants = () =>
+  apiPost<ApprovalsSnapshot>("/api/approvals/clear-grants", {});
+
+export const fetchHistoryStats = () =>
+  apiGet<{ stats: HistoryStatsData }>("/api/history/stats");
+
+export const pruneHistory = (retentionDays?: number) =>
+  apiPost<{ ok: boolean; pruned: PruneReportData; stats: HistoryStatsData }>(
+    "/api/history/prune",
+    retentionDays !== undefined ? { retentionDays } : {}
+  );
+
+export const clearHistoryCategory = (category: HistoryClearCategory) =>
+  apiPost<{ ok: boolean; cleared: PruneReportData; stats: HistoryStatsData }>(
+    "/api/history/clear",
+    { category }
+  );
 
 export function parseTimestampMs(input?: string | number | null): number | null {
   if (typeof input === "number" && Number.isFinite(input) && input > 0) {

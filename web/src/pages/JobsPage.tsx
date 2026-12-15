@@ -8,6 +8,7 @@ import {
   IconSearch,
   IconStop,
 } from "../components/Icons";
+import { ShellCode } from "../components/ShellCode";
 import {
   Badge,
   Button,
@@ -20,6 +21,7 @@ import {
   StatusIndicator,
   TableCard,
   TextInput,
+  useToast,
 } from "../components/ui";
 import {
   resolveSubagentDisplayInfo,
@@ -44,6 +46,13 @@ export interface JobsPageProps {
   onReloadAll: (silent?: boolean) => Promise<void>;
 }
 
+function formatTerminatedReason(reason?: string | null): string {
+  if (!reason) return "异常退出";
+  if (reason === "killed") return "已终止";
+  if (reason === "server_restarted") return "服务重启中断";
+  return reason;
+}
+
 export function JobsPage({
   bgJobs,
   globalRunningJobs,
@@ -54,6 +63,7 @@ export function JobsPage({
   jobsFetchedAt,
   onReloadAll,
 }: JobsPageProps) {
+  const toast = useToast();
   const [jobsStatusFilter, setJobsStatusFilter] = useState<"all" | "running">("all");
   const [jobsSearchQuery, setJobsSearchQuery] = useState("");
   const [jobsRefreshing, setJobsRefreshing] = useState(false);
@@ -78,6 +88,7 @@ export function JobsPage({
     if (!kw) return base;
     return base.filter(
       (j) =>
+        (j.command ?? j.commandSummary).toLowerCase().includes(kw) ||
         j.commandSummary.toLowerCase().includes(kw) ||
         j.jobId.toLowerCase().includes(kw) ||
         j.nodeId.toLowerCase().includes(kw) ||
@@ -125,7 +136,7 @@ export function JobsPage({
                 <TextInput
                   value={jobsSearchQuery}
                   onChange={setJobsSearchQuery}
-                  placeholder="搜索命令、节点或 PID…"
+                  placeholder="搜索完整命令、节点或 PID…"
                   prefix={<IconSearch size={15} />}
                 />
               </>
@@ -150,7 +161,7 @@ export function JobsPage({
             <EmptyState
               icon={<IconActivity size={20} />}
               title="当前没有后台进程"
-              desc="长耗时构建、测试或前台超过默认超时自动转入后台的任务会在此实时计时，点击进程行即可展开输出流。"
+              desc="长耗时构建、测试或前台超过默认超时自动转入后台的任务会在此实时计时并持久化至 SQLite 历史库，点击进程行即可查看完整高亮命令与输出流。"
             />
           ) : visibleGlobalStageJobs.length === 0 ? (
             <div className="st-table-foot-hint">
@@ -171,6 +182,8 @@ export function JobsPage({
               {visibleGlobalStageJobs.map((job) => {
                 const isOpen = !!expandedJobs[job.jobId];
                 const stream = jobStreams[job.jobId];
+                const fullCommand =
+                  stream?.command || job.command || job.commandSummary || "(后台任务)";
                 const effStatus = stream?.status === "exited" ? "exited" : job.status;
                 const isRunning = effStatus === "running";
                 const effExitCode =
@@ -180,9 +193,11 @@ export function JobsPage({
                     ? stream.terminatedReason
                     : job.terminatedReason;
                 const isKilled = effReason === "killed";
+                const isRestarted = effReason === "server_restarted";
                 const isErr =
                   !isRunning &&
                   (isKilled ||
+                    isRestarted ||
                     (effExitCode !== null &&
                       effExitCode !== undefined &&
                       effExitCode !== 0) ||
@@ -207,11 +222,12 @@ export function JobsPage({
                   job.targetLabel || (job.cwd ? formatPath(job.cwd) : null),
                   job.startedAtMs ? `${formatHHMMSS(job.startedAtMs)} 启动` : null,
                   totalBytes > 0 ? `输出 ${formatByteSize(totalBytes)}` : null,
+                  job.fromHistory ? "历史归档" : null,
                 ].filter(Boolean);
 
                 return (
                   <div
-                    key={job.jobId}
+                    key={`${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
                     className={[
                       "jobs-row-item",
                       isRunning ? "is-running" : "",
@@ -238,7 +254,7 @@ export function JobsPage({
                           className={`oauth-state-dot ${
                             isRunning
                               ? "is-in_use"
-                              : isKilled
+                              : isKilled || isRestarted
                                 ? "is-never_used"
                                 : isErr
                                   ? "is-failed"
@@ -248,9 +264,11 @@ export function JobsPage({
                         <div className="jobs-card__info">
                           <div className="jobs-card__title-line">
                             <CodeTag>{job.jobId}</CodeTag>
-                            <span className="jobs-card__cmd" title={job.commandSummary}>
-                              {job.commandSummary || "(后台任务)"}
-                            </span>
+                            <ShellCode
+                              code={fullCommand}
+                              inline
+                              className="jobs-card__cmd"
+                            />
                             <CodeTag>{nodeLabel}</CodeTag>
                             {job.origin === "promoted_bash" && <Badge>超时转后台</Badge>}
                             {subMatch && subDisplay && (
@@ -265,15 +283,23 @@ export function JobsPage({
 
                       <div className="jobs-card__aside">
                         {!isRunning && (
-                          <Badge tone={isKilled ? "warning" : isErr ? "danger" : "neutral"}>
-                            {isKilled
-                              ? "已终止"
+                          <Badge
+                            tone={
+                              isKilled || isRestarted
+                                ? "warning"
+                                : isErr
+                                  ? "danger"
+                                  : "neutral"
+                            }
+                          >
+                            {isKilled || isRestarted
+                              ? formatTerminatedReason(effReason)
                               : isErr &&
                                   effExitCode !== null &&
                                   effExitCode !== undefined
                                 ? `退出码 ${effExitCode}`
                                 : isErr
-                                  ? effReason || "异常退出"
+                                  ? formatTerminatedReason(effReason)
                                   : "已完成"}
                           </Badge>
                         )}
@@ -305,10 +331,30 @@ export function JobsPage({
 
                     <Collapse open={isOpen}>
                       <div className="jobs-row-item__drawer">
+                        <ShellCode
+                          code={fullCommand}
+                          label="执行的完整命令 (Command)"
+                          meta={
+                            job.cwd ? (
+                              <span className="nx-muted nx-mono">
+                                cwd={formatPath(job.cwd)}
+                              </span>
+                            ) : undefined
+                          }
+                          copyable
+                          maxHeight={220}
+                          onCopy={(txt) => {
+                            void navigator.clipboard.writeText(txt).then(
+                              () => toast("已复制完整命令", "success"),
+                              () => toast("复制失败", "error")
+                            );
+                          }}
+                        />
+
                         <div className="jobs-card__drawer-bar">
                           <div className="nx-row">
-                            <span className="nx-muted nx-mono">
-                              {job.cwd ? formatPath(job.cwd) : job.jobId}
+                            <span className="nx-muted">
+                              标准输出 / 错误流 (stdout &amp; stderr)
                             </span>
                             {stream?.spillCapped && (
                               <Badge tone="warning">已达 10 MB 落盘上限</Badge>

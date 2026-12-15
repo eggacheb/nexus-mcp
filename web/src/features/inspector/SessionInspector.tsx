@@ -157,6 +157,7 @@ export function SessionInspector({
     if (!kw) return base;
     return base.filter(
       (j) =>
+        (j.command ?? j.commandSummary).toLowerCase().includes(kw) ||
         j.commandSummary.toLowerCase().includes(kw) ||
         j.jobId.toLowerCase().includes(kw) ||
         j.nodeId.toLowerCase().includes(kw) ||
