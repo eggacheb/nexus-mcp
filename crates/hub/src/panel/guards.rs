@@ -1,0 +1,172 @@
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use serde_json::{Map, Value, json};
+
+use super::PANEL_LISTEN_HOST;
+
+pub(super) const MAX_PANEL_BODY_BYTES: usize = 128 * 1024;
+
+pub(super) fn panel_json(status: StatusCode, payload: &Value) -> Response {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+pub(super) fn host_allowed(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
+    let raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ok = raw == format!("{PANEL_LISTEN_HOST}:{panel_port}")
+        || raw.eq_ignore_ascii_case(&format!("localhost:{panel_port}"))
+        || raw == format!("[::1]:{panel_port}");
+    if ok {
+        Ok(())
+    } else {
+        let shown = if raw.is_empty() { "(空)" } else { raw };
+        Err(panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": format!("面板只接受本机 Host，收到 {shown}") }),
+        ))
+    }
+}
+
+pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !origin.is_empty()
+    {
+        let allowed = origin == format!("http://{PANEL_LISTEN_HOST}:{panel_port}")
+            || origin.eq_ignore_ascii_case(&format!("http://localhost:{panel_port}"))
+            || origin == format!("http://[::1]:{panel_port}");
+        if !allowed {
+            return Err(panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝跨站写操作" }),
+            ));
+        }
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝跨站写操作" }),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_unsafe_write(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
+    check_unsafe_origin(headers, panel_port)?;
+    let ctype = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !ctype.eq_ignore_ascii_case("application/json") {
+        return Err(panel_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &json!({ "error": "写操作只接受 application/json" }),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn parse_write_json(
+    headers: &HeaderMap,
+    body: Body,
+    panel_port: u16,
+) -> Result<Map<String, Value>, Response> {
+    check_unsafe_write(headers, panel_port)?;
+    let bytes = to_bytes(body, MAX_PANEL_BODY_BYTES).await.map_err(|_| {
+        panel_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({ "error": "请求体超过大小上限" }),
+        )
+    })?;
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "请求体不是合法 JSON" }),
+        )
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "请求体必须是 JSON 对象" }),
+        )),
+    }
+}
+
+pub(super) fn decode_path_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' {
+            if i + 2 >= src.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&src[i + 1..i + 3]).ok()?;
+            let b = u8::from_str_radix(hex, 16).ok()?;
+            bytes.push(b);
+            i += 3;
+        } else {
+            bytes.push(src[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.trim().is_empty() || decoded.contains('/') {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+pub(super) fn parse_query_params(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(q) = query else {
+        return Vec::new();
+    };
+    url::form_urlencoded::parse(q.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+pub(super) fn get_query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+pub(super) fn path_cmp_key(p: &str) -> String {
+    let norm = p.replace('\\', "/");
+    let trimmed = if norm.len() > 1 {
+        norm.trim_end_matches('/')
+    } else {
+        norm.as_str()
+    };
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}

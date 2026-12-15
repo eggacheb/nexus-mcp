@@ -1,0 +1,412 @@
+use nexus_executor::{PathGrant, truncate_middle_utf8};
+use serde_json::{Map, Value, json};
+
+use crate::config::AppConfig;
+
+use super::{ResolvedTarget, SessionBindingContext};
+
+pub(super) fn ok_result(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text.into() }]
+    })
+}
+
+pub(super) fn fail_result(message: impl Into<String>) -> Value {
+    let raw = message.into();
+    let bounded = truncate_middle_utf8(&raw, 4_096);
+    json!({
+        "content": [{ "type": "text", "text": bounded }],
+        "isError": true
+    })
+}
+
+pub(super) fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    }
+}
+
+pub(super) fn format_binary_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kib = bytes as f64 / 1024.0;
+    if kib < 1024.0 {
+        let rounded = if kib < 10.0 {
+            (kib * 10.0).round() / 10.0
+        } else {
+            kib.round()
+        };
+        if rounded < 1024.0 {
+            return if kib < 10.0 {
+                format!("{rounded:.1} KiB")
+            } else {
+                format!("{} KiB", rounded as u64)
+            };
+        }
+    }
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib < 10.0 {
+        format!("{mib:.2} MiB")
+    } else {
+        format!("{mib:.1} MiB")
+    }
+}
+
+pub(super) fn strip_win_verbatim_prefix(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(unc) = t
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| t.strip_prefix("//?/UNC/"))
+    {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix("//?/")) {
+        return rest.to_string();
+    }
+    t.to_string()
+}
+
+/// 校验工具入参路径：拒绝空路径与易引发歧义的 Windows 盘符相对路径（如 `C:foo`）。
+pub(super) fn validate_tool_path_input(raw: &str) -> Result<String, String> {
+    let cleaned = strip_win_verbatim_prefix(raw);
+    if cleaned.is_empty() {
+        return Err("路径参数不能为空（若指代当前工作目标根目录请传 \".\"）".to_string());
+    }
+    let b = cleaned.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() == 2 {
+            return Ok(format!("{cleaned}/"));
+        }
+        if b[2] != b'/' && b[2] != b'\\' {
+            return Err(format!(
+                "不支持 Windows 盘符相对路径 {raw:?}，请改用完整绝对路径（如 \"{}:/{}\"）",
+                cleaned[..1].to_ascii_uppercase(),
+                &cleaned[2..]
+            ));
+        }
+    }
+    Ok(cleaned)
+}
+
+pub(super) fn is_cross_os_absolute(p: &str) -> bool {
+    let trimmed = p.trim();
+    if trimmed.starts_with('/') || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    let b = trimmed.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+
+pub(super) fn is_windows_style_root(root: &str) -> bool {
+    let b = root.trim().as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || root.starts_with("\\\\")
+        || root.starts_with("//")
+}
+
+/// 跨操作系统词法路径归一化（兼容 Windows 主控调度 Linux/macOS 节点，或 Linux 主控调度 Windows 节点）。
+pub(super) fn lexical_resolve_cross_os(base_root: &str, input: &str) -> String {
+    let clean_base = strip_win_verbatim_prefix(base_root);
+    let clean_input = strip_win_verbatim_prefix(input);
+    let win_style = is_windows_style_root(&clean_base) || is_windows_style_root(&clean_input);
+    let combined = if is_cross_os_absolute(&clean_input) {
+        clean_input.replace('\\', "/")
+    } else {
+        let r = clean_base.replace('\\', "/");
+        let r_clean = r.trim_end_matches('/');
+        let i_clean = clean_input.replace('\\', "/");
+        if i_clean.is_empty() || i_clean == "." {
+            if r_clean.is_empty() {
+                "/".to_string()
+            } else if win_style && r_clean.len() == 2 && r_clean.ends_with(':') {
+                format!("{r_clean}/")
+            } else {
+                r_clean.to_string()
+            }
+        } else {
+            format!("{r_clean}/{i_clean}")
+        }
+    };
+
+    let (prefix, rest) = if win_style {
+        let b = combined.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            (combined[..2].to_string(), combined[2..].trim_start_matches('/'))
+        } else if let Some(unc) = combined.strip_prefix("//") {
+            ("//".to_string(), unc)
+        } else {
+            (String::new(), combined.as_str())
+        }
+    } else if let Some(unix_rest) = combined.strip_prefix('/') {
+        ("/".to_string(), unix_rest)
+    } else {
+        (String::new(), combined.as_str())
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                // 越过根的 `..` 保留在尾部交由节点侧 Rust 沙箱权威报错
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    let joined = stack.join("/");
+    let slash_out = if prefix == "/" {
+        format!("/{joined}")
+    } else if prefix.ends_with(':') {
+        if joined.is_empty() {
+            format!("{prefix}/")
+        } else {
+            format!("{prefix}/{joined}")
+        }
+    } else if prefix == "//" {
+        format!("//{joined}")
+    } else {
+        joined
+    };
+
+    if win_style && base_root.contains('\\') {
+        slash_out.replace('/', "\\")
+    } else {
+        slash_out
+    }
+}
+
+pub(super) fn is_lexically_within(root: &str, target: &str, case_insensitive: bool) -> bool {
+    let norm = |s: &str| {
+        let slash = s.trim().replace('\\', "/");
+        let trimmed = if slash.len() > 1 {
+            slash.trim_end_matches('/').to_string()
+        } else {
+            slash
+        };
+        if case_insensitive {
+            trimmed.to_lowercase()
+        } else {
+            trimmed
+        }
+    };
+    let r = norm(root);
+    let t = norm(target);
+    if r.is_empty() || t.is_empty() {
+        return false;
+    }
+    if r == "/" {
+        return t.starts_with('/');
+    }
+    t == r || (t.starts_with(&r) && t[r.len()..].starts_with('/'))
+}
+
+pub(super) fn display_rel_path(root: &str, target: &str) -> String {
+    let fold = is_windows_style_root(root) || cfg!(target_os = "macos");
+    let r_slash = strip_win_verbatim_prefix(root).replace('\\', "/");
+    let t_slash = strip_win_verbatim_prefix(target).replace('\\', "/");
+
+    let r_is_abs = r_slash.starts_with('/');
+    let t_is_abs = t_slash.starts_with('/');
+    if r_is_abs != t_is_abs {
+        return t_slash;
+    }
+
+    let r_segs: Vec<&str> = r_slash.split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = t_slash.split('/').filter(|s| !s.is_empty()).collect();
+
+    if t_segs.len() < r_segs.len() {
+        return t_slash;
+    }
+
+    let seg_eq = |a: &str, b: &str| -> bool {
+        if fold {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+
+    if !r_segs.iter().zip(t_segs.iter()).all(|(a, b)| seg_eq(a, b)) {
+        return t_slash;
+    }
+
+    if t_segs.len() == r_segs.len() {
+        ".".to_string()
+    } else {
+        t_segs[r_segs.len()..].join("/")
+    }
+}
+
+pub(super) fn resolve_access_root(
+    base_root: &str,
+    abs_path: &str,
+    node_id: &str,
+    allowed_paths: &[PathGrant],
+    write_required: bool,
+) -> Result<String, String> {
+    let fold = is_windows_style_root(base_root) || cfg!(target_os = "macos");
+    if is_lexically_within(base_root, abs_path, fold) {
+        return Ok(base_root.to_string());
+    }
+    // config.allowedPaths 是本机主控外部授权目录白名单
+    if node_id == "local" {
+        let mut best: Option<&PathGrant> = None;
+        for grant in allowed_paths {
+            if is_lexically_within(&grant.path, abs_path, fold)
+                && best.is_none_or(|b| grant.path.len() > b.path.len())
+            {
+                best = Some(grant);
+            }
+        }
+        if let Some(matched) = best {
+            if write_required && matched.readonly {
+                return Err(format!(
+                    "外部授权目录 \"{}\" 为只读模式，禁止写入或执行命令；如需修改请在面板取消只读勾选。",
+                    matched.path
+                ));
+            }
+            return Ok(matched.path.clone());
+        }
+    }
+    Ok(base_root.to_string())
+}
+
+pub(super) fn resolve_execution_target(
+    config: &AppConfig,
+    session: &dyn SessionBindingContext,
+    explicit_target_id: Option<&str>,
+) -> Result<ResolvedTarget, String> {
+    let explicit = explicit_target_id.map(str::trim).filter(|s| !s.is_empty());
+    let bound = session.get_target();
+    let bound_ref = bound.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let chosen = explicit.or(bound_ref);
+
+    if let Some(tid) = chosen {
+        let Some(target) = config.targets.get(tid) else {
+            let avail: Vec<String> = config.targets.keys().cloned().collect();
+            let avail_text = if avail.is_empty() {
+                "当前未配置任何目标（config.targets 为空）".to_string()
+            } else {
+                format!("当前可用目标：{}", avail.join("、"))
+            };
+            return Err(format!(
+                "工作目标 \"{tid}\" 不存在。{avail_text}；请使用 target_bind 切换或清除绑定，或检查 target_id 参数。"
+            ));
+        };
+        return Ok(ResolvedTarget {
+            root: target.path.clone(),
+            target_id: Some(target.id.clone()),
+            node_id: target.node_id.clone(),
+            scope: target.id.clone(),
+        });
+    }
+
+    if config.require_target_binding == Some(true) {
+        let avail: Vec<String> = config.targets.keys().cloned().collect();
+        let avail_text = if avail.is_empty() {
+            "当前尚未配置任何目标，请先在面板或 config.json 中添加目标。".to_string()
+        } else {
+            format!("当前可用目标：{}。", avail.join("、"))
+        };
+        return Err(format!(
+            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 target_id。{avail_text}"
+        ));
+    }
+
+    Ok(ResolvedTarget {
+        root: config.root.clone(),
+        target_id: None,
+        node_id: "local".to_string(),
+        scope: config.root.clone(),
+    })
+}
+
+pub(super) fn check_allowed_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+    let mut unknown = Vec::new();
+    for k in args.keys() {
+        if !allowed.contains(&k.as_str()) {
+            unknown.push(k.as_str());
+        }
+    }
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("包含未识别的参数键名：{}", unknown.join(", ")))
+    }
+}
+
+pub(super) fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("缺少必填字符串参数: {key}"))
+}
+
+pub(super) fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("参数 {key} 必须是字符串")),
+    }
+}
+
+pub(super) fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("参数 {key} 必须是布尔值")),
+    }
+}
+
+pub(super) fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| format!("参数 {key} 必须是整数"))
+            .map(Some),
+    }
+}
+
+pub(super) fn opt_u64_range(
+    args: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("参数 {key} 必须是 {min}-{max} 的整数"))?;
+            if n < min || n > max {
+                return Err(format!("参数 {key} 超出范围（允许 {min}-{max}，收到 {n}）"));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+pub(super) fn unwrap_exec_response(res: Result<Value, String>) -> Result<Value, String> {
+    let val = res?;
+    if val.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(val)
+    } else {
+        Err(val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("执行器返回未知错误")
+            .to_string())
+    }
+}
