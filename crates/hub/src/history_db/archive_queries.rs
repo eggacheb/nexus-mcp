@@ -78,9 +78,19 @@ pub struct HistorySessionsResult {
 }
 
 pub fn is_subagent_meta(meta: &SessionWebMeta) -> bool {
-    meta.is_subagent == Some(true)
+    if meta.is_subagent == Some(false) {
+        return false;
+    }
+    if meta.is_subagent == Some(true) {
+        return true;
+    }
+    if meta.web_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || meta.web_chat_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    meta.parent_session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
         || meta.agent_role.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || meta.parent_session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
 pub(super) fn load_all_sessions(conn: &Connection) -> Vec<PersistedSessionRow> {

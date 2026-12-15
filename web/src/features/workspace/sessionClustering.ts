@@ -15,7 +15,10 @@ export interface SessionClusteringOptions {
 }
 
 export function isExplicitSubagentItem(s: SessionItem): boolean {
-  return Boolean(s.isSubagent || s.agentRole?.trim() || s.parentSessionId?.trim());
+  if (s.isSubagent === false) return false;
+  if (s.isSubagent === true) return true;
+  if (s.webTitle?.trim() || s.webChatId?.trim()) return false;
+  return Boolean(s.parentSessionId?.trim() || s.agentRole?.trim());
 }
 
 const isItemArchived = (s: SessionItem): boolean => s.status === "archived";
@@ -252,7 +255,7 @@ export function buildLogicalSessions(
     };
 
     for (const item of asc) {
-      const pTrim = item.parentSessionId?.trim();
+      const pTrim = isExplicitSubagentItem(item) ? item.parentSessionId?.trim() : undefined;
       const itemArch = isItemArchived(item);
       if (pTrim) {
         const hit = findParentCluster(pTrim, itemArch);

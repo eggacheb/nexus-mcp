@@ -530,9 +530,12 @@ impl SessionRegistry {
         };
 
         let mut next_meta = merge_web_session_meta(&current_meta, patch)?;
-        if patch.is_some()
-            && (next_meta.is_subagent == Some(true) || next_meta.agent_role.is_some())
-        {
+        let should_crystallize_parent = next_meta.is_subagent == Some(true)
+            || (next_meta.is_subagent != Some(false)
+                && next_meta.agent_role.is_some()
+                && next_meta.web_chat_id.is_none()
+                && next_meta.web_title.is_none());
+        if patch.is_some() && should_crystallize_parent {
             Self::auto_crystallize_parent_locked(&guard, trimmed, &target_id, &mut next_meta);
         }
 
