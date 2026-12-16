@@ -507,3 +507,83 @@
   color: var(--vgo-danger);
 }
 
+/* ── ANSI 终端色彩渲染（适配浅色与深色双主题高对比度） ── */
+:root {
+  --ansi-black: #1e293b;
+  --ansi-red: #c81e1e;
+  --ansi-green: #15803d;
+  --ansi-yellow: #b45309;
+  --ansi-blue: #1d4ed8;
+  --ansi-magenta: #a21caf;
+  --ansi-cyan: #0e7490;
+  --ansi-white: #475569;
+  --ansi-bright-black: #64748b;
+  --ansi-bright-red: #dc2626;
+  --ansi-bright-green: #16a34a;
+  --ansi-bright-yellow: #d97706;
+  --ansi-bright-blue: #2563eb;
+  --ansi-bright-magenta: #c026d3;
+  --ansi-bright-cyan: #0891b2;
+  --ansi-bright-white: #0f172a;
+}
+
+[data-theme="dark"] {
+  --ansi-black: #64748b;
+  --ansi-red: #f87171;
+  --ansi-green: #4ade80;
+  --ansi-yellow: #fbbf24;
+  --ansi-blue: #60a5fa;
+  --ansi-magenta: #e879f9;
+  --ansi-cyan: #22d3ee;
+  --ansi-white: #cbd5e1;
+  --ansi-bright-black: #94a3b8;
+  --ansi-bright-red: #fca5a5;
+  --ansi-bright-green: #86efac;
+  --ansi-bright-yellow: #fde047;
+  --ansi-bright-blue: #93c5fd;
+  --ansi-bright-magenta: #f0abfc;
+  --ansi-bright-cyan: #67e8f9;
+  --ansi-bright-white: #f8fafc;
+}
+
+.ansi-bold { font-weight: 600; }
+.ansi-dim { opacity: 0.62; }
+.ansi-italic { font-style: italic; }
+.ansi-underline { text-decoration: underline; }
+.ansi-strike { text-decoration: line-through; }
+
+.ansi-fg-black { color: var(--ansi-black); }
+.ansi-fg-red { color: var(--ansi-red); }
+.ansi-fg-green { color: var(--ansi-green); }
+.ansi-fg-yellow { color: var(--ansi-yellow); }
+.ansi-fg-blue { color: var(--ansi-blue); }
+.ansi-fg-magenta { color: var(--ansi-magenta); }
+.ansi-fg-cyan { color: var(--ansi-cyan); }
+.ansi-fg-white { color: var(--ansi-white); }
+.ansi-fg-bright-black { color: var(--ansi-bright-black); }
+.ansi-fg-bright-red { color: var(--ansi-bright-red); }
+.ansi-fg-bright-green { color: var(--ansi-bright-green); }
+.ansi-fg-bright-yellow { color: var(--ansi-bright-yellow); }
+.ansi-fg-bright-blue { color: var(--ansi-bright-blue); }
+.ansi-fg-bright-magenta { color: var(--ansi-bright-magenta); }
+.ansi-fg-bright-cyan { color: var(--ansi-bright-cyan); }
+.ansi-fg-bright-white { color: var(--ansi-bright-white); }
+
+.ansi-bg-black { background: color-mix(in srgb, var(--ansi-black) 16%, transparent); border-radius: 2px; }
+.ansi-bg-red { background: color-mix(in srgb, var(--ansi-red) 16%, transparent); border-radius: 2px; }
+.ansi-bg-green { background: color-mix(in srgb, var(--ansi-green) 16%, transparent); border-radius: 2px; }
+.ansi-bg-yellow { background: color-mix(in srgb, var(--ansi-yellow) 16%, transparent); border-radius: 2px; }
+.ansi-bg-blue { background: color-mix(in srgb, var(--ansi-blue) 16%, transparent); border-radius: 2px; }
+.ansi-bg-magenta { background: color-mix(in srgb, var(--ansi-magenta) 16%, transparent); border-radius: 2px; }
+.ansi-bg-cyan { background: color-mix(in srgb, var(--ansi-cyan) 16%, transparent); border-radius: 2px; }
+.ansi-bg-white { background: color-mix(in srgb, var(--ansi-white) 16%, transparent); border-radius: 2px; }
+.ansi-bg-bright-black { background: color-mix(in srgb, var(--ansi-bright-black) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-red { background: color-mix(in srgb, var(--ansi-bright-red) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-green { background: color-mix(in srgb, var(--ansi-bright-green) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-yellow { background: color-mix(in srgb, var(--ansi-bright-yellow) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-blue { background: color-mix(in srgb, var(--ansi-bright-blue) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-magenta { background: color-mix(in srgb, var(--ansi-bright-magenta) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-cyan { background: color-mix(in srgb, var(--ansi-bright-cyan) 18%, transparent); border-radius: 2px; }
+.ansi-bg-bright-white { background: color-mix(in srgb, var(--ansi-bright-white) 18%, transparent); border-radius: 2px; }
+
+

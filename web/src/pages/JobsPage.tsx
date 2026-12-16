@@ -8,6 +8,7 @@ import {
   IconSearch,
   IconStop,
 } from "../components/Icons";
+import { AnsiText, stripAnsi } from "../components/AnsiText";
 import { ShellCode } from "../components/ShellCode";
 import {
   Badge,
@@ -419,7 +420,7 @@ export function JobsPage({
                                 刷新
                               </Button>
                               {stream?.text && (
-                                <CopyButton size="xs" text={stream.text} label="复制输出" />
+                                <CopyButton size="xs" text={stripAnsi(stream.text)} label="复制输出" />
                               )}
                             </div>
                           </div>
@@ -437,13 +438,15 @@ export function JobsPage({
                               setJobFollowBottom(job.jobId, atBottom);
                             }}
                           >
-                            {stream?.text
-                              ? stream.text
-                              : stream?.loading
-                                ? "正在拉取实时输出…"
-                                : isRunning
-                                  ? "进程正在后台运行，暂未产生标准输出…"
-                                  : "该进程未产生文本输出"}
+                            {stream?.text ? (
+                              <AnsiText text={stream.text} />
+                            ) : stream?.loading ? (
+                              "正在拉取实时输出…"
+                            ) : isRunning ? (
+                              "进程正在后台运行，暂未产生标准输出…"
+                            ) : (
+                              "该进程未产生文本输出"
+                            )}
                           </pre>
                         </div>
                       </div>

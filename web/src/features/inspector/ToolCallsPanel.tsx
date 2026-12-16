@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import type { BackgroundJobItem, ToolCallRecord } from "../../lib/api";
 import { IconCheck, IconCopy } from "../../components/Icons";
+import { AnsiText } from "../../components/AnsiText";
 import { ShellCode } from "../../components/ShellCode";
 import { Collapse } from "../../components/ui";
 import {
@@ -184,7 +185,13 @@ export function ToolCallsPanel({
               )}
             </div>
             <pre className="st-flush-pre">
-              {isRunning ? "命令正在执行中…" : tc.resultPreview || "(无文本输出)"}
+              {isRunning ? (
+                "命令正在执行中…"
+              ) : tc.resultPreview ? (
+                <AnsiText text={tc.resultPreview} />
+              ) : (
+                "(无文本输出)"
+              )}
             </pre>
           </div>
         );

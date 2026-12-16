@@ -8,6 +8,7 @@ import {
   IconRefresh,
   IconStop,
 } from "../../components/Icons";
+import { AnsiText } from "../../components/AnsiText";
 import { ShellCode } from "../../components/ShellCode";
 import { Collapse } from "../../components/ui";
 import {
@@ -330,13 +331,15 @@ export function SessionJobsPanel({
                       setJobFollowBottom(job.jobId, atBottom);
                     }}
                   >
-                    {stream?.text
-                      ? stream.text
-                      : stream?.loading
-                        ? "正在拉取实时输出…"
-                        : isRunning
-                          ? "（进程正在后台运行，暂未产生标准输出…）"
-                          : "（该进程未产生文本输出）"}
+                    {stream?.text ? (
+                      <AnsiText text={stream.text} />
+                    ) : stream?.loading ? (
+                      "正在拉取实时输出…"
+                    ) : isRunning ? (
+                      "（进程正在后台运行，暂未产生标准输出…）"
+                    ) : (
+                      "（该进程未产生文本输出）"
+                    )}
                   </pre>
                 </div>
               </div>
