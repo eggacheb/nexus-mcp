@@ -1,12 +1,15 @@
 use std::path::Path;
+#[cfg(any(windows, target_os = "macos"))]
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
+#[cfg(any(windows, target_os = "macos"))]
 use tokio::process::Command;
 
 use crate::config::save_config_to_path;

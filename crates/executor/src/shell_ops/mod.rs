@@ -22,7 +22,7 @@ use crate::sandbox::resolve_work_dir;
 #[cfg(unix)]
 use crate::unix_job;
 
-#[cfg(any(unix, test))]
+#[cfg(test)]
 pub(crate) use env_builder::{augment_unix_path, extract_probed_path, format_signal_reason};
 pub(crate) use env_builder::{build_shell_command, format_exit_termination};
 #[cfg(test)]

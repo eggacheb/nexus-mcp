@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
