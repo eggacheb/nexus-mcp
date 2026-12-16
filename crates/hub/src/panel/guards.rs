@@ -8,6 +8,14 @@ use super::PANEL_LISTEN_HOST;
 pub(super) const MAX_PANEL_BODY_BYTES: usize = 128 * 1024;
 const HTTP_PREFIX: &str = concat!("http:", "//");
 
+tokio::task_local! {
+    pub(super) static REMOTE_AUTHENTICATED: bool;
+}
+
+fn is_remote_authenticated() -> bool {
+    REMOTE_AUTHENTICATED.try_with(|v| *v).unwrap_or(false)
+}
+
 pub(super) fn attach_anti_framing_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::X_FRAME_OPTIONS,
@@ -80,6 +88,9 @@ fn is_allowed_panel_referer(trimmed: &str, panel_port: u16) -> bool {
 }
 
 pub(super) fn check_unsafe_origin(headers: &HeaderMap, panel_port: u16) -> Result<(), Response> {
+    if is_remote_authenticated() {
+        return Ok(());
+    }
     for val in headers.get_all(header::ORIGIN) {
         let Ok(origin) = val.to_str() else {
             return Err(panel_json(

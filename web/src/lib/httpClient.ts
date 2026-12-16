@@ -45,7 +45,12 @@ async function requestJson<T>(
 ): Promise<T> {
   if (isTauriDesktop() && url.startsWith("/api/")) {
     const serialized = body !== undefined ? JSON.stringify(body) : undefined;
-    const proxied = await invokePanelApi(method, url, serialized);
+    let proxied;
+    try {
+      proxied = await invokePanelApi(method, url, serialized);
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
     return parseStatusAndText<T>(
       proxied.status,
       proxied.status >= 200 && proxied.status < 300,

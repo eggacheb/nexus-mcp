@@ -14,17 +14,6 @@ export function DesktopTitleBar({
   resolvedTheme,
 }: DesktopTitleBarProps) {
   const pendingCount = status?.pendingApprovalsCount ?? 0;
-  const execOnline =
-    status?.executor?.ok !== false && status?.executor?.state !== "offline";
-  const serviceOnline = status?.service?.state === "running" && execOnline;
-  const mcpPort = status?.service?.port ?? chrome.mcpPort;
-
-  const dotClass =
-    pendingCount > 0
-      ? "dt-bar__dot is-pending"
-      : serviceOnline
-        ? "dt-bar__dot is-online"
-        : "dt-bar__dot is-offline";
 
   const pinBtnClass = chrome.alwaysOnTop
     ? "dt-bar__tool-btn is-active"
@@ -73,28 +62,21 @@ export function DesktopTitleBar({
           />
         ) : null}
 
-        <div className="dt-bar__telemetry">
-          <span className={dotClass} aria-hidden="true" />
-          <span className="dt-bar__port">MCP :{mcpPort}</span>
-          {chrome.alwaysOnTop ? (
-            <span className="dt-bar__pin-tag">· 已置顶</span>
-          ) : null}
-          {pendingCount > 0 ? (
-            <button
-              type="button"
-              className="dt-bar__appr-pill"
-              data-no-drag
-              title={
-                status?.pendingApprovalSummary
-                  ? "待授权高危命令：" + status.pendingApprovalSummary
-                  : "查看待授权高危命令"
-              }
-              onClick={handlePendingPillClick}
-            >
-              {pendingCount} 项命令待授权
-            </button>
-          ) : null}
-        </div>
+        {pendingCount > 0 ? (
+          <button
+            type="button"
+            className="dt-bar__appr-pill"
+            data-no-drag
+            title={
+              status?.pendingApprovalSummary
+                ? "待授权高危命令：" + status.pendingApprovalSummary
+                : "查看待授权高危命令"
+            }
+            onClick={handlePendingPillClick}
+          >
+            {pendingCount} 项命令待授权
+          </button>
+        ) : null}
       </div>
 
       <div className="dt-bar__spacer" data-tauri-drag-region />
@@ -122,30 +104,6 @@ export function DesktopTitleBar({
           >
             <path d="M5.6 2.5h4.8l-.55 3.1 1.75 1.55v1.1H4.4v-1.1l1.75-1.55L5.6 2.5Z" />
             <path d="M8 8.25v5.25" />
-          </svg>
-        </button>
-
-        <button
-          type="button"
-          className="dt-bar__tool-btn"
-          onClick={() => chrome.openInBrowser()}
-          title="在默认浏览器中打开当前视图"
-          aria-label="在默认浏览器中打开当前视图"
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12.5 8.8v3.2a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V5A1.5 1.5 0 0 1 4 3.5h3.2" />
-            <path d="M9.8 2.5h3.7v3.7" />
-            <path d="M13.3 2.7 7.6 8.4" />
           </svg>
         </button>
 

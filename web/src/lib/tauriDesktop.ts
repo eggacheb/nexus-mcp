@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useState } from "react";
 
 export type TauriPlatform = "windows" | "macos" | "linux";
+export type DesktopMode = "local" | "remote";
 
 export type TauriResizeDirection =
   | "East"
@@ -14,13 +16,44 @@ export type TauriResizeDirection =
   | "SouthWest"
   | "West";
 
-export interface DesktopInfoPayload {
+export interface DesktopInfo {
   platform: TauriPlatform;
   panelPort: number;
   mcpPort: number;
   version: string;
   maximized: boolean;
   alwaysOnTop: boolean;
+  mode: DesktopMode;
+  remoteUrl: string;
+  remoteTokenConfigured: boolean;
+  attachLocalNode: boolean;
+  localEngineAvailable: boolean;
+}
+
+export type DesktopInfoPayload = DesktopInfo;
+
+export interface DesktopConnectionConfig {
+  mode: DesktopMode;
+  remoteUrl: string;
+  remoteToken: string;
+  attachLocalNode: boolean;
+  localEngineAvailable: boolean;
+}
+
+export interface SaveDesktopConnectionInput {
+  mode: DesktopMode;
+  remoteUrl: string;
+  remoteToken: string;
+  attachLocalNode: boolean;
+}
+
+export interface RemoteConnectionTestResult {
+  ok: boolean;
+  version?: string;
+  mcpPort?: number;
+  nodeCount?: number;
+  latencyMs: number;
+  error?: string;
 }
 
 export interface PanelApiProxyResponse {
@@ -34,13 +67,17 @@ export interface TauriWindowChromeController {
   mcpPort: number;
   maximized: boolean;
   alwaysOnTop: boolean;
+  mode: DesktopMode;
+  remoteUrl: string;
+  remoteTokenConfigured: boolean;
+  attachLocalNode: boolean;
+  localEngineAvailable: boolean;
   startDragging: () => void;
   startResize: (direction: TauriResizeDirection) => void;
   minimize: () => void;
   toggleMaximize: () => void;
   toggleAlwaysOnTop: () => void;
   hideToTray: () => void;
-  openInBrowser: (routePath?: string) => void;
   focusMainWindow: () => void;
   notifyApprovalQueueEmpty: () => void;
   syncBackgroundTheme: (theme: "light" | "dark") => void;
@@ -69,6 +106,80 @@ export async function invokePanelApi(
     path,
     body: body ?? null,
   });
+}
+
+export async function getDesktopInfo(): Promise<DesktopInfo | null> {
+  if (!isTauriDesktop()) return null;
+  return invoke<DesktopInfo>("desktop_get_info");
+}
+
+export async function getDesktopConnectionConfig(): Promise<DesktopConnectionConfig | null> {
+  if (!isTauriDesktop()) return null;
+  return invoke<DesktopConnectionConfig>("desktop_get_connection_config");
+}
+
+export async function saveDesktopConnectionConfig(
+  input: SaveDesktopConnectionInput
+): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_save_connection_config", {
+    mode: input.mode,
+    remoteUrl: input.remoteUrl,
+    remoteToken: input.remoteToken,
+    attachLocalNode: input.attachLocalNode,
+  });
+}
+
+export async function testRemoteConnection(
+  remoteUrl: string,
+  remoteToken: string
+): Promise<RemoteConnectionTestResult> {
+  return invoke<RemoteConnectionTestResult>("desktop_test_remote_connection", {
+    remoteUrl,
+    remoteToken,
+  });
+}
+
+export async function listenDesktopConnectionChanged(
+  cb: () => void
+): Promise<() => void> {
+  if (!isTauriDesktop()) return () => {};
+  return listen("desktop://connection-changed", () => {
+    cb();
+  });
+}
+
+export function useDesktopConnectionInfo(): DesktopInfo | null {
+  const inTauri = isTauriDesktop();
+  const [info, setInfo] = useState<DesktopInfo | null>(null);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    let cancelled = false;
+    const refresh = () => {
+      void getDesktopInfo()
+        .then((next) => {
+          if (!cancelled && next) setInfo(next);
+        })
+        .catch(() => {});
+    };
+
+    refresh();
+
+    let unlisten: (() => void) | undefined;
+    void listenDesktopConnectionChanged(refresh)
+      .then((un) => {
+        if (cancelled) un();
+        else unlisten = un;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [inTauri]);
+
+  return info;
 }
 
 function detectInitialPlatform(): TauriPlatform {
@@ -103,6 +214,11 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
   const [mcpPort, setMcpPort] = useState(8787);
   const [maximized, setMaximized] = useState(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState(role === "approval");
+  const [mode, setMode] = useState<DesktopMode>("local");
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [remoteTokenConfigured, setRemoteTokenConfigured] = useState(false);
+  const [attachLocalNode, setAttachLocalNode] = useState(false);
+  const [localEngineAvailable, setLocalEngineAvailable] = useState(true);
 
   useEffect(() => {
     if (!inTauri) return;
@@ -114,18 +230,27 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     let cancelled = false;
     const win = getCurrentWindow();
 
-    void invoke<DesktopInfoPayload>("desktop_get_info")
-      .then((info) => {
-        if (cancelled) return;
-        setPlatform(info.platform);
-        setPanelPort(info.panelPort);
-        setMcpPort(info.mcpPort);
-        if (role === "main") {
-          setMaximized(info.maximized);
-          setAlwaysOnTop(info.alwaysOnTop);
-        }
-      })
-      .catch(() => {});
+    const syncInfo = () => {
+      void invoke<DesktopInfo>("desktop_get_info")
+        .then((info) => {
+          if (cancelled) return;
+          setPlatform(info.platform);
+          setPanelPort(info.panelPort);
+          setMcpPort(info.mcpPort);
+          setMode(info.mode ?? "local");
+          setRemoteUrl(info.remoteUrl ?? "");
+          setRemoteTokenConfigured(Boolean(info.remoteTokenConfigured));
+          setAttachLocalNode(Boolean(info.attachLocalNode));
+          setLocalEngineAvailable(info.localEngineAvailable !== false);
+          if (role === "main") {
+            setMaximized(info.maximized);
+            setAlwaysOnTop(info.alwaysOnTop);
+          }
+        })
+        .catch(() => {});
+    };
+
+    syncInfo();
 
     let unlistenResize: (() => void) | undefined;
     void win
@@ -143,9 +268,18 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
       })
       .catch(() => {});
 
+    let unlistenConn: (() => void) | undefined;
+    void listenDesktopConnectionChanged(syncInfo)
+      .then((un) => {
+        if (cancelled) un();
+        else unlistenConn = un;
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       unlistenResize?.();
+      unlistenConn?.();
     };
   }, [inTauri, role]);
 
@@ -193,19 +327,6 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     });
   }, [inTauri, role]);
 
-  const openInBrowser = useCallback(
-    (routePath?: string) => {
-      if (!inTauri) return;
-      const currentRoute =
-        routePath ??
-        (typeof window !== "undefined"
-          ? `${window.location.pathname}${window.location.search}`
-          : "/");
-      void invoke("desktop_open_in_browser", { path: currentRoute }).catch(() => {});
-    },
-    [inTauri]
-  );
-
   const focusMainWindow = useCallback(() => {
     if (!inTauri) return;
     void invoke("desktop_focus_main").catch(() => {});
@@ -233,13 +354,17 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     mcpPort,
     maximized,
     alwaysOnTop,
+    mode,
+    remoteUrl,
+    remoteTokenConfigured,
+    attachLocalNode,
+    localEngineAvailable,
     startDragging,
     startResize,
     minimize,
     toggleMaximize,
     toggleAlwaysOnTop,
     hideToTray,
-    openInBrowser,
     focusMainWindow,
     notifyApprovalQueueEmpty,
     syncBackgroundTheme,

@@ -3,7 +3,11 @@ import { resolveTheme, useTheme } from "./design/theme";
 import type { ThemeMode, ThemeTransitionOrigin } from "./design/theme";
 import { apiGet, apiPost } from "./lib/api";
 import type { StatusPayload } from "./lib/api";
-import { isApprovalWindowMode, useTauriWindowChrome } from "./lib/tauriDesktop";
+import {
+  isApprovalWindowMode,
+  listenDesktopConnectionChanged,
+  useTauriWindowChrome,
+} from "./lib/tauriDesktop";
 import { DesktopResizeHandles } from "./components/desktop/DesktopResizeHandles";
 import { DesktopTitleBar } from "./components/desktop/DesktopTitleBar";
 import { ToastProvider, useToast } from "./components/ui";
@@ -17,6 +21,7 @@ function Shell() {
   const approvalMode = isApprovalWindowMode();
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [svcBusy, setSvcBusy] = useState(false);
+  const [connectionEpoch, setConnectionEpoch] = useState(0);
 
   const syncBackgroundTheme = desktopChrome?.syncBackgroundTheme;
   useEffect(() => {
@@ -25,14 +30,37 @@ function Shell() {
     }
   }, [syncBackgroundTheme, resolved]);
 
+  const isRemoteDesktop = desktopChrome?.mode === "remote";
   const loadStatus = useCallback(async () => {
     try {
       const data = await apiGet<StatusPayload>("/api/status");
       setStatus(data);
     } catch {
-      // 轮询静默忽略网络抖动
+      if (isRemoteDesktop) {
+        setStatus(null);
+      }
     }
-  }, []);
+  }, [isRemoteDesktop]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listenDesktopConnectionChanged(() => {
+      if (cancelled) return;
+      setStatus(null);
+      setConnectionEpoch((n) => n + 1);
+      void loadStatus();
+    })
+      .then((un) => {
+        if (cancelled) un();
+        else unlisten = un;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadStatus]);
 
   const pollIntervalMs = approvalMode ? 2000 : 5000;
   useEffect(() => {
@@ -101,6 +129,7 @@ function Shell() {
 
   const workspaceNode = (
     <WorkspacePage
+      key={connectionEpoch}
       status={status}
       svcBusy={svcBusy}
       onServiceAction={handleServiceAction}

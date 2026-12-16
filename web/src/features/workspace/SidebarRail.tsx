@@ -36,6 +36,18 @@ import {
   type SettingsSubTab,
 } from "./workspaceTypes";
 import { formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
+import { useDesktopConnectionInfo } from "../../lib/tauriDesktop";
+
+function extractRemoteHost(remoteUrl: string): string {
+  const raw = remoteUrl.trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    return parsed.host || raw;
+  } catch {
+    return raw;
+  }
+}
 
 export interface SidebarRailProps {
   loading: boolean;
@@ -138,6 +150,7 @@ export function SidebarRail({
   onSelectAgentFilter,
 }: SidebarRailProps) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const [showSearch, setShowSearch] = useState(false);
   const [search, setSearch] = useState("");
   const [pruning, setPruning] = useState(false);
@@ -275,6 +288,9 @@ export function SidebarRail({
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const svcRunning = status?.service?.state === "running";
   const healthy = execOk && svcRunning;
+  const isRemoteMode = desktopConn?.mode === "remote";
+  const remoteHost = isRemoteMode ? extractRemoteHost(desktopConn.remoteUrl) : "";
+  const remoteOnline = isRemoteMode && Boolean(status) && svcRunning;
   const themeLabel =
     themeMode === "light" ? "浅色外观" : themeMode === "dark" ? "深色外观" : "跟随系统外观";
   const themeShortLabel =
@@ -448,15 +464,41 @@ export function SidebarRail({
           <button
             type="button"
             className="uni-rail__status-btn"
-            title="点击查看服务仪表盘"
-            onClick={() => setMainView("dashboard")}
+            title={isRemoteMode ? "点击前往系统设置调整远程连接" : "点击查看服务仪表盘"}
+            onClick={() => {
+              if (isRemoteMode) {
+                setSettingsTab("advanced");
+                setMainView("settings");
+              } else {
+                setMainView("dashboard");
+              }
+            }}
           >
-            <span className={`uni-status-dot ${healthy ? "is-ok" : "is-err"}`} />
+            <span
+              className={`uni-status-dot ${(isRemoteMode ? remoteOnline : healthy) ? "is-ok" : "is-err"}`}
+            />
             <span className="uni-rail__status-text">
-              <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
-              <small>
-                :{status?.service?.port ?? 8787} · v{status?.version ?? "0.7.0"}
-              </small>
+              {isRemoteMode ? (
+                <>
+                  <strong>
+                    {remoteOnline
+                      ? `远程在线 · ${remoteHost || "远程主机"}`
+                      : "远程未连接"}
+                  </strong>
+                  <small>
+                    {remoteOnline
+                      ? `v${status?.version ?? "0.7.0"}`
+                      : remoteHost || "点击配置远程服务端"}
+                  </small>
+                </>
+              ) : (
+                <>
+                  <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
+                  <small>
+                    :{status?.service?.port ?? 8787} · v{status?.version ?? "0.7.0"}
+                  </small>
+                </>
+              )}
             </span>
           </button>
 

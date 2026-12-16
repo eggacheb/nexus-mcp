@@ -55,29 +55,28 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let mcp_host = format!("127.0.0.1:{mcp_port}");
     let client = reqwest::Client::new();
 
-    // 1. 验证新增 /history* SPA 前端路由刷新直回 200 HTML + 禁缓存头，以及 /favicon.svg 与 /icon.png 返回 200
-    for spa in [
+    // 1. 验证管理端口非 /api/* 路径统一返回 404 JSON，主 MCP 端口仍提供连接器图标 /favicon.svg 与 /icon.png
+    for non_api in [
         "/",
         "/history",
         "/history/agents",
         "/history/tools",
         "/history/jobs",
         "/history/sessions/50d99f18",
+        "/favicon.svg",
+        "/icon.png",
     ] {
         let r = client
-            .get(format!("{panel_origin}{spa}"))
+            .get(format!("{panel_origin}{non_api}"))
             .header("Host", &panel_host)
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "SPA 路由 {spa} 应返回 200");
+        assert_eq!(r.status(), 404, "非 API 路径 {non_api} 应返回 404 JSON");
+        let body: Value = r.json().await.unwrap();
         assert_eq!(
-            r.headers().get("cache-control").and_then(|v| v.to_str().ok()),
-            Some("no-store, no-cache, must-revalidate")
-        );
-        assert_eq!(
-            r.headers().get("pragma").and_then(|v| v.to_str().ok()),
-            Some("no-cache")
+            body["error"],
+            json!("本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端")
         );
     }
     for (icon, expected_ct) in [
@@ -85,12 +84,12 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         ("/icon.png", "image/png"),
     ] {
         let r = client
-            .get(format!("{panel_origin}{icon}"))
-            .header("Host", &panel_host)
+            .get(format!("{HTTP_LOCAL}{mcp_port}{icon}"))
+            .header("Host", &mcp_host)
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "面板图标 {icon} 应返回 200");
+        assert_eq!(r.status(), 200, "主 MCP 端口图标 {icon} 应返回 200");
         assert_eq!(
             r.headers().get("content-type").and_then(|v| v.to_str().ok()),
             Some(expected_ct)

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgrade};
@@ -22,7 +22,8 @@ use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp, try_unauthenticated_
 use crate::media::{MediaLinkStore, MediaRecord, parse_media_token};
 use crate::node_dist::handle_node_dist_request;
 use crate::node_hub::{NodeHub, wrap_upload_body_with_ack};
-use crate::oauth::{OAuthProvider, stealth_404_response};
+use crate::oauth::{OAuthProvider, safe_equal, stealth_404_response};
+use crate::panel::{PanelDeps, PanelServiceControl, dispatch_panel_api_request};
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
 use crate::tool_calls::ToolCallStore;
@@ -35,7 +36,10 @@ const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct MainHttpState {
     pub(crate) config: Arc<RwLock<AppConfig>>,
+    pub(crate) config_path: PathBuf,
+    pub(crate) config_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) data_dir: PathBuf,
+    pub(crate) log_dir: PathBuf,
     pub(crate) logs: Arc<LogStore>,
     pub(crate) history_db: Arc<HistoryDb>,
     pub(crate) approvals: Arc<ApprovalBroker>,
@@ -49,6 +53,8 @@ pub(crate) struct MainHttpState {
     pub(crate) router: Arc<ExecutorRouter>,
     pub(crate) tunnels: Arc<TunnelCoordinator>,
     pub(crate) mcp_port: Arc<AtomicU16>,
+    pub(crate) panel_port: Arc<AtomicU16>,
+    pub(crate) service_ctrl: Arc<OnceLock<Weak<dyn PanelServiceControl>>>,
 }
 
 fn json_simple(status: StatusCode, val: &Value) -> Response {
@@ -232,6 +238,72 @@ pub(crate) async fn handle_main_port_request(
         return state
             .node_hub
             .handle_knock_poll(Some(remote_addr), &parts.headers, poll_req);
+    }
+
+    // ========================================================================
+    // A2. 远程桌面客户端管理 API（/api/* — 强制静态 Bearer Token 常量时间鉴权）
+    // ========================================================================
+    if pathname == "/api" || pathname.starts_with("/api/") {
+        let expected_token = state.config.read().await.token.trim().to_string();
+        let auth_ok = if expected_token.is_empty() {
+            false
+        } else {
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| {
+                    let mut parts = raw.trim().splitn(2, char::is_whitespace);
+                    let scheme = parts.next()?;
+                    let creds = parts.next()?.trim();
+                    if scheme.eq_ignore_ascii_case("bearer") && !creds.is_empty() {
+                        Some(creds)
+                    } else {
+                        None
+                    }
+                })
+                .is_some_and(|provided| safe_equal(provided, &expected_token))
+        };
+
+        if !auth_ok {
+            let mut resp = json_simple(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "未授权：缺少或无效的 Bearer Token" }),
+            );
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"nexus-mcp\""),
+            );
+            return resp;
+        }
+
+        let Some(service_ctrl) = state.service_ctrl.get().and_then(Weak::upgrade) else {
+            return json_simple(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({ "error": "主控服务尚未就绪或正在关闭" }),
+            );
+        };
+
+        let panel_deps = Arc::new(PanelDeps {
+            panel_port: state.panel_port.load(Ordering::Relaxed),
+            config: Arc::clone(&state.config),
+            config_path: state.config_path.clone(),
+            config_write_lock: Arc::clone(&state.config_write_lock),
+            log_dir: state.log_dir.clone(),
+            logs: Arc::clone(&state.logs),
+            history_db: Arc::clone(&state.history_db),
+            approvals: Arc::clone(&state.approvals),
+            sessions: Arc::clone(&state.sessions),
+            tool_calls: Arc::clone(&state.tool_calls),
+            oauth: Arc::clone(&state.oauth),
+            ingress: Arc::clone(&state.ingress),
+            upstreams: Arc::clone(&state.upstreams),
+            media_store: Arc::clone(&state.media_store),
+            node_hub: Arc::clone(&state.node_hub),
+            router: Arc::clone(&state.router),
+            tunnels: Arc::clone(&state.tunnels),
+            service_ctrl,
+        });
+        return dispatch_panel_api_request(&panel_deps, req, true).await;
     }
 
     // ========================================================================

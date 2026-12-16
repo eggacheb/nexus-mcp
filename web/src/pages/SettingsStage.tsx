@@ -14,6 +14,7 @@ import {
 import { AccessPage } from "./AccessPage";
 import { AdvancedPage } from "./AdvancedPage";
 import { NodesPage } from "./NodesPage";
+import { DesktopModeSection } from "../features/settings/DesktopModeSection";
 
 export interface SettingsStageProps {
   initialSettingsTab: SettingsSubTab;
@@ -89,12 +90,15 @@ export function SettingsStage({
       )}
       {(visitedSettingsTabs.advanced || settingsTab === "advanced") && (
         <TabKeepAlivePanel active={settingsTab === "advanced"} dir={settingsDir}>
-          <AdvancedPage
-            active={settingsTab === "advanced"}
-            onRefresh={onRefreshStatus}
-            headMetaSlot={settingsMetaSlot}
-            headActionsSlot={settingsActionsSlot}
-          />
+          <div className="st-stage-body">
+            <DesktopModeSection onConnectionChanged={onRefreshStatus} />
+            <AdvancedPage
+              active={settingsTab === "advanced"}
+              onRefresh={onRefreshStatus}
+              headMetaSlot={settingsMetaSlot}
+              headActionsSlot={settingsActionsSlot}
+            />
+          </div>
         </TabKeepAlivePanel>
       )}
     </div>

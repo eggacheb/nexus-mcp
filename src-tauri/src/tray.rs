@@ -17,16 +17,17 @@ use tauri_plugin_opener::OpenerExt;
 
 use nexus_tray::autostart;
 use nexus_tray::http_client;
+#[cfg(feature = "local-engine")]
 use nexus_tray::server_proc::ManagedServer;
 use nexus_tray::status_mapper::{LightColor, MappedStatus, map_status_json, unreachable_status};
 
-use crate::state::{DesktopSharedState, intercept_open_url_for_test};
+use crate::profile::{DesktopMode, poll_remote_status, remote_api_request};
+use crate::state::DesktopSharedState;
 
 const TRAY_ID: &str = "nexus-main";
 const ICON_SIZE: u32 = 32;
 
 const MENU_OPEN_WORKBENCH: &str = "tray-open-workbench";
-const MENU_OPEN_BROWSER: &str = "tray-open-browser";
 const MENU_RESTART_SERVICE: &str = "tray-restart-service";
 const MENU_TOGGLE_TUNNEL: &str = "tray-toggle-tunnel";
 const MENU_OPEN_LOGS: &str = "tray-open-logs";
@@ -63,21 +64,6 @@ fn tunnel_menu_spec(configured: bool, running: bool) -> (&'static str, bool) {
     (label, configured)
 }
 
-fn open_panel_in_browser(app: &AppHandle, state: &DesktopSharedState) {
-    let url = state.panel_url_for(Some("/"));
-    if intercept_open_url_for_test(&url) {
-        return;
-    }
-    if app
-        .try_state::<tauri_plugin_opener::Opener<tauri::Wry>>()
-        .is_some()
-    {
-        let _ = app.opener().open_url(url, None::<&str>);
-    } else {
-        let _ = tauri_plugin_opener::open_url(url, None::<&str>);
-    }
-}
-
 fn open_log_directory(app: &AppHandle, state: &DesktopSharedState) {
     let _ = fs::create_dir_all(&state.log_dir);
     let dir_str = state.log_dir.to_string_lossy().into_owned();
@@ -92,29 +78,50 @@ fn open_log_directory(app: &AppHandle, state: &DesktopSharedState) {
 }
 
 fn restart_mcp_service_async(state: Arc<DesktopSharedState>) {
-    thread::spawn(move || {
-        let resp = http_client::post_json(
-            state.spec.panel_port,
-            "/api/service",
-            r#"{"action":"restart"}"#,
-            Duration::from_secs(5),
-        );
-        // 若本地面板未响应（协议层子进程已退出），由托盘宿主直接重新拉起受管协议层
-        let panel_ok = matches!(resp, Ok(r) if r.status == 200);
-        if !panel_ok
-            && !state.full_exit_requested.load(Ordering::SeqCst)
-            && let Ok(mut guard) = state.server.lock()
-        {
-            if let Some(mut old) = guard.take()
-                && old.is_running()
-            {
-                let _ = old.shutdown(false, Duration::from_secs(2));
-            }
-            if let Ok(fresh) = ManagedServer::spawn(&state.spec) {
-                *guard = Some(fresh);
-            }
+    let profile = state.current_profile();
+    match profile.mode {
+        DesktopMode::Remote => {
+            tauri::async_runtime::spawn(async move {
+                let _ = remote_api_request(
+                    &state.remote_http,
+                    &profile.remote_url,
+                    &profile.remote_token,
+                    "POST",
+                    "/api/service",
+                    Some(r#"{"action":"restart"}"#),
+                )
+                .await;
+            });
         }
-    });
+        DesktopMode::Local => {
+            thread::spawn(move || {
+                let resp = http_client::post_json(
+                    state.spec.panel_port,
+                    "/api/service",
+                    r#"{"action":"restart"}"#,
+                    Duration::from_secs(5),
+                );
+                // 若本地面板未响应（协议层子进程已退出），由托盘宿主直接重新拉起受管协议层
+                let panel_ok = matches!(resp, Ok(r) if r.status == 200);
+                #[cfg(feature = "local-engine")]
+                if !panel_ok
+                    && !state.full_exit_requested.load(Ordering::SeqCst)
+                    && let Ok(mut guard) = state.server.lock()
+                {
+                    if let Some(mut old) = guard.take()
+                        && old.is_running()
+                    {
+                        let _ = old.shutdown(false, Duration::from_secs(2));
+                    }
+                    if let Ok(fresh) = ManagedServer::spawn(&state.spec) {
+                        *guard = Some(fresh);
+                    }
+                }
+                #[cfg(not(feature = "local-engine"))]
+                let _ = panel_ok;
+            });
+        }
+    }
 }
 
 fn toggle_tunnel_async(app: AppHandle, state: Arc<DesktopSharedState>) {
@@ -124,27 +131,59 @@ fn toggle_tunnel_async(app: AppHandle, state: Arc<DesktopSharedState>) {
     } else {
         r#"{"action":"start"}"#
     };
-    thread::spawn(move || {
-        let _ = http_client::post_json(
-            state.spec.panel_port,
-            "/api/tunnel",
-            body,
-            Duration::from_secs(5),
-        );
-        let mapped = match http_client::get(
-            state.spec.panel_port,
-            "/api/status",
-            Duration::from_secs(5),
-        ) {
-            Ok(resp) if resp.status == 200 => map_status_json(&resp.body, state.spec.mcp_port),
-            _ => unreachable_status(state.spec.mcp_port),
-        };
-        let auto_on = autostart::startup_dir()
-            .map(|d| autostart::is_enabled_in(&d))
-            .unwrap_or(false);
-        *state.latest_status.lock() = mapped.clone();
-        sync_tray_ui(&app, &mapped, auto_on);
-    });
+    let profile = state.current_profile();
+    match profile.mode {
+        DesktopMode::Remote => {
+            tauri::async_runtime::spawn(async move {
+                let _ = remote_api_request(
+                    &state.remote_http,
+                    &profile.remote_url,
+                    &profile.remote_token,
+                    "POST",
+                    "/api/tunnel",
+                    Some(body),
+                )
+                .await;
+                let mapped = poll_remote_status(
+                    &state.remote_http,
+                    &profile.remote_url,
+                    &profile.remote_token,
+                    state.spec.mcp_port,
+                )
+                .await;
+                let auto_on = autostart::startup_dir()
+                    .map(|d| autostart::is_enabled_in(&d))
+                    .unwrap_or(false);
+                *state.latest_status.lock() = mapped.clone();
+                sync_tray_ui(&app, &mapped, auto_on);
+            });
+        }
+        DesktopMode::Local => {
+            thread::spawn(move || {
+                let _ = http_client::post_json(
+                    state.spec.panel_port,
+                    "/api/tunnel",
+                    body,
+                    Duration::from_secs(5),
+                );
+                let mapped = match http_client::get(
+                    state.spec.panel_port,
+                    "/api/status",
+                    Duration::from_secs(5),
+                ) {
+                    Ok(resp) if resp.status == 200 => {
+                        map_status_json(&resp.body, state.spec.mcp_port)
+                    }
+                    _ => unreachable_status(state.spec.mcp_port),
+                };
+                let auto_on = autostart::startup_dir()
+                    .map(|d| autostart::is_enabled_in(&d))
+                    .unwrap_or(false);
+                *state.latest_status.lock() = mapped.clone();
+                sync_tray_ui(&app, &mapped, auto_on);
+            });
+        }
+    }
 }
 
 fn toggle_autostart_async(state: Arc<DesktopSharedState>) {
@@ -173,7 +212,6 @@ fn toggle_autostart_async(state: Arc<DesktopSharedState>) {
 fn handle_menu_event(app: &AppHandle, menu_id: &str, state: &Arc<DesktopSharedState>) {
     match menu_id {
         MENU_OPEN_WORKBENCH => crate::window_state::show_main(app),
-        MENU_OPEN_BROWSER => open_panel_in_browser(app, state),
         MENU_RESTART_SERVICE => restart_mcp_service_async(Arc::clone(state)),
         MENU_TOGGLE_TUNNEL => toggle_tunnel_async(app.clone(), Arc::clone(state)),
         MENU_OPEN_LOGS => open_log_directory(app, state),
@@ -198,8 +236,6 @@ pub fn install(app: &AppHandle, state: &Arc<DesktopSharedState>) -> tauri::Resul
     );
 
     let open_workbench = MenuItem::with_id(app, MENU_OPEN_WORKBENCH, "打开工作台", true, None::<&str>)?;
-    let open_browser =
-        MenuItem::with_id(app, MENU_OPEN_BROWSER, "在浏览器中打开", true, None::<&str>)?;
     let restart_service =
         MenuItem::with_id(app, MENU_RESTART_SERVICE, "重启 MCP 服务", true, None::<&str>)?;
     let toggle_tunnel = MenuItem::with_id(
@@ -232,7 +268,6 @@ pub fn install(app: &AppHandle, state: &Arc<DesktopSharedState>) -> tauri::Resul
         app,
         &[
             &open_workbench,
-            &open_browser,
             &restart_service,
             &toggle_tunnel,
             &sep_1,

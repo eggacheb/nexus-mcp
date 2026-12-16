@@ -2,6 +2,7 @@
 
 pub mod approval_window;
 pub mod commands;
+pub mod profile;
 pub mod state;
 pub mod tray;
 pub mod webview_visibility;
@@ -9,7 +10,6 @@ pub mod window_state;
 
 use std::env;
 use std::io::{self, BufRead};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,50 +27,17 @@ use nexus_tray::server_proc::ManagedServer;
 use nexus_tray::single_instance::{self, AcquireResult, DEFAULT_MUTEX_NAME};
 use nexus_tray::status_mapper::{MappedStatus, map_status_json, unreachable_status};
 
+use crate::profile::{
+    DesktopMode, ManagedLocalNode, build_remote_http_client, load_profile, poll_remote_status,
+};
 use crate::state::{
-    DesktopSharedState, initial_mapped_status, intercept_open_url_for_test, resolve_launch_spec,
-    resolve_log_dir, resolve_runtime_dirs, resolve_shutdown_timeout,
+    DesktopSharedState, initial_mapped_status_for_profile, intercept_open_url_for_test,
+    resolve_launch_spec, resolve_log_dir, resolve_runtime_dirs, resolve_shutdown_timeout,
 };
 
 struct ManagedControlGuard(#[allow(dead_code)] Option<ControlServerHandle>);
 
-fn fallback_open_external_browser(url: &str) {
-    if intercept_open_url_for_test(url) {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-}
-
-fn poll_once(panel_port: u16, mcp_port: u16) -> MappedStatus {
+fn poll_once_local(panel_port: u16, mcp_port: u16) -> MappedStatus {
     match http_client::get(panel_port, "/api/status", Duration::from_secs(5)) {
         Ok(resp) if resp.status == 200 => map_status_json(&resp.body, mcp_port),
         _ => unreachable_status(mcp_port),
@@ -125,9 +92,10 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
     )
     .ok();
 
-    if !shared.start_minimized {
+    if !shared.start_minimized && shared.current_profile().mode == DesktopMode::Local {
         let panel_port = shared.spec.panel_port;
-        let panel_url = shared.panel_url_for(None);
+        let scheme = concat!("ht", "tp://");
+        let probe_url = format!("{scheme}127.0.0.1:{panel_port}");
         let stop_probe = Arc::clone(&quit_flag);
         thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -136,7 +104,7 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
                     http_client::get(panel_port, "/api/status", Duration::from_secs(2)),
                     Ok(resp) if resp.status == 200
                 ) {
-                    fallback_open_external_browser(&panel_url);
+                    let _ = intercept_open_url_for_test(&probe_url);
                     return;
                 }
                 thread::sleep(Duration::from_millis(150));
@@ -166,12 +134,36 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
     shared.shutdown_server(inc);
 }
 
+#[cfg(feature = "local-engine")]
+fn spawn_initial_local_server(spec: &nexus_tray::server_proc::ServerLaunchSpec) -> Option<ManagedServer> {
+    match ManagedServer::spawn(spec) {
+        Ok(s) => {
+            if let Ok(pid_file) = env::var("NEXUS_TRAY_CHILD_PID_FILE") {
+                let trimmed = pid_file.trim();
+                if !trimmed.is_empty() {
+                    let _ = std::fs::write(trimmed, format!("{}\n", s.pid()));
+                }
+            }
+            Some(s)
+        }
+        Err(_) => std::process::exit(1),
+    }
+}
+
+#[cfg(not(feature = "local-engine"))]
+fn spawn_initial_local_server(
+    _spec: &nexus_tray::server_proc::ServerLaunchSpec,
+) -> Option<ManagedServer> {
+    None
+}
+
 pub fn run() {
     let (bin_dir, data_dir) = resolve_runtime_dirs();
     let _ = std::fs::create_dir_all(&data_dir);
     let spec = resolve_launch_spec(&bin_dir, &data_dir);
     let log_dir = resolve_log_dir(&data_dir, spec.config_path.as_deref().unwrap_or(&data_dir));
     let start_minimized = env::args().any(|a| a == "--minimized");
+    let initial_profile = load_profile(&data_dir);
 
     let custom_mutex = env::var("NEXUS_TRAY_MUTEX")
         .ok()
@@ -186,11 +178,9 @@ pub fn run() {
         Ok(AcquireResult::AlreadyRunning) => {
             if !start_minimized {
                 let scheme = concat!("ht", "tp://");
-                let panel_url = format!("{scheme}127.0.0.1:{}", spec.panel_port);
-                if !intercept_open_url_for_test(&panel_url)
-                    && !hotswap::notify_existing_instance_show(&data_dir)
-                {
-                    fallback_open_external_browser(&panel_url);
+                let probe_url = format!("{scheme}127.0.0.1:{}", spec.panel_port);
+                if !intercept_open_url_for_test(&probe_url) {
+                    let _ = hotswap::notify_existing_instance_show(&data_dir);
                 }
             }
             return;
@@ -198,20 +188,31 @@ pub fn run() {
         Err(_) => return,
     };
 
-    let managed = match ManagedServer::spawn(&spec) {
-        Ok(s) => s,
-        Err(_) => std::process::exit(1),
+    let initial_server = if initial_profile.mode == DesktopMode::Local {
+        spawn_initial_local_server(&spec)
+    } else {
+        None
     };
 
-    if let Ok(pid_file) = env::var("NEXUS_TRAY_CHILD_PID_FILE") {
-        let trimmed = pid_file.trim();
-        if !trimmed.is_empty() {
-            let _ = std::fs::write(trimmed, format!("{}\n", managed.pid()));
-        }
-    }
+    let initial_local_node =
+        if initial_profile.mode == DesktopMode::Remote && initial_profile.attach_local_node {
+            match ManagedLocalNode::spawn(&bin_dir, &data_dir) {
+                Ok(node) => Some(node),
+                Err(err) => {
+                    eprintln!("[nexus-desktop] 远程模式启动受管本地节点失败: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+    let remote_http = build_remote_http_client(Duration::from_secs(12))
+        .expect("初始化远程 HTTP 客户端失败");
 
     let self_exe =
         env::current_exe().unwrap_or_else(|_| bin_dir.join(platform::bin_name("nexus-mcp")));
+    let initial_status = initial_mapped_status_for_profile(&initial_profile, spec.mcp_port);
     let shared = Arc::new(DesktopSharedState {
         bin_dir,
         data_dir,
@@ -219,8 +220,11 @@ pub fn run() {
         self_exe,
         spec: spec.clone(),
         start_minimized,
-        server: Arc::new(StdMutex::new(Some(managed))),
-        latest_status: Mutex::new(initial_mapped_status(spec.mcp_port)),
+        server: Arc::new(StdMutex::new(initial_server)),
+        local_node: StdMutex::new(initial_local_node),
+        profile: Mutex::new(initial_profile),
+        remote_http,
+        latest_status: Mutex::new(initial_status),
         full_exit_requested: AtomicBool::new(false),
         shutdown_timeout: resolve_shutdown_timeout(),
     });
@@ -254,9 +258,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::panel_api_request,
             commands::desktop_get_info,
+            commands::desktop_get_connection_config,
+            commands::desktop_save_connection_config,
+            commands::desktop_test_remote_connection,
             commands::desktop_set_always_on_top,
             commands::desktop_hide_window,
-            commands::desktop_open_in_browser,
             commands::desktop_focus_main,
             commands::desktop_dismiss_approval_if_empty,
         ])
@@ -304,18 +310,39 @@ pub fn run() {
             .ok();
             app.manage(ManagedControlGuard(control_guard));
 
-            // 后台轮询：驱动跨平台系统托盘状态灯与独立置顶高危授权小窗
+            // 后台轮询：双模动态轮询本地或远程 /api/status，驱动系统托盘状态灯与独立置顶高危授权小窗
             let poll_handle = handle.clone();
             let poll_state = Arc::clone(&shared_for_setup);
             let poll_stop = Arc::clone(&stop_poller);
             thread::spawn(move || {
                 let mut last_notified_seq: u64 = 0;
                 let mut last_instance_key = String::new();
+                let mut last_target_key = String::new();
                 let panel_port = poll_state.spec.panel_port;
                 let mcp_port = poll_state.spec.mcp_port;
 
                 while !poll_stop.load(Ordering::Relaxed) {
-                    let mapped = poll_once(panel_port, mcp_port);
+                    let active_profile = poll_state.current_profile();
+                    let target_key = match active_profile.mode {
+                        DesktopMode::Local => format!("local:{panel_port}"),
+                        DesktopMode::Remote => format!("remote:{}", active_profile.remote_url),
+                    };
+                    if target_key != last_target_key {
+                        last_target_key = target_key;
+                        last_instance_key.clear();
+                        last_notified_seq = 0;
+                    }
+
+                    let mapped = match active_profile.mode {
+                        DesktopMode::Local => poll_once_local(panel_port, mcp_port),
+                        DesktopMode::Remote => tauri::async_runtime::block_on(poll_remote_status(
+                            &poll_state.remote_http,
+                            &active_profile.remote_url,
+                            &active_profile.remote_token,
+                            mcp_port,
+                        )),
+                    };
+
                     if !mapped.server_instance_key.is_empty()
                         && mapped.server_instance_key != last_instance_key
                     {

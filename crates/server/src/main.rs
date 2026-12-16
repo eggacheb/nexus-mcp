@@ -1,6 +1,6 @@
 //! `nexus-server` 纯 Rust 统一入口二进制：
-//! - 默认模式：启动 MCP 主控 + 内嵌单文件 WebUI 面板 + 进程内 0ms 本地执行器 + 多节点调度与客户端自托管分发中心
-//! - `--mode hub`：公网 VPS / Docker 无头主控模式
+//! - 默认模式：启动 MCP 主控 + 本地回环管理 API + 进程内 0ms 本地执行器 + 多节点调度与客户端自托管分发中心
+//! - `--mode hub`：公网 VPS / Docker 纯服务端主控模式（单端口同时承载 MCP、Node WS 与 Bearer 鉴权远程管理 API）
 //! - `--mode node`（或可执行文件名以 `nexus-node` 开头，或携带 `--pair`/`--knock`/`--install`/`--daemon` 等节点参数）：零配置轻量客户端节点模式
 //! - `--stdio`：标准输入输出单机直连 MCP 模式
 
@@ -45,12 +45,12 @@ fn has_node_only_cli_flags(args: &[String]) -> bool {
 
 fn print_help() {
     println!(
-        "nexus-server (v{}) — 100% 纯 Rust 多节点 MCP 主控与执行引擎
+        "nexus-server (v{}) — 100% 纯 Rust 多节点 MCP 主控与执行引擎（纯服务端不含浏览器网页，请使用 Nexus MCP 桌面客户端连接管理）
 
 用法:
-  nexus-server [--config <config.json>] [--open-panel] [--no-panel]
+  nexus-server [--config <config.json>] [--no-panel]
   nexus-server --mode hub [--config <config.json>] [--no-panel]
-  nexus-server --mode node [--install] [--pair <nxp1_配对码> | --knock <http://主控IP:8787>]
+  nexus-server --mode node [--install] [--pair <nxp1_配对码> | --knock <主控地址>]
   nexus-server --stdio [--config <config.json>]",
         env!("CARGO_PKG_VERSION")
     );

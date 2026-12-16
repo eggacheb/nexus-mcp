@@ -1,20 +1,29 @@
 # Nexus MCP 核心架构与长期拍板记忆（本地持久化档案）
 
-> 本文件用于在本机仓库永久固化已拍板的架构路线、视觉铁律与工程约束，防止超长 AI 会话上下文压缩或跨新会话丢失。任何 AI 代理进入本仓库开发前均应先阅读本文件与 `AGENTS.md`。
+> 本文件用于在本机仓库永久固化已拍板的架构路线、视觉铁律与工程约束，防止超长 AI 会话上下文压缩或跨新会话丢失。任何 AI 代理进入本仓库开发前均应先阅读本文件、`AGENTS.md` 与 `docs/adr/0019-pure-rust-webfree-dual-mode.md`。
+
+## 0. 已拍板核心架构四项铁律（ADR-0019）
+
+1. **后端 100% 纯 Rust，TS 严格仅写前端**：彻底移除遗留 `src/` Node.js/TS 后端与旧 SEA 打包链路，后端、节点、执行器与进程监管全部纯 Rust；TypeScript 严格只用于 `web/` 前端 UI。
+2. **彻底去网页化与编译期解耦**：彻底移除 `crates/hub` 内嵌的 `web/dist/index.html` 与 `:8788` 浏览器网页服务，解除 Rust 后端对 Node/前端构建产物的编译期耦合；桌面端顶栏移除重复状态徽章与「在浏览器中打开」入口。
+3. **独立纯服务端 + 无头节点**：确立 `nexus-server`（无头、无网页，对外提供 MCP 协议、Node 反向 WebSocket 与 Bearer 鉴权远程管理 API）与 `nexus-node`（独立无头工作节点）作为纯服务端部署形态。
+4. **桌面端一体化 / 远程纯客户端双模热切换**：统一 Tauri 2 桌面端 `nexus-mcp` 支持「本地一体化模式（默认，含本地服务核心）」与「远程纯客户端模式（零本地服务端、直连远程纯服务端、支持置顶高危授权小窗与可选挂载本机工作节点）」热切换，底层在 `src-tauri` 通过 Cargo feature `local-engine` 实现编译期物理隔离。
 
 ## 1. 核心技术栈与进程拓扑
 
-- **后端内核（100% 纯 Rust）**：
+- **后端内核与产品形态一（100% 纯 Rust，零 Node/前端编译依赖）**：
   - `crates/executor`：文件沙箱、ripgrep 检索、后台进程树与三级嵌套 Shell 命令闸门库（既支持主控进程内 0ms 直调，也保留独立 `nexus-executor` 二进制兼容旧测试与隔离调用）。
-  - `crates/hub`：基于 Axum + Tokio + SQLite WAL（`history.db`）的 MCP 主控、多节点反向 WebSocket 调度中心、零落盘跨机流式传输、OAuth 2.1 鉴权与内嵌单文件本地面板服务。
-  - `crates/node`：零配置跨平台远程工作节点（支持局域网免码敲门与 `nxp1_` 一次性配对码）。
-  - `crates/server`：统一无头服务端入口（支持单机默认模式、`--mode hub` 公网 VPS 模式、`--mode node` 节点模式、`--stdio` 直连模式）。
-- **跨平台桌面端（Tauri 2，与本机 `Vaultora / Vgo` 技术栈对齐）**：
-  - **框架铁律**：桌面端固定采用标准 **Tauri 2** 跨平台架构（`src-tauri/` + `@tauri-apps/api` + `tauri-plugin-single-instance` / `opener` / `dialog` / `notification`），一套代码跨 Windows / macOS / Linux，**禁止手写各操作系统的底层原生窗口或系统托盘胶水代码**。
-  - **窗口与顶栏形态**：采用 **沉浸式无边框圆角窗口 + 自绘 `study 3.0` 极简顶栏**（与下方极光画布融为一体，不加多余套盒边框；支持 `data-tauri-drag-region` 拖拽、**窗口置顶**、**在默认浏览器中打开当前视图**、以及 **最小化 / 最大化还原 / 关闭缩进托盘**）。
-  - **独立置顶高危授权小窗（`approval`）**：当主窗口最小化或收进系统托盘时，AI 触发高危命令（如 `rm` / `git reset --hard`）自动弹出紧凑置顶授权小窗，队列清空后立即自动隐藏，不强行拉起主窗口打断用户当前焦点。
-  - **零 GPU 后台休眠与无感热切换**：窗口最小化或缩进托盘时同步调用 `webview.hide()` 彻底停止 Chromium/WebKit 后台出帧；桌面宿主通过 `crates/tray` 进程监管层托管 `nexus-server` 子进程与 `.tray-control.json`，日常更新前后端代码执行热切换时无需关闭窗口、不中断隧道与活跃 MCP 会话。
-  - **前端通信双模兼容**：前端（`web/`，React 19 + Vite）在 Tauri 桌面窗口内经 `invoke("panel_api_request")` 回环直连本地面板 API（启动/热切换瞬态自动重试），在普通浏览器访问 `:8788` / `:5173` 时自动走标准 `fetch`，且不放宽服务端 `guards.rs` 的同源防跨站门禁。
+  - `crates/hub`：基于 Axum + Tokio + SQLite WAL（`history.db`）的 MCP 主控、多节点反向 WebSocket 调度中心、零落盘跨机流式传输、OAuth 2.1 鉴权与纯 API 管理端点（**彻底去网页化，不内嵌 `web/dist/index.html`，不提供 `:8788` 浏览器网页服务**）。
+  - `crates/node`：独立无头工作节点 `nexus-node`（跨平台零配置，支持局域网免码敲门与 `nxp1_` 一次性配对码反向接入主控）。
+  - `crates/server`：独立纯服务端 `nexus-server`（无头、无网页，对外提供 MCP 协议、Node 反向 WebSocket 与 Bearer 鉴权远程管理 API，同时支持单机托管与 `--stdio` 直连模式）。
+  - `crates/tray`：纯 Rust 进程监管与热切换库（`ManagedServer`、`.tray-control.json`、自启动与状态映射），不含平台手写 GUI 代码。
+- **跨平台桌面端与产品形态二（Tauri 2，与本机 `Vaultora / Vgo` 技术栈对齐）**：
+  - **框架铁律**：桌面端 `nexus-mcp` 固定采用标准 **Tauri 2** 跨平台架构（`src-tauri/` + `@tauri-apps/api` + `tauri-plugin-single-instance` / `opener` / `dialog` / `notification`），一套代码跨 Windows / macOS / Linux，**禁止手写各操作系统的底层原生窗口或系统托盘胶水代码**。
+  - **双模运行与编译期物理隔离**：支持「本地一体化模式（默认，托管本地服务核心）」与「远程纯客户端模式（零本地服务端、直连远程 `nexus-server`、支持置顶高危授权小窗与可选挂载本机 `nexus-node`）」热切换；底层通过 Cargo feature `local-engine` 实现编译期物理隔离。
+  - **窗口与顶栏形态**：采用 **沉浸式无边框圆角窗口 + 自绘 `study 3.0` 极简顶栏**（与下方极光画布融为一体，不加多余套盒边框；已移除重复状态徽章与「在浏览器中打开」入口，仅保留 `data-tauri-drag-region` 拖拽、**窗口置顶**、以及 **最小化 / 最大化还原 / 关闭缩进托盘**）。
+  - **独立置顶高危授权小窗（`approval`）**：无论本地一体化模式还是远程纯客户端模式，当主窗口最小化或收进系统托盘时，AI 触发高危命令（如 `rm` / `git reset --hard`）自动弹出紧凑置顶授权小窗，队列清空后立即自动隐藏，不强行拉起主窗口打断用户当前焦点。
+  - **零 GPU 后台休眠与无感热切换**：窗口最小化或缩进托盘时同步调用 `webview.hide()` 彻底停止 Chromium/WebKit 后台出帧；本地一体化模式下经 `crates/tray` 托管 `nexus-server` 子进程与 `.tray-control.json`，日常热切换无需关闭窗口、不中断隧道与活跃 MCP 会话。
+  - **前端与通信边界**：前端（`web/`，React 19 + Vite，TypeScript 严格仅用于 UI）随 Tauri 桌面端打包，统一经 Tauri 命令层转发至本地回环管理 API（启动/热切换瞬态自动重试，不放宽服务端 `guards.rs` 同源防跨站防线）或远程纯服务端的 Bearer 鉴权管理 API。
 
 ## 2. UI 视觉与「方案 A」去套娃铁律（`study feat/3.0` 设计体系）
 

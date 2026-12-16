@@ -1,7 +1,8 @@
-//! 本机面板 HTTP 服务（严格绑定 `127.0.0.1:{panelPort}`）。
+//! 本地管理 API HTTP 服务（严格绑定 `127.0.0.1:{panelPort}`）与远程 Bearer 鉴权共享 API 分发层。
 //!
-//! 嵌入单文件前端 `web/dist/index.html`，并提供全量 `/api/*`、高危命令授权 `/api/approvals*`、
-//! 历史存储 `/api/history/*` 及多节点 `/api/nodes*` 接口，实施本机 Host 强校验、Origin/Sec-Fetch-Site 防跨站保护与防内嵌点击劫持头。
+//! 纯 JSON 接口设计，不内嵌浏览器网页；提供全量 `/api/*`、高危命令授权 `/api/approvals*`、
+//! 历史存储 `/api/history/*` 及多节点 `/api/nodes*` 接口。本机回环入口实施 Host 强校验与 Origin/Referer/Sec-Fetch-Site 防跨站保护，
+//! 远程纯客户端入口经主 MCP 端口 Bearer Token 校验后复用同一分发逻辑。
 
 mod approvals_api;
 mod browse_api;
@@ -25,9 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -49,11 +49,12 @@ use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
 
-use self::guards::{attach_anti_framing_headers, host_allowed, panel_json};
+use self::guards::{REMOTE_AUTHENTICATED, host_allowed, panel_json};
 
 pub const PANEL_LISTEN_HOST: &str = "127.0.0.1";
+pub const WEB_UI_REMOVED_MESSAGE: &str =
+    "本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端";
 const HTTP_PREFIX: &str = concat!("http:", "//");
-const PANEL_HTML: &str = include_str!("../../../../web/dist/index.html");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -191,28 +192,6 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
         }
     }
     out
-}
-
-fn panel_html_response(head_only: bool) -> Response {
-    let body = if head_only { Body::empty() } else { Body::from(PANEL_HTML) };
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    if let Ok(hv) = HeaderValue::from_str(&PANEL_HTML.len().to_string()) {
-        h.insert(header::CONTENT_LENGTH, hv);
-    }
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
-    );
-    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    h.insert(header::EXPIRES, HeaderValue::from_static("0"));
-    attach_anti_framing_headers(h);
-    resp
 }
 
 impl PanelDeps {
@@ -432,143 +411,150 @@ pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, Stri
     })
 }
 
-fn is_valid_spa_param_seg(seg: &str) -> bool {
-    let Some(dec) = self::guards::decode_path_segment(seg) else {
-        return false;
-    };
-    if seg.len() > 128 || dec == "." || dec == ".." || dec.contains('\\') {
-        return false;
-    }
-    let has_ext = |s: &str| {
-        let low = s.to_ascii_lowercase();
-        [
-            ".json", ".js", ".mjs", ".cjs", ".css", ".map", ".ico", ".png", ".svg", ".jpg",
-            ".jpeg", ".webp", ".gif", ".woff", ".woff2", ".ttf", ".txt", ".xml", ".wasm", ".html",
-            ".htm",
-        ]
-        .iter()
-        .any(|ext| low.ends_with(ext))
-    };
-    !has_ext(seg) && !has_ext(&dec)
-}
-
-fn is_spa_html_route(pathname: &str) -> bool {
-    if pathname == "/" || pathname == "/index.html" {
-        return true;
-    }
-    if pathname == "/api" || pathname.starts_with("/api/") || pathname.contains("//") {
-        return false;
-    }
-    let trimmed = pathname.strip_suffix('/').unwrap_or(pathname);
-    let segs: Vec<&str> = trimmed.trim_start_matches('/').split('/').collect();
-    match segs.as_slice() {
-        ["jobs" | "dashboard" | "settings" | "new" | "workspaces" | "workspace" | "sessions" | "session" | "history"] => true,
-        ["settings", "nodes" | "access" | "advanced"] => true,
-        ["new" | "workspaces" | "workspace" | "sessions" | "session", id] => is_valid_spa_param_seg(id),
-        ["sessions" | "session", sid, "tools" | "jobs" | "logs"] => is_valid_spa_param_seg(sid),
-        ["history", "sessions" | "agents" | "tools" | "jobs"] => true,
-        ["history", "sessions" | "session", sid] => is_valid_spa_param_seg(sid),
-        ["history", "sessions" | "session", sid, "tools" | "jobs" | "logs"] => is_valid_spa_param_seg(sid),
-        _ => false,
-    }
-}
-
-async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) -> Response {
+/// 可复用的管理 API 分发入口：
+/// - `remote_authenticated == false`：本机回环入口（127.0.0.1），执行 Host 与 Origin/Referer/Sec-Fetch-Site 校验。
+/// - `remote_authenticated == true`：主 MCP 端口经 Bearer Token 鉴权通过的远程桌面客户端入口，跳过仅限本机回环的 Host/Origin/Referer/Sec-Fetch-Site 校验，保留 JSON Content-Type 与体积上限校验。
+pub async fn dispatch_panel_api_request(
+    deps: &Arc<PanelDeps>,
+    req: Request,
+    remote_authenticated: bool,
+) -> Response {
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let headers = parts.headers;
     let pathname = parts.uri.path().to_string();
     let query = parts.uri.query().map(String::from);
 
-    if let Err(resp) = host_allowed(&headers, deps.panel_port) {
+    if !remote_authenticated
+        && let Err(resp) = host_allowed(&headers, deps.panel_port)
+    {
         return resp;
     }
 
-    if crate::ingress::is_icon_path(&pathname)
-        && let Some(mut icon_resp) = crate::ingress::handle_icon_request(&method, &pathname)
-    {
-        attach_anti_framing_headers(icon_resp.headers_mut());
-        return icon_resp;
+    if pathname != "/api" && !pathname.starts_with("/api/") {
+        return panel_json(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": WEB_UI_REMOVED_MESSAGE }),
+        );
     }
 
-    if (method == Method::GET || method == Method::HEAD) && is_spa_html_route(&pathname) {
-        return panel_html_response(method == Method::HEAD);
-    }
+    REMOTE_AUTHENTICATED
+        .scope(remote_authenticated, async move {
+            if matches!(
+                pathname.as_str(),
+                "/api/status"
+                    | "/api/credentials"
+                    | "/api/hotswap"
+                    | "/api/logs"
+                    | "/api/tool-calls"
+                    | "/api/settings"
+                    | "/api/public-url"
+            ) {
+                return status_settings::handle_status_settings_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
 
-    if matches!(
-        pathname.as_str(),
-        "/api/status" | "/api/credentials" | "/api/hotswap" | "/api/logs"
-            | "/api/tool-calls" | "/api/settings" | "/api/public-url"
-    ) {
-        return status_settings::handle_status_settings_route(
-            &deps, method, &pathname, query.as_deref(), &headers, body,
-        )
-        .await;
-    }
+            if pathname == "/api/approvals" || pathname.starts_with("/api/approvals/") {
+                return approvals_api::handle_approvals_route(
+                    deps, method, &pathname, &headers, body,
+                )
+                .await;
+            }
 
-    if pathname == "/api/approvals" || pathname.starts_with("/api/approvals/") {
-        return approvals_api::handle_approvals_route(&deps, method, &pathname, &headers, body)
-            .await;
-    }
+            if pathname == "/api/history" || pathname.starts_with("/api/history/") {
+                return history_api::handle_history_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
 
-    if pathname == "/api/history" || pathname.starts_with("/api/history/") {
-        return history_api::handle_history_route(
-            &deps, method, &pathname, query.as_deref(), &headers, body,
-        )
-        .await;
-    }
+            if matches!(pathname.as_str(), "/api/browse" | "/api/root") {
+                return browse_api::handle_browse_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
 
-    if matches!(pathname.as_str(), "/api/browse" | "/api/root") {
-        return browse_api::handle_browse_route(&deps, method, &pathname, &headers, body).await;
-    }
+            if matches!(
+                pathname.as_str(),
+                "/api/service" | "/api/tunnel" | "/api/shutdown"
+            ) {
+                return service_tunnel_api::handle_service_tunnel_route(
+                    deps, method, &pathname, &headers, body,
+                )
+                .await;
+            }
 
-    if matches!(pathname.as_str(), "/api/service" | "/api/tunnel" | "/api/shutdown") {
-        return service_tunnel_api::handle_service_tunnel_route(
-            &deps, method, &pathname, &headers, body,
-        )
-        .await;
-    }
+            if pathname.starts_with("/api/pairing/")
+                || pathname == "/api/oauth"
+                || pathname.starts_with("/api/oauth/")
+            {
+                return oauth_api::handle_oauth_route(deps, method, &pathname, &headers).await;
+            }
 
-    if pathname.starts_with("/api/pairing/")
-        || pathname == "/api/oauth"
-        || pathname.starts_with("/api/oauth/")
-    {
-        return oauth_api::handle_oauth_route(&deps, method, &pathname, &headers).await;
-    }
+            if pathname == "/api/targets"
+                || pathname.starts_with("/api/targets/")
+                || pathname == "/api/allowed-paths"
+                || pathname.starts_with("/api/allowed-paths/")
+            {
+                return targets_api::handle_targets_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
 
-    if pathname == "/api/targets"
-        || pathname.starts_with("/api/targets/")
-        || pathname == "/api/allowed-paths"
-        || pathname.starts_with("/api/allowed-paths/")
-    {
-        return targets_api::handle_targets_route(&deps, method, &pathname, &headers, body).await;
-    }
+            if pathname == "/api/sessions" || pathname.starts_with("/api/sessions/") {
+                return sessions_api::handle_sessions_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
 
-    if pathname == "/api/sessions" || pathname.starts_with("/api/sessions/") {
-        return sessions_api::handle_sessions_route(
-            &deps, method, &pathname, query.as_deref(), &headers, body,
-        )
-        .await;
-    }
+            if pathname == "/api/upstreams" || pathname.starts_with("/api/upstreams/") {
+                return upstreams_api::handle_upstreams_route(
+                    deps, method, &pathname, &headers, body,
+                )
+                .await;
+            }
 
-    if pathname == "/api/upstreams" || pathname.starts_with("/api/upstreams/") {
-        return upstreams_api::handle_upstreams_route(&deps, method, &pathname, &headers, body)
-            .await;
-    }
+            if pathname == "/api/nodes" || pathname.starts_with("/api/nodes/") {
+                return nodes_api::handle_nodes_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
 
-    if pathname == "/api/nodes" || pathname.starts_with("/api/nodes/") {
-        return nodes_api::handle_nodes_route(&deps, method, &pathname, &headers, body).await;
-    }
+            if pathname == "/api/jobs" || pathname.starts_with("/api/jobs/") {
+                return jobs_api::handle_jobs_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
 
-    if pathname == "/api/jobs" || pathname.starts_with("/api/jobs/") {
-        return jobs_api::handle_jobs_route(
-            &deps, method, &pathname, query.as_deref(), &headers, body,
-        )
-        .await;
-    }
+            panel_json(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": format!("没有这个接口: {pathname}") }),
+            )
+        })
+        .await
+}
 
-    panel_json(
-        StatusCode::NOT_FOUND,
-        &json!({ "error": format!("没有这个接口: {pathname}") }),
-    )
+async fn handle_panel_request(State(deps): State<Arc<PanelDeps>>, req: Request) -> Response {
+    dispatch_panel_api_request(&deps, req, false).await
 }

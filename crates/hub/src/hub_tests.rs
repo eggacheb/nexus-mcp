@@ -4,6 +4,9 @@ use tokio::sync::watch;
 use crate::{HubServer, HubStartOptions};
 use nexus_node::{NodeAgentOptions, redeem_pair_code, run_node_agent};
 
+const HTTP_LOCAL_TEST: &str = concat!("http:", "//127.0.0.1:");
+const REMOTE_ORIGIN_TEST: &str = concat!("https:", "//desktop.nexus.example");
+
 #[tokio::test]
 async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_transfer() {
     let tmp = std::env::temp_dir().join(format!(
@@ -66,14 +69,39 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     assert_eq!(st_resp["service"]["state"], "running");
     assert_eq!(st_resp["executor"]["state"], "up");
 
-    for spa_path in ["/settings/nodes", "/jobs", "/dashboard", "/sessions/f2ac24fc"] {
-        let spa_resp = client
-            .get(format!("http://127.0.0.1:{panel_port}{spa_path}"))
+    for non_api_path in [
+        "/",
+        "/index.html",
+        "/settings/nodes",
+        "/jobs",
+        "/dashboard",
+        "/sessions/f2ac24fc",
+    ] {
+        let non_api_resp = client
+            .get(format!("{HTTP_LOCAL_TEST}{panel_port}{non_api_path}"))
             .header("Host", format!("127.0.0.1:{panel_port}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(spa_resp.status(), 200, "SPA 路由 {spa_path} 刷新应返回 200 HTML");
+        assert_eq!(
+            non_api_resp.status(),
+            404,
+            "去网页化后非 API 路径 {non_api_path} 应返回 404 JSON"
+        );
+        let ct = non_api_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("application/json"),
+            "非 API 路径 {non_api_path} 应返回 JSON 而不是 HTML，实际为 {ct}"
+        );
+        let body: Value = non_api_resp.json().await.unwrap();
+        assert_eq!(
+            body["error"],
+            json!("本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端")
+        );
     }
 
     // 2. 面板签发一次性配对码 nxp1_...，验证公网无码访问 /node/install.ps1 回隐身 404，携有效码返回完整脚本与 SHA-256 二进制头
@@ -508,5 +536,171 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     let _ = node_stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), node_handle).await;
     hub.shutdown(true).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn web_free_panel_404_and_main_port_bearer_management_api() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-remote-api-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let test_mcp_port = alloc_free_port();
+    let test_panel_port = alloc_free_port();
+    let token = "remote_client_bearer_secret_token_2026";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "google",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path.clone(),
+        enable_panel: true,
+        open_panel: false,
+    })
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_port = hub.mcp_port();
+    let panel_port = hub.panel_port().expect("本地管理端口已绑定");
+    let client = reqwest::Client::new();
+
+    // 1. 访问本地管理端口根路径应返回 404 JSON 而非 HTML
+    let root_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/"))
+        .header("Host", format!("127.0.0.1:{panel_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), 404);
+    let root_ct = root_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(root_ct.contains("application/json"));
+    let root_body: Value = root_resp.json().await.unwrap();
+    assert_eq!(
+        root_body["error"],
+        json!("本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端")
+    );
+
+    // 2. 主 MCP 端口 /api/status 无 Bearer Token -> 401 JSON
+    let no_auth = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), 401);
+    let no_auth_body: Value = no_auth.json().await.unwrap();
+    assert!(no_auth_body["error"].as_str().is_some());
+
+    // 3. 主 MCP 端口 /api/status 错误 Bearer Token -> 401 JSON
+    let bad_auth = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("Authorization", "Bearer wrong_token_value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), 401);
+
+    // 4. 主 MCP 端口 /api/status 正确 Bearer Token（模拟远程公网客户端非本机 Host/Origin）-> 200 有效状态数据
+    let ok_auth = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .header("Host", "remote-hub.example.com")
+        .header("Origin", REMOTE_ORIGIN_TEST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_auth.status(), 200);
+    let st_json: Value = ok_auth.json().await.unwrap();
+    assert_eq!(st_json["service"]["state"], json!("running"));
+    assert_eq!(st_json["service"]["port"], json!(mcp_port));
+    assert_eq!(st_json["executor"]["state"], json!("up"));
+
+    // 5. 主 MCP 端口写接口：保留 Content-Type 校验（非 JSON -> 415），通过后允许远程 Host/Origin 写入
+    let bad_ct = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/settings"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Host", "remote-hub.example.com")
+        .header("Origin", REMOTE_ORIGIN_TEST)
+        .header("Content-Type", "text/plain")
+        .body("not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), 415);
+
+    let ok_write = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/settings"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Host", "remote-hub.example.com")
+        .header("Origin", REMOTE_ORIGIN_TEST)
+        .json(&json!({ "logRetentionDays": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_write.status(), 200);
+    let write_body: Value = ok_write.json().await.unwrap();
+    assert_eq!(write_body["settings"]["logRetentionDays"], json!(10));
+
+    hub.shutdown(false).await;
+
+    // 6. config.token 为空时，纯服务端主端口 /api/status 一律返回 401
+    let empty_tok_mcp_port = alloc_free_port();
+    let empty_cfg_path = tmp.join("config-empty-token.json");
+    std::fs::write(
+        &empty_cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": empty_tok_mcp_port,
+            "panelPort": alloc_free_port(),
+            "token": "",
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut empty_hub = HubServer::start(HubStartOptions {
+        config_path: empty_cfg_path,
+        enable_panel: false,
+        open_panel: false,
+    })
+    .await
+    .expect("启动空 token 纯服务端 HubServer 成功");
+
+    let empty_port = empty_hub.mcp_port();
+    let empty_auth_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{empty_port}/api/status"))
+        .header("Authorization", "Bearer anything")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_auth_resp.status(), 401);
+
+    empty_hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

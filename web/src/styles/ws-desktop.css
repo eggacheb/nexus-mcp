@@ -1,9 +1,10 @@
 /* ============================================================================
  * Tauri 2 Frameless Rounded Desktop Chrome (study 3.0 + Scheme A Hairline UI)
  * 1. .desktop-shell-frame & 1px zero-error top alignment between Sidebar & PageHead
- * 2. 34px translucent aurora titlebar (.dt-bar) + Pin / Open-in-Browser / Win controls
+ * 2. 34px translucent aurora titlebar (.dt-bar) + Pin / Win controls
  * 3. 8-way frameless resize handles (.dt-resize-handle)
  * 4. Standalone always-on-top approval window (.dt-appr-*) single-layer hairline layout
+ * 5. Dual-mode desktop connection settings (.dm-*) Scheme A hairline layout
  * ============================================================================ */
 
 .desktop-shell-frame {
@@ -82,67 +83,6 @@ html[data-desktop-platform="macos"] .dt-bar,
   flex: 0 0 74px;
   height: 100%;
   pointer-events: none;
-}
-
-.dt-bar__telemetry {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  line-height: 1;
-  color: var(--vgo-text3);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
-@keyframes dt-dot-breathe {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--vgo-status-warning) 20%, transparent);
-  }
-  50% {
-    opacity: 0.62;
-    transform: scale(0.92);
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--vgo-status-warning) 34%, transparent);
-  }
-}
-
-.dt-bar__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    box-shadow var(--vgo-fast) var(--vgo-ease);
-}
-
-.dt-bar__dot.is-online {
-  background: var(--vgo-status-success);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--vgo-status-success) 18%, transparent);
-}
-
-.dt-bar__dot.is-pending {
-  background: var(--vgo-status-warning);
-  animation: dt-dot-breathe 1.6s ease-in-out infinite;
-}
-
-.dt-bar__dot.is-offline {
-  background: var(--vgo-status-error);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--vgo-status-error) 18%, transparent);
-}
-
-.dt-bar__port {
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.01em;
-}
-
-.dt-bar__pin-tag {
-  color: var(--vgo-accent);
-  font-weight: 500;
-  opacity: 0.92;
 }
 
 .dt-bar__appr-pill {
@@ -817,4 +757,235 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   color: var(--vgo-text3);
   font-size: 13px;
   text-align: center;
+}
+
+/* ---------------- 4. Dual-Mode Desktop Connection Settings (.dm-*) ----------------
+ * Scheme A Single-Layer Hairline Layout:
+ * - Single outer .st-group-card container + 1px var(--vgo-border) horizontal dividers
+ * - Zero nested rounded bordered cards, zero left vertical accent stripes
+ * - Royal / Cobalt blue accent (--vgo-accent) & 14px base body (--fs-body)
+ * ---------------------------------------------------------------------------------- */
+.dm-card {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-body, 14px);
+}
+
+.dm-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.dm-card__head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dm-card__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.3;
+}
+
+.dm-card__meta {
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-text3);
+}
+
+.dm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.dm-row__info {
+  min-width: 0;
+  flex: 1;
+}
+
+.dm-row__title {
+  display: block;
+  font-size: var(--fs-body, 14px);
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.4;
+}
+
+.dm-row__desc {
+  margin-top: 2px;
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-text3);
+  line-height: 1.5;
+}
+
+.dm-row__warn {
+  margin-top: 4px;
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-warning);
+  line-height: 1.45;
+}
+
+.dm-row__ctrl {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dm-row__ctrl--field {
+  width: min(360px, 48%);
+  min-width: 220px;
+}
+
+.dm-input {
+  width: 100%;
+}
+
+.dm-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--vgo-radius-md, 10px);
+  background: var(--vgo-surface2);
+  border: 1px solid var(--vgo-border);
+  gap: 2px;
+}
+
+.dm-mode-switch__btn {
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dm-mode-switch__btn:hover:not(:disabled):not(.is-active) {
+  color: var(--vgo-text);
+  background: var(--vgo-hover);
+}
+
+.dm-mode-switch__btn.is-active {
+  background: var(--vgo-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.dm-mode-switch__btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.dm-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vgo-text3);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dm-eye-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.dm-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: var(--vgo-surface-subtle);
+}
+
+.dm-card__status {
+  min-width: 0;
+  flex: 1;
+}
+
+.dm-card__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dm-test-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.dm-test-msg.is-ok {
+  color: var(--vgo-status-success);
+  font-weight: 500;
+}
+
+.dm-test-msg.is-err {
+  color: var(--vgo-status-error);
+  font-weight: 500;
+}
+
+.dm-test-msg.is-hint {
+  color: var(--vgo-text3);
+}
+
+.dm-test-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.dm-test-dot.is-ok {
+  background: var(--vgo-status-success);
+}
+
+.dm-test-dot.is-err {
+  background: var(--vgo-status-error);
+}
+
+@media (max-width: 760px) {
+  .dm-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .dm-row__ctrl--field {
+    width: 100%;
+    min-width: 0;
+  }
 }

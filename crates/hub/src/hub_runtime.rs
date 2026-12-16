@@ -1,8 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -399,9 +398,15 @@ impl HubServer {
         );
 
         let mcp_port = Arc::new(AtomicU16::new(initial_port));
+        let panel_port = Arc::new(AtomicU16::new(initial_panel_port));
+        let service_ctrl_slot: Arc<OnceLock<Weak<dyn PanelServiceControl>>> =
+            Arc::new(OnceLock::new());
         let http_state = MainHttpState {
             config: Arc::clone(&config),
+            config_path: options.config_path.clone(),
+            config_write_lock: Arc::clone(&config_write_lock),
             data_dir: data_dir.clone(),
+            log_dir: log_dir.clone(),
             logs: Arc::clone(&logs),
             history_db: Arc::clone(&history_db),
             approvals: Arc::clone(&approvals),
@@ -415,6 +420,8 @@ impl HubServer {
             router: Arc::clone(&router),
             tunnels: Arc::clone(&tunnels),
             mcp_port: Arc::clone(&mcp_port),
+            panel_port: Arc::clone(&panel_port),
+            service_ctrl: Arc::clone(&service_ctrl_slot),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel::<Option<bool>>(None);
@@ -429,6 +436,9 @@ impl HubServer {
             listener_slot: tokio::sync::Mutex::new(None),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
         });
+        let weak_ctrl: Weak<dyn PanelServiceControl> =
+            Arc::downgrade(&(Arc::clone(&controller) as Arc<dyn PanelServiceControl>));
+        let _ = service_ctrl_slot.set(weak_ctrl);
 
         let bound_mcp_port = controller.bind_and_spawn_mcp().await?;
         if bound_mcp_port != initial_port {
@@ -462,8 +472,12 @@ impl HubServer {
                 service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
             })
             .await?;
+            panel_port.store(p_handle.port, Ordering::Relaxed);
             if options.open_panel {
-                open_panel_in_browser(&p_handle.url, &logs);
+                logs.info(
+                    "panel.web_ui_removed",
+                    &[("hint", json!("本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端"))],
+                );
             }
             Some(p_handle)
         } else {
@@ -585,40 +599,5 @@ impl Drop for HubServer {
             let _ = run.stop_tx.send(());
             run.join_handle.abort();
         }
-    }
-}
-
-fn open_panel_in_browser(url: &str, logs: &LogStore) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Err(e) = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn()
-        {
-            logs.warn("panel.open_browser_failed", &[("err", json!(e.to_string()))]);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Err(e) = std::process::Command::new("/usr/bin/open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            logs.warn("panel.open_browser_failed", &[("err", json!(e.to_string()))]);
-        }
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let _ = (url, logs);
     }
 }
