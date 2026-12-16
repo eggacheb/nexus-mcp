@@ -319,7 +319,7 @@ export function SidebarRail({
             }}
           >
             <span className="uni-brand__mark">
-              <IconNexusLogo size={18} theme={resolvedTheme} />
+              <IconNexusLogo size={26} theme={resolvedTheme} />
             </span>
             <strong className="uni-brand__title">Nexus MCP</strong>
           </button>

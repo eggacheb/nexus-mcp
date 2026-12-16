@@ -264,25 +264,31 @@ export function AddNodeModal({
                     { value: "aarch64", label: "ARM64" },
                   ]}
                 />
-                {pairData?.downloadUrl && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() => {
-                      if (pairData.code && navigator.clipboard) {
-                        void navigator.clipboard.writeText(pairData.code);
-                      }
-                      const sep = pairData.downloadUrl!.includes("?") ? "&" : "?";
-                      window.open(
-                        `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`,
-                        "_blank",
-                        "noopener"
-                      );
-                      toast("已复制配对码并开始下载客户端", "success");
-                    }}
-                  >
-                    复制并下载
+                {installArch === "aarch64" ? (
+                  <Button size="sm" variant="standard" disabled>
+                    暂不支持当前架构
                   </Button>
+                ) : (
+                  pairData?.downloadUrl && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        if (pairData.code && navigator.clipboard) {
+                          void navigator.clipboard.writeText(pairData.code);
+                        }
+                        const sep = pairData.downloadUrl!.includes("?") ? "&" : "?";
+                        window.open(
+                          `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`,
+                          "_blank",
+                          "noopener"
+                        );
+                        toast("已复制配对码并开始下载客户端", "success");
+                      }}
+                    >
+                      复制并下载
+                    </Button>
+                  )
                 )}
               </SettingRow>
 
@@ -337,19 +343,25 @@ export function AddNodeModal({
                     { value: "aarch64", label: "ARM64" },
                   ]}
                 />
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => {
-                    window.open(
-                      `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`,
-                      "_blank",
-                      "noopener"
-                    );
-                  }}
-                >
-                  下载客户端
-                </Button>
+                {installArch === "aarch64" ? (
+                  <Button size="sm" variant="standard" disabled>
+                    暂不支持当前架构
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => {
+                      window.open(
+                        `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`,
+                        "_blank",
+                        "noopener"
+                      );
+                    }}
+                  >
+                    下载客户端
+                  </Button>
+                )}
               </SettingRow>
             </div>
           </>
