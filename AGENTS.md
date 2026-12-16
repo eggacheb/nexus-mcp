@@ -1,7 +1,9 @@
 # nexus-mcp
 
-给云端 AI（Gemini 自定义 MCP、ChatGPT 连接器）用的本地 MCP 服务，暴露 9 个工具：
-`read` / `write` / `edit` / `bash` / `glob` / `grep` / `job_start` / `job_output` / `job_kill`。
+> **必读长期架构记忆**：本仓库最新已拍板的完整架构路线（100% 纯 Rust 核心 + **Tauri 2 跨平台无边框圆角桌面端** + `study 3.0` 方案 A 单层去套盒视觉铁律 + SQLite `history.db` 自动治理）已持久化保存在 [`docs/PROJECT_MEMORY.md`](docs/PROJECT_MEMORY.md) 与 [`docs/adr/0018-tauri-v2-desktop-app.md`](docs/adr/0018-tauri-v2-desktop-app.md)。每次新会话或上下文压缩恢复后请优先查阅，且任何新拍板的架构决策均须同步落盘更新至 `docs/PROJECT_MEMORY.md`。
+
+给云端 AI（Gemini 自定义 MCP、ChatGPT 连接器）用的本地多节点 MCP 服务与 Tauri 2 桌面工作台，暴露 10 个核心工具：
+`read` / `write` / `edit` / `bash` / `glob` / `grep` / `job_start` / `job_output` / `job_kill` / `target_bind`。
 
 目标读者是模型，不是人：工具描述要短、参数要少、返回要能直接读懂。
 
