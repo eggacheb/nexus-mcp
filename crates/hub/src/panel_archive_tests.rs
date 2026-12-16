@@ -376,3 +376,156 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-sec-hardening-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let alloc_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let mcp_p = alloc_port();
+    let panel_p = alloc_port();
+    let token = "sec_test_bearer_token_001";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": mcp_p,
+            "panelPort": panel_p,
+            "token": token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: true,
+        open_panel: false,
+    })
+    .await
+    .expect("start HubServer");
+    let mcp_base = format!("{HTTP_LOCAL}{}", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL}{}", hub.panel_port().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 局域网敲门单 IP 上限（最多 3 条待审批，第 4 条返回 429），且元数据控制字符被清洗并截断至 128 字符
+    let mut first_knock_id = String::new();
+    for i in 0..4 {
+        let resp = client
+            .post(format!("{mcp_base}/node/knock"))
+            .json(&json!({
+                "hostname": format!("host-{i}-\x07{}", "A".repeat(200)),
+                "os": "linux",
+                "arch": "x86_64",
+                "version": "0.7.0",
+                "shell": "bash"
+            }))
+            .send()
+            .await
+            .unwrap();
+        if i < 3 {
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: Value = resp.json().await.unwrap();
+            if i == 0 {
+                first_knock_id = body["knockId"].as_str().unwrap_or("").to_string();
+            }
+        } else {
+            assert_eq!(resp.status().as_u16(), 429, "单 IP 第 4 次敲门必须触发 429");
+        }
+    }
+    assert!(!first_knock_id.is_empty());
+
+    // 校验清洗截断生效：通过本地管理端查看待审批列表
+    let pending: Value = client
+        .get(format!("{panel_base}/api/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let knocks = pending["knocks"].as_array().unwrap();
+    assert_eq!(knocks.len(), 3);
+    let sanitized_host = knocks[0]["hostname"].as_str().unwrap();
+    assert!(sanitized_host.chars().count() <= 128);
+    assert!(!sanitized_host.contains('\x07'));
+
+    // 2. knock/poll 对不存在 knock_id 和错 secret 返回完全一致的 401，连续错 10 次后触发 429
+    let poll_missing = client
+        .post(format!("{mcp_base}/node/knock/poll"))
+        .json(&json!({ "knockId": "knk_nonexistent", "pollSecret": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_missing.status().as_u16(), 401);
+    let missing_body: Value = poll_missing.json().await.unwrap();
+
+    let poll_wrong_secret = client
+        .post(format!("{mcp_base}/node/knock/poll"))
+        .json(&json!({ "knockId": first_knock_id, "pollSecret": "wrong_secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_wrong_secret.status().as_u16(), 401);
+    let wrong_body: Value = poll_wrong_secret.json().await.unwrap();
+    assert_eq!(missing_body, wrong_body, "knock/poll 不得区分 knock_id 不存在与 secret 错误");
+
+    let mut saw_poll_429 = false;
+    for _ in 0..12 {
+        let resp = client
+            .post(format!("{mcp_base}/node/knock/poll"))
+            .json(&json!({ "knockId": first_knock_id, "pollSecret": "wrong_secret" }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status().as_u16() == 429 {
+            saw_poll_429 = true;
+            break;
+        }
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+    assert!(saw_poll_429, "knock/poll 连续失败必须触发单 IP 限流 429");
+
+    // 3. 远程 /api/status 错误 Token 连续尝试触发 IP 防爆破锁
+    let mut saw_429 = false;
+    for _ in 0..12 {
+        let resp = client
+            .get(format!("{mcp_base}/api/status"))
+            .header("Authorization", "Bearer invalid_token_guess")
+            .send()
+            .await
+            .unwrap();
+        if resp.status().as_u16() == 429 {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+    assert!(saw_429, "远程 /api/* 连续错 Token 必须触发 429 防爆破锁");
+
+    // 4. 锁定状态下即使换正确 Token 访问 /api/status 也会被 429 拦截
+    let locked_resp = client
+        .get(format!("{mcp_base}/api/status"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked_resp.status().as_u16(), 429);
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

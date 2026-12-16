@@ -67,7 +67,7 @@ impl NodeHub {
                 let ts = now_ms();
                 if let Ok(conns) = hub.conns.lock() {
                     for conn in conns.values() {
-                        let _ = conn.tx.send(HubToNodeFrame::Ping { ts });
+                        let _ = conn.try_send_frame(HubToNodeFrame::Ping { ts });
                     }
                 }
                 hub.prune_expired_ephemeral(ts);
@@ -246,7 +246,7 @@ impl NodeHub {
         if let Ok(conns) = self.conns.lock()
             && let Some(conn) = conns.get(node_id)
         {
-            let _ = conn.tx.send(HubToNodeFrame::GrantsSync {
+            let _ = conn.try_send_frame(HubToNodeFrame::GrantsSync {
                 restricted: updated.restricted,
                 grants: updated.grants.clone(),
             });

@@ -106,7 +106,7 @@ pub(super) struct KnockRecord {
 
 pub(super) struct ConnectedNode {
     pub(super) conn_seq: u64,
-    pub(super) tx: mpsc::UnboundedSender<HubToNodeFrame>,
+    pub(super) tx: mpsc::Sender<HubToNodeFrame>,
     pub(super) close_tx: watch::Sender<bool>,
     pub(super) hostname: String,
     pub(super) os: String,
@@ -118,6 +118,20 @@ pub(super) struct ConnectedNode {
     pub(super) last_seen_at: AtomicU64,
     pub(super) rtt_ms: AtomicU64,
     pub(super) active_jobs: AtomicUsize,
+}
+
+impl ConnectedNode {
+    /// 非阻塞入队发送帧；若对端慢消费导致有界队列已满，主动触发断连以防止主控内存无界堆积。
+    pub(super) fn try_send_frame(&self, frame: HubToNodeFrame) -> Result<(), ()> {
+        match self.tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = self.close_tx.send(true);
+                Err(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
 }
 
 pub(super) struct PendingRpc {

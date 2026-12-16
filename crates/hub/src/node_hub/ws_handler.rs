@@ -12,11 +12,25 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::extract_client_ip;
+use crate::ingress::{IngressGuard, extract_client_ip};
 use crate::oauth::{now_ms, safe_equal, sha256_hex};
 
 use super::json_status;
 use super::types::{ConnectedNode, HEARTBEAT_INTERVAL_SECS, NodeHub, PendingRpc};
+
+const WS_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const WS_OUTBOUND_QUEUE_CAP: usize = 256;
+pub(super) const MAX_META_FIELD_CHARS: usize = 128;
+
+/// 截断并剥离控制字符，防止恶意或异常节点上报超大元信息撑大配置文件。
+pub(super) fn sanitize_meta_field(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
 
 struct RpcCancelOnDrop<'a> {
     hub: &'a NodeHub,
@@ -41,7 +55,7 @@ impl Drop for RpcCancelOnDrop<'_> {
             && let Ok(conns) = self.hub.conns.lock()
             && let Some(conn) = conns.get(&self.node_id)
         {
-            let _ = conn.tx.send(HubToNodeFrame::Cancel {
+            let _ = conn.try_send_frame(HubToNodeFrame::Cancel {
                 req_id: self.req_id,
             });
         }
@@ -66,22 +80,45 @@ impl NodeHub {
             .cloned()
     }
 
-    /// 处理 `GET /node/ws` 反向 WebSocket 接入握手。
+    /// 处理 `GET /node/ws` 反向 WebSocket 接入握手（带 IP 防爆破锁、单帧上限与有界背压）。
     pub async fn handle_ws_upgrade(
         self: &Arc<Self>,
         ws: WebSocketUpgrade,
         remote_addr: Option<SocketAddr>,
         headers: HeaderMap,
+        ingress: &IngressGuard,
     ) -> Response {
+        let remote_ip = extract_client_ip(remote_addr, &headers);
+        let client_ip = remote_ip.as_deref().unwrap_or("unknown");
+        let now = now_ms();
+        if ingress.is_ip_locked(client_ip, now) {
+            self.logs
+                .warn("node.ws.brute_lock", &[("ip", json!(client_ip))]);
+            return json_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+            );
+        }
         let Some(node_cfg) = self.authenticate_node_bearer(&headers).await else {
+            if ingress.record_invalid_token(client_ip, now) {
+                self.logs
+                    .warn("node.ws.brute_lock", &[("ip", json!(client_ip))]);
+                return json_status(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+                );
+            }
+            self.logs
+                .warn("node.ws.auth_deny", &[("ip", json!(client_ip))]);
             return json_status(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "节点鉴权失败：无效的 node_token" }),
             );
         };
-        let remote_ip = extract_client_ip(remote_addr, &headers);
         let hub = Arc::clone(self);
-        ws.on_upgrade(move |socket| hub.run_ws_connection(socket, node_cfg, remote_ip))
+        ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+            .max_frame_size(WS_MAX_FRAME_BYTES)
+            .on_upgrade(move |socket| hub.run_ws_connection(socket, node_cfg, remote_ip))
     }
 
     async fn run_ws_connection(
@@ -110,10 +147,16 @@ impl NodeHub {
             return;
         };
 
+        let hostname = sanitize_meta_field(&hostname, MAX_META_FIELD_CHARS);
+        let os = sanitize_meta_field(&os, MAX_META_FIELD_CHARS);
+        let arch = sanitize_meta_field(&arch, MAX_META_FIELD_CHARS);
+        let version = sanitize_meta_field(&version, MAX_META_FIELD_CHARS);
+        let shell = sanitize_meta_field(&shell, MAX_META_FIELD_CHARS);
+
         let node_id = initial_cfg.id.clone();
         let now = now_ms();
         let conn_seq = self.next_conn_seq.fetch_add(1, Ordering::Relaxed);
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HubToNodeFrame>();
+        let (out_tx, mut out_rx) = mpsc::channel::<HubToNodeFrame>(WS_OUTBOUND_QUEUE_CAP);
         let (close_tx, mut close_rx) = watch::channel(false);
 
         // 读取最新节点白名单并回写节点元信息
@@ -132,7 +175,7 @@ impl NodeHub {
             out
         };
 
-        let _ = out_tx.send(HubToNodeFrame::HelloAck {
+        let _ = out_tx.try_send(HubToNodeFrame::HelloAck {
             node_id: node_id.clone(),
             label: label.clone(),
             restricted,
@@ -350,8 +393,7 @@ impl NodeHub {
         }
 
         if conn
-            .tx
-            .send(HubToNodeFrame::Exec { req_id, payload })
+            .try_send_frame(HubToNodeFrame::Exec { req_id, payload })
             .is_err()
         {
             if let Ok(mut map) = self.pending_rpcs.lock() {
@@ -409,8 +451,7 @@ impl NodeHub {
         }
 
         if conn
-            .tx
-            .send(HubToNodeFrame::FsBrowse {
+            .try_send_frame(HubToNodeFrame::FsBrowse {
                 req_id,
                 path,
                 bypass_grants,

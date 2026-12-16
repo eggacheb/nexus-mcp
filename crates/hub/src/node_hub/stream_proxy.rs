@@ -119,8 +119,7 @@ impl NodeHub {
         };
 
         if conn
-            .tx
-            .send(HubToNodeFrame::StreamOpen {
+            .try_send_frame(HubToNodeFrame::StreamOpen {
                 ticket: ticket.clone(),
                 direction: StreamDirection::Upload,
                 root,
@@ -234,8 +233,7 @@ impl NodeHub {
         };
 
         if conn
-            .tx
-            .send(HubToNodeFrame::StreamOpen {
+            .try_send_frame(HubToNodeFrame::StreamOpen {
                 ticket: ticket.clone(),
                 direction: StreamDirection::Download,
                 root,

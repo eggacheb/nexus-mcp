@@ -22,7 +22,7 @@ use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp, try_unauthenticated_
 use crate::media::{MediaLinkStore, MediaRecord, parse_media_token};
 use crate::node_dist::handle_node_dist_request;
 use crate::node_hub::{NodeHub, wrap_upload_body_with_ack};
-use crate::oauth::{OAuthProvider, safe_equal, stealth_404_response};
+use crate::oauth::{OAuthProvider, now_ms, safe_equal, stealth_404_response};
 use crate::panel::{PanelDeps, PanelServiceControl, dispatch_panel_api_request};
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
@@ -172,7 +172,7 @@ pub(crate) async fn handle_main_port_request(
             Ok(ws) => {
                 state
                     .node_hub
-                    .handle_ws_upgrade(ws, Some(remote_addr), parts.headers)
+                    .handle_ws_upgrade(ws, Some(remote_addr), parts.headers, &state.ingress)
                     .await
             }
             Err(_) => json_simple(
@@ -241,9 +241,22 @@ pub(crate) async fn handle_main_port_request(
     }
 
     // ========================================================================
-    // A2. 远程桌面客户端管理 API（/api/* — 强制静态 Bearer Token 常量时间鉴权）
+    // A2. 远程桌面客户端管理 API（/api/* — 静态 Bearer Token 常量时间鉴权 + IP 防爆破锁）
     // ========================================================================
     if pathname == "/api" || pathname.starts_with("/api/") {
+        let client_ip = extract_client_ip(Some(remote_addr), req.headers())
+            .unwrap_or_else(|| "unknown".to_string());
+        let now = now_ms();
+        if state.ingress.is_ip_locked(&client_ip, now) {
+            state
+                .logs
+                .warn("api.brute_lock", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+            return json_simple(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "管理令牌错误尝试过于频繁，请稍后再试" }),
+            );
+        }
+
         let expected_token = state.config.read().await.token.trim().to_string();
         let auth_ok = if expected_token.is_empty() {
             false
@@ -265,6 +278,18 @@ pub(crate) async fn handle_main_port_request(
         };
 
         if !auth_ok {
+            if state.ingress.record_invalid_token(&client_ip, now) {
+                state
+                    .logs
+                    .warn("api.brute_lock", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+                return json_simple(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "管理令牌错误尝试过于频繁，请稍后再试" }),
+                );
+            }
+            state
+                .logs
+                .warn("api.auth_deny", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
             let mut resp = json_simple(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "未授权：缺少或无效的 Bearer Token" }),

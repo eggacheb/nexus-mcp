@@ -470,7 +470,7 @@ impl IngressGuard {
         ))
     }
 
-    fn is_ip_locked(&self, ip: &str, now: u64) -> bool {
+    pub fn is_ip_locked(&self, ip: &str, now: u64) -> bool {
         let Ok(mut guard) = self.brute.lock() else {
             return false;
         };
@@ -483,7 +483,7 @@ impl IngressGuard {
         false
     }
 
-    fn record_invalid_token(&self, ip: &str, now: u64) -> bool {
+    pub fn record_invalid_token(&self, ip: &str, now: u64) -> bool {
         let Ok(mut guard) = self.brute.lock() else {
             return false;
         };

@@ -14,9 +14,11 @@ use crate::oauth::{now_ms, random_token_b64url, safe_equal, sha256_hex, stealth_
 
 use super::json_status;
 use super::types::{KnockRecord, KnockStatus, NodeHub, PairCodeView, PendingPairCode};
+use super::ws_handler::{MAX_META_FIELD_CHARS, sanitize_meta_field};
 
 const PAIR_CODE_TTL_MS: u64 = 10 * 60 * 1000;
 const KNOCK_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_PENDING_KNOCKS_PER_IP: usize = 3;
 
 fn sanitize_node_slug(raw: &str) -> String {
     let mut slug = String::new();
@@ -248,8 +250,23 @@ impl NodeHub {
         let poll_secret = random_token_b64url("ksec_");
         let poll_secret_hash = sha256_hex(&poll_secret);
 
+        let hostname = sanitize_meta_field(&req.hostname, MAX_META_FIELD_CHARS);
+        let os = sanitize_meta_field(&req.os, MAX_META_FIELD_CHARS);
+        let arch = sanitize_meta_field(&req.arch, MAX_META_FIELD_CHARS);
+        let requested_label = req
+            .requested_label
+            .map(|s| sanitize_meta_field(&s, MAX_META_FIELD_CHARS))
+            .filter(|s| !s.is_empty());
+
         if let Ok(mut map) = self.knocks.lock() {
             map.retain(|_, k| k.expires_at > now);
+            let per_ip_count = map.values().filter(|k| k.remote_ip == remote_ip).count();
+            if per_ip_count >= MAX_PENDING_KNOCKS_PER_IP {
+                return json_status(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "当前设备待审批敲门请求过多，请先在主控端处理" }),
+                );
+            }
             if map.len() >= 30 {
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -261,11 +278,11 @@ impl NodeHub {
                 KnockRecord {
                     id: knock_id.clone(),
                     poll_secret_hash,
-                    hostname: req.hostname.clone(),
-                    os: req.os.clone(),
-                    arch: req.arch.clone(),
+                    hostname: hostname.clone(),
+                    os,
+                    arch,
                     remote_ip: remote_ip.clone(),
-                    requested_label: req.requested_label,
+                    requested_label,
                     lan_hub_url,
                     created_at: now,
                     expires_at,
@@ -278,7 +295,7 @@ impl NodeHub {
             "node.knock",
             &[
                 ("knock_id", json!(knock_id)),
-                ("hostname", json!(req.hostname)),
+                ("hostname", json!(hostname)),
                 ("ip", json!(remote_ip)),
             ],
         );
@@ -304,7 +321,26 @@ impl NodeHub {
         if !is_lan_direct_request(remote_addr, headers) {
             return stealth_404_response();
         }
+        let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
+
+        // 与配对码共用防爆破限流：单 IP 每分钟无效轮询不超过 10 次
+        if let Ok(mut fails) = self.pair_failures.lock() {
+            let cutoff = now.saturating_sub(60_000);
+            fails.retain(|_, v| {
+                v.retain(|&ts| ts > cutoff);
+                !v.is_empty()
+            });
+            if (fails.len() >= 1024 && !fails.contains_key(&client_ip))
+                || fails.get(&client_ip).is_some_and(|list| list.len() >= 10)
+            {
+                return json_status(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "敲门轮询失败过于频繁，请稍后再试" }),
+                );
+            }
+        }
+
         let secret_hash = sha256_hex(req.poll_secret.trim());
         let Ok(mut map) = self.knocks.lock() else {
             return json_status(
@@ -313,26 +349,24 @@ impl NodeHub {
             );
         };
 
+        let invalid_poll_resp = || {
+            if let Ok(mut fails) = self.pair_failures.lock()
+                && (fails.len() < 1024 || fails.contains_key(&client_ip))
+            {
+                fails.entry(client_ip.clone()).or_default().push(now);
+            }
+            json_status(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "敲门轮询凭证无效或已过期" }),
+            )
+        };
+
         let Some(rec) = map.get(&req.knock_id) else {
-            return json_status(
-                StatusCode::OK,
-                &serde_json::to_value(KnockPollResponse {
-                    status: "expired".to_string(),
-                    node_id: None,
-                    label: None,
-                    node_token: None,
-                    hub_url: None,
-                    ws_url: None,
-                })
-                .unwrap_or_default(),
-            );
+            return invalid_poll_resp();
         };
 
         if !safe_equal(&rec.poll_secret_hash, &secret_hash) {
-            return json_status(
-                StatusCode::UNAUTHORIZED,
-                &json!({ "error": "敲门轮询凭证不匹配" }),
-            );
+            return invalid_poll_resp();
         }
 
         if rec.expires_at <= now {
