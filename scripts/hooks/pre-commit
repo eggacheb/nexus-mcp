@@ -24,72 +24,6 @@ if [ -n "$gh_workflows" ]; then
   exit 1
 fi
 
-# 票 10 复盘：stdio 测试必须自带 NEXUS_MCP_CONFIG。
-# 直接构造 StdioClientTransport 却不带配置的测试会裸读仓库根的 config.json——
-# 部署配置一旦存在（root 不是项目根），相对路径用例全被带偏（票 10 实测）。
-# 统一走 tests/support/server.ts 的 startServer 不受此限（它自己写隔离配置）。
-bad_tests=""
-for f in tests/*.test.ts; do
-  if grep -q "new StdioClientTransport" "$f" && ! grep -q "NEXUS_MCP_CONFIG" "$f"; then
-    bad_tests="$bad_tests $f"
-  fi
-done
-if [ -n "$bad_tests" ]; then
-  echo "pre-commit: 以下测试直接构造 StdioClientTransport 但没带 NEXUS_MCP_CONFIG：" >&2
-  printf '%s\n' $bad_tests | sed 's/^/  - /' >&2
-  echo "用临时目录配置（writeTempConfig / mkdtemp + config.json）经 env 传入，见 mcp.test.ts 的写法。" >&2
-  exit 1
-fi
-
-bare_stdio=$(grep -En 'connectStdio\([[:space:]]*\)' tests/*.test.ts || true)
-if [ -n "$bare_stdio" ]; then
-  echo "pre-commit: 禁止无参调用 connectStdio()（会裸读仓库根 config.json）：" >&2
-  printf '%s\n' "$bare_stdio" | sed 's/^/  /' >&2
-  echo "请传入隔离配置：connectStdio({ NEXUS_MCP_CONFIG: cfg.path })。" >&2
-  exit 1
-fi
-
-cross_realm=$(grep -En '\.toBeInstanceOf\(' tests/*.test.ts | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*//' || true)
-if [ -n "$cross_realm" ]; then
-  echo "pre-commit: vitest 运行在 vmThreads 池，禁止使用跨 realm 假阴性的 .toBeInstanceOf(...)：" >&2
-  printf '%s\n' "$cross_realm" | sed 's/^/  /' >&2
-  echo "请改为断言错误消息内容（如 expect(err?.message).toContain(...)）。" >&2
-  exit 1
-fi
-
-# 跨平台测试护栏：Unix 上 child.kill() 发 SIGTERM 会异步落盘，紧跟 rmSync 会触发 ENOTEMPTY
-kill_then_rm=$(node -e '
-const fs = require("node:fs");
-const files = process.argv.slice(1);
-const hits = [];
-for (const f of files) {
-  const lines = fs.readFileSync(f, "utf8").split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line || line.startsWith("//") || line.startsWith("*")) continue;
-    if (!/\bkill\s*\([^)]*\)/.test(line)) continue;
-    for (let j = i + 1; j <= Math.min(i + 3, lines.length - 1); j++) {
-      const next = lines[j].trim();
-      if (!next || next.startsWith("//") || next.startsWith("*")) continue;
-      if (/\brmSync\s*\(/.test(next)) {
-        hits.push(`${f}:${i + 1}-${j + 1}: ${line} -> ${next}`);
-      }
-      if (/\bawait\b/.test(next) && /(exit|close|stop|Promise)/i.test(next)) break;
-    }
-  }
-}
-if (hits.length) process.stdout.write(hits.join("\n"));
-' tests/*.test.ts tests/support/*.ts) || {
-  echo "pre-commit: 跨平台测试静态检查脚本执行失败" >&2
-  exit 1
-}
-if [ -n "$kill_then_rm" ]; then
-  echo "pre-commit: 禁止在 child.kill() 后未等 exit 就立刻 rmSync（macOS 会撞 ENOTEMPTY）：" >&2
-  printf '%s\n' "$kill_then_rm" | sed 's/^/  /' >&2
-  echo "请先 await 子进程 exit 再清理临时目录，参见 tests/support/server.ts。" >&2
-  exit 1
-fi
-
 # 隐私信息护栏（仅扫描本次暂存新增行，排除钩子自身；支持本机 .git/private-patterns 扩展）
 git_dir="$(git rev-parse --git-dir)"
 privacy_builtin=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' | grep -E '^\+[^+]' | grep -Ein 'C:[/\\]Users[/\\]Administrator|\.cloudflared[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json|CODEMAGIC_API_TOKEN[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9_-]{24,}' || true)
@@ -121,16 +55,8 @@ if [ -f "$git_dir/private-patterns" ]; then
   fi
 fi
 
-# SEA 幽灵依赖护栏：禁止 src/ 引入未声明的 undici 或 Node 内部私有模块
-sea_ghost_deps=$(git diff --cached -U0 -- src | grep -E '^\+[^+]' | grep -En '(from|(require|import)\(|import[[:space:]]+)[[:space:]]*["'\''](undici|node:_)' || true)
-if [ -n "$sea_ghost_deps" ]; then
-  echo "pre-commit: src/ 禁止引入未声明的 undici 或 Node 内部私有模块（会破坏 scripts/package.ts 的 SEA 单文件 CJS 打包）：" >&2
-  printf '%s\n' "$sea_ghost_deps" | sed 's/^/  /' >&2
-  exit 1
-fi
-
 # GLOSSARY.md 禁用词静态检查（仅扫描本次暂存新增行，避免误伤历史注释）
-glossary_hits=$(git diff --cached -U0 -- src crates README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层|控制面板|公网入口门禁|热重载|子 MCP|下游 MCP|公网直链|图床' || true)
+glossary_hits=$(git diff --cached -U0 -- crates src-tauri web/src README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层|控制面板|公网入口门禁|热重载|子 MCP|下游 MCP|公网直链|图床' || true)
 if [ -n "$glossary_hits" ]; then
   echo "pre-commit: 暂存内容命中 GLOSSARY.md 禁用术语（请对照 GLOSSARY.md 改用标准术语）：" >&2
   printf '%s\n' "$glossary_hits" | sed 's/^/  /' >&2
@@ -139,11 +65,6 @@ fi
 
 # 票 08 复盘：提交前快速检查（约 5 秒），全量检查在 pre-push
 cd "$(git rev-parse --show-toplevel)" || exit 1
-echo "pre-commit: stdio-config check + typecheck + lint:rs"
+echo "pre-commit: typecheck + lint:rs"
 npm run typecheck || exit 1
 npm run lint:rs || exit 1
-
-if printf '%s\n' "$staged" | grep -Eqx 'README\.md|codemagic\.yaml|scripts/release\.mjs'; then
-  echo "pre-commit: 打包/发布入口文件已改动，运行快速契约测试 tests/packaging.test.ts + tests/release.test.ts"
-  ./node_modules/.bin/vitest run --pool=vmThreads tests/packaging.test.ts tests/release.test.ts || exit 1
-fi

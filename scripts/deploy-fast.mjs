@@ -6,20 +6,22 @@
  * 3. 归档至 build/package 并触发本地托盘无感热切换（保留隧道与会话不断线）
  */
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const skipWeb = argv.includes("--skip-web");
+const isWin = process.platform === "win32";
+const ext = isWin ? ".exe" : "";
 let targetDir = process.env.NEXUS_DEPLOY_TARGET?.trim() || "";
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--target" && argv[i + 1]) {
     targetDir = argv[++i];
   }
 }
-if (!targetDir && process.platform === "win32" && existsSync("D:\\Program Files\\nexus-mcp")) {
+if (!targetDir && isWin && existsSync("D:\\Program Files\\nexus-mcp")) {
   targetDir = "D:\\Program Files\\nexus-mcp";
 }
 
@@ -30,12 +32,11 @@ function runNode(args) {
 
 function runCmd(cmd, args) {
   console.log(`\n> ${cmd} ${args.join(" ")}`);
-  execFileSync(cmd, args, { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
+  execFileSync(cmd, args, { cwd: root, stdio: "inherit", shell: isWin });
 }
 
 if (!skipWeb) {
   runCmd("pnpm", ["--dir", "web", "build"]);
-  runNode(["scripts/sync-web.mjs"]);
 }
 
 runCmd("cargo", [
@@ -52,7 +53,18 @@ runCmd("cargo", [
 ]);
 runCmd("cargo", ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml"]);
 
-runCmd("npx", ["tsx", "scripts/package.ts", "--stage-only"]);
+const stageDir = path.join(root, "build", "package");
+mkdirSync(stageDir, { recursive: true });
+for (const name of ["nexus-server", "nexus-node", "nexus-executor"]) {
+  copyFileSync(
+    path.join(root, "crates", "target", "release", `${name}${ext}`),
+    path.join(stageDir, `${name}${ext}`),
+  );
+}
+copyFileSync(
+  path.join(root, "src-tauri", "target", "release", `nexus-mcp${ext}`),
+  path.join(stageDir, `nexus-mcp${ext}`),
+);
 
 const deployArgs = ["scripts/deploy-local.mjs", "--skip-build", "--skip-smoke"];
 if (targetDir) deployArgs.push("--target", targetDir);
