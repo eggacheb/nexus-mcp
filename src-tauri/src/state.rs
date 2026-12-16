@@ -20,7 +20,7 @@ use crate::profile::{
 };
 
 pub const BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=ThrottleMainFrameTo60Hz";
+    "--disable-features=msWebOOUI,msPdfOOUI --enable-features=ThrottleMainFrameTo60Hz";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +79,20 @@ impl DesktopSharedState {
 
     pub fn connection_config(&self) -> DesktopConnectionConfig {
         self.profile.lock().to_connection_config()
+    }
+
+    pub fn panel_token_dir(&self) -> PathBuf {
+        self.spec
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.data_dir.clone())
+    }
+
+    pub fn read_local_panel_token(&self) -> Option<String> {
+        nexus_tray::http_client::read_panel_token(&self.panel_token_dir())
     }
 
     pub fn info_payload(&self, maximized: bool, always_on_top: bool) -> DesktopInfoPayload {
@@ -422,7 +436,8 @@ mod tests {
 
         let conn_val = serde_json::to_value(state.connection_config()).unwrap();
         assert_eq!(conn_val["mode"], "remote");
-        assert_eq!(conn_val["remoteToken"], "secret-token");
+        assert_eq!(conn_val["remoteToken"], "");
+        assert_eq!(conn_val["remoteTokenConfigured"], true);
         assert_eq!(conn_val["localEngineAvailable"], local_engine_available());
 
         let _ = fs::remove_dir_all(&dir);

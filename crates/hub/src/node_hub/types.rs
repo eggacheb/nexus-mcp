@@ -80,6 +80,7 @@ pub(super) struct PendingPairCode {
 
 pub(super) enum KnockStatus {
     Pending,
+    Approving,
     Approved {
         node_id: String,
         label: String,
@@ -175,6 +176,7 @@ pub struct NodeHub {
     pub(super) logs: Arc<LogStore>,
     pub(super) next_conn_seq: AtomicU64,
     pub(super) next_req_id: AtomicU64,
+    pub(super) pre_hello_conns: Arc<AtomicUsize>,
     pub(super) conns: Mutex<HashMap<String, Arc<ConnectedNode>>>,
     pub(super) pending_rpcs: Mutex<HashMap<u64, PendingRpc>>,
     pub(super) pair_codes: Mutex<Vec<PendingPairCode>>,

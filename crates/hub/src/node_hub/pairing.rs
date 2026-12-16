@@ -166,11 +166,20 @@ impl NodeHub {
             );
         };
 
-        let label = req
+        let hostname = sanitize_meta_field(&req.hostname, MAX_META_FIELD_CHARS);
+        let os = sanitize_meta_field(&req.os, MAX_META_FIELD_CHARS);
+        let arch = sanitize_meta_field(&req.arch, MAX_META_FIELD_CHARS);
+        let requested_label = req
             .requested_label
-            .filter(|s| !s.trim().is_empty())
-            .or(pair_entry.preset_label)
-            .unwrap_or_else(|| req.hostname.clone());
+            .map(|s| sanitize_meta_field(&s, MAX_META_FIELD_CHARS))
+            .filter(|s| !s.is_empty());
+        let preset_label = pair_entry
+            .preset_label
+            .map(|s| sanitize_meta_field(&s, MAX_META_FIELD_CHARS))
+            .filter(|s| !s.is_empty());
+        let label = requested_label
+            .or(preset_label)
+            .unwrap_or_else(|| hostname.clone());
 
         let node_token = random_token_b64url("nxn_");
         let token_hash = sha256_hex(&node_token);
@@ -189,9 +198,9 @@ impl NodeHub {
                     grants: Vec::new(),
                     created_at: now,
                     last_seen_at: Some(now),
-                    hostname: Some(req.hostname.clone()),
-                    os: Some(req.os.clone()),
-                    arch: Some(req.arch.clone()),
+                    hostname: Some(hostname),
+                    os: Some(os.clone()),
+                    arch: Some(arch),
                 },
             );
             if let Err(err) = save_config_to_path(&self.config_path, &cfg) {
@@ -208,7 +217,7 @@ impl NodeHub {
             &[
                 ("node_id", json!(node_id)),
                 ("label", json!(label)),
-                ("os", json!(req.os)),
+                ("os", json!(os)),
                 ("ip", json!(client_ip)),
             ],
         );
@@ -386,7 +395,7 @@ impl NodeHub {
         }
 
         match &rec.status {
-            KnockStatus::Pending => json_status(
+            KnockStatus::Pending | KnockStatus::Approving => json_status(
                 StatusCode::OK,
                 &serde_json::to_value(KnockPollResponse {
                     status: "pending".to_string(),
@@ -438,18 +447,21 @@ impl NodeHub {
     pub async fn approve_knock(&self, knock_id: &str, hub_url: &str) -> Result<NodeConfig, String> {
         let now = now_ms();
         let (hostname, os, arch, requested_label, lan_hub_url) = {
-            let Ok(map) = self.knocks.lock() else {
+            let Ok(mut map) = self.knocks.lock() else {
                 return Err("内部锁异常".to_string());
             };
-            let Some(rec) = map.get(knock_id) else {
+            let Some(rec) = map.get_mut(knock_id) else {
                 return Err("敲门请求不存在或已过期".to_string());
             };
             if rec.expires_at <= now {
+                map.remove(knock_id);
                 return Err("敲门请求已过期".to_string());
             }
             if !matches!(rec.status, KnockStatus::Pending) {
                 return Err("该敲门请求已处理".to_string());
             }
+            // 释放锁前立即转为 Approving，杜绝并发双击审批 TOCTOU 竞争
+            rec.status = KnockStatus::Approving;
             (
                 rec.hostname.clone(),
                 rec.os.clone(),
@@ -465,7 +477,7 @@ impl NodeHub {
         let node_token = random_token_b64url("nxn_");
         let token_hash = sha256_hex(&node_token);
 
-        let node_cfg = {
+        let save_res = async {
             let _write_lock = self.config_write_lock.lock().await;
             let mut cfg = self.config.write().await;
             let id = allocate_unique_node_id(&cfg.nodes, &label);
@@ -481,9 +493,26 @@ impl NodeHub {
                 os: Some(os),
                 arch: Some(arch),
             };
-            cfg.nodes.insert(id, created.clone());
-            save_config_to_path(&self.config_path, &cfg)?;
-            created
+            cfg.nodes.insert(id.clone(), created.clone());
+            if let Err(err) = save_config_to_path(&self.config_path, &cfg) {
+                cfg.nodes.remove(&id);
+                return Err(err);
+            }
+            Ok(created)
+        }
+        .await;
+
+        let node_cfg = match save_res {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(mut map) = self.knocks.lock()
+                    && let Some(rec) = map.get_mut(knock_id)
+                    && matches!(rec.status, KnockStatus::Approving)
+                {
+                    rec.status = KnockStatus::Pending;
+                }
+                return Err(err);
+            }
         };
 
         // 局域网敲门设备优先签发其敲门时直连的局域网地址（避免绕经公网临时隧道或在其关闭后失联）
@@ -520,6 +549,9 @@ impl NodeHub {
         let Some(rec) = map.get_mut(knock_id) else {
             return Err("敲门请求不存在或已过期".to_string());
         };
+        if !matches!(rec.status, KnockStatus::Pending) {
+            return Err("该敲门请求已处理".to_string());
+        }
         rec.status = KnockStatus::Rejected;
         self.logs.info("node.knock.rejected", &[("knock_id", json!(knock_id))]);
         Ok(())

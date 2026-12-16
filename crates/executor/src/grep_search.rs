@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -29,6 +29,10 @@ const MAX_GREP_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_LINE_SUBMATCHES: usize = 100;
 /// grep 独立搜索超时（30 秒），在 `resolve_rg()` 返回后启动计时
 const DEFAULT_GREP_TIMEOUT_MS: u64 = 30_000;
+/// grep 超时上限（5 分钟），防止极端值导致超时计算溢出
+const MAX_GREP_TIMEOUT_MS: u64 = 300_000;
+/// 单条 `rg --json` 输出行的最大读取字节数（4 MiB），防止超长单行触发内存 DoS
+const MAX_RG_JSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn default_grep_hidden() -> bool {
     true
@@ -67,6 +71,10 @@ pub struct GrepRequest {
 }
 
 pub fn run_grep(request: &GrepRequest) -> Value {
+    run_grep_inner(request, false)
+}
+
+fn run_grep_inner(request: &GrepRequest, force_immediate_timeout: bool) -> Value {
     let id = Some(request.id);
     // 只拦全空白，pattern 原样下发：首尾空格是合法正则语义，trim 会改语义
     if request.pattern.trim().is_empty() {
@@ -137,17 +145,24 @@ pub fn run_grep(request: &GrepRequest) -> Value {
     let stdout = child.stdout.take().expect("stdout 已声明为 piped");
     let stderr_stream = child.stderr.take().expect("stderr 已声明为 piped");
     let child_arc = Arc::new(Mutex::new(child));
-    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_GREP_TIMEOUT_MS);
+    let timeout_ms = request
+        .timeout_ms
+        .unwrap_or(DEFAULT_GREP_TIMEOUT_MS)
+        .clamp(1, MAX_GREP_TIMEOUT_MS);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(Instant::now);
     let timed_out = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let watchdog_child = Arc::clone(&child_arc);
     let watchdog_timed_out = Arc::clone(&timed_out);
     let watchdog_handle = thread::spawn(move || {
-        let expired = if timeout_ms == 0 {
+        let expired = if force_immediate_timeout {
             true
         } else {
+            let wait = deadline.saturating_duration_since(Instant::now());
             matches!(
-                done_rx.recv_timeout(Duration::from_millis(timeout_ms)),
+                done_rx.recv_timeout(wait),
                 Err(mpsc::RecvTimeoutError::Timeout)
             )
         };
@@ -189,10 +204,10 @@ pub fn run_grep(request: &GrepRequest) -> Value {
         if timed_out.load(Ordering::Acquire) {
             break;
         }
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        match read_bounded_line(&mut reader, &mut raw, MAX_RG_JSON_LINE_BYTES) {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::OversizedSkipped) => continue,
+            Ok(BoundedLine::Line) => {}
         }
         let line = String::from_utf8_lossy(&raw);
         let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
@@ -341,6 +356,70 @@ pub fn run_grep(request: &GrepRequest) -> Value {
             "truncated": truncated,
             "truncated_by_bytes": truncated_by_bytes,
         }),
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    OversizedSkipped,
+}
+
+/// 按单行上限读取一行（含 `\n`）；若单行超过 `max_bytes`，丢弃该行剩余字节直至换行符，避免超长 JSON 行触发内存 DoS。
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                return Ok(BoundedLine::Line);
+            }
+            reader.consume(take);
+            buf.clear();
+            return Ok(BoundedLine::OversizedSkipped);
+        }
+        let len = available.len();
+        if buf.len() + len <= max_bytes {
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        } else {
+            reader.consume(len);
+            buf.clear();
+            loop {
+                let tail = match reader.fill_buf() {
+                    Ok(slice) => slice,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                };
+                if tail.is_empty() {
+                    return Ok(BoundedLine::OversizedSkipped);
+                }
+                if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    return Ok(BoundedLine::OversizedSkipped);
+                }
+                let n = tail.len();
+                reader.consume(n);
+            }
+        }
     }
 }
 
@@ -535,9 +614,9 @@ mod tests {
             output_mode: GrepOutputMode::Content,
             context: 0,
             max_results: 100,
-            timeout_ms: Some(0),
+            timeout_ms: Some(1),
         };
-        let resp = run_grep(&req);
+        let resp = run_grep_inner(&req, true);
         assert_eq!(resp["ok"], json!(false));
         let err = resp["error"].as_str().unwrap();
         assert!(err.contains("超时"), "实际: {err}");

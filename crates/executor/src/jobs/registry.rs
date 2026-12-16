@@ -82,7 +82,9 @@ impl JobRegistry {
             Ok(pair) => pair,
             Err(response) => return response,
         };
-        if let Err(response) = self.check_running_capacity(Some(request.id)) {
+        if let Err(response) =
+            self.check_running_capacity(Some(request.id), request.scope.as_deref())
+        {
             return response;
         }
         let spawned =
@@ -93,10 +95,15 @@ impl JobRegistry {
         self.register_spawned_job(request.id, spawned)
     }
 
-    fn format_running_jobs_list(&self) -> String {
+    fn format_running_jobs_list(&self, scope: Option<&str>) -> String {
+        let filter_scope = normalize_scope(scope);
         let mut running: Vec<(u64, u64, String)> = self
             .jobs
             .iter()
+            .filter(|(_, job)| match filter_scope {
+                Some(req_scope) => job.scope.as_deref() == Some(req_scope),
+                None => true,
+            })
             .filter_map(|(&id, job)| {
                 let state = job.state.lock().expect("任务状态锁不应中毒");
                 if matches!(*state, JobState::Running) {
@@ -124,10 +131,14 @@ impl JobRegistry {
             .join("\n")
     }
 
-    pub(super) fn check_running_capacity(&mut self, id: Option<u64>) -> Result<(), Value> {
+    pub(super) fn check_running_capacity(
+        &mut self,
+        id: Option<u64>,
+        scope: Option<&str>,
+    ) -> Result<(), Value> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
-            let active_list = self.format_running_jobs_list();
+            let active_list = self.format_running_jobs_list(scope);
             let detail = if active_list.is_empty() {
                 String::new()
             } else {
@@ -181,7 +192,7 @@ impl JobRegistry {
     ) -> Result<String, (Child, JobGuard, String)> {
         self.reconcile_finished();
         if self.running_count() >= self.max_running_jobs {
-            let running_summary = self.format_running_jobs_list();
+            let running_summary = self.format_running_jobs_list(promoted.scope.as_deref());
             return Err((promoted.child, promoted.job_guard, running_summary));
         }
         self.next_id += 1;

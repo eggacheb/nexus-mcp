@@ -21,7 +21,51 @@ use super::types::{ConnectedNode, HEARTBEAT_INTERVAL_SECS, NodeHub, PendingRpc};
 const WS_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_OUTBOUND_QUEUE_CAP: usize = 256;
+const MAX_PRE_HELLO_WS_CONNS: usize = 64;
 pub(super) const MAX_META_FIELD_CHARS: usize = 128;
+
+struct PreHelloConnGuard {
+    counter: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl PreHelloConnGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                        released: false,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PreHelloConnGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// 截断并剥离控制字符，防止恶意或异常节点上报超大元信息撑大配置文件。
 pub(super) fn sanitize_meta_field(raw: &str, max_chars: usize) -> String {
@@ -115,10 +159,22 @@ impl NodeHub {
                 &json!({ "error": "节点鉴权失败：无效的 node_token" }),
             );
         };
+        let Some(pre_hello_guard) =
+            PreHelloConnGuard::try_acquire(&self.pre_hello_conns, MAX_PRE_HELLO_WS_CONNS)
+        else {
+            self.logs
+                .warn("node.ws.pre_hello_cap", &[("ip", json!(client_ip))]);
+            return json_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "待握手节点连接数已达上限，请稍后再试" }),
+            );
+        };
         let hub = Arc::clone(self);
         ws.max_message_size(WS_MAX_MESSAGE_BYTES)
             .max_frame_size(WS_MAX_FRAME_BYTES)
-            .on_upgrade(move |socket| hub.run_ws_connection(socket, node_cfg, remote_ip))
+            .on_upgrade(move |socket| {
+                hub.run_ws_connection(socket, node_cfg, remote_ip, pre_hello_guard)
+            })
     }
 
     async fn run_ws_connection(
@@ -126,6 +182,7 @@ impl NodeHub {
         socket: WebSocket,
         initial_cfg: NodeConfig,
         remote_ip: Option<String>,
+        mut pre_hello_guard: PreHelloConnGuard,
     ) {
         let (mut ws_sink, mut ws_source) = socket.split();
 
@@ -146,6 +203,7 @@ impl NodeHub {
         else {
             return;
         };
+        pre_hello_guard.release();
 
         let hostname = sanitize_meta_field(&hostname, MAX_META_FIELD_CHARS);
         let os = sanitize_meta_field(&os, MAX_META_FIELD_CHARS);
@@ -159,20 +217,32 @@ impl NodeHub {
         let (out_tx, mut out_rx) = mpsc::channel::<HubToNodeFrame>(WS_OUTBOUND_QUEUE_CAP);
         let (close_tx, mut close_rx) = watch::channel(false);
 
-        // 读取最新节点白名单并回写节点元信息
+        // 读取最新节点白名单；仅在元信息变化时落盘，避免每次重连都重写 config.json
         let (label, restricted, grants) = {
-            let _write_lock = self.config_write_lock.lock().await;
-            let mut cfg = self.config.write().await;
-            let Some(n) = cfg.nodes.get_mut(&node_id) else {
-                return;
+            let mut need_save = false;
+            let snapshot = {
+                let mut cfg = self.config.write().await;
+                let Some(n) = cfg.nodes.get_mut(&node_id) else {
+                    return;
+                };
+                n.last_seen_at = Some(now);
+                let meta_changed = n.hostname.as_deref() != Some(hostname.as_str())
+                    || n.os.as_deref() != Some(os.as_str())
+                    || n.arch.as_deref() != Some(arch.as_str());
+                if meta_changed {
+                    n.hostname = Some(hostname.clone());
+                    n.os = Some(os.clone());
+                    n.arch = Some(arch.clone());
+                    need_save = true;
+                }
+                (n.label.clone(), n.restricted, n.grants.clone())
             };
-            n.last_seen_at = Some(now);
-            n.hostname = Some(hostname.clone());
-            n.os = Some(os.clone());
-            n.arch = Some(arch.clone());
-            let out = (n.label.clone(), n.restricted, n.grants.clone());
-            let _ = save_config_to_path(&self.config_path, &cfg);
-            out
+            if need_save {
+                let _write_lock = self.config_write_lock.lock().await;
+                let cfg = self.config.read().await;
+                let _ = save_config_to_path(&self.config_path, &cfg);
+            }
+            snapshot
         };
 
         let _ = out_tx.try_send(HubToNodeFrame::HelloAck {

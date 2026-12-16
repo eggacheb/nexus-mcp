@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -10,7 +11,78 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+pub const PANEL_TOKEN_FILE_NAME: &str = ".panel-token";
 const HTTP_SCHEME: &str = concat!("ht", "tp://");
+
+/// 从数据目录读取本地管理面板鉴权令牌（`.panel-token`）。
+pub fn read_panel_token(data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(PANEL_TOKEN_FILE_NAME)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn validate_method(method: &str) -> io::Result<&'static str> {
+    if method.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "不支持的 HTTP 方法",
+        ));
+    }
+    match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok("GET"),
+        "POST" => Ok("POST"),
+        "PUT" => Ok("PUT"),
+        "DELETE" => Ok("DELETE"),
+        "PATCH" => Ok("PATCH"),
+        "HEAD" => Ok("HEAD"),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "不支持的 HTTP 方法",
+        )),
+    }
+}
+
+fn validate_path(path: &str) -> io::Result<&str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "非法的 HTTP 请求路径",
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('\\')
+        || trimmed.contains('#')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP 请求路径包含非法字符",
+        ));
+    }
+    let path_only = trimmed.split('?').next().unwrap_or(trimmed);
+    if path_only.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP 请求路径不允许路径穿越段",
+        ));
+    }
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP 请求路径不允许编码穿越序列",
+        ));
+    }
+    Ok(trimmed)
+}
 
 pub fn request(
     port: u16,
@@ -19,27 +91,46 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> io::Result<HttpResponse> {
+    request_with_token(port, method, path, body, None, timeout)
+}
+
+pub fn request_with_token(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    panel_token: Option<&str>,
+    timeout: Duration,
+) -> io::Result<HttpResponse> {
+    let upper = validate_method(method)?;
+    let clean_path = validate_path(path)?;
+
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
-    let upper = method.trim().to_ascii_uppercase();
     let is_mutating = upper != "GET" && upper != "HEAD";
     let origin_header = if is_mutating {
         format!("Origin: {HTTP_SCHEME}127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n")
     } else {
         String::new()
     };
+    let token_header = match panel_token.map(str::trim) {
+        Some(tok) if !tok.is_empty() && !tok.bytes().any(|b| b < 0x20 || b == 0x7f) => {
+            format!("X-Nexus-Panel-Token: {tok}\r\n")
+        }
+        _ => String::new(),
+    };
 
     let req = if let Some(payload) = body {
         format!(
-            "{upper} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{upper} {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}{token_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
         format!(
-            "{upper} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}Connection: close\r\n\r\n"
+            "{upper} {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}{token_header}Connection: close\r\n\r\n"
         )
     };
 
@@ -99,6 +190,15 @@ pub fn get(port: u16, path: &str, timeout: Duration) -> io::Result<HttpResponse>
     request(port, "GET", path, None, timeout)
 }
 
+pub fn get_with_token(
+    port: u16,
+    path: &str,
+    panel_token: Option<&str>,
+    timeout: Duration,
+) -> io::Result<HttpResponse> {
+    request_with_token(port, "GET", path, None, panel_token, timeout)
+}
+
 pub fn post_json(
     port: u16,
     path: &str,
@@ -106,6 +206,16 @@ pub fn post_json(
     timeout: Duration,
 ) -> io::Result<HttpResponse> {
     request(port, "POST", path, Some(json_body), timeout)
+}
+
+pub fn post_json_with_token(
+    port: u16,
+    path: &str,
+    json_body: &str,
+    panel_token: Option<&str>,
+    timeout: Duration,
+) -> io::Result<HttpResponse> {
+    request_with_token(port, "POST", path, Some(json_body), panel_token, timeout)
 }
 
 #[cfg(test)]
@@ -130,5 +240,22 @@ mod tests {
 
         let decoded = decode_chunked_bytes(&raw);
         assert_eq!(String::from_utf8(decoded).unwrap(), text);
+    }
+
+    #[test]
+    fn validate_method_and_path_block_smuggling_and_traversal() {
+        assert_eq!(validate_method("get").unwrap(), "GET");
+        assert_eq!(validate_method("POST").unwrap(), "POST");
+        assert!(validate_method("TRACE").is_err());
+        assert!(validate_method("GET / HTTP/1.1\r\n").is_err());
+
+        assert_eq!(validate_path("/api/status").unwrap(), "/api/status");
+        assert_eq!(validate_path("/health").unwrap(), "/health");
+        assert!(validate_path("/api/status HTTP/1.1\r\nX: 1").is_err());
+        assert!(validate_path("/api/foo\r\nbar").is_err());
+        assert!(validate_path("/api/foo\\bar").is_err());
+        assert!(validate_path("/api/../health").is_err());
+        assert!(validate_path("/api/%2e%2e/health").is_err());
+        assert!(validate_path("//evil.com/api/status").is_err());
     }
 }

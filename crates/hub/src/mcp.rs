@@ -160,33 +160,6 @@ fn extract_initialize_client_name(parsed: &Value) -> Option<String> {
     }
 }
 
-/// 阶段 ⑦：无凭据已知 `Mcp-Session-Id` 的 `DELETE /mcp` 兼容收尾（使用 `close_session` 保留历史子代理与调用记录）。
-pub async fn try_unauthenticated_delete(
-    deps: &McpDispatchDeps,
-    method: &Method,
-    headers: &HeaderMap,
-) -> Option<Response> {
-    if *method != Method::DELETE || headers.contains_key(header::AUTHORIZATION) {
-        return None;
-    }
-    let cfg = deps.config.read().await;
-    if cfg.token.is_empty() {
-        return None;
-    }
-    let secrets = crate::panel::collect_config_secrets(&cfg);
-    drop(cfg);
-
-    let sid = extract_session_id(headers)?;
-    if deps.sessions.close_session(&sid) {
-        deps.tool_calls.abort_session(&sid, "会话已结束", &secrets);
-        let mut resp = StatusCode::OK.into_response();
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return Some(resp);
-    }
-    None
-}
-
 /// 处理通过鉴权后的 `/mcp` 请求（`POST` / `GET` / `DELETE`）。
 pub async fn handle_authenticated_mcp(
     deps: &McpDispatchDeps,

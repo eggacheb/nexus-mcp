@@ -22,7 +22,9 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
     };
     let output_dir = {
         let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-        if let Err(response) = reg.check_running_capacity(Some(request.id)) {
+        if let Err(response) =
+            reg.check_running_capacity(Some(request.id), request.scope.as_deref())
+        {
             return response;
         }
         reg.output_dir.clone()
@@ -33,7 +35,7 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
             Err(response) => return response,
         };
     let mut reg = registry().lock().expect("任务注册表锁不应中毒");
-    if let Err(response) = reg.check_running_capacity(Some(request.id)) {
+    if let Err(response) = reg.check_running_capacity(Some(request.id), request.scope.as_deref()) {
         drop(reg);
         if !terminate_job_guard(&spawned.job_guard) {
             crate::shell_ops::kill_process_tree(&mut spawned.child);
@@ -162,7 +164,9 @@ pub(super) fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_
         }
     };
 
-    let max_bytes = request.max_output_bytes.max(1) as usize;
+    let max_bytes = request
+        .max_output_bytes
+        .clamp(1, crate::shell_ops::MAX_OUTPUT_BYTES_CAP as u64) as usize;
     let offset = request.offset.unwrap_or(0);
     let slice = job
         .sink

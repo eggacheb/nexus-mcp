@@ -37,10 +37,12 @@ pub fn sha256_hex(value: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// 等长常量时间字符串比较。
+/// 常量时间字符串比较（先对双端做 SHA-256 摘要，避免长度差异泄露时序信息）。
 pub fn safe_equal(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
+    let ha = sha256_hex(a);
+    let hb = sha256_hex(b);
+    let ab = ha.as_bytes();
+    let bb = hb.as_bytes();
     if ab.len() != bb.len() {
         return false;
     }
@@ -71,6 +73,9 @@ pub(super) fn is_allowed_redirect_uri(uri: &str) -> bool {
         return false;
     };
     if parsed.fragment().is_some() {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     if parsed.scheme() == "https" {

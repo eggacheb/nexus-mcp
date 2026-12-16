@@ -30,6 +30,7 @@ pub use web_meta::{
 pub(super) const IDLE_SESSION_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const RECENT_ACTIVE_MS: u64 = 5 * 60 * 1000;
+pub(super) const MAX_ACTIVE_SESSIONS: usize = 256;
 pub(super) const MAX_PERSISTED_SESSIONS: usize = 800;
 pub(super) const SESSION_TOUCH_PERSIST_MS: u64 = 30_000;
 pub(super) const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
@@ -226,6 +227,18 @@ impl SessionRegistry {
                 },
             );
         }
+        if persisted.len() > MAX_PERSISTED_SESSIONS {
+            let mut entries: Vec<(String, PersistedSessionRecord)> = persisted.drain().collect();
+            entries.sort_by(|a, b| {
+                b.1.pinned
+                    .cmp(&a.1.pinned)
+                    .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
+            });
+            for (sid, rec) in entries.into_iter().take(MAX_PERSISTED_SESSIONS) {
+                persisted.insert(sid, rec);
+            }
+            last_persisted_at.retain(|k, _| persisted.contains_key(k));
+        }
         Self {
             booted_at_ms: now,
             store_path: None,
@@ -290,6 +303,8 @@ impl SessionRegistry {
             meta: initial_meta,
         };
         guard.persisted.insert(sid.clone(), rec.clone());
+        self.enforce_active_bound_locked(&mut guard, Some(&sid));
+        self.enforce_persisted_bound_locked(&mut guard, Some(&sid));
         self.sync_single_record_locked(&mut guard, &sid, &rec, true);
         sid
     }

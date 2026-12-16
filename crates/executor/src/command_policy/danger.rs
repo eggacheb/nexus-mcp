@@ -200,6 +200,22 @@ pub(super) fn builtin_ask(
             executable: lower,
             why: "该命令会按名称或 PID 强制终止宿主进程。",
         }),
+        "eval"
+        | "source"
+        | "."
+        | "coproc"
+        | "iex"
+        | "icm"
+        | "saps"
+        | "start"
+        | "invoke-expression"
+        | "invoke-command"
+        | "start-process" => Some(BuiltinAskMatch {
+            rule: "动态/间接命令执行",
+            grant_key: "builtin:dynamic_exec",
+            executable: lower,
+            why: "该内置命令或 cmdlet 会动态执行脚本或外部进程，无法在执行前静态审计内部操作，需客户端确认后执行。",
+        }),
         _ => None,
     }
 }

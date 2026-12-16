@@ -1,4 +1,4 @@
-use super::{MAX_WRAPPER_DEPTH, Segment};
+use super::{MAX_WRAPPER_DEPTH, Segment, TargetPlatform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellKind {
@@ -19,6 +19,7 @@ impl ShellKind {
 
 pub(super) struct SegmentCollector<'a> {
     pub(super) shell: ShellKind,
+    pub(super) platform: TargetPlatform,
     pub(super) out: &'a mut Vec<Segment>,
 }
 
@@ -40,7 +41,9 @@ impl<'a> SegmentCollector<'a> {
             }
             match chars[i] {
                 '(' => {
-                    let (body, end) = extract_delimited(&chars, i + 1, '(', ')', "括号未闭合")?;
+                    let is_pwsh = self.shell == ShellKind::Pwsh;
+                    let (body, end) =
+                        extract_delimited(&chars, i + 1, '(', ')', "括号未闭合", is_pwsh)?;
                     if self.shell != ShellKind::Pwsh && is_trailing_array_assignment(&current) {
                         // bash 数组赋值 VAR=(a b $(cmd))：元素本身不是命令，只递归扫描内部的命令替换
                         let before_last = current
@@ -82,7 +85,8 @@ impl<'a> SegmentCollector<'a> {
                     let before_block = strip_pwsh_block_prefix(&current);
                     self.flush_segment(before_block, depth)?;
                     current.clear();
-                    let (body, end) = extract_delimited(&chars, i + 1, '{', '}', "花括号未闭合")?;
+                    let (body, end) =
+                        extract_delimited(&chars, i + 1, '{', '}', "花括号未闭合", true)?;
                     self.collect_segments(&body, depth + 1)?;
                     i = end;
                 }
@@ -129,33 +133,58 @@ impl<'a> SegmentCollector<'a> {
         i: usize,
         depth: usize,
     ) -> Result<Option<usize>, String> {
+        let is_pwsh = self.shell == ShellKind::Pwsh;
         match chars[i] {
             '\'' => {
-                let end = find_closing(chars, i + 1, '\'')?;
+                let end = find_closing(chars, i + 1, '\'', is_pwsh)?;
                 Ok(Some(end + 1))
             }
             '"' => {
                 let mut j = i + 1;
                 let mut closed = false;
                 while j < chars.len() {
-                    match chars[j] {
-                        '\\' if j + 1 < chars.len() => j += 2,
-                        '"' => {
-                            closed = true;
-                            break;
+                    if is_pwsh {
+                        match chars[j] {
+                            '`' if j + 1 < chars.len() => j += 2,
+                            '"' if chars.get(j + 1) == Some(&'"') => j += 2,
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            '$' if j + 1 < chars.len() && chars[j + 1] == '(' => {
+                                let (body, end) =
+                                    extract_delimited(chars, j + 2, '(', ')', "括号未闭合", true)?;
+                                self.collect_segments(&body, depth + 1)?;
+                                j = end;
+                            }
+                            _ => j += 1,
                         }
-                        '$' if j + 1 < chars.len() && chars[j + 1] == '(' => {
-                            let (body, end) =
-                                extract_delimited(chars, j + 2, '(', ')', "括号未闭合")?;
-                            self.collect_segments(&body, depth + 1)?;
-                            j = end;
+                    } else {
+                        match chars[j] {
+                            '\\' if j + 1 < chars.len() => j += 2,
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            '$' if j + 1 < chars.len() && chars[j + 1] == '(' => {
+                                let (body, end) = extract_delimited(
+                                    chars,
+                                    j + 2,
+                                    '(',
+                                    ')',
+                                    "括号未闭合",
+                                    false,
+                                )?;
+                                self.collect_segments(&body, depth + 1)?;
+                                j = end;
+                            }
+                            '`' => {
+                                let (body, end) = extract_backtick(chars, j + 1)?;
+                                self.collect_segments(&body, depth + 1)?;
+                                j = end;
+                            }
+                            _ => j += 1,
                         }
-                        '`' if self.shell != ShellKind::Pwsh => {
-                            let (body, end) = extract_backtick(chars, j + 1)?;
-                            self.collect_segments(&body, depth + 1)?;
-                            j = end;
-                        }
-                        _ => j += 1,
                     }
                 }
                 if !closed {
@@ -163,19 +192,21 @@ impl<'a> SegmentCollector<'a> {
                 }
                 Ok(Some(j + 1))
             }
-            '\\' if i + 1 < chars.len() => Ok(Some(i + 2)),
+            '`' if is_pwsh && i + 1 < chars.len() => Ok(Some(i + 2)),
+            '\\' if !is_pwsh && i + 1 < chars.len() => Ok(Some(i + 2)),
             '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
-                let (body, end) = extract_delimited(chars, i + 2, '(', ')', "括号未闭合")?;
+                let (body, end) =
+                    extract_delimited(chars, i + 2, '(', ')', "括号未闭合", is_pwsh)?;
                 self.collect_segments(&body, depth + 1)?;
                 Ok(Some(end))
             }
-            '`' if self.shell != ShellKind::Pwsh => {
+            '`' if !is_pwsh => {
                 let (body, end) = extract_backtick(chars, i + 1)?;
                 self.collect_segments(&body, depth + 1)?;
                 Ok(Some(end))
             }
-            '<' | '>' if i + 1 < chars.len() && chars[i + 1] == '(' => {
-                let (body, end) = extract_delimited(chars, i + 2, '(', ')', "括号未闭合")?;
+            '<' | '>' if !is_pwsh && i + 1 < chars.len() && chars[i + 1] == '(' => {
+                let (body, end) = extract_delimited(chars, i + 2, '(', ')', "括号未闭合", false)?;
                 self.collect_segments(&body, depth + 1)?;
                 Ok(Some(end))
             }
@@ -183,13 +214,17 @@ impl<'a> SegmentCollector<'a> {
         }
     }
 
-    /// 处理一个顶层片段：shlex 分词 → wrapper/控制流前导词剥离 → 动态命令名检查 → 收集。
+    /// 处理一个顶层片段：按 shell 分词 → wrapper/控制流前导词剥离 → 动态命令名/通配符检查 → 收集。
     fn flush_segment(&mut self, piece: &str, depth: usize) -> Result<(), String> {
         let trimmed = piece.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
-        let words = shlex::split(trimmed).ok_or_else(|| "引号未闭合".to_string())?;
+        let words = if self.shell == ShellKind::Pwsh {
+            split_pwsh_words(trimmed)?
+        } else {
+            shlex::split(trimmed).ok_or_else(|| "引号未闭合".to_string())?
+        };
         if words.is_empty() {
             return Ok(());
         }
@@ -209,10 +244,18 @@ impl<'a> SegmentCollector<'a> {
         let Some(first) = words.first() else {
             return Ok(());
         };
-        if first.contains('$') || first.contains('`') {
-            return Err(format!("命令名含变量或命令替换（{first}），无法判定将要执行什么"));
+        if first.contains('$')
+            || first.contains('`')
+            || first.contains('*')
+            || first.contains('?')
+            || first.contains('[')
+            || (self.shell != ShellKind::Pwsh && first.contains('{'))
+        {
+            return Err(format!(
+                "命令名含变量、命令替换、花括号展开或通配符（{first}），无法判定将要执行什么"
+            ));
         }
-        self.out.push(Segment { words });
+        self.out.push(Segment::new(words));
         Ok(())
     }
 }
@@ -311,16 +354,126 @@ fn separator_end(chars: &[char], i: usize) -> usize {
     }
 }
 
+/// PowerShell 词法分词器：反引号 `` ` `` 为转义符，`\` 保持字面字符，单引号支持 `''` 转义，双引号支持 `` ` `` 与 `""` 转义。
+fn split_pwsh_words(input: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut words = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut buf = String::new();
+        while i < len && !chars[i].is_whitespace() {
+            match chars[i] {
+                '\'' => {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if chars[i] == '\'' {
+                            if i + 1 < len && chars[i + 1] == '\'' {
+                                buf.push('\'');
+                                i += 2;
+                                continue;
+                            }
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        buf.push(chars[i]);
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("引号未闭合".to_string());
+                    }
+                }
+                '"' => {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if chars[i] == '`' && i + 1 < len {
+                            buf.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i] == '"' {
+                            if i + 1 < len && chars[i + 1] == '"' {
+                                buf.push('"');
+                                i += 2;
+                                continue;
+                            }
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        buf.push(chars[i]);
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("引号未闭合".to_string());
+                    }
+                }
+                '`' => {
+                    if i + 1 < len {
+                        buf.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                ch => {
+                    buf.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        words.push(buf);
+    }
+    Ok(words)
+}
+
 /// 从 from 开始找配对的闭引号，找不到报未闭合。
-fn find_closing(chars: &[char], from: usize, quote: char) -> Result<usize, String> {
+fn find_closing(
+    chars: &[char],
+    from: usize,
+    quote: char,
+    is_pwsh: bool,
+) -> Result<usize, String> {
     let mut j = from;
     while j < chars.len() {
-        if quote == '"' && chars[j] == '\\' {
-            j += 2;
-            continue;
-        }
-        if chars[j] == quote {
-            return Ok(j);
+        if is_pwsh {
+            if quote == '\'' && chars[j] == '\'' {
+                if chars.get(j + 1) == Some(&'\'') {
+                    j += 2;
+                    continue;
+                }
+                return Ok(j);
+            }
+            if quote == '"' {
+                if chars[j] == '`' && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '"' {
+                    if chars.get(j + 1) == Some(&'"') {
+                        j += 2;
+                        continue;
+                    }
+                    return Ok(j);
+                }
+            }
+        } else {
+            if quote == '"' && chars[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if chars[j] == quote {
+                return Ok(j);
+            }
         }
         j += 1;
     }
@@ -335,20 +488,24 @@ fn extract_delimited(
     open: char,
     close: char,
     unclosed_reason: &'static str,
+    is_pwsh: bool,
 ) -> Result<(String, usize), String> {
     let mut depth = 1usize;
     let mut j = from;
     while j < chars.len() {
         match chars[j] {
-            '\\' if j + 1 < chars.len() => {
+            '`' if is_pwsh && j + 1 < chars.len() => {
+                j += 2;
+            }
+            '\\' if !is_pwsh && j + 1 < chars.len() => {
                 j += 2;
             }
             '\'' => {
-                let end = find_closing(chars, j + 1, '\'')?;
+                let end = find_closing(chars, j + 1, '\'', is_pwsh)?;
                 j = end + 1;
             }
             '"' => {
-                let end = find_closing(chars, j + 1, '"')?;
+                let end = find_closing(chars, j + 1, '"', is_pwsh)?;
                 j = end + 1;
             }
             ch if ch == open => {

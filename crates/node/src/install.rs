@@ -8,9 +8,9 @@ use std::time::Duration;
 use crate::{NodeCredentials, save_node_credentials};
 
 pub use crate::lan_knock::{
-    DISCOVERY_PORT, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC, detect_pair_code_from_clipboard,
-    discover_lan_hub, discover_lan_hub_on_port, extract_pair_code_from_text,
-    prompt_interactive_pair_input,
+    DISCOVERY_PORT, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC, confirm_auto_discovered_target,
+    detect_pair_code_from_clipboard, discover_lan_hub, discover_lan_hub_on_port,
+    extract_pair_code_from_text, prompt_interactive_pair_input,
 };
 
 #[cfg(windows)]

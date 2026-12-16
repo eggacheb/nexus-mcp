@@ -27,6 +27,7 @@ fn unwrap_and_expand_child_words(
     let stripped = {
         let collector = SegmentCollector {
             shell: outer_shell,
+            platform,
             out: &mut wrapper_extras,
         };
         collector.strip_wrappers(raw_words, depth + 1)?
@@ -35,13 +36,20 @@ fn unwrap_and_expand_child_words(
         expand_one_segment(extra, outer_shell, platform, depth + 1, out)?;
     }
     if let Some(head) = stripped.first() {
-        if head.contains('$') || head.contains('`') || head.contains('%') {
+        if head.contains('$')
+            || head.contains('`')
+            || head.contains('%')
+            || head.contains('*')
+            || head.contains('?')
+            || head.contains('[')
+            || (outer_shell != ShellKind::Pwsh && head.contains('{'))
+        {
             return Err(format!(
-                "{context_label} 目标命令含动态展开（{head}），无法安全判定将要执行什么"
+                "{context_label} 目标命令含动态展开或通配符（{head}），无法安全判定将要执行什么"
             ));
         }
         expand_one_segment(
-            Segment { words: stripped },
+            Segment::new(stripped),
             outer_shell,
             platform,
             depth + 1,
@@ -53,7 +61,7 @@ fn unwrap_and_expand_child_words(
 
 #[allow(clippy::only_used_in_recursion)]
 fn expand_one_segment(
-    seg: Segment,
+    mut seg: Segment,
     outer_shell: ShellKind,
     platform: TargetPlatform,
     depth: usize,
@@ -71,11 +79,18 @@ fn expand_one_segment(
 
     match exec_lower.as_str() {
         "bash" | "sh" | "zsh" | "dash" | "ksh" => {
-            if let Some(script) = extract_posix_c_script(&seg.words[1..])? {
+            let (script_opt, has_rcfile) = extract_posix_c_script(&seg.words[1..])?;
+            if has_rcfile {
+                seg.uninspectable_reason = Some(format!(
+                    "{exec_lower} 携带 --rcfile/--init-file 启动脚本参数，无法静态审计初始化文件内容，需客户端确认后执行。"
+                ));
+            }
+            if let Some(script) = script_opt {
                 out.push(seg);
                 let mut inner = Vec::new();
                 let mut collector = SegmentCollector {
                     shell: ShellKind::GitBash,
+                    platform,
                     out: &mut inner,
                 };
                 collector.collect_segments(&script, depth)?;
@@ -84,6 +99,11 @@ fn expand_one_segment(
                 }
                 return Ok(());
             }
+            if seg.uninspectable_reason.is_none() {
+                seg.uninspectable_reason = Some(format!(
+                    "{exec_lower} 未携带 -c 显式脚本参数（可能从 stdin/heredoc 或脚本文件读取命令），无法静态审计内部操作，需客户端确认后执行。"
+                ));
+            }
         }
         "pwsh" | "powershell" => {
             if let Some(script) = extract_pwsh_script(&seg.words[1..])? {
@@ -91,6 +111,7 @@ fn expand_one_segment(
                 let mut inner = Vec::new();
                 let mut collector = SegmentCollector {
                     shell: ShellKind::Pwsh,
+                    platform,
                     out: &mut inner,
                 };
                 collector.collect_segments(&script, depth)?;
@@ -99,6 +120,9 @@ fn expand_one_segment(
                 }
                 return Ok(());
             }
+            seg.uninspectable_reason = Some(format!(
+                "{exec_lower} 未携带 -Command 显式脚本参数（可能从 stdin 或 -File 脚本文件读取命令），无法静态审计内部操作，需客户端确认后执行。"
+            ));
         }
         "cmd" => {
             if let Some(children) = extract_cmd_segments(&seg.words[1..])? {
@@ -115,6 +139,10 @@ fn expand_one_segment(
                 }
                 return Ok(());
             }
+            seg.uninspectable_reason = Some(
+                "cmd 未携带 /c 或 /k 显式命令参数（可能从 stdin/管道读取命令），无法静态审计内部操作，需客户端确认后执行。"
+                    .to_string(),
+            );
         }
         "xargs" => {
             if let Some(child_words) = extract_xargs_command(&seg.words[1..])? {
@@ -152,45 +180,49 @@ fn expand_one_segment(
     Ok(())
 }
 
-fn extract_posix_c_script(args: &[String]) -> Result<Option<String>, String> {
+fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), String> {
     let mut i = 0usize;
+    let mut has_rcfile = false;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            return Ok(None);
+            return Ok((None, has_rcfile));
         }
         if arg == "-c" || arg == "--command" {
             let Some(script) = args.get(i + 1) else {
                 return Err("shell -c 缺少脚本参数".to_string());
             };
-            return Ok(Some(script.clone()));
+            return Ok((Some(script.clone()), has_rcfile));
         }
         if let Some(inline_cmd) = arg.strip_prefix("--command=") {
-            return Ok(Some(inline_cmd.to_string()));
+            return Ok((Some(inline_cmd.to_string()), has_rcfile));
         }
         if matches!(arg.as_str(), "--rcfile" | "--init-file") {
             if i + 1 >= args.len() {
                 return Err(format!("shell {arg} 缺少文件参数"));
             }
+            has_rcfile = true;
             i += 2;
             continue;
         }
         if arg.starts_with("--") {
-            if arg.starts_with("--rcfile=")
-                || arg.starts_with("--init-file=")
-                || matches!(
-                    arg.as_str(),
-                    "--norc"
-                        | "--noprofile"
-                        | "--posix"
-                        | "--login"
-                        | "--restricted"
-                        | "--verbose"
-                        | "--noediting"
-                        | "--debugger"
-                        | "--dump-strings"
-                )
-            {
+            if arg.starts_with("--rcfile=") || arg.starts_with("--init-file=") {
+                has_rcfile = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "--norc"
+                    | "--noprofile"
+                    | "--posix"
+                    | "--login"
+                    | "--restricted"
+                    | "--verbose"
+                    | "--noediting"
+                    | "--debugger"
+                    | "--dump-strings"
+            ) {
                 i += 1;
                 continue;
             }
@@ -215,12 +247,12 @@ fn extract_posix_c_script(args: &[String]) -> Result<Option<String>, String> {
                 if ch == 'c' {
                     let attached = &short[byte_idx + ch.len_utf8()..];
                     if !attached.is_empty() {
-                        return Ok(Some(attached.to_string()));
+                        return Ok((Some(attached.to_string()), has_rcfile));
                     }
                     let Some(script) = args.get(i + 1) else {
                         return Err(format!("shell {arg} 缺少脚本参数"));
                     };
-                    return Ok(Some(script.clone()));
+                    return Ok((Some(script.clone()), has_rcfile));
                 }
                 if ch == 'o' || ch == 'O' {
                     let attached = &short[byte_idx + ch.len_utf8()..];
@@ -238,7 +270,7 @@ fn extract_posix_c_script(args: &[String]) -> Result<Option<String>, String> {
         }
         break;
     }
-    Ok(None)
+    Ok((None, has_rcfile))
 }
 
 fn is_pwsh_prefix_of(flag: &str, min_prefix: &str, full: &str) -> bool {
@@ -423,7 +455,7 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
                     "cmd 子命令含动态变量展开（{first}），无法安全判定将要执行什么"
                 ));
             }
-            out.push(Segment { words });
+            out.push(Segment::new(words));
         }
     }
     Ok(Some(out))
@@ -475,16 +507,14 @@ fn extract_xargs_command(args: &[String]) -> Result<Option<Vec<String>>, String>
                 i += 1;
                 continue;
             }
+            // 注意：GNU xargs 的 --replace / --eof / --max-lines 仅接受内联 `=` 可选参数，不得吞掉后续独立词（否则会跳过真实子命令）
             if matches!(
                 arg.as_str(),
                 "--max-args"
-                    | "--max-lines"
-                    | "--replace"
                     | "--max-procs"
                     | "--max-chars"
                     | "--delimiter"
                     | "--arg-file"
-                    | "--eof"
                     | "--process-slot-var"
             ) {
                 i += 2;
@@ -498,10 +528,21 @@ fn extract_xargs_command(args: &[String]) -> Result<Option<Vec<String>>, String>
         for (byte_idx, ch) in short.char_indices() {
             if matches!(
                 ch,
-                'n' | 'L' | 'l' | 'I' | 'J' | 'P' | 's' | 'd' | 'a' | 'E' | 'R' | 'S'
+                'n' | 'L' | 'I' | 'J' | 'P' | 's' | 'd' | 'a' | 'E' | 'R' | 'S'
             ) {
                 let attached = &short[byte_idx + ch.len_utf8()..];
                 if attached.is_empty() {
+                    advance = 2;
+                }
+                break;
+            }
+            if ch == 'l' {
+                let attached = &short[byte_idx + ch.len_utf8()..];
+                if attached.is_empty()
+                    && args
+                        .get(i + 1)
+                        .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
+                {
                     advance = 2;
                 }
                 break;

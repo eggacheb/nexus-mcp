@@ -203,6 +203,12 @@ impl CompiledPathPolicy {
         if self.entries.is_empty() {
             return Err("该节点已启用受限授权模式，但当前未授予任何可访问目录".to_string());
         }
+        crate::sandbox::reject_if_drive_relative(root_str, None).map_err(|val| {
+            val.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("非法路径（拒绝 Windows 盘符相对路径）")
+                .to_string()
+        })?;
         let root_path = Path::new(root_str.trim());
         if !root_path.is_absolute() {
             return Err(format!("节点拒绝非绝对根目录: {root_str}"));
@@ -221,6 +227,12 @@ impl CompiledPathPolicy {
         }
 
         if let Some(raw_target) = target_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            crate::sandbox::reject_if_drive_relative(raw_target, None).map_err(|val| {
+                val.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("非法路径（拒绝 Windows 盘符相对路径）")
+                    .to_string()
+            })?;
             let candidate = if Path::new(raw_target).is_absolute() {
                 PathBuf::from(raw_target)
             } else {
@@ -482,6 +494,7 @@ pub(crate) fn run_list_dir(request: &ListDirRequest, policy: Option<&CompiledPat
         let Ok(real) = fs::canonicalize(entry.path()) else {
             continue;
         };
+        let real = PathBuf::from(display_path(&real));
         let Ok(meta) = fs::metadata(&real) else {
             continue;
         };

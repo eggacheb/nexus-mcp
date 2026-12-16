@@ -32,6 +32,8 @@ const BEYOND_EOF_FALLBACK_LINES: u64 = 100;
 const SINGLE_LINE_EXCERPT_CHARS: usize = 2_000;
 /// read 的 max_output_bytes 缺省值，与配置 maxOutputBytes 的默认值一致
 const DEFAULT_READ_MAX_OUTPUT_BYTES: u64 = 64 * 1024;
+/// read / edit 文本文件整文件读入内存上限（32 MiB），防止大文件触发 OOM
+const MAX_TEXT_READ_BYTES: usize = 32 * 1024 * 1024;
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 /// edit 未命中时执行 miss_hint 全文扫描的原始文件字节上限（1 MiB）
 const EDIT_MISS_HINT_MAX_BYTES: usize = 1_048_576;
@@ -131,28 +133,47 @@ fn read_utf8_text_file(
     tool_name: &str,
     id: Option<u64>,
 ) -> Result<Utf8FileText, Value> {
-    let bytes = match fs::read(canonical) {
-        Ok(b) => b,
+    let file = match fs::File::open(canonical) {
+        Ok(f) => f,
         Err(err) => return Err(error_response(id, format!("读取文件失败: {display_path} ({err})"))),
     };
-    decode_utf8_text_bytes(bytes, display_path, tool_name, id)
+    read_utf8_text_from_open_file(file, Vec::new(), display_path, tool_name, id)
 }
 
 fn read_utf8_text_from_open_file(
-    mut file: fs::File,
+    file: fs::File,
     mut bytes: Vec<u8>,
     display_path: &str,
     tool_name: &str,
     id: Option<u64>,
 ) -> Result<Utf8FileText, Value> {
+    if bytes.len() > MAX_TEXT_READ_BYTES {
+        return Err(error_response(
+            id,
+            format!(
+                "文本文件超过 {MAX_TEXT_READ_BYTES} 字节（32 MiB）上限，{tool_name} 拒绝整文件读入内存: {display_path}"
+            ),
+        ));
+    }
+    let limit = (MAX_TEXT_READ_BYTES - bytes.len() + 1) as u64;
     if let Ok(meta) = file.metadata() {
-        let remaining = (meta.len() as usize).saturating_sub(bytes.len());
+        let remaining = (meta.len() as usize)
+            .saturating_sub(bytes.len())
+            .min(MAX_TEXT_READ_BYTES - bytes.len() + 1);
         let _ = bytes.try_reserve(remaining);
     }
-    if let Err(err) = file.read_to_end(&mut bytes) {
+    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
         return Err(error_response(
             id,
             format!("读取文件失败: {display_path} ({err})"),
+        ));
+    }
+    if bytes.len() > MAX_TEXT_READ_BYTES {
+        return Err(error_response(
+            id,
+            format!(
+                "文本文件超过 {MAX_TEXT_READ_BYTES} 字节（32 MiB）上限，{tool_name} 拒绝整文件读入内存: {display_path}；如需查看大文件局部内容，请改用 bash（如 head / tail / sed）或 grep"
+            ),
         ));
     }
     decode_utf8_text_bytes(bytes, display_path, tool_name, id)

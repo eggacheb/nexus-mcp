@@ -285,10 +285,14 @@ fn render_consent(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let redirect_host = params
+    let redirect_display = params
         .get("redirect_uri")
         .and_then(|u| url::Url::parse(u).ok())
-        .and_then(|u| u.host_str().map(String::from))
+        .and_then(|u| {
+            let host = u.host_str()?;
+            let port_part = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("{}://{}{}{}", u.scheme(), host, port_part, u.path()))
+        })
         .unwrap_or_default();
 
     let name = client.client_name.as_deref().unwrap_or(&client.client_id);
@@ -314,7 +318,7 @@ fn render_consent(
 </div>\
 </form>",
             escape_html(name),
-            escape_html(&redirect_host)
+            escape_html(&redirect_display)
         ),
     )
 }

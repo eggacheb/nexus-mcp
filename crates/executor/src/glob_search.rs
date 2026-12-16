@@ -22,6 +22,8 @@ use super::{default_max_results, error_response};
 
 /// glob 独立搜索超时（30 秒），与结果截断严格区分
 const DEFAULT_GLOB_TIMEOUT_MS: u64 = 30_000;
+/// glob 超时上限（5 分钟），防止极端值导致 Instant 溢出 panic
+const MAX_GLOB_TIMEOUT_MS: u64 = 300_000;
 
 fn default_glob_hidden() -> bool {
     true
@@ -42,6 +44,10 @@ pub struct GlobRequest {
 }
 
 pub fn run_glob(request: &GlobRequest) -> Value {
+    run_glob_inner(request, None)
+}
+
+fn run_glob_inner(request: &GlobRequest, deadline_override: Option<Instant>) -> Value {
     let id = Some(request.id);
     // 只拦全空白，pattern 本身原样下发：首尾空格是合法的 glob/正则语义，trim 会改语义
     if request.pattern.trim().is_empty() {
@@ -141,8 +147,15 @@ pub fn run_glob(request: &GlobRequest) -> Value {
         total: 0,
         newest: BinaryHeap::new(),
     }));
-    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_GLOB_TIMEOUT_MS);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let timeout_ms = request
+        .timeout_ms
+        .unwrap_or(DEFAULT_GLOB_TIMEOUT_MS)
+        .clamp(1, MAX_GLOB_TIMEOUT_MS);
+    let deadline = deadline_override.unwrap_or_else(|| {
+        Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .unwrap_or_else(Instant::now)
+    });
     let timed_out = Arc::new(AtomicBool::new(false));
 
     builder.build_parallel().run(|| {
@@ -227,12 +240,25 @@ mod tests {
             pattern: "**/*".to_string(),
             max_results: 100,
             hidden: true,
-            timeout_ms: Some(0),
+            timeout_ms: Some(1),
         };
-        let resp = run_glob(&req);
+        let resp = run_glob_inner(&req, Some(Instant::now()));
         assert_eq!(resp["ok"], json!(false));
         let err = resp["error"].as_str().unwrap();
         assert!(err.contains("超时"), "实际: {err}");
         assert!(err.contains("path"), "实际: {err}");
+
+        // u64::MAX 超时被钳制到 300_000ms，不触发 Instant 溢出 panic
+        let max_req = GlobRequest {
+            id: 2,
+            root: env!("CARGO_MANIFEST_DIR").to_string(),
+            path: None,
+            pattern: "Cargo.toml".to_string(),
+            max_results: 10,
+            hidden: true,
+            timeout_ms: Some(u64::MAX),
+        };
+        let ok_resp = run_glob(&max_req);
+        assert_eq!(ok_resp["ok"], json!(true));
     }
 }

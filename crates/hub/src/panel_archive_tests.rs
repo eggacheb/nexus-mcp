@@ -49,6 +49,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
 
     let mcp_port = hub.mcp_port();
     let panel_port = hub.panel_port().unwrap();
+    let panel_token = hub.panel_token().to_string();
     let panel_origin = format!("{HTTP_LOCAL}{panel_port}");
     let panel_host = format!("127.0.0.1:{panel_port}");
     let mcp_url = format!("{HTTP_LOCAL}{mcp_port}/mcp");
@@ -179,6 +180,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .post(format!("{panel_origin}/api/sessions/pin"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({ "sessionIds": [&main_sid], "pinned": true }))
         .send()
         .await
@@ -193,6 +195,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .post(format!("{panel_origin}/api/sessions/archive"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({ "sessionIds": [&main_sid], "cascadeSubagents": true }))
         .send()
         .await
@@ -206,6 +209,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let ws_sessions: Value = client
         .get(format!("{panel_origin}/api/sessions"))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -220,6 +224,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let hist_sessions: Value = client
         .get(format!("{panel_origin}/api/history/sessions?state=archived"))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -234,6 +239,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let sid_calls: Value = client
         .get(format!("{panel_origin}/api/tool-calls?sid={sub_sid}"))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -247,6 +253,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
             "{panel_origin}/api/tool-calls?paged=1&includeAttribution=1&limit=1"
         ))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -279,6 +286,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .post(format!("{panel_origin}/api/sessions/restore"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({ "sessionIds": [&main_sid] }))
         .send()
         .await
@@ -292,6 +300,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .delete(format!("{panel_origin}/api/sessions/{main_sid}"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -303,6 +312,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let hist_after_soft: Value = client
         .get(format!("{panel_origin}/api/history/sessions"))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -320,6 +330,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .post(format!("{panel_origin}/api/settings"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({
             "historyRetentionDays": 30,
             "logRetentionDays": 14,
@@ -338,6 +349,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let stats_res: Value = client
         .get(format!("{panel_origin}/api/history/stats"))
         .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -352,6 +364,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .post(format!("{panel_origin}/api/history/prune"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({}))
         .send()
         .await
@@ -365,6 +378,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         .delete(format!("{panel_origin}/api/sessions/{main_sid}?permanent=1"))
         .header("Host", &panel_host)
         .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -420,6 +434,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     .expect("start HubServer");
     let mcp_base = format!("{HTTP_LOCAL}{}", hub.mcp_port());
     let panel_base = format!("{HTTP_LOCAL}{}", hub.panel_port().unwrap());
+    let panel_token = hub.panel_token().to_string();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 局域网敲门单 IP 上限（最多 3 条待审批，第 4 条返回 429），且元数据控制字符被清洗并截断至 128 字符
@@ -452,6 +467,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     // 校验清洗截断生效：通过本地管理端查看待审批列表
     let pending: Value = client
         .get(format!("{panel_base}/api/nodes"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()

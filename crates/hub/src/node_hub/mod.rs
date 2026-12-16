@@ -11,7 +11,7 @@ mod ws_handler;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ impl NodeHub {
             logs,
             next_conn_seq: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
+            pre_hello_conns: Arc::new(AtomicUsize::new(0)),
             conns: Mutex::new(HashMap::new()),
             pending_rpcs: Mutex::new(HashMap::new()),
             pair_codes: Mutex::new(Vec::new()),

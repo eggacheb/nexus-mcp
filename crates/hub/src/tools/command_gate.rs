@@ -6,7 +6,7 @@
 use nexus_executor::{CommandPolicyDecision, TargetPlatform, evaluate_command_for_platform};
 use serde_json::json;
 
-use crate::approvals::{ApprovalCreateParams, ApprovalOutcome};
+use crate::approvals::{ApprovalCreateParams, ApprovalOutcome, normalize_scope_key};
 use crate::config::resolve_shell_spec;
 
 use super::{BuiltinToolsEnv, ResolvedTarget};
@@ -83,7 +83,7 @@ pub(super) async fn enforce_hub_command_gate(
             matched_rule,
             hits,
         } => {
-            let scope_key = effective_root;
+            let scope_key = normalize_scope_key(effective_root);
             let sid_full = env
                 .session
                 .session_id()
@@ -92,7 +92,7 @@ pub(super) async fn enforce_hub_command_gate(
 
             if env
                 .approvals
-                .has_scoped_grant(&resolved.node_id, scope_key, &hits)
+                .has_scoped_grant(&sid_full, &resolved.node_id, &scope_key, &hits)
             {
                 env.logs.info(
                     "approval.cached_allow",
@@ -139,7 +139,7 @@ pub(super) async fn enforce_hub_command_gate(
                         is_subagent: meta.is_subagent == Some(true),
                         node_id: resolved.node_id.clone(),
                         node_label,
-                        scope_key: scope_key.to_string(),
+                        scope_key,
                         target_id: resolved.target_id.clone(),
                         target_label,
                         cwd: cwd_dir.to_string(),

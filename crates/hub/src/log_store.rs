@@ -29,9 +29,19 @@ struct Entry {
 struct LoggerInner {
     threshold: LogLevel,
     secrets: Vec<String>,
+    pinned_secrets: Vec<String>,
     log_dir: Option<PathBuf>,
     history_db: Option<Arc<HistoryDb>>,
     ring: VecDeque<Entry>,
+}
+
+impl LoggerInner {
+    fn effective_secrets(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.secrets.len() + self.pinned_secrets.len());
+        out.extend(self.secrets.iter().cloned());
+        out.extend(self.pinned_secrets.iter().cloned());
+        out
+    }
 }
 
 pub struct LogStore {
@@ -149,6 +159,7 @@ impl LogStore {
             inner: Mutex::new(LoggerInner {
                 threshold,
                 secrets: clean_secrets,
+                pinned_secrets: Vec::new(),
                 log_dir,
                 history_db: None,
                 ring: VecDeque::with_capacity(MAX_RING_LINES),
@@ -200,11 +211,23 @@ impl LogStore {
         }
     }
 
+    /// 注册持久固定密钥（如运行期生成的 `local_panel_token`），不会因配置热重载调用 `update_config` 而被清空。
+    pub fn add_pinned_secret(&self, secret: String) {
+        if secret.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock()
+            && !guard.pinned_secrets.iter().any(|s| s == &secret)
+        {
+            guard.pinned_secrets.push(secret);
+        }
+    }
+
     pub fn redact(&self, raw: &str) -> String {
         let secrets = self
             .inner
             .lock()
-            .map(|g| g.secrets.clone())
+            .map(|g| g.effective_secrets())
             .unwrap_or_default();
         redact_with_secrets(raw, &secrets)
     }
@@ -213,7 +236,7 @@ impl LogStore {
         let secrets = self
             .inner
             .lock()
-            .map(|g| g.secrets.clone())
+            .map(|g| g.effective_secrets())
             .unwrap_or_default();
         sanitize_single_line(raw, max_chars, &secrets)
     }
@@ -228,8 +251,9 @@ impl LogStore {
                 return;
             }
 
+            let effective_secrets = guard.effective_secrets();
             let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let safe_event = sanitize_single_line(event, 64, &guard.secrets);
+            let safe_event = sanitize_single_line(event, 64, &effective_secrets);
             let mut sid_found: Option<String> = None;
             let mut kv_parts: Vec<String> = Vec::with_capacity(fields.len());
             for (k, v) in fields {
@@ -244,16 +268,16 @@ impl LogStore {
                         sid_found = Some(clean_sid);
                     }
                 }
-                let safe_k = sanitize_single_line(k, 40, &guard.secrets);
+                let safe_k = sanitize_single_line(k, 40, &effective_secrets);
                 let formatted_v = match v {
                     Value::Bool(b) => b.to_string(),
                     Value::Number(n) => n.to_string(),
                     Value::String(s) => {
-                        let clean = sanitize_single_line(s, 200, &guard.secrets);
+                        let clean = sanitize_single_line(s, 200, &effective_secrets);
                         format_kv_value(&clean)
                     }
                     other => {
-                        let clean = sanitize_single_line(&other.to_string(), 200, &guard.secrets);
+                        let clean = sanitize_single_line(&other.to_string(), 200, &effective_secrets);
                         format_kv_value(&clean)
                     }
                 };
@@ -335,7 +359,7 @@ impl LogStore {
         limit: Option<usize>,
     ) -> LogQueryOutput {
         let (db_opt, secrets) = match self.inner.lock() {
-            Ok(g) => (g.history_db.clone(), g.secrets.clone()),
+            Ok(g) => (g.history_db.clone(), g.effective_secrets()),
             Err(_) => {
                 return LogQueryOutput {
                     lines: Vec::new(),
@@ -391,7 +415,7 @@ impl LogStore {
                 {
                     return None;
                 }
-                let redacted = redact_with_secrets(&entry.line, &guard.secrets);
+                let redacted = redact_with_secrets(&entry.line, &secrets);
                 if let Some(ref n) = needle
                     && !redacted.to_lowercase().contains(n)
                 {
@@ -473,5 +497,23 @@ mod tests {
         assert!(!line.contains("nxp1_abcdef12345"));
         assert!(store.query(None, Some(10), Some("my_super_secret_tok")).is_empty());
         assert!(store.query(None, Some(10), Some("nxp1_abcdef")).is_empty());
+    }
+
+    #[test]
+    fn pinned_secret_survives_update_config() {
+        let store = LogStore::new(LogLevel::Debug, None, vec!["cfg_secret_1".into()]);
+        store.add_pinned_secret("pinned_panel_tok_xyz".into());
+        store.update_config(LogLevel::Debug, vec!["cfg_secret_2".into()]);
+        store.info(
+            "panel.test",
+            &[
+                ("p", json!("leaked pinned_panel_tok_xyz here")),
+                ("c", json!("leaked cfg_secret_2 here")),
+            ],
+        );
+        let lines = store.query(None, Some(10), None);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("pinned_panel_tok_xyz"));
+        assert!(!lines[0].contains("cfg_secret_2"));
     }
 }

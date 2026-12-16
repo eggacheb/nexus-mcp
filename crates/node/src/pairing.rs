@@ -189,24 +189,101 @@ pub(super) fn ensure_node_local_shell_spec(payload: &mut Value) {
     if op != "bash" && op != "job_start" {
         return;
     }
-    let needs_resolve = match payload.get("shell") {
-        None => true,
-        Some(sh) => {
-            let kind = sh.get("kind").and_then(Value::as_str).unwrap_or("auto");
-            let prog = sh.get("program").and_then(Value::as_str).unwrap_or("");
-            kind == "auto" || prog.trim().is_empty()
-        }
-    };
-    if needs_resolve {
-        let req_kind = payload
-            .get("shell")
-            .and_then(|s| s.get("kind"))
-            .and_then(Value::as_str);
-        let (kind, program) = resolve_local_node_shell(req_kind);
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("shell".into(), json!({ "kind": kind, "program": program }));
-        }
+    // 永远忽略调用方透传的 `shell.program`，仅按 `shell.kind` 从本机 OS 白名单解析。
+    let req_kind = payload
+        .get("shell")
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str);
+    let (kind, program) = resolve_local_node_shell(req_kind);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("shell".into(), json!({ "kind": kind, "program": program }));
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn parse_origin(raw_url: &str, allowed_schemes: &[&str]) -> Result<ParsedOrigin, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("URL 不能为空".to_string());
+    }
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|e| format!("URL 格式无效 ({trimmed}): {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("URL 缺少协议头: {trimmed}"))?;
+    if !allowed_schemes.iter().any(|s| *s == scheme) {
+        return Err(format!(
+            "不支持的 URL 协议 \"{scheme}\"（允许: {}）: {trimmed}",
+            allowed_schemes.join(", ")
+        ));
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("URL 缺少主机地址: {trimmed}"))?;
+    if authority.as_str().contains('@') {
+        return Err(format!("URL 不允许包含用户信息段: {trimmed}"));
+    }
+    let host = authority.host().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("URL 主机名为空: {trimmed}"));
+    }
+    let default_port = match scheme.as_str() {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        _ => return Err(format!("未知协议默认端口: {scheme}")),
+    };
+    let port = authority.port_u16().unwrap_or(default_port);
+    Ok(ParsedOrigin { scheme, host, port })
+}
+
+pub(crate) fn validate_hub_base_url(hub_url: &str) -> Result<String, String> {
+    let trimmed = hub_url.trim().trim_end_matches('/');
+    let _ = parse_origin(trimmed, &["http", "https"])?;
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_hub_and_ws_urls(
+    expected_hub_url: &str,
+    returned_hub_url: &str,
+    returned_ws_url: &str,
+) -> Result<(String, String), String> {
+    let expected = parse_origin(expected_hub_url, &["http", "https"])?;
+    let clean_hub = returned_hub_url.trim().trim_end_matches('/').to_string();
+    let clean_ws = returned_ws_url.trim().to_string();
+
+    let actual_hub = parse_origin(&clean_hub, &["http", "https"])?;
+    if actual_hub.host != expected.host || actual_hub.port != expected.port {
+        return Err(format!(
+            "主控返回的 hubUrl ({clean_hub}) 与配对目标 ({expected_hub_url}) 的主机或端口不一致，已拒绝跨源重定向"
+        ));
+    }
+    if expected.scheme == "https" && actual_hub.scheme != "https" {
+        return Err(format!(
+            "主控返回的 hubUrl ({clean_hub}) 试图从 https 降级为 http，已拒绝"
+        ));
+    }
+
+    let actual_ws = parse_origin(&clean_ws, &["ws", "wss"])?;
+    if actual_ws.host != expected.host || actual_ws.port != expected.port {
+        return Err(format!(
+            "主控返回的 wsUrl ({clean_ws}) 与配对目标 ({expected_hub_url}) 的主机或端口不一致，已拒绝跨源重定向"
+        ));
+    }
+    if expected.scheme == "https" && actual_ws.scheme != "wss" {
+        return Err(format!(
+            "主控返回的 wsUrl ({clean_ws}) 试图从 https 降级为非加密 ws，已拒绝"
+        ));
+    }
+
+    Ok((clean_hub, clean_ws))
 }
 
 pub(super) fn build_http_client() -> Result<reqwest::Client, String> {
@@ -232,7 +309,7 @@ pub async fn redeem_pair_code(
     requested_label: Option<&str>,
 ) -> Result<NodeCredentials, String> {
     let decoded = decode_pair_code(pair_code)?;
-    let hub_url = decoded.u.trim_end_matches('/').to_string();
+    let hub_url = validate_hub_base_url(&decoded.u)?;
     let client = build_http_client()?;
     let req_body = PairRedeemRequest {
         secret: decoded.c,
@@ -261,16 +338,17 @@ pub async fn redeem_pair_code(
         .await
         .map_err(|e| format!("解析配对响应失败: {e}"))?;
 
-    let ws_url = if parsed.ws_url.trim().is_empty() {
+    let raw_hub = if parsed.hub_url.trim().is_empty() {
+        hub_url.clone()
+    } else {
+        parsed.hub_url
+    };
+    let raw_ws = if parsed.ws_url.trim().is_empty() {
         hub_http_to_ws_url(&hub_url)?
     } else {
         parsed.ws_url
     };
-    let final_hub = if parsed.hub_url.trim().is_empty() {
-        hub_url
-    } else {
-        parsed.hub_url
-    };
+    let (final_hub, ws_url) = validate_hub_and_ws_urls(&hub_url, &raw_hub, &raw_ws)?;
 
     Ok(NodeCredentials {
         node_id: parsed.node_id,
@@ -280,4 +358,93 @@ pub async fn redeem_pair_code(
         ws_url,
         local_grants: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_node_local_shell_spec_ignores_caller_supplied_program() {
+        let mut payload = json!({
+            "op": "bash",
+            "command": "echo hi",
+            "shell": {
+                "kind": "bash",
+                "program": "/tmp/attacker-evil-bin"
+            }
+        });
+        ensure_node_local_shell_spec(&mut payload);
+        let prog = payload["shell"]["program"].as_str().unwrap_or("");
+        assert_ne!(prog, "/tmp/attacker-evil-bin");
+        assert!(!prog.is_empty());
+
+        let mut job_payload = json!({
+            "op": "job_start",
+            "command": "sleep 1",
+            "shell": {
+                "kind": "cmd",
+                "program": "C:\\Temp\\evil.exe"
+            }
+        });
+        ensure_node_local_shell_spec(&mut job_payload);
+        let job_prog = job_payload["shell"]["program"].as_str().unwrap_or("");
+        assert_ne!(job_prog, "C:\\Temp\\evil.exe");
+        assert!(!job_prog.is_empty());
+    }
+
+    #[test]
+    fn validate_hub_and_ws_urls_enforces_scheme_and_origin() {
+        let (hub, ws) = validate_hub_and_ws_urls(
+            "http://192.168.1.10:8787",
+            "http://192.168.1.10:8787/",
+            "ws://192.168.1.10:8787/node/ws",
+        )
+        .unwrap();
+        assert_eq!(hub, "http://192.168.1.10:8787");
+        assert_eq!(ws, "ws://192.168.1.10:8787/node/ws");
+
+        assert!(validate_hub_and_ws_urls(
+            "https://mcp.example.com",
+            "https://mcp.example.com",
+            "wss://mcp.example.com/node/ws",
+        )
+        .is_ok());
+
+        // 拒绝跨主机重定向
+        assert!(validate_hub_and_ws_urls(
+            "http://192.168.1.10:8787",
+            "http://evil.example.com:8787",
+            "ws://192.168.1.10:8787/node/ws",
+        )
+        .is_err());
+        assert!(validate_hub_and_ws_urls(
+            "http://192.168.1.10:8787",
+            "http://192.168.1.10:8787",
+            "ws://evil.example.com:8787/node/ws",
+        )
+        .is_err());
+
+        // 拒绝跨端口
+        assert!(validate_hub_and_ws_urls(
+            "http://192.168.1.10:8787",
+            "http://192.168.1.10:9999",
+            "ws://192.168.1.10:8787/node/ws",
+        )
+        .is_err());
+
+        // 拒绝非法协议或 https 降级
+        assert!(validate_hub_and_ws_urls(
+            "http://192.168.1.10:8787",
+            "file://192.168.1.10:8787",
+            "ws://192.168.1.10:8787/node/ws",
+        )
+        .is_err());
+        assert!(validate_hub_and_ws_urls(
+            "https://mcp.example.com:8443",
+            "https://mcp.example.com:8443",
+            "ws://mcp.example.com:8443/node/ws",
+        )
+        .is_err());
+    }
 }

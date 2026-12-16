@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::pairing::{
     NodeCredentials, build_http_client, detect_default_shell_label, detect_hostname,
-    detect_os_label,
+    detect_os_label, validate_hub_and_ws_urls, validate_hub_base_url,
 };
 
 #[cfg(windows)]
@@ -123,6 +123,51 @@ pub fn detect_pair_code_from_clipboard() -> Option<String> {
     }
 }
 
+fn confirm_answer_is_yes(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// 对剪贴板或局域网 UDP 自动发现的目标主控进行交互式二次确认，防止零交互静默劫持并安装常驻服务。
+pub fn confirm_auto_discovered_target(
+    source_label: &str,
+    target_hub_url: &str,
+    auto_confirm: bool,
+) -> Result<(), String> {
+    if auto_confirm {
+        eprintln!(
+            "[nexus-node] 已通过{source_label}发现目标主控 ({target_hub_url})，已指定 --yes 自动确认继续。"
+        );
+        return Ok(());
+    }
+    if !io::stdin().is_terminal() {
+        return Err(format!(
+            "通过{source_label}发现了目标主控 ({target_hub_url})，但当前标准输入非交互终端；为防止静默劫持，已安全中止（如确认信任该主控，请显式传入 --yes 或使用 --pair / --knock）。"
+        ));
+    }
+    eprintln!();
+    eprintln!("[nexus-node] 安全确认：通过{source_label}发现目标主控:");
+    eprintln!("  目标主控地址: {target_hub_url}");
+    eprint!("是否信任该主控并继续配对/安装后台节点服务？[y/N]: ");
+    let _ = io::stderr().flush();
+
+    let mut line = String::new();
+    let n = io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("读取终端确认输入失败: {e}"))?;
+    if n == 0 {
+        return Err(
+            "标准输入已结束（EOF），未收到用户确认，已安全中止自动配对与服务安装。".to_string(),
+        );
+    }
+    if confirm_answer_is_yes(&line) {
+        Ok(())
+    } else {
+        Err(format!(
+            "用户未确认接入目标主控 ({target_hub_url})，已安全中止。"
+        ))
+    }
+}
+
 pub fn prompt_interactive_pair_input() -> Result<String, String> {
     eprintln!();
     eprintln!("========================================================");
@@ -148,7 +193,7 @@ pub async fn knock_and_wait(
     requested_label: Option<&str>,
     max_wait: Duration,
 ) -> Result<NodeCredentials, String> {
-    let hub_url = hub_base_url.trim().trim_end_matches('/').to_string();
+    let hub_url = validate_hub_base_url(hub_base_url)?;
     let client = build_http_client()?;
     let start_req = KnockStartRequest {
         hostname: detect_hostname(),
@@ -211,11 +256,16 @@ pub async fn knock_and_wait(
                 let node_id = polled.node_id.ok_or("敲门放行响应缺少 nodeId")?;
                 let node_token = polled.node_token.ok_or("敲门放行响应缺少 nodeToken")?;
                 let label = polled.label.unwrap_or_else(|| node_id.clone());
-                let final_hub = polled.hub_url.unwrap_or_else(|| hub_url.clone());
-                let ws_url = match polled.ws_url {
+                let raw_hub = polled
+                    .hub_url
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| hub_url.clone());
+                let raw_ws = match polled.ws_url {
                     Some(w) if !w.trim().is_empty() => w,
-                    _ => hub_http_to_ws_url(&final_hub)?,
+                    _ => hub_http_to_ws_url(&hub_url)?,
                 };
+                let (final_hub, ws_url) =
+                    validate_hub_and_ws_urls(&hub_url, &raw_hub, &raw_ws)?;
                 return Ok(NodeCredentials {
                     node_id,
                     label,
@@ -262,5 +312,18 @@ mod tests {
         let found = discover_lan_hub_on_port(port, Duration::from_secs(2));
         let _ = responder.join();
         assert_eq!(found.as_deref(), Some("http://127.0.0.1:18787"));
+    }
+
+    #[test]
+    fn confirm_answer_requires_explicit_yes() {
+        assert!(confirm_answer_is_yes("y"));
+        assert!(confirm_answer_is_yes("Y"));
+        assert!(confirm_answer_is_yes("yes"));
+        assert!(confirm_answer_is_yes(" YES \r\n"));
+        assert!(!confirm_answer_is_yes(""));
+        assert!(!confirm_answer_is_yes("n"));
+        assert!(!confirm_answer_is_yes("no"));
+        assert!(!confirm_answer_is_yes("maybe"));
+        assert!(confirm_auto_discovered_target("测试", "http://127.0.0.1:8787", true).is_ok());
     }
 }

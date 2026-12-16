@@ -24,9 +24,65 @@ pub struct NodeAgentOptions {
     pub output_dir: Option<PathBuf>,
 }
 
+pub(super) struct SyncedPolicyState {
+    restricted: bool,
+    grants: Vec<PathGrant>,
+    compiled: CompiledPathPolicy,
+}
+
+impl SyncedPolicyState {
+    fn deny_all() -> Self {
+        Self {
+            restricted: true,
+            grants: Vec::new(),
+            compiled: CompiledPathPolicy::restricted(&[]),
+        }
+    }
+}
+
+fn intersect_path_grants(
+    local_policy: &CompiledPathPolicy,
+    local_grants: &[PathGrant],
+    hub_policy: &CompiledPathPolicy,
+    hub_grants: &[PathGrant],
+) -> Vec<PathGrant> {
+    let mut out: Vec<PathGrant> = Vec::new();
+    let mut push_unique = |grant: PathGrant| {
+        if !out
+            .iter()
+            .any(|g| g.path == grant.path && g.readonly == grant.readonly)
+        {
+            out.push(grant);
+        }
+    };
+
+    for l in local_grants {
+        if hub_policy.verify_access(&l.path, None, false).is_ok() {
+            let readonly = l.readonly || hub_policy.verify_access(&l.path, None, true).is_err();
+            push_unique(PathGrant {
+                path: l.path.clone(),
+                readonly,
+                label: l.label.clone(),
+            });
+        }
+    }
+    for h in hub_grants {
+        if local_policy.verify_access(&h.path, None, false).is_ok() {
+            let readonly = h.readonly || local_policy.verify_access(&h.path, None, true).is_err();
+            push_unique(PathGrant {
+                path: h.path.clone(),
+                readonly,
+                label: h.label.clone(),
+            });
+        }
+    }
+    out
+}
+
 pub(super) struct NodeRuntimeState {
     pub(super) local_hard_policy: Option<CompiledPathPolicy>,
-    pub(super) synced_policy: RwLock<CompiledPathPolicy>,
+    pub(super) local_hard_grants: Option<Vec<PathGrant>>,
+    pub(super) synced_policy: RwLock<SyncedPolicyState>,
     pub(super) control_sem: Arc<Semaphore>,
     pub(super) ordinary_sem: Arc<Semaphore>,
     pub(super) stream_sem: Arc<Semaphore>,
@@ -37,21 +93,37 @@ pub(super) struct NodeRuntimeState {
 
 impl NodeRuntimeState {
     pub(super) fn effective_policy(&self, allow_bypass_synced: bool) -> Option<CompiledPathPolicy> {
-        if let Some(ref hard) = self.local_hard_policy {
-            return Some(hard.clone());
-        }
-        if allow_bypass_synced {
-            return None;
-        }
-        let guard = self
+        let synced = self
             .synced_policy
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.is_restricted() {
-            Some(guard.clone())
+
+        if let (Some(hard), Some(hard_grants)) = (&self.local_hard_policy, &self.local_hard_grants)
+        {
+            if allow_bypass_synced || !synced.restricted {
+                return Some(hard.clone());
+            }
+            let intersected =
+                intersect_path_grants(hard, hard_grants, &synced.compiled, &synced.grants);
+            return Some(CompiledPathPolicy::restricted(&intersected));
+        }
+
+        if allow_bypass_synced {
+            return None;
+        }
+        if synced.restricted {
+            Some(synced.compiled.clone())
         } else {
             None
         }
+    }
+
+    pub(super) fn reset_synced_policy_deny_all(&self) {
+        let mut guard = self
+            .synced_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = SyncedPolicyState::deny_all();
     }
 
     pub(super) fn update_synced_policy(&self, restricted: bool, grants: &[PathGrant]) {
@@ -60,9 +132,17 @@ impl NodeRuntimeState {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = if restricted {
-            CompiledPathPolicy::restricted(grants)
+            SyncedPolicyState {
+                restricted: true,
+                grants: grants.to_vec(),
+                compiled: CompiledPathPolicy::restricted(grants),
+            }
         } else {
-            CompiledPathPolicy::unrestricted()
+            SyncedPolicyState {
+                restricted: false,
+                grants: Vec::new(),
+                compiled: CompiledPathPolicy::unrestricted(),
+            }
         };
     }
 }
@@ -74,15 +154,16 @@ pub async fn run_node_agent(
 ) -> Result<(), String> {
     init_output_dir(options.output_dir);
 
-    let local_hard_policy = options
-        .credentials
-        .local_grants
+    let local_hard_grants = options.credentials.local_grants.clone();
+    let local_hard_policy = local_hard_grants
         .as_ref()
         .map(|g| CompiledPathPolicy::restricted(g));
 
     let state = Arc::new(NodeRuntimeState {
         local_hard_policy,
-        synced_policy: RwLock::new(CompiledPathPolicy::unrestricted()),
+        local_hard_grants,
+        // 在收到主控 HelloAck 之前默认拒绝一切路径访问，防止握手前越权。
+        synced_policy: RwLock::new(SyncedPolicyState::deny_all()),
         control_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
         ordinary_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
         stream_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
@@ -124,6 +205,7 @@ async fn run_single_ws_session(
     state: Arc<NodeRuntimeState>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
+    state.reset_synced_policy_deny_all();
     let mut request = match state.creds.ws_url.as_str().into_client_request() {
         Ok(r) => r,
         Err(_) => return false,
@@ -274,4 +356,116 @@ async fn run_single_ws_session(
     drop(out_tx);
     let _ = writer_handle.await;
     received_ack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_state(local_grants: Option<Vec<PathGrant>>) -> NodeRuntimeState {
+        let local_hard_policy = local_grants
+            .as_ref()
+            .map(|g| CompiledPathPolicy::restricted(g));
+        NodeRuntimeState {
+            local_hard_policy,
+            local_hard_grants: local_grants,
+            synced_policy: RwLock::new(SyncedPolicyState::deny_all()),
+            control_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
+            ordinary_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
+            stream_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
+            active_execs: Arc::new(AtomicUsize::new(0)),
+            http_client: build_stream_http_client().unwrap(),
+            creds: NodeCredentials {
+                node_id: "node_test".to_string(),
+                label: "test".to_string(),
+                node_token: "tok_test".to_string(),
+                hub_url: "http://127.0.0.1:8787".to_string(),
+                ws_url: "ws://127.0.0.1:8787/node/ws".to_string(),
+                local_grants: None,
+            },
+        }
+    }
+
+    #[test]
+    fn synced_policy_starts_deny_all_until_hello_ack() {
+        let tmp = std::env::temp_dir();
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let state = make_test_state(None);
+
+        let before_ack = state
+            .effective_policy(false)
+            .expect("before HelloAck, synced_policy must be restricted deny-all");
+        assert!(before_ack.verify_access(&tmp_str, None, false).is_err());
+
+        state.update_synced_policy(false, &[]);
+        assert!(state.effective_policy(false).is_none());
+
+        state.reset_synced_policy_deny_all();
+        let after_reset = state
+            .effective_policy(false)
+            .expect("after reset, synced_policy must return to deny-all");
+        assert!(after_reset.verify_access(&tmp_str, None, false).is_err());
+    }
+
+    #[test]
+    fn local_hard_policy_never_expands_and_respects_hub_narrowing() {
+        let base = std::env::temp_dir().join(format!(
+            "nexus_node_policy_test_{}",
+            std::process::id()
+        ));
+        let sub = base.join("sub");
+        let other = base.join("other");
+        let _ = std::fs::create_dir_all(&sub);
+        let _ = std::fs::create_dir_all(&other);
+
+        let base_str = base.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let other_str = other.to_string_lossy().into_owned();
+
+        let state = make_test_state(Some(vec![PathGrant {
+            path: base_str.clone(),
+            readonly: false,
+            label: None,
+        }]));
+
+        // 1) HelloAck 下发 unrestricted 时，本地硬白名单仍生效（不可扩张到 base 之外）
+        state.update_synced_policy(false, &[]);
+        let pol = state.effective_policy(false).unwrap();
+        assert!(pol.verify_access(&sub_str, None, true).is_ok());
+
+        // 2) Hub 收窄为只读子目录 sub 时，应取交集：仅允许 sub 只读，拒绝写入及 other
+        state.update_synced_policy(
+            true,
+            &[PathGrant {
+                path: sub_str.clone(),
+                readonly: true,
+                label: None,
+            }],
+        );
+        let narrowed = state.effective_policy(false).unwrap();
+        assert!(narrowed.verify_access(&sub_str, None, false).is_ok());
+        assert!(narrowed.verify_access(&sub_str, None, true).is_err());
+        assert!(narrowed.verify_access(&other_str, None, false).is_err());
+
+        // 3) Hub 试图给只读本地硬白名单扩张写权限时，本地 readonly 不可被突破
+        let ro_state = make_test_state(Some(vec![PathGrant {
+            path: sub_str.clone(),
+            readonly: true,
+            label: None,
+        }]));
+        ro_state.update_synced_policy(
+            true,
+            &[PathGrant {
+                path: base_str.clone(),
+                readonly: false,
+                label: None,
+            }],
+        );
+        let ro_pol = ro_state.effective_policy(false).unwrap();
+        assert!(ro_pol.verify_access(&sub_str, None, false).is_ok());
+        assert!(ro_pol.verify_access(&sub_str, None, true).is_err());
+        assert!(ro_pol.verify_access(&other_str, None, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

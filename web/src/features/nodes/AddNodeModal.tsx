@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiPost } from "../../lib/api";
 import type { PairCodePayload } from "../../lib/api";
+import { isExternalWebUrl } from "../workspace/workspaceUtils";
 import { IconRefresh } from "../../components/Icons";
 import {
   Badge,
@@ -19,6 +20,17 @@ export type InstallOs = "windows" | "macos" | "linux";
 export type InstallArch = "x86_64" | "aarch64";
 
 const PAIR_TAB_ORDER: readonly PairTab[] = ["code", "lan"];
+const SAFE_CMD_BASE_URL_RE =
+  /^https?:\/\/[A-Za-z0-9.\-:\[\]]+(?:\/[A-Za-z0-9._~/-]*)?$/;
+
+function sanitizeSafeBaseUrl(raw?: string | null): string {
+  if (!raw) return "";
+  const cleaned = raw.trim().replace(/\/+$/, "");
+  if (!cleaned || !isExternalWebUrl(cleaned) || !SAFE_CMD_BASE_URL_RE.test(cleaned)) {
+    return "";
+  }
+  return cleaned;
+}
 
 export function detectClientOs(): InstallOs {
   if (typeof navigator === "undefined") return "windows";
@@ -64,10 +76,12 @@ export function resolveLanEndpoints({
   const hubIsNonLoopback =
     Boolean(hubUrl) &&
     !/(^https?:\/\/)(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(hubUrl);
-  const detectedLanUrl =
-    lanUrls[0] ||
-    (browserIsLan ? `http://${browserHost}:${mcpPort}` : "") ||
-    (hubIsNonLoopback ? hubUrl : "");
+  const firstSafeLan = lanUrls.map(sanitizeSafeBaseUrl).find(Boolean) || "";
+  const safeBrowserLan = browserIsLan
+    ? sanitizeSafeBaseUrl(`http://${browserHost}:${mcpPort}`)
+    : "";
+  const safeHubLan = hubIsNonLoopback ? sanitizeSafeBaseUrl(hubUrl) : "";
+  const detectedLanUrl = firstSafeLan || safeBrowserLan || safeHubLan;
   return {
     detectedLanUrl,
     lanCmdBaseUrl: detectedLanUrl || `http://<本机局域网IP>:${mcpPort}`,
@@ -274,14 +288,18 @@ export function AddNodeModal({
                       size="sm"
                       variant="primary"
                       onClick={() => {
+                        if (!isExternalWebUrl(pairData.downloadUrl)) {
+                          toast("客户端下载地址无效", "error");
+                          return;
+                        }
                         if (pairData.code && navigator.clipboard) {
                           void navigator.clipboard.writeText(pairData.code);
                         }
-                        const sep = pairData.downloadUrl!.includes("?") ? "&" : "?";
+                        const sep = pairData.downloadUrl.includes("?") ? "&" : "?";
                         window.open(
                           `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`,
                           "_blank",
-                          "noopener"
+                          "noopener,noreferrer"
                         );
                         toast("已复制配对码并开始下载客户端", "success");
                       }}
@@ -352,10 +370,14 @@ export function AddNodeModal({
                     size="sm"
                     variant="primary"
                     onClick={() => {
+                      if (!isExternalWebUrl(lanDownloadBaseUrl)) {
+                        toast("局域网下载地址无效", "error");
+                        return;
+                      }
                       window.open(
                         `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`,
                         "_blank",
-                        "noopener"
+                        "noopener,noreferrer"
                       );
                     }}
                   >

@@ -309,6 +309,48 @@ pub(crate) fn extract_probed_path(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn is_allowed_shell_basename(kind: &str, base: &str) -> Result<bool, String> {
+    let normalized = if cfg!(windows) {
+        let lower = base.to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    } else {
+        base.to_string()
+    };
+    let allowed = match kind {
+        "git-bash" | "bash" => matches!(normalized.as_str(), "bash" | "git-bash" | "sh"),
+        "zsh" => matches!(normalized.as_str(), "zsh"),
+        "pwsh" => matches!(normalized.as_str(), "pwsh" | "powershell"),
+        "cmd" => matches!(normalized.as_str(), "cmd"),
+        other => return Err(format!("不支持的 shell kind: {other}")),
+    };
+    Ok(allowed)
+}
+
+/// 校验 `program` 的可执行文件名（及磁盘存在时的 canonical 目标名）是否匹配 `kind` 对应的 Shell 白名单，防止通过恶意 `shell.program` 或符号链接执行任意程序。
+fn validate_shell_program<'a>(kind: &str, program: &'a str) -> Result<&'a str, String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err("shell program 不能为空".into());
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    if !is_allowed_shell_basename(kind, base)? {
+        return Err(format!(
+            "shell program 不在 {kind} 允许列表内，拒绝执行: {program}"
+        ));
+    }
+    if (trimmed.contains('/') || trimmed.contains('\\')) && Path::new(trimmed).exists() {
+        let canon = std::fs::canonicalize(trimmed)
+            .map_err(|err| format!("无法解析 shell program 真实路径 ({trimmed}): {err}"))?;
+        let canon_base = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_allowed_shell_basename(kind, canon_base)? {
+            return Err(format!(
+                "shell program 真实目标不在 {kind} 允许列表内，拒绝执行: {program}"
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
 /// bash 与 job_start 共用：校验 command/shell kind 并组装 Command（cwd 已由 resolve_work_dir 验根并还原为真实目录）。
 pub(crate) fn build_shell_command(
     kind: &str,
@@ -319,7 +361,8 @@ pub(crate) fn build_shell_command(
     if command_line.trim().is_empty() {
         return Err("command 不能为空".into());
     }
-    let mut command = Command::new(program);
+    let trimmed_program = validate_shell_program(kind, program)?;
+    let mut command = Command::new(trimmed_program);
     match kind {
         "git-bash" => {
             command.arg("-c").arg(command_line);

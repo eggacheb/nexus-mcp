@@ -266,18 +266,23 @@ Write-Host '[1/3] 正在从主控拉取纯 Rust 节点客户端…' -ForegroundC
 $resp = Invoke-WebRequest -Uri $binUrl -OutFile $tmp -PassThru -UseBasicParsing
 $expectedSha = $resp.Headers['X-Nexus-Sha256']
 if ($expectedSha -is [array]) {{ $expectedSha = $expectedSha[0] }}
-if ($expectedSha) {{
-  $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()
-  if ($actualSha -ne $expectedSha.Trim().ToLowerInvariant()) {{
-    Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-    throw "SHA-256 完整性校验失败（期望 $expectedSha，实际 $actualSha）"
-  }}
+if ([string]::IsNullOrWhiteSpace($expectedSha)) {{
+  Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+  throw '缺少 X-Nexus-Sha256 校验头，出于安全策略已中止安装'
+}}
+$actualSha = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()
+if ($actualSha -ne $expectedSha.Trim().ToLowerInvariant()) {{
+  Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+  throw "SHA-256 完整性校验失败（期望 $expectedSha，实际 $actualSha）"
 }}
 
 Write-Host '[2/3] 正在部署本地常驻程序…' -ForegroundColor Cyan
 if (Test-Path (Join-Path $dir 'node.pid')) {{
   $oldPid = (Get-Content (Join-Path $dir 'node.pid') -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-  if ($oldPid) {{ Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300 }}
+  if ($oldPid -match '^\d+$' -and (Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue).ProcessName -eq 'nexus-node') {{
+    Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+  }}
 }}
 Move-Item -Force -Path $tmp -Destination $exe
 
@@ -346,18 +351,21 @@ echo "[1/3] 正在从主控拉取纯 Rust 节点客户端 ($OS/$ARCH)…"
 curl -fsSL -D "$HDR_TMP" "$BIN_URL" -o "$TMP_BIN"
 
 EXPECTED_SHA="$(awk 'tolower($1)=="x-nexus-sha256:" {{gsub(/\r/,"",$2); print tolower($2)}}' "$HDR_TMP" | tail -n 1)"
-if [ -n "$EXPECTED_SHA" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(sha256sum "$TMP_BIN" | awk '{{print tolower($1)}}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(shasum -a 256 "$TMP_BIN" | awk '{{print tolower($1)}}')"
-  else
-    ACTUAL_SHA="$EXPECTED_SHA"
-  fi
-  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    echo "SHA-256 校验失败: 期望 $EXPECTED_SHA, 实际 $ACTUAL_SHA" >&2
-    exit 1
-  fi
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "缺少 X-Nexus-Sha256 校验头，出于安全策略已中止安装" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "$TMP_BIN" | awk '{{print tolower($1)}}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "$TMP_BIN" | awk '{{print tolower($1)}}')"
+else
+  echo "未找到 sha256sum 或 shasum，无法校验二进制完整性，已中止安装" >&2
+  exit 1
+fi
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "SHA-256 校验失败: 期望 $EXPECTED_SHA, 实际 $ACTUAL_SHA" >&2
+  exit 1
 fi
 
 chmod 755 "$TMP_BIN"

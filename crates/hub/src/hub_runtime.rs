@@ -25,7 +25,7 @@ use crate::node_hub::NodeHub;
 use crate::oauth::{OAuthProvider, now_ms};
 use crate::panel::{
     BoxFuture, PanelDeps, PanelHandle, PanelServiceControl, collect_config_secrets,
-    start_panel_server,
+    generate_local_panel_token, start_panel_server, write_panel_token_file,
 };
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
@@ -314,6 +314,7 @@ impl PanelServiceControl for ServiceController {
 pub struct HubServer {
     controller: Arc<ServiceController>,
     panel: Option<PanelHandle>,
+    panel_token: String,
     tunnels: Arc<TunnelCoordinator>,
     sessions: Arc<SessionRegistry>,
     history_db: Arc<HistoryDb>,
@@ -338,12 +339,14 @@ impl HubServer {
         )?;
         nexus_executor::seed_job_sequence(seed.max_local_job_seq);
 
+        let local_panel_token = generate_local_panel_token();
         let secrets = collect_config_secrets(&initial_cfg);
         let logs = Arc::new(LogStore::new(
             initial_cfg.log_level,
             Some(log_dir.clone()),
             secrets,
         ));
+        logs.add_pinned_secret(local_panel_token.clone());
         logs.attach_history_db(Arc::clone(&history_db), &seed.recent_logs);
 
         let cidr_cache = data_dir.join("google-cidr-cache.json");
@@ -451,8 +454,9 @@ impl HubServer {
         }
 
         let panel = if options.enable_panel {
-            let p_handle = start_panel_server(PanelDeps {
+            let mut p_handle = start_panel_server(PanelDeps {
                 panel_port: initial_panel_port,
+                local_panel_token: local_panel_token.clone(),
                 config: Arc::clone(&config),
                 config_path: options.config_path.clone(),
                 config_write_lock: Arc::clone(&config_write_lock),
@@ -472,6 +476,8 @@ impl HubServer {
                 service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
             })
             .await?;
+            let token_path = write_panel_token_file(&data_dir, &local_panel_token)?;
+            p_handle.set_token_file(token_path, local_panel_token.clone());
             panel_port.store(p_handle.port, Ordering::Relaxed);
             if options.open_panel {
                 logs.info(
@@ -526,6 +532,7 @@ impl HubServer {
         Ok(Self {
             controller,
             panel,
+            panel_token: local_panel_token,
             tunnels,
             sessions,
             history_db,
@@ -549,6 +556,10 @@ impl HubServer {
 
     pub fn panel_url(&self) -> Option<&str> {
         self.panel.as_ref().map(|p| p.url.as_str())
+    }
+
+    pub fn panel_token(&self) -> &str {
+        &self.panel_token
     }
 
     pub async fn wait_for_shutdown(mut self) {

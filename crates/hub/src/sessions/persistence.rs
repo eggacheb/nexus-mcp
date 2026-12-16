@@ -372,31 +372,36 @@ mod tests {
         assert_eq!(restored.len(), 2);
         assert_eq!(reg.list_sessions().len(), 2);
 
-        // 3) 置顶后整簇归档，模拟客户端携带主会话 sid 重连 POST /mcp -> 保留 pinned 并连带解档关联子代理
+        // 3) 置顶后整簇归档，模拟客户端携带主会话 sid 重连 POST /mcp -> 拒绝静默复活已归档会话；显式恢复后保留 pinned
         assert!(reg.set_sessions_pinned(std::slice::from_ref(&main_sid), true) >= 1);
         assert_eq!(
             reg.archive_sessions(std::slice::from_ref(&main_sid), true)
                 .len(),
             2
         );
-        assert!(reg.rehydrate_or_create_http(&main_sid));
-        let rehydrated_meta = reg.get_session_meta(&main_sid).unwrap();
+        assert!(!reg.rehydrate_or_create_http(&main_sid));
+        assert!(reg.list_sessions().is_empty());
+
+        let restored_again = reg.restore_sessions(std::slice::from_ref(&main_sid));
+        assert_eq!(restored_again.len(), 2);
+        let restored_meta = reg.get_session_meta(&main_sid).unwrap();
         assert_eq!(
-            rehydrated_meta.web_title.as_deref(),
+            restored_meta.web_title.as_deref(),
             Some("主控会话标题")
         );
-        let after_rehydrate = reg.list_sessions();
-        assert_eq!(after_rehydrate.len(), 2, "主会话归档自愈后应连带解档关联子代理");
+        let after_restore = reg.list_sessions();
+        assert_eq!(after_restore.len(), 2);
         assert!(
-            after_rehydrate
+            after_restore
                 .iter()
                 .find(|s| s.session_id == main_sid)
                 .unwrap()
                 .pinned
         );
 
-        // 4) 验证 close_session 绝不从 history.db 删行
+        // 4) 验证 close_session 绝不从 history.db 删行，且已 ended 会话不得被 rehydrate_or_create_http 复活
         assert!(reg.close_session(&main_sid));
+        assert!(!reg.rehydrate_or_create_http(&main_sid));
         db.flush_sync(Duration::from_millis(200));
         let db_row = db.get_session_by_id(&main_sid).expect("close_session 不得删库");
         assert_eq!(db_row.status, "ended");

@@ -131,7 +131,7 @@ fn read_op_rejects_non_utf8_with_readable_error() {
 #[test]
 fn read_op_rejects_nul_binary_even_if_valid_utf8() {
     let root = temp_root("read-nul");
-    let file = root.join("nul.bin");
+    let file = root.join("has-nul.bin");
     fs::write(&file, b"hello\x00world").unwrap();
     let response = handle_request(&read_request_line(&root, &file, None, None, 64 * 1024));
     assert_eq!(response["ok"], json!(false));

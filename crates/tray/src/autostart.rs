@@ -155,10 +155,13 @@ fn launchctl_domain() -> String {
 }
 
 #[cfg(target_os = "macos")]
+const LAUNCHCTL_BIN: &str = "/bin/launchctl";
+
+#[cfg(target_os = "macos")]
 fn run_launchctl_bootstrap(plist: &Path) {
     let domain = launchctl_domain();
     let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
-    match Command::new("launchctl")
+    match Command::new(LAUNCHCTL_BIN)
         .args(["enable", &service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -169,7 +172,7 @@ fn run_launchctl_bootstrap(plist: &Path) {
         Ok(st) => eprintln!("[nexus-tray] launchctl enable 退出码非零: {st}"),
         Err(err) => eprintln!("[nexus-tray] 执行 launchctl enable 失败: {err}"),
     }
-    match Command::new("launchctl")
+    match Command::new(LAUNCHCTL_BIN)
         .args(["bootstrap", &domain])
         .arg(plist)
         .stdin(Stdio::null())
@@ -186,7 +189,7 @@ fn run_launchctl_bootstrap(plist: &Path) {
 #[cfg(target_os = "macos")]
 fn run_launchctl_disable() {
     let service = format!("{}/{LAUNCH_AGENT_LABEL}", launchctl_domain());
-    match Command::new("launchctl")
+    match Command::new(LAUNCHCTL_BIN)
         .args(["disable", &service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -200,52 +203,50 @@ fn run_launchctl_disable() {
 }
 
 #[cfg(windows)]
-fn escape_ps_single(s: &str) -> String {
-    s.replace('\'', "''")
+fn windows_powershell_path() -> PathBuf {
+    let system_root = env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(system_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
 }
 
 #[cfg(windows)]
 fn create_windows_shortcut(lnk: &Path, target_exe: &Path) -> io::Result<()> {
-    let lnk_str = escape_ps_single(&lnk.to_string_lossy());
-    let target_str = escape_ps_single(&target_exe.to_string_lossy());
+    const SCRIPT: &str = "$ws = New-Object -ComObject WScript.Shell; \
+        $sc = $ws.CreateShortcut($env:NEXUS_LNK_PATH); \
+        $sc.TargetPath = $env:NEXUS_TARGET_EXE; \
+        $sc.Arguments = $env:NEXUS_AUTOSTART_ARGS; \
+        $sc.WorkingDirectory = $env:NEXUS_WORKDIR; \
+        $sc.Save()";
+
     let workdir = target_exe
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(Path::to_path_buf)
         .unwrap_or_default();
-    let workdir_str = escape_ps_single(&workdir);
 
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $sc = $ws.CreateShortcut('{lnk_str}'); \
-         $sc.TargetPath = '{target_str}'; \
-         $sc.Arguments = '{AUTOSTART_ARGS}'; \
-         $sc.WorkingDirectory = '{workdir_str}'; \
-         $sc.Save()"
-    );
-
-    let run = |exe: &str| {
-        Command::new(exe)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-    };
-
-    let output = match run("pwsh.exe") {
-        Ok(out) if out.status.success() => out,
-        Ok(_) => run("powershell.exe")?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => run("powershell.exe")?,
-        Err(err) => return Err(err),
-    };
+    let output = Command::new(windows_powershell_path())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("NEXUS_LNK_PATH", lnk)
+        .env("NEXUS_TARGET_EXE", target_exe)
+        .env("NEXUS_AUTOSTART_ARGS", AUTOSTART_ARGS)
+        .env("NEXUS_WORKDIR", &workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -283,21 +284,13 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let lnk_str = escape_ps_single(&entry.to_string_lossy());
-            let read_script = format!(
-                "$ws = New-Object -ComObject WScript.Shell; \
-                 Write-Output $ws.CreateShortcut('{lnk_str}').Arguments"
-            );
-            let out = match Command::new("pwsh.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &read_script])
+            const READ_SCRIPT: &str = "$ws = New-Object -ComObject WScript.Shell; \
+                Write-Output $ws.CreateShortcut($env:NEXUS_LNK_PATH).Arguments";
+            let out = Command::new(windows_powershell_path())
+                .args(["-NoProfile", "-NonInteractive", "-Command", READ_SCRIPT])
+                .env("NEXUS_LNK_PATH", &entry)
                 .output()
-            {
-                Ok(out) if out.status.success() => out,
-                _ => Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &read_script])
-                    .output()
-                    .expect("读取快捷方式参数"),
-            };
+                .expect("读取快捷方式参数");
             assert!(out.status.success());
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), AUTOSTART_ARGS);
         }

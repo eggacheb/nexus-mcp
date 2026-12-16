@@ -36,6 +36,7 @@ export interface DesktopConnectionConfig {
   mode: DesktopMode;
   remoteUrl: string;
   remoteToken: string;
+  remoteTokenConfigured?: boolean;
   attachLocalNode: boolean;
   localEngineAvailable: boolean;
 }
@@ -122,10 +123,12 @@ export async function saveDesktopConnectionConfig(
   input: SaveDesktopConnectionInput
 ): Promise<DesktopInfo> {
   return invoke<DesktopInfo>("desktop_save_connection_config", {
-    mode: input.mode,
-    remoteUrl: input.remoteUrl,
-    remoteToken: input.remoteToken,
-    attachLocalNode: input.attachLocalNode,
+    config: {
+      mode: input.mode,
+      remoteUrl: input.remoteUrl,
+      remoteToken: input.remoteToken,
+      attachLocalNode: input.attachLocalNode,
+    },
   });
 }
 

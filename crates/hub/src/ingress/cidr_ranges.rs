@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -334,37 +335,65 @@ pub fn is_lan_direct_request(remote_addr: Option<SocketAddr>, headers: &HeaderMa
     if !is_rfc1918_or_loopback_ip(sa.ip()) {
         return false;
     }
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-    {
-        return false;
-    }
-    if let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let Some((host_name, _)) = parse_host_parts(Some(raw_host)) else {
+    for sfs_val in headers.get_all("sec-fetch-site") {
+        let Ok(s) = sfs_val.to_str() else {
             return false;
         };
-        let host_is_local_or_lan_ip = is_loopback_hostname(&host_name)
-            || normalize_ip_addr(&host_name).is_some_and(is_rfc1918_or_loopback_ip);
-        if !host_is_local_or_lan_ip {
+        if s.trim().eq_ignore_ascii_case("cross-site") {
             return false;
         }
-        if let Some(raw_origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-            && !raw_origin.is_empty()
-        {
-            let origin_matches = url::Url::parse(raw_origin)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()))
-                .is_some_and(|oh| oh == host_name);
-            if !origin_matches {
-                return false;
-            }
-        }
-    } else if headers.contains_key(header::ORIGIN) {
+    }
+    let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((host_name, host_port)) = parse_host_parts(Some(raw_host)) else {
+        return false;
+    };
+    let host_is_local_or_lan_ip = is_loopback_hostname(&host_name)
+        || normalize_ip_addr(&host_name).is_some_and(is_rfc1918_or_loopback_ip);
+    if !host_is_local_or_lan_ip {
         return false;
     }
+    let req_port = if host_port.is_empty() {
+        "80"
+    } else {
+        host_port.as_str()
+    };
+    for origin_val in headers.get_all(header::ORIGIN) {
+        let Ok(raw_origin) = origin_val.to_str() else {
+            return false;
+        };
+        let trimmed_origin = raw_origin.trim();
+        if trimmed_origin.is_empty() || trimmed_origin.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(trimmed_origin) else {
+            return false;
+        };
+        if parsed.scheme() != "http" {
+            return false;
+        }
+        let Some(orig_host) = parsed.host_str() else {
+            return false;
+        };
+        let orig_clean = orig_host.trim_matches(['[', ']']).to_ascii_lowercase();
+        let orig_port = parsed
+            .port()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "80".to_string());
+        if orig_clean != host_name || orig_port != req_port {
+            return false;
+        }
+    }
     true
+}
+
+fn parse_header_ip(raw: &str) -> Option<IpAddr> {
+    let parsed = IpAddr::from_str(raw.trim()).ok()?;
+    Some(match parsed {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+    })
 }
 
 /// 提取真实客户端 IP：仅当物理连接来自本机回环（受信任本地隧道/反代如 cloudflared）时才采信转发头，
@@ -372,25 +401,37 @@ pub fn is_lan_direct_request(remote_addr: Option<SocketAddr>, headers: &HeaderMa
 pub fn extract_client_ip(remote_addr: Option<SocketAddr>, headers: &HeaderMap) -> Option<String> {
     let trust_forwarded = remote_addr.is_none_or(|sa| is_loopback_ip(sa.ip()));
     if trust_forwarded {
-        if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-            let t = cf.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next()
+        let has_cf_ray = headers
+            .get("cf-ray")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_cf_ray
+            && let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok())
+            && let Some(ip) = parse_header_ip(cf)
         {
-            let t = first.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
+            return Some(ip.to_string());
+        }
+        let mut xff_last_valid: Option<IpAddr> = None;
+        let mut xff_rightmost_non_loopback: Option<IpAddr> = None;
+        for val in headers.get_all("x-forwarded-for") {
+            if let Ok(xff) = val.to_str() {
+                for part in xff.split(',') {
+                    if let Some(ip) = parse_header_ip(part) {
+                        xff_last_valid = Some(ip);
+                        if !is_loopback_ip(ip) {
+                            xff_rightmost_non_loopback = Some(ip);
+                        }
+                    }
+                }
             }
         }
-        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let t = xri.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
+        if let Some(ip) = xff_rightmost_non_loopback.or(xff_last_valid) {
+            return Some(ip.to_string());
+        }
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+            && let Some(ip) = parse_header_ip(xri)
+        {
+            return Some(ip.to_string());
         }
     }
     remote_addr.map(|sa| match sa.ip() {

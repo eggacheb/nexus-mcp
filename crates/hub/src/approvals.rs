@@ -129,8 +129,8 @@ struct PendingEntry {
 struct BrokerInner {
     pending: BTreeMap<u64, PendingEntry>,
     seq_by_id: HashMap<String, u64>,
-    /// `(node_id, normalized_scope_key, grant_key) -> expires_at_ms`
-    scoped_grants: HashMap<(String, String, String), u64>,
+    /// `(session_id, node_id, normalized_scope_key, grant_key) -> expires_at_ms`
+    scoped_grants: HashMap<(String, String, String, String), u64>,
     recent: VecDeque<ResolvedApprovalRecord>,
 }
 
@@ -153,14 +153,18 @@ impl Drop for PendingCleanupGuard {
     }
 }
 
-fn normalize_scope_key(raw: &str) -> String {
+pub fn normalize_scope_key(raw: &str) -> String {
     let norm = raw.trim().replace('\\', "/");
     let stripped = if norm.len() > 1 {
         norm.trim_end_matches('/')
     } else {
         norm.as_str()
     };
-    if cfg!(windows) {
+    let is_windows_path = cfg!(windows)
+        || (stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':');
+    if is_windows_path {
         stripped.to_ascii_lowercase()
     } else {
         stripped.to_string()
@@ -186,10 +190,21 @@ impl ApprovalBroker {
         Arc::new(Self::default())
     }
 
-    /// 检查当前 `(node_id, scope_key)` 是否对命令中的**全部** `AskHit` 均拥有未过期的会话级同类放行授权。
-    /// 先只读校验全部命中，仅在 100% 全部命中时才统一续期 TTL，杜绝复合命令部分未命中却误续期已有缓存。
-    pub fn has_scoped_grant(&self, node_id: &str, scope_key: &str, hits: &[AskHit]) -> bool {
+    /// 检查当前 `(session_id, node_id, scope_key)` 是否对命令中的**全部** `AskHit` 均拥有未过期的会话级同类放行授权。
+    /// 先只读校验全部命中，仅在 100% 全部命中时才统一续期 TTL，杜绝复合命令部分未命中却误续期已有缓存，
+    /// 并按 `session_id` 隔离，避免单个 MCP 会话的 30 分钟授权外泄给无关并发会话。
+    pub fn has_scoped_grant(
+        &self,
+        session_id: &str,
+        node_id: &str,
+        scope_key: &str,
+        hits: &[AskHit],
+    ) -> bool {
         if hits.is_empty() {
+            return false;
+        }
+        let norm_sid = session_id.trim();
+        if norm_sid.is_empty() {
             return false;
         }
         let now = now_ms();
@@ -198,9 +213,16 @@ impl ApprovalBroker {
             return false;
         };
         guard.scoped_grants.retain(|_, &mut exp| exp > now);
-        let keys: Vec<(String, String, String)> = hits
+        let keys: Vec<(String, String, String, String)> = hits
             .iter()
-            .map(|h| (node_id.to_string(), norm_scope.clone(), h.grant_key.clone()))
+            .map(|h| {
+                (
+                    norm_sid.to_string(),
+                    node_id.to_string(),
+                    norm_scope.clone(),
+                    h.grant_key.clone(),
+                )
+            })
             .collect();
         if !keys.iter().all(|k| guard.scoped_grants.contains_key(k)) {
             return false;
@@ -318,16 +340,20 @@ impl ApprovalBroker {
         };
 
         if decision == ApprovalDecisionKind::AllowSession {
-            let exp = now.saturating_add(SESSION_GRANT_TTL_MS);
-            for h in &entry.view.hits {
-                guard.scoped_grants.insert(
-                    (
-                        entry.view.node_id.clone(),
-                        entry.scope_key.clone(),
-                        h.grant_key.clone(),
-                    ),
-                    exp,
-                );
+            let norm_sid = entry.view.session_id.trim();
+            if !norm_sid.is_empty() {
+                let exp = now.saturating_add(SESSION_GRANT_TTL_MS);
+                for h in &entry.view.hits {
+                    guard.scoped_grants.insert(
+                        (
+                            norm_sid.to_string(),
+                            entry.view.node_id.clone(),
+                            entry.scope_key.clone(),
+                            h.grant_key.clone(),
+                        ),
+                        exp,
+                    );
+                }
             }
         }
 
@@ -504,8 +530,9 @@ mod tests {
             ApprovalOutcome::Allowed(ApprovalDecisionKind::AllowSession)
         ));
 
-        // 同一工作区同类型规则命中 30 分钟放行缓存，但不同规则（如 rm -rf）绝不误放行
-        assert!(broker.has_scoped_grant("local", "d:\\repo", &[hit]));
+        // 同一会话同工作区同类型规则命中 30 分钟放行缓存，但不同会话或不同规则（如 rm -rf）绝不误放行
+        assert!(broker.has_scoped_grant("sid-11112222", "local", "d:\\repo", std::slice::from_ref(&hit)));
+        assert!(!broker.has_scoped_grant("sid-other999", "local", "d:\\repo", &[hit]));
         let rf_hit = AskHit {
             rule: "递归强制删除 (rm -rf)".into(),
             grant_key: "builtin:rm_rf".into(),
@@ -513,6 +540,6 @@ mod tests {
             why: "递归删除".into(),
             segment: "rm -rf dist".into(),
         };
-        assert!(!broker.has_scoped_grant("local", "D:/repo", &[rf_hit]));
+        assert!(!broker.has_scoped_grant("sid-11112222", "local", "D:/repo", &[rf_hit]));
     }
 }

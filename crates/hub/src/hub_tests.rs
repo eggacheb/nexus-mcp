@@ -54,12 +54,14 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
 
     let mcp_port = hub.mcp_port();
     let panel_port = hub.panel_port().expect("面板端口已绑定");
+    let panel_token = hub.panel_token().to_string();
     let client = reqwest::Client::new();
 
     // 1. 验证面板 /api/status 与托盘状态灯契约
     let st_resp: Value = client
         .get(format!("http://127.0.0.1:{panel_port}/api/status"))
         .header("Host", format!("127.0.0.1:{panel_port}"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -109,6 +111,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         .post(format!("http://127.0.0.1:{panel_port}/api/nodes/pair-code"))
         .header("Host", format!("127.0.0.1:{panel_port}"))
         .header("Origin", format!("http://127.0.0.1:{panel_port}"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({
             "label": "Office-Workstation",
             "hubUrl": format!("http://127.0.0.1:{mcp_port}"),
@@ -169,6 +172,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         let nodes_snap: Value = client
             .get(format!("http://127.0.0.1:{panel_port}/api/nodes"))
             .header("Host", format!("127.0.0.1:{panel_port}"))
+            .header("X-Nexus-Panel-Token", &panel_token)
             .send()
             .await
             .unwrap()
@@ -194,6 +198,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         ))
         .header("Host", format!("127.0.0.1:{panel_port}"))
         .header("Origin", format!("http://127.0.0.1:{panel_port}"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({ "path": remote_root_norm }))
         .send()
         .await
@@ -216,6 +221,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
             .post(format!("http://127.0.0.1:{panel_port}/api/targets"))
             .header("Host", format!("127.0.0.1:{panel_port}"))
             .header("Origin", format!("http://127.0.0.1:{panel_port}"))
+            .header("X-Nexus-Panel-Token", &panel_token)
             .json(&json!({ "id": tid, "nodeId": nid, "path": p }))
             .send()
             .await
@@ -416,6 +422,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     let sess_list: Value = client
         .get(format!("http://127.0.0.1:{panel_port}/api/sessions"))
         .header("Host", format!("127.0.0.1:{panel_port}"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .send()
         .await
         .unwrap()
@@ -468,6 +475,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         let jobs_snap: Value = client
             .get(format!("http://127.0.0.1:{panel_port}/api/jobs"))
             .header("Host", format!("127.0.0.1:{panel_port}"))
+            .header("X-Nexus-Panel-Token", &panel_token)
             .send()
             .await
             .unwrap()
@@ -495,6 +503,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
                     "http://127.0.0.1:{panel_port}/api/jobs/{encoded_jid}/output?offset=0"
                 ))
                 .header("Host", format!("127.0.0.1:{panel_port}"))
+                .header("X-Nexus-Panel-Token", &panel_token)
                 .send()
                 .await
                 .unwrap()
@@ -522,6 +531,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         ))
         .header("Host", format!("127.0.0.1:{panel_port}"))
         .header("Origin", format!("http://127.0.0.1:{panel_port}"))
+        .header("X-Nexus-Panel-Token", &panel_token)
         .json(&json!({}))
         .send()
         .await
@@ -702,5 +712,132 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     assert_eq!(empty_auth_resp.status(), 401);
 
     empty_hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn local_panel_requires_token_and_rejects_unauthenticated_requests() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-panel-auth-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let test_mcp_port = alloc_free_port();
+    let test_panel_port = alloc_free_port();
+    let master_token = "panel_auth_master_token_secret_2026";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": master_token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: true,
+        open_panel: false,
+    })
+    .await
+    .expect("启动 HubServer 成功");
+
+    let panel_port = hub.panel_port().expect("本地管理端口已绑定");
+    let panel_token = hub.panel_token().to_string();
+    assert_eq!(panel_token.len(), 64, "local_panel_token 应为 256-bit 十六进制字符串");
+    assert!(panel_token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // 校验 .panel-token 已原子落盘且内容一致
+    let disk_token = crate::panel::read_panel_token_file(&tmp).expect(".panel-token 应已写入 data_dir");
+    assert_eq!(disk_token, panel_token);
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_origin = format!("{HTTP_LOCAL_TEST}{panel_port}");
+
+    // 1. 未携带 X-Nexus-Panel-Token 的本机请求一律返回 401
+    let unauth_creds = client
+        .get(format!("{panel_origin}/api/credentials"))
+        .header("Host", &panel_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_creds.status(), 401);
+
+    let unauth_decide = client
+        .post(format!("{panel_origin}/api/approvals/req_fake_123/decide"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .json(&json!({ "decision": "allow_once" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_decide.status(), 401);
+
+    let unauth_status = client
+        .get(format!("{panel_origin}/api/status"))
+        .header("Host", &panel_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_status.status(), 401);
+
+    // 2. 错误 X-Nexus-Panel-Token 返回 401
+    let wrong_tok_resp = client
+        .get(format!("{panel_origin}/api/credentials"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", "0".repeat(64))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tok_resp.status(), 401);
+
+    // 3. 正确 X-Nexus-Panel-Token 允许访问 /api/credentials、/api/status 与 /api/approvals/:id/decide
+    let ok_creds = client
+        .get(format!("{panel_origin}/api/credentials"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_creds.status(), 200);
+    let creds_json: Value = ok_creds.json().await.unwrap();
+    assert_eq!(creds_json["token"], json!(master_token));
+
+    let ok_decide = client
+        .post(format!("{panel_origin}/api/approvals/req_fake_123/decide"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({ "decision": "allow_once" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_decide.status(),
+        404,
+        "携带合法令牌应通过鉴权并由 approvals_api 返回 404（非 401）"
+    );
+
+    hub.shutdown(false).await;
+    assert!(
+        !tmp.join(crate::panel::PANEL_TOKEN_FILE_NAME).exists(),
+        "Hub 关闭后应清理自身的 .panel-token 文件"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

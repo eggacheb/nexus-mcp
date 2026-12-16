@@ -58,7 +58,9 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 
 ; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道），缺失或超时再 taskkill 兜底
 !macro StopRunningApp includeTunnel
-  nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f = Join-Path \"$INSTDIR\" \".tray-control.json\"; if (Test-Path $$f) { try { $$c = Get-Content $$f -Raw | ConvertFrom-Json; Invoke-RestMethod -Method Post -Uri (\"http://127.0.0.1:\" + $$c.port + \"/quit\") -Headers @{ \"X-Tray-Token\" = $$c.token } -ContentType \"application/json\" -Body \"{\\\"includeTunnel\\\":${includeTunnel}}\" -TimeoutSec 3 | Out-Null; Start-Sleep -Milliseconds 1500 } catch {} }"'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", t "$INSTDIR")'
+  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f = Join-Path $$env:NEXUS_INSTDIR \".tray-control.json\"; if (Test-Path $$f) { try { $$c = Get-Content $$f -Raw | ConvertFrom-Json; Invoke-RestMethod -Method Post -Uri (\"http://127.0.0.1:\" + $$c.port + \"/quit\") -Headers @{ \"X-Tray-Token\" = $$c.token } -ContentType \"application/json\" -Body \"{\\\"includeTunnel\\\":${includeTunnel}}\" -TimeoutSec 3 | Out-Null; Start-Sleep -Milliseconds 1500 } catch {} }"'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", i 0)'
   nsExec::Exec 'taskkill /F /IM ${APP_EXE}'
   nsExec::Exec 'taskkill /F /IM ${APP_SERVER}'
   nsExec::Exec 'taskkill /F /IM ${APP_EXECUTOR}'

@@ -172,10 +172,10 @@ impl OAuthProvider {
         reason: &str,
         now: u64,
     ) {
+        // 仅在内存中记录最近错误，避免未鉴权或高频失败请求触发同步落盘写放大
         if let Some(c) = state.store.clients.get_mut(client_id) {
             c.last_error = Some(reason.to_string());
             c.last_error_at = Some(now);
-            self.persist_locked(state, now);
         }
     }
 

@@ -29,6 +29,8 @@ pub(crate) use env_builder::{build_shell_command, format_exit_termination};
 pub(crate) use env_builder::{has_pwsh_named_block, unix_utf8_lang_fallback, wrap_pwsh_command};
 
 const MAX_TIMEOUT_MS: u64 = 600_000;
+/// 进程输出缓冲单次上限（4 MiB），防止恶意或超大参数导致内存 DoS
+pub(crate) const MAX_OUTPUT_BYTES_CAP: usize = 4 * 1024 * 1024;
 pub(crate) const POLL_INTERVAL_MS: u64 = 10;
 /// bash 主进程退出后等待 stdout/stderr 读取线程排空的共享宽限期（防孙进程继承管道句柄卡死）
 const BASH_READER_GRACE_MS: u64 = 1_000;
@@ -63,7 +65,7 @@ pub(crate) struct BashRequest {
 }
 
 pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
-    let max_bytes = request.max_output_bytes.max(1);
+    let max_bytes = request.max_output_bytes.clamp(1, MAX_OUTPUT_BYTES_CAP);
     let timeout_ms = request.timeout_ms.clamp(1, MAX_TIMEOUT_MS);
 
     // 命令闸门：内置危险表 + 弹窗授权拦截 + 白/黑名单，拒绝发生在 spawn 之前

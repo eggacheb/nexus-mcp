@@ -2,6 +2,7 @@ use std::path::Path;
 #[cfg(any(windows, target_os = "macos"))]
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
@@ -15,7 +16,26 @@ use tokio::process::Command;
 use crate::config::save_config_to_path;
 
 use super::PanelDeps;
-use super::guards::{panel_json, parse_write_json};
+use super::guards::{REMOTE_AUTHENTICATED, panel_json, parse_write_json};
+
+static NATIVE_PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct PickerSingleFlightGuard;
+
+impl PickerSingleFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        NATIVE_PICKER_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PickerSingleFlightGuard {
+    fn drop(&mut self) {
+        NATIVE_PICKER_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -169,9 +189,22 @@ pub(super) async fn handle_browse_route(
 ) -> Response {
     // 4. 目录选择与默认根目录切换
     if method == Method::POST && pathname == "/api/browse" {
+        let is_remote = REMOTE_AUTHENTICATED.try_with(|v| *v).unwrap_or(false);
+        if is_remote {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "远程管理模式不支持弹出主控本地文件选择框，请使用远程目录浏览接口" }),
+            );
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
+        };
+        let Some(_picker_guard) = PickerSingleFlightGuard::try_acquire() else {
+            return panel_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "当前已有一个系统目录选择框处于打开状态，请先完成或关闭后再试" }),
+            );
         };
         let default_root = deps.config.read().await.root.clone();
         let start = body_map

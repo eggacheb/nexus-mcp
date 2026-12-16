@@ -83,6 +83,7 @@ pub struct ManagedServer {
     #[cfg(windows)]
     job: Option<JobObject>,
     panel_port: u16,
+    data_dir: PathBuf,
 }
 
 impl ManagedServer {
@@ -115,11 +116,20 @@ impl ManagedServer {
             _ => None,
         };
 
+        let data_dir = spec
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| spec.working_dir.clone());
+
         Ok(Self {
             child,
             #[cfg(windows)]
             job,
             panel_port: spec.panel_port,
+            data_dir,
         })
     }
 
@@ -139,10 +149,12 @@ impl ManagedServer {
         } else {
             r#"{"includeTunnel":false}"#
         };
-        let _ = http_client::post_json(
+        let panel_token = http_client::read_panel_token(&self.data_dir);
+        let _ = http_client::post_json_with_token(
             self.panel_port,
             "/api/shutdown",
             body,
+            panel_token.as_deref(),
             Duration::from_millis(800),
         );
 

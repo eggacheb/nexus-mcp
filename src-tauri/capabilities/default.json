@@ -6,10 +6,9 @@
     "windows",
     "linux"
   ],
-  "description": "Default capability granted to the main Nexus MCP workbench window and the always-on-top approval popup window.",
+  "description": "Default capability granted exclusively to the main Nexus MCP workbench window.",
   "windows": [
-    "main",
-    "approval"
+    "main"
   ],
   "permissions": [
     "core:default",

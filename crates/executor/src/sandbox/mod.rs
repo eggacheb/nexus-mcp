@@ -288,7 +288,7 @@ pub(super) fn is_windows_drive_relative(input: &str) -> bool {
         && !matches!(bytes.get(2), Some(b'\\' | b'/'))
 }
 
-pub(super) fn reject_if_drive_relative(input: &str, id: Option<u64>) -> Result<(), Value> {
+pub(crate) fn reject_if_drive_relative(input: &str, id: Option<u64>) -> Result<(), Value> {
     if is_windows_drive_relative(input.trim()) {
         return Err(error_response(
             id,
@@ -296,6 +296,78 @@ pub(super) fn reject_if_drive_relative(input: &str, id: Option<u64>) -> Result<(
                 "非法路径（拒绝 Windows 盘符相对路径）: {input}；请使用相对沙箱根的路径或完整绝对路径"
             ),
         ));
+    }
+    Ok(())
+}
+
+/// 拦截 `\\.\` 设备路径与用户主动传入的 `\\?\` verbatim 路径（含正斜杠变体）。
+pub(super) fn is_windows_device_or_verbatim_prefix(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() >= 4
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+        && matches!(bytes[2], b'.' | b'?')
+        && matches!(bytes[3], b'\\' | b'/')
+}
+
+/// 检查单个 Windows 路径组件是否含 NTFS 备用数据流（`:`）、保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）或末尾空格/句点。
+pub(super) fn validate_windows_component_name(name: &str) -> Result<(), String> {
+    if name.contains(':') {
+        return Err(format!("非法路径（拒绝 NTFS 备用数据流/冒号组件）: {name}"));
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(format!("非法路径（Windows 拒绝末尾空格或句点）: {name}"));
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(format!("非法路径（拒绝 Windows 保留设备名）: {name}"));
+    }
+    Ok(())
+}
+
+/// 统一的用户输入路径安全预检：拒绝盘符相对路径、设备/verbatim 路径以及 Windows 特殊组件（NTFS ADS、保留设备名、末尾空格/句点）。
+pub(super) fn reject_unsafe_path_input(input: &str, id: Option<u64>) -> Result<(), Value> {
+    reject_if_drive_relative(input, id)?;
+    let trimmed = input.trim();
+    if is_windows_device_or_verbatim_prefix(trimmed) {
+        return Err(error_response(
+            id,
+            format!("非法路径（拒绝 Windows 设备路径或 verbatim 路径）: {input}"),
+        ));
+    }
+    if cfg!(windows) {
+        for comp in Path::new(input).components() {
+            if let Component::Normal(seg) = comp {
+                let name = seg.to_string_lossy();
+                if let Err(msg) = validate_windows_component_name(&name) {
+                    return Err(error_response(id, msg));
+                }
+            }
+        }
     }
     Ok(())
 }

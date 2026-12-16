@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -9,6 +10,7 @@ use nexus_executor::wire::{HubToNodeFrame, NodeToHubFrame, StreamDirection};
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::ingress::{IngressGuard, extract_client_ip};
 use crate::oauth::{now_ms, random_token_b64url, stealth_404_response};
 
 use super::json_status;
@@ -287,9 +289,36 @@ impl NodeHub {
     }
 
     /// 数据面处理：`POST /node/stream/:ticket`（节点流式上行字节流直通消费端）。
-    pub async fn handle_stream_upload(&self, ticket: &str, req: Request<Body>) -> Response {
+    pub async fn handle_stream_upload(
+        &self,
+        ticket: &str,
+        remote_addr: Option<SocketAddr>,
+        req: Request<Body>,
+        ingress: &IngressGuard,
+    ) -> Response {
+        let client_ip =
+            extract_client_ip(remote_addr, req.headers()).unwrap_or_else(|| "unknown".to_string());
+        let now = now_ms();
+        if ingress.is_ip_locked(&client_ip, now) {
+            self.logs
+                .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+            return json_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+            );
+        }
         let Some(authed_node) = self.authenticate_node_bearer(req.headers()).await else {
-            return json_status(StatusCode::UNAUTHORIZED, &json!({ "error": "unauthorized" }));
+            if ingress.record_invalid_token(&client_ip, now) {
+                self.logs
+                    .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+                return json_status(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+                );
+            }
+            self.logs
+                .warn("node.stream.auth_deny", &[("ip", json!(client_ip))]);
+            return stealth_404_response();
         };
 
         let now = now_ms();
@@ -343,9 +372,36 @@ impl NodeHub {
     }
 
     /// 数据面处理：`GET /node/stream/:ticket`（节点拉取下行字节流）。
-    pub async fn handle_stream_download(&self, ticket: &str, headers: &HeaderMap) -> Response {
+    pub async fn handle_stream_download(
+        &self,
+        ticket: &str,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+        ingress: &IngressGuard,
+    ) -> Response {
+        let client_ip =
+            extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let now = now_ms();
+        if ingress.is_ip_locked(&client_ip, now) {
+            self.logs
+                .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+            return json_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+            );
+        }
         let Some(authed_node) = self.authenticate_node_bearer(headers).await else {
-            return json_status(StatusCode::UNAUTHORIZED, &json!({ "error": "unauthorized" }));
+            if ingress.record_invalid_token(&client_ip, now) {
+                self.logs
+                    .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+                return json_status(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
+                );
+            }
+            self.logs
+                .warn("node.stream.auth_deny", &[("ip", json!(client_ip))]);
+            return stealth_404_response();
         };
 
         let now = now_ms();

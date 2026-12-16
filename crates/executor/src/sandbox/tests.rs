@@ -66,7 +66,7 @@ fn sandbox_accepts_canonical_alias_and_rejects_outside_escape() {
     fs::create_dir_all(base.join("sub")).unwrap();
     let file = base.join("sub").join("hello.txt");
     fs::write(&file, "hi").unwrap();
-    let canonical_base = fs::canonicalize(&base).unwrap();
+    let canonical_base = PathBuf::from(display_path(&fs::canonicalize(&base).unwrap()));
     let canonical_file = canonical_base.join("sub").join("hello.txt");
 
     // 传入 canonical_base 作 root、原始 file（或反向）都能通过双端 canonicalize 校验

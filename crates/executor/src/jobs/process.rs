@@ -66,7 +66,9 @@ pub(super) fn spawn_job_process(
         .map_err(|err| crate::error_response(id, format!("启动 {} 失败: {err}", request.shell.program)))?;
     let pid = child.id();
     let sink = Arc::new(Mutex::new(OutputSink::new(
-        request.max_output_bytes.max(1) as usize,
+        request
+            .max_output_bytes
+            .clamp(1, crate::shell_ops::MAX_OUTPUT_BYTES_CAP as u64) as usize,
         output_dir,
     )));
     let stdout_stream = child.stdout.take().expect("stdout 已声明为 piped");

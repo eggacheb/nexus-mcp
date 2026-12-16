@@ -18,9 +18,10 @@ mod status_settings;
 mod targets_api;
 mod upstreams_api;
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use rand::RngCore;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot};
@@ -36,6 +38,7 @@ use tokio::sync::{RwLock, oneshot};
 use crate::approvals::ApprovalBroker;
 use crate::config::{
     AppConfig, TargetConfig, get_runtime_identity, supported_shells_for_platform,
+    write_private_file_atomic,
 };
 use crate::history_db::HistoryDb;
 use crate::ingress::IngressGuard;
@@ -49,12 +52,50 @@ use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
 
-use self::guards::{REMOTE_AUTHENTICATED, host_allowed, panel_json};
+pub use self::guards::PANEL_TOKEN_HEADER;
+use self::guards::{REMOTE_AUTHENTICATED, check_local_panel_token, host_allowed, panel_json};
 
 pub const PANEL_LISTEN_HOST: &str = "127.0.0.1";
+pub const PANEL_TOKEN_FILE_NAME: &str = ".panel-token";
 pub const WEB_UI_REMOVED_MESSAGE: &str =
     "本地管理接口不提供浏览器网页，请使用 Nexus MCP 桌面客户端";
 const HTTP_PREFIX: &str = concat!("http:", "//");
+
+/// 生成 256-bit CSPRNG 十六进制本地管理面板令牌（64 字符小写十六进制）。
+pub fn generate_local_panel_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// 将本地管理面板令牌原子写入 `{data_dir}/.panel-token`（Unix 下强制 0o600）。
+pub fn write_panel_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, String> {
+    let path = data_dir.join(PANEL_TOKEN_FILE_NAME);
+    write_private_file_atomic(&path, token)?;
+    Ok(path)
+}
+
+/// 读取 `{data_dir}/.panel-token` 中的本地管理面板令牌。
+pub fn read_panel_token_file(data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(PANEL_TOKEN_FILE_NAME)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn remove_panel_token_if_owned(path: &Path, expected_token: &str) {
+    if let Ok(current) = std::fs::read_to_string(path)
+        && crate::oauth::safe_equal(current.trim(), expected_token.trim())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -76,6 +117,7 @@ pub trait PanelServiceControl: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct PanelDeps {
     pub panel_port: u16,
+    pub local_panel_token: String,
     pub config: Arc<RwLock<AppConfig>>,
     pub config_path: PathBuf,
     pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -98,11 +140,16 @@ pub struct PanelDeps {
 pub struct PanelHandle {
     pub port: u16,
     pub url: String,
+    token_file: Option<(PathBuf, String)>,
     stop_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PanelHandle {
+    pub fn set_token_file(&mut self, path: PathBuf, token: String) {
+        self.token_file = Some((path, token));
+    }
+
     pub async fn close(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
@@ -116,6 +163,9 @@ impl PanelHandle {
                 abort_handle.abort();
             }
         }
+        if let Some((path, token)) = self.token_file.take() {
+            remove_panel_token_if_owned(&path, &token);
+        }
     }
 }
 
@@ -126,6 +176,9 @@ impl Drop for PanelHandle {
         }
         if let Some(jh) = self.join_handle.take() {
             jh.abort();
+        }
+        if let Some((path, token)) = self.token_file.take() {
+            remove_panel_token_if_owned(&path, &token);
         }
     }
 }
@@ -406,14 +459,15 @@ pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, Stri
     Ok(PanelHandle {
         port: actual_port,
         url: panel_url,
+        token_file: None,
         stop_tx: Some(stop_tx),
         join_handle: Some(join_handle),
     })
 }
 
 /// 可复用的管理 API 分发入口：
-/// - `remote_authenticated == false`：本机回环入口（127.0.0.1），执行 Host 与 Origin/Referer/Sec-Fetch-Site 校验。
-/// - `remote_authenticated == true`：主 MCP 端口经 Bearer Token 鉴权通过的远程桌面客户端入口，跳过仅限本机回环的 Host/Origin/Referer/Sec-Fetch-Site 校验，保留 JSON Content-Type 与体积上限校验。
+/// - `remote_authenticated == false`：本机回环入口（127.0.0.1），执行 Host、`X-Nexus-Panel-Token` 与 Origin/Referer/Sec-Fetch-Site 校验。
+/// - `remote_authenticated == true`：主 MCP 端口经 Bearer Token 鉴权通过的远程桌面客户端入口，跳过仅限本机回环的 Host/PanelToken/Origin/Referer/Sec-Fetch-Site 校验，保留 JSON Content-Type 与体积上限校验。
 pub async fn dispatch_panel_api_request(
     deps: &Arc<PanelDeps>,
     req: Request,
@@ -436,6 +490,12 @@ pub async fn dispatch_panel_api_request(
             StatusCode::NOT_FOUND,
             &json!({ "error": WEB_UI_REMOVED_MESSAGE }),
         );
+    }
+
+    if !remote_authenticated
+        && let Err(resp) = check_local_panel_token(&headers, &deps.local_panel_token)
+    {
+        return resp;
     }
 
     REMOTE_AUTHENTICATED

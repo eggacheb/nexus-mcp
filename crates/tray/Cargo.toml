@@ -6,6 +6,7 @@ license = "AGPL-3.0"
 description = "nexus-mcp 桌面宿主进程监管与免断连热切换支撑库（纯跨平台逻辑，零系统原生 GUI 胶水）"
 
 [dependencies]
+getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

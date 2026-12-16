@@ -490,13 +490,42 @@ impl IngressGuard {
         let cutoff = now.saturating_sub(INVALID_TOKEN_WINDOW_MS);
         if guard.hits.len() >= MAX_TRACKED_AUTH_IPS {
             guard.hits.retain(|_, v| v.last().is_some_and(|&ts| ts > cutoff));
+            if !guard.hits.contains_key(ip) && guard.hits.len() >= MAX_TRACKED_AUTH_IPS {
+                let to_evict = guard.hits.len() - MAX_TRACKED_AUTH_IPS + 1;
+                let mut oldest: Vec<(u64, String)> = guard
+                    .hits
+                    .iter()
+                    .map(|(k, v)| (v.last().copied().unwrap_or(0), k.clone()))
+                    .collect();
+                oldest.sort_by_key(|(ts, _)| *ts);
+                for (_, old_ip) in oldest.into_iter().take(to_evict) {
+                    guard.hits.remove(&old_ip);
+                }
+            }
         }
-        let hits = guard.hits.entry(ip.to_string()).or_default();
-        hits.retain(|&ts| ts > cutoff);
-        hits.push(now);
-        if hits.len() > INVALID_TOKEN_LIMIT {
+        let exceeded = {
+            let hits = guard.hits.entry(ip.to_string()).or_default();
+            hits.retain(|&ts| ts > cutoff);
+            hits.push(now);
+            hits.len() > INVALID_TOKEN_LIMIT
+        };
+        if exceeded {
             if guard.locked_until.len() >= MAX_TRACKED_AUTH_IPS {
                 guard.locked_until.retain(|_, &mut u| u > now);
+                if !guard.locked_until.contains_key(ip)
+                    && guard.locked_until.len() >= MAX_TRACKED_AUTH_IPS
+                {
+                    let to_evict = guard.locked_until.len() - MAX_TRACKED_AUTH_IPS + 1;
+                    let mut oldest: Vec<(u64, String)> = guard
+                        .locked_until
+                        .iter()
+                        .map(|(k, &u)| (u, k.clone()))
+                        .collect();
+                    oldest.sort_by_key(|(u, _)| *u);
+                    for (_, old_ip) in oldest.into_iter().take(to_evict) {
+                        guard.locked_until.remove(&old_ip);
+                    }
+                }
             }
             guard.locked_until.insert(ip.to_string(), now + INVALID_TOKEN_LOCK_MS);
             return true;

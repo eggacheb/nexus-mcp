@@ -123,7 +123,7 @@ pub(super) async fn handle_oauth_route(
     }
 
     if method == Method::POST && pathname == "/api/oauth/prune" {
-        if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
+        if let Err(r) = check_unsafe_write(headers, deps.panel_port) {
             return r;
         }
         let pruned = deps.oauth.prune_inactive_clients();

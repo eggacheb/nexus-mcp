@@ -9,7 +9,7 @@ use crate::error_response;
 
 use super::{
     Containment, SandboxEntryKind, SandboxRoot, classify, display_path, ensure_lexically_within,
-    escape_error, reject_if_drive_relative, rel_display, resolve_root,
+    escape_error, reject_unsafe_path_input, rel_display, resolve_root,
 };
 
 /// 过滤悬空链接、指向沙箱外的符号链接/Windows 目录 junction 以及非文件/目录的特殊条目。
@@ -219,7 +219,7 @@ pub(super) fn resolve_existing_within_sandbox(
     allow_canonical_file_recovery: bool,
     id: Option<u64>,
 ) -> Result<(PathBuf, bool), Value> {
-    reject_if_drive_relative(input, id)?;
+    reject_unsafe_path_input(input, id)?;
     let raw_target = Path::new(input);
     let target = if raw_target.is_absolute() {
         raw_target.to_path_buf()

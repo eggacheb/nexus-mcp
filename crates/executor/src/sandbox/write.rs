@@ -9,7 +9,8 @@ use crate::error_response;
 use super::existing::resolve_existing_within_sandbox;
 use super::{
     Containment, SandboxEntryKind, canonicalize_nearest_ancestor, classify, escape_error,
-    lexical_normalize, reject_if_drive_relative, rel_display, resolve_root, root_not_writable_error,
+    lexical_normalize, reject_unsafe_path_input, rel_display, resolve_root,
+    root_not_writable_error,
 };
 
 #[derive(Debug)]
@@ -29,7 +30,7 @@ pub(crate) fn resolve_write_target(
     if path_str.trim().is_empty() {
         return Err(error_response(id, "path 不能为空"));
     }
-    reject_if_drive_relative(path_str, id)?;
+    reject_unsafe_path_input(path_str, id)?;
     let root = resolve_root(root_str, id)?;
     let target = Path::new(path_str);
 
@@ -75,8 +76,8 @@ pub(crate) fn resolve_write_target(
                     ));
                 }
                 Ok(WriteTarget {
-                    lock_path: real,
-                    write_path: target.to_path_buf(),
+                    lock_path: real.clone(),
+                    write_path: real,
                     rel_path: rel,
                 })
             }
@@ -104,8 +105,8 @@ pub(crate) fn resolve_write_target(
                     ));
                 }
                 Ok(WriteTarget {
-                    lock_path: real,
-                    write_path: target.to_path_buf(),
+                    lock_path: real.clone(),
+                    write_path: real,
                     rel_path: rel,
                 })
             }

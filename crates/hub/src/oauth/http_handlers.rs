@@ -4,6 +4,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::ingress::IngressGuard;
 use crate::log_store::LogStore;
 
 use super::types_store::{OAuthClient, OAuthProvider, RefreshGraceEntry};
@@ -30,6 +31,7 @@ impl OAuthProvider {
         client_ip: &str,
         approval_secret: &str,
         public_base_url: &str,
+        ingress: &IngressGuard,
         logs: &LogStore,
     ) -> Response {
         let base = public_base_url.trim_end_matches('/');
@@ -97,7 +99,7 @@ impl OAuthProvider {
         }
 
         if pathname == "/oauth/token" && *method == Method::POST {
-            return self.handle_token(headers, body_bytes, logs);
+            return self.handle_token(headers, body_bytes, client_ip, ingress, logs);
         }
 
         stealth_404_response()
@@ -289,9 +291,25 @@ impl OAuthProvider {
         oauth_json_response(StatusCode::CREATED, &resp_obj, &[])
     }
 
-    fn handle_token(&self, headers: &HeaderMap, body_bytes: &[u8], logs: &LogStore) -> Response {
-        let body = parse_form_or_json(body_bytes, header_str(headers, header::CONTENT_TYPE));
+    fn handle_token(
+        &self,
+        headers: &HeaderMap,
+        body_bytes: &[u8],
+        client_ip: &str,
+        ingress: &IngressGuard,
+        logs: &LogStore,
+    ) -> Response {
         let now = now_ms();
+        if ingress.is_ip_locked(client_ip, now) {
+            logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+            return oauth_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "令牌请求错误尝试过于频繁，请稍后再试。",
+            );
+        }
+
+        let body = parse_form_or_json(body_bytes, header_str(headers, header::CONTENT_TYPE));
         let Ok(mut state) = self.inner.lock() else {
             return oauth_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -307,6 +325,14 @@ impl OAuthProvider {
                     &hint_cid,
                     "客户端密钥认证失败",
                     now,
+                );
+            }
+            if ingress.record_invalid_token(client_ip, now) {
+                logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+                return oauth_error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_requests",
+                    "令牌请求错误尝试过于频繁，请稍后再试。",
                 );
             }
             logs.warn("oauth.token.fail", &[("reason", json!("invalid_client"))]);
@@ -327,6 +353,14 @@ impl OAuthProvider {
             let pending = state.codes.remove(&code_key);
             let Some(pending) = pending.filter(|p| p.exp > now && p.client_id == client_id) else {
                 self.record_client_error_locked(&mut state, &client_id, "授权码无效或已过期", now);
+                if ingress.record_invalid_token(client_ip, now) {
+                    logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+                    return oauth_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too_many_requests",
+                        "令牌请求错误尝试过于频繁，请稍后再试。",
+                    );
+                }
                 logs.warn(
                     "oauth.token.fail",
                     &[
@@ -350,6 +384,14 @@ impl OAuthProvider {
                     "回调地址与授权请求不一致",
                     now,
                 );
+                if ingress.record_invalid_token(client_ip, now) {
+                    logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+                    return oauth_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too_many_requests",
+                        "令牌请求错误尝试过于频繁，请稍后再试。",
+                    );
+                }
                 logs.warn(
                     "oauth.token.fail",
                     &[
@@ -372,6 +414,14 @@ impl OAuthProvider {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize());
             if verifier.is_empty() || !safe_equal(&computed, &pending.code_challenge) {
                 self.record_client_error_locked(&mut state, &client_id, "PKCE 校验失败", now);
+                if ingress.record_invalid_token(client_ip, now) {
+                    logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+                    return oauth_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too_many_requests",
+                        "令牌请求错误尝试过于频繁，请稍后再试。",
+                    );
+                }
                 logs.warn(
                     "oauth.token.fail",
                     &[
@@ -432,6 +482,14 @@ impl OAuthProvider {
                     "刷新令牌无效或已过期",
                     now,
                 );
+                if ingress.record_invalid_token(client_ip, now) {
+                    logs.warn("oauth.token.brute_lock", &[("ip", json!(client_ip))]);
+                    return oauth_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too_many_requests",
+                        "令牌请求错误尝试过于频繁，请稍后再试。",
+                    );
+                }
                 logs.warn(
                     "oauth.token.fail",
                     &[

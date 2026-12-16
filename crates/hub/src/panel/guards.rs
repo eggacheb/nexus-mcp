@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::PANEL_LISTEN_HOST;
 
+pub const PANEL_TOKEN_HEADER: &str = "x-nexus-panel-token";
 pub(super) const MAX_PANEL_BODY_BYTES: usize = 128 * 1024;
 const HTTP_PREFIX: &str = concat!("http:", "//");
 
@@ -62,6 +63,31 @@ pub(super) fn host_allowed(headers: &HeaderMap, panel_port: u16) -> Result<(), R
             &json!({ "error": format!("面板只接受本机 Host，收到 {shown}") }),
         ))
     }
+}
+
+pub(super) fn check_local_panel_token(
+    headers: &HeaderMap,
+    expected_token: &str,
+) -> Result<(), Response> {
+    let expected = expected_token.trim();
+    if expected.is_empty() {
+        return Err(panel_json(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "未授权：本地面板令牌未就绪" }),
+        ));
+    }
+    let provided = headers
+        .get(PANEL_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if provided.is_empty() || !crate::oauth::safe_equal(provided, expected) {
+        return Err(panel_json(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "未授权：缺少或无效的 X-Nexus-Panel-Token" }),
+        ));
+    }
+    Ok(())
 }
 
 fn is_allowed_panel_origin(trimmed: &str, panel_port: u16) -> bool {

@@ -264,30 +264,33 @@ pub(super) async fn exec_job_output(
         );
     };
 
-    let has_explicit_tid = target_id.map(str::trim).is_some_and(|s| !s.is_empty());
-    let has_node_prefix = trimmed_jid.contains(':');
-    let resolved_opt = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => Some(r),
-        Err(e) if has_explicit_tid || !has_node_prefix => return (fail_result(e), None),
-        Err(_) => None,
+    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
+        Ok(r) => r,
+        Err(e) => return (fail_result(e), None),
     };
-    let fallback_node = resolved_opt
-        .as_ref()
-        .map(|r| r.node_id.as_str())
-        .unwrap_or("local");
-    let (routed_node, inner_job_id) = split_namespaced_job_id(trimmed_jid, fallback_node);
+    let tid = resolved.target_id.clone();
+    let (routed_node, inner_job_id) = split_namespaced_job_id(trimmed_jid, &resolved.node_id);
     if inner_job_id.is_empty() {
         return (
             fail_result(format!("任务 ID 格式无效: {trimmed_jid:?}")),
-            resolved_opt.as_ref().and_then(|r| r.target_id.clone()),
+            tid,
         );
     }
-    let tid = resolved_opt.as_ref().and_then(|r| r.target_id.clone());
-
-    let effective_scope = resolved_opt
-        .as_ref()
-        .filter(|r| r.node_id == routed_node)
-        .map(|r| r.scope.clone());
+    if routed_node != resolved.node_id {
+        return (
+            fail_result(format!(
+                "任务 {trimmed_jid:?} 属于节点 \"{routed_node}\"，与当前目标所在节点 \"{}\" 不匹配；请显式指定对应的 target_id 或切换到该节点的目标后再操作",
+                resolved.node_id
+            )),
+            tid,
+        );
+    }
+    if resolved.scope.trim().is_empty() {
+        return (
+            fail_result("当前执行目标缺少有效的隔离作用域（scope），已拒绝访问后台任务"),
+            tid,
+        );
+    }
 
     let effective_wait = wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
     let mut payload = json!({
@@ -296,14 +299,12 @@ pub(super) async fn exec_job_output(
         "wait_ms": effective_wait,
         "wait_for_exit": wait_for_exit,
         "max_output_bytes": env.config.max_output_bytes,
+        "scope": resolved.scope,
     });
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(off) = offset {
-            obj.insert("offset".into(), json!(off));
-        }
-        if let Some(sc) = effective_scope {
-            obj.insert("scope".into(), json!(sc));
-        }
+    if let Some(off) = offset
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("offset".into(), json!(off));
     }
 
     let resp = match unwrap_exec_response(
@@ -486,39 +487,39 @@ pub(super) async fn exec_job_kill(
         Err(e) => return (fail_result(e), None),
     };
 
-    let has_explicit_tid = target_id.map(str::trim).is_some_and(|s| !s.is_empty());
-    let has_node_prefix = raw_job_id.contains(':');
-    let resolved_opt = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => Some(r),
-        Err(e) if has_explicit_tid || !has_node_prefix => return (fail_result(e), None),
-        Err(_) => None,
+    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
+        Ok(r) => r,
+        Err(e) => return (fail_result(e), None),
     };
-    let fallback_node = resolved_opt
-        .as_ref()
-        .map(|r| r.node_id.as_str())
-        .unwrap_or("local");
-    let (routed_node, inner_job_id) = split_namespaced_job_id(raw_job_id, fallback_node);
+    let tid = resolved.target_id.clone();
+    let (routed_node, inner_job_id) = split_namespaced_job_id(raw_job_id, &resolved.node_id);
     if inner_job_id.is_empty() {
         return (
             fail_result(format!("任务 ID 格式无效: {raw_job_id:?}")),
-            resolved_opt.as_ref().and_then(|r| r.target_id.clone()),
+            tid,
         );
     }
-    let tid = resolved_opt.as_ref().and_then(|r| r.target_id.clone());
-    let effective_scope = resolved_opt
-        .as_ref()
-        .filter(|r| r.node_id == routed_node)
-        .map(|r| r.scope.clone());
+    if routed_node != resolved.node_id {
+        return (
+            fail_result(format!(
+                "任务 {raw_job_id:?} 属于节点 \"{routed_node}\"，与当前目标所在节点 \"{}\" 不匹配；请显式指定对应的 target_id 或切换到该节点的目标后再操作",
+                resolved.node_id
+            )),
+            tid,
+        );
+    }
+    if resolved.scope.trim().is_empty() {
+        return (
+            fail_result("当前执行目标缺少有效的隔离作用域（scope），已拒绝终止后台任务"),
+            tid,
+        );
+    }
 
-    let mut payload = json!({
+    let payload = json!({
         "op": "job_kill",
         "job_id": inner_job_id,
+        "scope": resolved.scope,
     });
-    if let Some(sc) = effective_scope
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("scope".into(), json!(sc));
-    }
 
     let resp = match unwrap_exec_response(
         env.router

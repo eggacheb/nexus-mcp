@@ -16,6 +16,14 @@ use crate::ws_loop::NodeRuntimeState;
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+pub(super) fn is_valid_stream_ticket(ticket: &str) -> bool {
+    !ticket.is_empty()
+        && ticket.len() <= 128
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_stream_open(
     state: Arc<NodeRuntimeState>,
@@ -27,6 +35,29 @@ pub(super) async fn handle_stream_open(
     overwrite: bool,
     max_bytes: Option<u64>,
 ) {
+    if !is_valid_stream_ticket(&ticket) {
+        let err =
+            "流传输 ticket 格式无效（仅允许 1-128 位 ASCII 字母、数字、下划线或连字符）"
+                .to_string();
+        let _ = tx.send(NodeToHubFrame::StreamReady {
+            ticket: ticket.clone(),
+            ok: false,
+            bytes: None,
+            mime_type: None,
+            error: Some(err.clone()),
+        });
+        if matches!(direction, StreamDirection::Download) {
+            let _ = tx.send(NodeToHubFrame::StreamDone {
+                ticket,
+                ok: false,
+                bytes: 0,
+                sha256: None,
+                created: None,
+                error: Some(err),
+            });
+        }
+        return;
+    }
     let pol = state.effective_policy(false);
     let stream_url = format!(
         "{}/node/stream/{}",
@@ -435,5 +466,25 @@ pub(super) async fn handle_stream_open(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_stream_ticket;
+
+    #[test]
+    fn stream_ticket_validation_accepts_safe_tokens_and_rejects_traversal() {
+        assert!(is_valid_stream_ticket("st_abc123-XYZ_09"));
+        assert!(is_valid_stream_ticket(&"a".repeat(128)));
+
+        assert!(!is_valid_stream_ticket(""));
+        assert!(!is_valid_stream_ticket(&"a".repeat(129)));
+        assert!(!is_valid_stream_ticket("../admin"));
+        assert!(!is_valid_stream_ticket("abc/def"));
+        assert!(!is_valid_stream_ticket("abc?x=1"));
+        assert!(!is_valid_stream_ticket("abc#frag"));
+        assert!(!is_valid_stream_ticket("abc def"));
+        assert!(!is_valid_stream_ticket("abc%2fdef"));
     }
 }

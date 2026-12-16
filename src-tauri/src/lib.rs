@@ -37,8 +37,14 @@ use crate::state::{
 
 struct ManagedControlGuard(#[allow(dead_code)] Option<ControlServerHandle>);
 
-fn poll_once_local(panel_port: u16, mcp_port: u16) -> MappedStatus {
-    match http_client::get(panel_port, "/api/status", Duration::from_secs(5)) {
+fn poll_once_local(panel_port: u16, mcp_port: u16, token_dir: &std::path::Path) -> MappedStatus {
+    let panel_token = http_client::read_panel_token(token_dir);
+    match http_client::get_with_token(
+        panel_port,
+        "/api/status",
+        panel_token.as_deref(),
+        Duration::from_secs(5),
+    ) {
         Ok(resp) if resp.status == 200 => map_status_json(&resp.body, mcp_port),
         _ => unreachable_status(mcp_port),
     }
@@ -81,27 +87,45 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
         q_flag.store(true, Ordering::SeqCst);
     });
 
-    let _control_guard = hotswap::start_control_server(
+    let hotswap_state = Arc::clone(&shared);
+    let allow_hotswap: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        crate::profile::local_engine_available()
+            && hotswap_state.current_profile().mode == DesktopMode::Local
+    });
+
+    let _control_guard = hotswap::start_control_server_with_hooks(
         shared.data_dir.clone(),
         shared.bin_dir.clone(),
         shared.log_dir.clone(),
         shared.spec.clone(),
         Arc::clone(&shared.server),
         shared.shutdown_timeout,
-        on_quit,
+        ControlHooks {
+            on_quit,
+            on_show: None,
+            on_hotswapped: None,
+            allow_hotswap: Some(allow_hotswap),
+        },
     )
     .ok();
 
     if !shared.start_minimized && shared.current_profile().mode == DesktopMode::Local {
         let panel_port = shared.spec.panel_port;
+        let token_dir = shared.panel_token_dir();
         let scheme = concat!("ht", "tp://");
         let probe_url = format!("{scheme}127.0.0.1:{panel_port}");
         let stop_probe = Arc::clone(&quit_flag);
         thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline && !stop_probe.load(Ordering::Relaxed) {
+                let panel_token = http_client::read_panel_token(&token_dir);
                 if matches!(
-                    http_client::get(panel_port, "/api/status", Duration::from_secs(2)),
+                    http_client::get_with_token(
+                        panel_port,
+                        "/api/status",
+                        panel_token.as_deref(),
+                        Duration::from_secs(2),
+                    ),
                     Ok(resp) if resp.status == 200
                 ) {
                     let _ = intercept_open_url_for_test(&probe_url);
@@ -294,6 +318,12 @@ pub fn run() {
                 let _ = swap_handle.emit("nexus://server-hotswapped", ());
             });
 
+            let hotswap_state = Arc::clone(&shared_for_setup);
+            let allow_hotswap: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                crate::profile::local_engine_available()
+                    && hotswap_state.current_profile().mode == DesktopMode::Local
+            });
+
             let control_guard = hotswap::start_control_server_with_hooks(
                 shared_for_setup.data_dir.clone(),
                 shared_for_setup.bin_dir.clone(),
@@ -305,6 +335,7 @@ pub fn run() {
                     on_quit,
                     on_show: Some(on_show),
                     on_hotswapped: Some(on_hotswapped),
+                    allow_hotswap: Some(allow_hotswap),
                 },
             )
             .ok();
@@ -334,7 +365,9 @@ pub fn run() {
                     }
 
                     let mapped = match active_profile.mode {
-                        DesktopMode::Local => poll_once_local(panel_port, mcp_port),
+                        DesktopMode::Local => {
+                            poll_once_local(panel_port, mcp_port, &poll_state.panel_token_dir())
+                        }
                         DesktopMode::Remote => tauri::async_runtime::block_on(poll_remote_status(
                             &poll_state.remote_http,
                             &active_profile.remote_url,

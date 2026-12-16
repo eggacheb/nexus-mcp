@@ -1,20 +1,64 @@
 //! `nexus-node` 命令行与零门槛双击交互启动入口（同时复用于 `nexus-server --mode node`）。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use nexus_executor::PathGrant;
+use nexus_executor::wire::decode_pair_code;
 use tokio::sync::watch;
 
 use crate::install::{
-    canonical_node_config_path, canonical_node_pid_path, detect_pair_code_from_clipboard,
-    discover_lan_hub, extract_pair_code_from_text, install_and_start_daemon,
-    prompt_interactive_pair_input, uninstall_daemon, write_daemon_pid_file,
+    canonical_node_config_path, canonical_node_pid_path, confirm_auto_discovered_target,
+    detect_pair_code_from_clipboard, discover_lan_hub, extract_pair_code_from_text,
+    install_and_start_daemon, prompt_interactive_pair_input, uninstall_daemon,
+    write_daemon_pid_file,
 };
+use crate::pairing::validate_hub_base_url;
 use crate::{
     NodeAgentOptions, NodeCredentials, knock_and_wait, load_node_credentials, redeem_pair_code,
     run_node_agent, save_node_credentials,
 };
+
+fn private_default_node_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return PathBuf::from(local.trim())
+                .join("nexus-node")
+                .join("node.json");
+        }
+        if let Ok(up) = std::env::var("USERPROFILE")
+            && !up.trim().is_empty()
+        {
+            return PathBuf::from(up.trim())
+                .join("AppData")
+                .join("Local")
+                .join("nexus-node")
+                .join("node.json");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg.trim())
+                .join("nexus-node")
+                .join("node.json");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim())
+                .join(".config")
+                .join("nexus-node")
+                .join("node.json");
+        }
+    }
+    canonical_node_config_path()
+}
 
 fn default_node_config_path() -> (PathBuf, bool) {
     if let Ok(override_path) = std::env::var("NEXUS_NODE_CONFIG") {
@@ -23,19 +67,15 @@ fn default_node_config_path() -> (PathBuf, bool) {
             return (PathBuf::from(trimmed), true);
         }
     }
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("node.json");
-    if sibling.is_file() {
-        return (sibling, false);
+    let private_cfg = private_default_node_config_path();
+    if private_cfg.is_file() {
+        return (private_cfg, false);
     }
     let canonical = canonical_node_config_path();
     if canonical.is_file() {
         return (canonical, false);
     }
-    (sibling, false)
+    (private_cfg, false)
 }
 
 async fn pair_or_knock_from_token_or_url(
@@ -79,6 +119,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
     let mut uninstall_service = false;
     let mut daemon_mode = false;
     let mut auto_discover = false;
+    let mut auto_confirm = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -105,6 +146,11 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             }
             "--discover" => {
                 auto_discover = true;
+                i += 1;
+                continue;
+            }
+            "--yes" | "-y" => {
+                auto_confirm = true;
                 i += 1;
                 continue;
             }
@@ -160,11 +206,11 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
                     "nexus-node (v{}) — 纯 Rust 零配置轻量多节点客户端
 
 用法:
-  nexus-node                                      # 双击零配置启动：自动读剪贴板配对码 / UDP 自动发现局域网主控并安装后台常驻
+  nexus-node                                      # 双击零配置启动：自动读剪贴板配对码 / UDP 自动发现局域网主控并经确认后安装后台常驻
   nexus-node --install --pair <nxp1_配对码>       # 配对并安装为无黑框后台常驻 + 开机自启服务
   nexus-node --install --knock <http://主控:8787> # 局域网免码敲门并安装为无黑框后台常驻服务
   nexus-node --uninstall                          # 停止后台常驻节点并移除开机自启
-  nexus-node [--config <node.json>] [--allow-dir <读写目录>] [--allow-ro-dir <只读目录>]",
+  nexus-node [--config <node.json>] [--yes] [--allow-dir <读写目录>] [--allow-ro-dir <只读目录>]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -225,8 +271,9 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
         let Some(found_url) = discover_lan_hub(Duration::from_millis(1200)) else {
             return Err("未在当前局域网发现运行中的 Nexus MCP 主控".to_string());
         };
+        confirm_auto_discovered_target("局域网 UDP 广播", &found_url, auto_confirm)?;
         eprintln!(
-            "[nexus-node] 已自动发现局域网主控 ({found_url}) 并发送敲门请求，请在主控面板点击「允许接入」…"
+            "[nexus-node] 已确认局域网主控 ({found_url}) 并发送敲门请求，请在主控面板点击「允许接入」…"
         );
         let mut approved =
             knock_and_wait(&found_url, label.as_deref(), Duration::from_secs(300)).await?;
@@ -239,20 +286,23 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
         approved
     } else if is_zero_arg_launch {
         // 无参双击启动：
-        // 1) 若剪贴板中有新的有效 nxp1_ 配对码，优先重新配对并升级/重启后台单实例守护；
+        // 1) 若剪贴板中有新的有效 nxp1_ 配对码，先展示目标主控并经用户确认（或显式 --yes）后再兑换并安装守护；
         // 2) 否则若本机已有 node.json，自动升级替换二进制并重启单实例守护（绝不拉起第二个前台实例互踢！）；
-        // 3) 否则执行首次 UDP 局域网自动发现 -> 交互粘贴向导并安装后台守护。
+        // 3) 否则执行首次 UDP 局域网自动发现（同样须经用户确认或 --yes）-> 交互粘贴向导并安装后台守护。
         install_service = true;
-        if let Some(clip_code) = detect_pair_code_from_clipboard()
-            && let Ok(c) = redeem_pair_code(&clip_code, label.as_deref()).await
-        {
-            eprintln!("[nexus-node] 已从剪贴板自动识别新配对码并完成兑换！");
+        if let Some(clip_code) = detect_pair_code_from_clipboard() {
+            let decoded = decode_pair_code(&clip_code)?;
+            let safe_hub_url = validate_hub_base_url(&decoded.u)?;
+            confirm_auto_discovered_target("剪贴板配对码", &safe_hub_url, auto_confirm)?;
+            let c = redeem_pair_code(&clip_code, label.as_deref()).await?;
+            eprintln!("[nexus-node] 已从剪贴板识别配对码并完成兑换！");
             c
         } else if config_path.is_file() {
             load_node_credentials(&config_path)?
         } else if let Some(lan_url) = discover_lan_hub(Duration::from_millis(900)) {
+            confirm_auto_discovered_target("局域网 UDP 广播", &lan_url, auto_confirm)?;
             eprintln!(
-                "[nexus-node] 已自动发现局域网主控 ({lan_url})！请在主控网页「设备节点」点击「允许接入」…"
+                "[nexus-node] 已确认局域网主控 ({lan_url})！请在主控网页「设备节点」点击「允许接入」…"
             );
             knock_and_wait(&lan_url, label.as_deref(), Duration::from_secs(300)).await?
         } else {
@@ -342,4 +392,24 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
         let _ = std::fs::remove_file(&pid_path);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::private_default_node_config_path;
+
+    #[test]
+    fn private_default_node_config_path_uses_user_private_dir() {
+        let path = private_default_node_config_path();
+        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("node.json"));
+        let parent_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        assert!(
+            matches!(parent_name, Some("nexus-node" | "nexus-mcp-node")),
+            "unexpected default config parent: {}",
+            path.display()
+        );
+    }
 }

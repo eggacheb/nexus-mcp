@@ -18,7 +18,7 @@ use crate::config::{AppConfig, get_runtime_identity};
 use crate::history_db::HistoryDb;
 use crate::ingress::{IngressGuard, extract_client_ip, handle_icon_request, is_public_request};
 use crate::log_store::LogStore;
-use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp, try_unauthenticated_delete};
+use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp};
 use crate::media::{MediaLinkStore, MediaRecord, parse_media_token};
 use crate::node_dist::handle_node_dist_request;
 use crate::node_hub::{NodeHub, wrap_upload_body_with_ack};
@@ -152,7 +152,10 @@ pub(crate) async fn handle_main_port_request(
         && !ticket.is_empty()
         && !ticket.contains('/')
     {
-        return state.node_hub.handle_stream_upload(ticket, req).await;
+        return state
+            .node_hub
+            .handle_stream_upload(ticket, Some(remote_addr), req, &state.ingress)
+            .await;
     }
 
     if method == Method::GET
@@ -162,7 +165,7 @@ pub(crate) async fn handle_main_port_request(
     {
         return state
             .node_hub
-            .handle_stream_download(ticket, req.headers())
+            .handle_stream_download(ticket, Some(remote_addr), req.headers(), &state.ingress)
             .await;
     }
 
@@ -310,6 +313,7 @@ pub(crate) async fn handle_main_port_request(
 
         let panel_deps = Arc::new(PanelDeps {
             panel_port: state.panel_port.load(Ordering::Relaxed),
+            local_panel_token: String::new(),
             config: Arc::clone(&state.config),
             config_path: state.config_path.clone(),
             config_write_lock: Arc::clone(&state.config_write_lock),
@@ -407,6 +411,7 @@ pub(crate) async fn handle_main_port_request(
             &client_ip,
             &cfg_snapshot.token,
             &public_base_url,
+            &state.ingress,
             &state.logs,
         );
     }
@@ -451,10 +456,6 @@ pub(crate) async fn handle_main_port_request(
             approvals: Arc::clone(&state.approvals),
             history_db: Some(Arc::clone(&state.history_db)),
         };
-
-        if let Some(unauth_del) = try_unauthenticated_delete(&mcp_deps, &method, &headers).await {
-            return unauth_del;
-        }
 
         if let Some(auth_err) = state.ingress.enforce_mcp_auth(
             &method,

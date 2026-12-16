@@ -1,19 +1,78 @@
-//! 会话列表汇聚（严格排除归档会话）、已鉴权/已归档会话重连自愈、关闭留存（不删库）与空闲降级管理。
+//! 会话列表汇聚（严格排除归档会话）、已鉴权会话重连、关闭留存（不删库）与空闲降级及容量上限管理。
 
 use std::collections::{HashMap, HashSet};
 
 use tokio::sync::broadcast;
 
-use crate::history_db::is_subagent_meta;
 use crate::oauth::now_ms;
 
 use super::{
-    ActiveSession, CONTROL_FLUSH_TIMEOUT, IDLE_SESSION_MS, PersistedSessionRecord,
-    RECENT_ACTIVE_MS, RegistryInner, SessionRegistry, SessionSummary, SessionWebMeta,
-    has_meaningful_identity, is_valid_session_token,
+    ActiveSession, CONTROL_FLUSH_TIMEOUT, IDLE_SESSION_MS, MAX_ACTIVE_SESSIONS,
+    MAX_PERSISTED_SESSIONS, PersistedSessionRecord, RECENT_ACTIVE_MS, RegistryInner,
+    SessionRegistry, SessionSummary, SessionWebMeta, has_meaningful_identity,
+    is_valid_session_token,
 };
 
 impl SessionRegistry {
+    pub(super) fn enforce_active_bound_locked(
+        &self,
+        guard: &mut RegistryInner,
+        keep_sid: Option<&str>,
+    ) {
+        if guard.active.len() <= MAX_ACTIVE_SESSIONS {
+            return;
+        }
+        let to_evict = guard.active.len() - MAX_ACTIVE_SESSIONS;
+        let mut candidates: Vec<(bool, u64, String)> = guard
+            .active
+            .iter()
+            .filter(|(k, _)| keep_sid != Some(k.as_str()))
+            .map(|(k, a)| (a.pinned, a.last_seen, k.clone()))
+            .collect();
+        candidates.sort_by_key(|(pinned, last_seen, _)| (*pinned, *last_seen));
+        for (_, _, evict_sid) in candidates.into_iter().take(to_evict) {
+            guard.active.remove(&evict_sid);
+            let updated = if let Some(rec) = guard.persisted.get_mut(&evict_sid) {
+                if rec.status != "archived" && rec.status != "ended" {
+                    rec.status = "dormant".to_string();
+                }
+                Some(rec.clone())
+            } else {
+                None
+            };
+            if let Some(cloned) = updated {
+                self.sync_single_record_locked(guard, &evict_sid, &cloned, true);
+            }
+        }
+    }
+
+    pub(super) fn enforce_persisted_bound_locked(
+        &self,
+        guard: &mut RegistryInner,
+        keep_sid: Option<&str>,
+    ) {
+        if guard.persisted.len() <= MAX_PERSISTED_SESSIONS {
+            return;
+        }
+        let to_evict = guard.persisted.len() - MAX_PERSISTED_SESSIONS;
+        let mut candidates: Vec<(bool, bool, u64, String)> = guard
+            .persisted
+            .iter()
+            .filter(|(k, _)| keep_sid != Some(k.as_str()))
+            .map(|(k, r)| {
+                let is_active = guard.active.contains_key(k);
+                (is_active, r.pinned, r.last_seen, k.clone())
+            })
+            .collect();
+        candidates.sort_by_key(|(is_active, pinned, last_seen, _)| (*is_active, *pinned, *last_seen));
+        for (_, _, _, evict_sid) in candidates.into_iter().take(to_evict) {
+            guard.persisted.remove(&evict_sid);
+            guard.last_persisted_at.remove(&evict_sid);
+            guard.restored_at.remove(&evict_sid);
+            guard.resumed_logged.remove(&evict_sid);
+        }
+    }
+
     fn touch_active_locked(&self, guard: &mut RegistryInner, sid: &str, now: u64) {
         if let Some(act) = guard.active.get_mut(sid) {
             act.last_seen = now;
@@ -69,13 +128,14 @@ impl SessionRegistry {
             meta: existing.meta,
         };
         guard.persisted.insert(sid.to_string(), rec.clone());
+        self.enforce_active_bound_locked(guard, Some(sid));
+        self.enforce_persisted_bound_locked(guard, Some(sid));
         self.sync_single_record_locked(guard, sid, &rec, true);
     }
 
-    /// 已鉴权 `POST /mcp` 会话重水合与归档自愈：
-    /// 若内存 `persisted` 未命中但 `history_db.get_session_by_id(sid)` 命中（如已归档会话重连），
-    /// 自动从 `history_db` 恢复元数据并将 `status` 设为 `"active"`、`archived_at = None`，
-    /// 若原为已归档主会话则连带解档同簇关联子代理与兄弟会话回到 `persisted`。
+    /// 已鉴权 `POST /mcp` 会话重水合：
+    /// 拒绝复活已明确结束（`ended` / `resumable == false`）或已归档（`archived`）的历史会话，
+    /// 避免旧凭据或残留 `Mcp-Session-Id` 级联解档已归档会话簇；对未曾落盘的合法连接池会话则按容量上限创建新会话。
     pub fn rehydrate_or_create_http(&self, sid: &str) -> bool {
         let trimmed = sid.trim();
         if !is_valid_session_token(trimmed) {
@@ -90,18 +150,19 @@ impl SessionRegistry {
                 return true;
             }
             if let Some(existing) = guard.persisted.get(trimmed).cloned() {
-                let cascade = (existing.status == "archived" || existing.archived_at.is_some())
-                    && !is_subagent_meta(&existing.meta);
-                self.activate_record_locked(&mut guard, trimmed, existing, now);
-                drop(guard);
-                if cascade {
-                    let _ = self.restore_sessions(&[trimmed.to_string()]);
+                if existing.status == "ended"
+                    || existing.status == "archived"
+                    || existing.archived_at.is_some()
+                    || !existing.resumable
+                {
+                    return false;
                 }
+                self.activate_record_locked(&mut guard, trimmed, existing, now);
                 return true;
             }
         }
 
-        // 内存未命中：查询 SQLite history.db（覆盖曾被归档后重新收到已鉴权 POST /mcp 的自愈场景）
+        // 内存未命中：查询 SQLite history.db，核验是否为已结束或已归档会话
         let db_hit = self.history_db.as_ref().and_then(|db| {
             db.flush_sync(CONTROL_FLUSH_TIMEOUT);
             db.get_session_by_id(trimmed)
@@ -113,7 +174,19 @@ impl SessionRegistry {
             return true;
         }
         if let Some(mut existing) = guard.persisted.get(trimmed).cloned() {
-            let mut was_arch = existing.status == "archived" || existing.archived_at.is_some();
+            let blocked_mem = existing.status == "ended"
+                || existing.status == "archived"
+                || existing.archived_at.is_some()
+                || !existing.resumable;
+            let blocked_db = db_hit.as_ref().is_some_and(|row| {
+                row.status == "ended"
+                    || row.status == "archived"
+                    || row.archived_at.is_some()
+                    || !row.resumable
+            });
+            if blocked_mem || blocked_db {
+                return false;
+            }
             if let Some(ref row) = db_hit {
                 existing.created_at = Some(
                     existing
@@ -121,58 +194,47 @@ impl SessionRegistry {
                         .map_or(row.created_at, |c| c.min(row.created_at)),
                 );
                 existing.tool_call_count = existing.tool_call_count.max(row.tool_call_count);
-                was_arch = was_arch || row.status == "archived" || row.archived_at.is_some();
             }
-            let cascade = was_arch && !is_subagent_meta(&existing.meta);
             self.activate_record_locked(&mut guard, trimmed, existing, now);
-            drop(guard);
-            if cascade {
-                let _ = self.restore_sessions(&[trimmed.to_string()]);
-            }
             return true;
         }
 
-        let (seed_rec, cascade) = if let Some(row) = db_hit {
-            let was_arch = row.status == "archived" || row.archived_at.is_some();
-            let is_main = !is_subagent_meta(&row.meta);
-            (
-                PersistedSessionRecord {
-                    created_at: Some(row.created_at),
-                    last_seen: now,
-                    status: "active".to_string(),
-                    resumable: true,
-                    tool_call_count: row.tool_call_count,
-                    pinned: row.pinned,
-                    archived_at: None,
-                    target_id: row.target_id,
-                    client_name: row.client_name.or_else(|| Some("Gemini".to_string())),
-                    meta: row.meta,
-                },
-                was_arch && is_main,
-            )
+        let seed_rec = if let Some(row) = db_hit {
+            if row.status == "ended"
+                || row.status == "archived"
+                || row.archived_at.is_some()
+                || !row.resumable
+            {
+                return false;
+            }
+            PersistedSessionRecord {
+                created_at: Some(row.created_at),
+                last_seen: now,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: row.tool_call_count,
+                pinned: row.pinned,
+                archived_at: None,
+                target_id: row.target_id,
+                client_name: row.client_name.or_else(|| Some("Gemini".to_string())),
+                meta: row.meta,
+            }
         } else {
-            (
-                PersistedSessionRecord {
-                    created_at: Some(now),
-                    last_seen: now,
-                    status: "active".to_string(),
-                    resumable: true,
-                    tool_call_count: 0,
-                    pinned: false,
-                    archived_at: None,
-                    target_id: None,
-                    client_name: Some("Gemini".to_string()),
-                    meta: SessionWebMeta::default(),
-                },
-                false,
-            )
+            PersistedSessionRecord {
+                created_at: Some(now),
+                last_seen: now,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: 0,
+                pinned: false,
+                archived_at: None,
+                target_id: None,
+                client_name: Some("Gemini".to_string()),
+                meta: SessionWebMeta::default(),
+            }
         };
 
         self.activate_record_locked(&mut guard, trimmed, seed_rec, now);
-        drop(guard);
-        if cascade {
-            let _ = self.restore_sessions(&[trimmed.to_string()]);
-        }
         true
     }
 

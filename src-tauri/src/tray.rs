@@ -95,10 +95,12 @@ fn restart_mcp_service_async(state: Arc<DesktopSharedState>) {
         }
         DesktopMode::Local => {
             thread::spawn(move || {
-                let resp = http_client::post_json(
+                let panel_token = state.read_local_panel_token();
+                let resp = http_client::post_json_with_token(
                     state.spec.panel_port,
                     "/api/service",
                     r#"{"action":"restart"}"#,
+                    panel_token.as_deref(),
                     Duration::from_secs(5),
                 );
                 // 若本地面板未响应（协议层子进程已退出），由托盘宿主直接重新拉起受管协议层
@@ -160,15 +162,18 @@ fn toggle_tunnel_async(app: AppHandle, state: Arc<DesktopSharedState>) {
         }
         DesktopMode::Local => {
             thread::spawn(move || {
-                let _ = http_client::post_json(
+                let panel_token = state.read_local_panel_token();
+                let _ = http_client::post_json_with_token(
                     state.spec.panel_port,
                     "/api/tunnel",
                     body,
+                    panel_token.as_deref(),
                     Duration::from_secs(5),
                 );
-                let mapped = match http_client::get(
+                let mapped = match http_client::get_with_token(
                     state.spec.panel_port,
                     "/api/status",
+                    panel_token.as_deref(),
                     Duration::from_secs(5),
                 ) {
                     Ok(resp) if resp.status == 200 => {

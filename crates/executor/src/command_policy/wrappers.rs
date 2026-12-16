@@ -1,8 +1,8 @@
-use super::{MAX_WRAPPER_DEPTH, executable_lookup_key};
+use super::{MAX_WRAPPER_DEPTH, executable_lookup_key_for_platform};
 use super::parser::{SegmentCollector, ShellKind, is_assignment, strip_assignments};
 
 impl<'a> SegmentCollector<'a> {
-    /// 剥离 sudo / env wrapper 及各 shell 的花括号组与控制流前导关键字（深度计数防炸）。
+    /// 剥离 sudo / env / nohup / nice / timeout / stdbuf / setsid / busybox wrapper 及各 shell 的花括号组与控制流前导关键字（深度计数防炸）。
     pub(super) fn strip_wrappers(&self, words: Vec<String>, depth: usize) -> Result<Vec<String>, String> {
         if depth > MAX_WRAPPER_DEPTH {
             return Err("wrapper 嵌套过深（超过 8 层）".to_string());
@@ -17,7 +17,6 @@ impl<'a> SegmentCollector<'a> {
                     || head.eq_ignore_ascii_case("try")
                     || head.eq_ignore_ascii_case("finally")
                     || head.eq_ignore_ascii_case("do")
-                    || (head == "." && words.len() > 1)
                 {
                     words.remove(0);
                 } else {
@@ -56,7 +55,11 @@ impl<'a> SegmentCollector<'a> {
         let Some(first) = words.first().cloned() else {
             return Ok(words);
         };
-        let normalized_first = executable_lookup_key(&first);
+        let normalized_first = executable_lookup_key_for_platform(
+            &first,
+            self.platform.is_windows,
+            self.platform.fold_case,
+        );
         match normalized_first.as_deref() {
             Some("sudo") => {
                 let mut rest = words[1..].to_vec();
@@ -322,6 +325,222 @@ impl<'a> SegmentCollector<'a> {
                 }
                 if rest.is_empty() {
                     return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("nohup") => {
+                let mut rest = words[1..].to_vec();
+                if let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                    } else if matches!(arg.as_str(), "--help" | "--version") {
+                        return Ok(words);
+                    } else if arg.starts_with('-') {
+                        return Err(format!("无法安全解析 nohup 选项（{arg}）"));
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("nice") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if matches!(arg.as_str(), "--help" | "--version") {
+                        return Ok(words);
+                    }
+                    if arg == "-n" || arg == "--adjustment" {
+                        rest.remove(0);
+                        if rest.is_empty() {
+                            return Ok(words);
+                        }
+                        rest.remove(0);
+                    } else if arg.starts_with("--adjustment=") {
+                        rest.remove(0);
+                    } else if let Some(short) = arg.strip_prefix('-') {
+                        if let Some(after_n) = short.strip_prefix('n')
+                            && !after_n.is_empty()
+                        {
+                            rest.remove(0);
+                        } else if !short.is_empty()
+                            && short
+                                .strip_prefix(['+', '-'])
+                                .unwrap_or(short)
+                                .bytes()
+                                .all(|b| b.is_ascii_digit())
+                        {
+                            // 兼容旧式 `nice -10 cmd` / `nice --10 cmd`
+                            rest.remove(0);
+                        } else {
+                            return Err(format!("无法安全解析 nice 选项（{arg}）"));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("timeout") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if matches!(arg.as_str(), "--help" | "--version") {
+                        return Ok(words);
+                    }
+                    if matches!(arg.as_str(), "--kill-after" | "--signal") {
+                        rest.remove(0);
+                        if rest.is_empty() {
+                            return Ok(words);
+                        }
+                        rest.remove(0);
+                    } else if arg.starts_with("--kill-after=")
+                        || arg.starts_with("--signal=")
+                        || matches!(
+                            arg.as_str(),
+                            "--preserve-status" | "--foreground" | "--verbose"
+                        )
+                    {
+                        rest.remove(0);
+                    } else if let Some(short) = arg.strip_prefix('-') {
+                        if short.is_empty() || arg.starts_with("--") {
+                            return Err(format!("无法安全解析 timeout 选项（{arg}）"));
+                        }
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumes_next = false;
+                        for (i, ch) in chars.iter().enumerate() {
+                            match ch {
+                                'k' | 's' => {
+                                    if i + 1 == chars.len() {
+                                        consumes_next = true;
+                                    }
+                                    break;
+                                }
+                                'v' => {}
+                                _ => return Err(format!("无法安全解析 timeout 选项（{arg}）")),
+                            }
+                        }
+                        rest.remove(0);
+                        if consumes_next {
+                            if rest.is_empty() {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                // 首个位置参数为 DURATION，跳过后进入真实命令
+                if rest.len() <= 1 {
+                    return Ok(words);
+                }
+                rest.remove(0);
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("stdbuf") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if matches!(arg.as_str(), "--help" | "--version") {
+                        return Ok(words);
+                    }
+                    if matches!(arg.as_str(), "--input" | "--output" | "--error") {
+                        rest.remove(0);
+                        if rest.is_empty() {
+                            return Ok(words);
+                        }
+                        rest.remove(0);
+                    } else if arg.starts_with("--input=")
+                        || arg.starts_with("--output=")
+                        || arg.starts_with("--error=")
+                    {
+                        rest.remove(0);
+                    } else if let Some(short) = arg.strip_prefix('-') {
+                        if short.is_empty() || arg.starts_with("--") {
+                            return Err(format!("无法安全解析 stdbuf 选项（{arg}）"));
+                        }
+                        let chars: Vec<char> = short.chars().collect();
+                        let consumes_next = match chars[0] {
+                            'i' | 'o' | 'e' => chars.len() == 1,
+                            _ => return Err(format!("无法安全解析 stdbuf 选项（{arg}）")),
+                        };
+                        rest.remove(0);
+                        if consumes_next {
+                            if rest.is_empty() {
+                                return Ok(words);
+                            }
+                            rest.remove(0);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("setsid") => {
+                let mut rest = words[1..].to_vec();
+                while let Some(arg) = rest.first().cloned() {
+                    if arg == "--" {
+                        rest.remove(0);
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version") {
+                        return Ok(words);
+                    }
+                    if matches!(arg.as_str(), "--ctty" | "--fork" | "--wait") {
+                        rest.remove(0);
+                    } else if let Some(short) = arg.strip_prefix('-') {
+                        if short.is_empty() || arg.starts_with("--") {
+                            return Err(format!("无法安全解析 setsid 选项（{arg}）"));
+                        }
+                        for ch in short.chars() {
+                            if !matches!(ch, 'c' | 'f' | 'w') {
+                                return Err(format!("无法安全解析 setsid 选项（{arg}）"));
+                            }
+                        }
+                        rest.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                if rest.is_empty() {
+                    return Ok(words);
+                }
+                self.strip_wrappers(rest, depth + 1)
+            }
+            Some("busybox") => {
+                let mut rest = words[1..].to_vec();
+                if matches!(rest.first().map(String::as_str), Some("--")) {
+                    rest.remove(0);
+                }
+                let Some(applet) = rest.first().map(String::as_str) else {
+                    return Ok(words);
+                };
+                if matches!(
+                    applet,
+                    "--help" | "--list" | "--list-full" | "--list-modules"
+                ) {
+                    return Ok(words);
+                }
+                if applet.starts_with('-') {
+                    return Err(format!("无法安全解析 busybox 选项（{applet}）"));
                 }
                 self.strip_wrappers(rest, depth + 1)
             }

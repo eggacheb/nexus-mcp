@@ -47,10 +47,11 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
       setSavedMode(cfg.mode);
       setSavedRemoteUrl(cfg.remoteUrl ?? "");
       setSavedAttachLocalNode(Boolean(cfg.attachLocalNode));
-      setTokenConfigured(Boolean(cfg.remoteToken));
+      const configured = Boolean(cfg.remoteTokenConfigured) || Boolean(cfg.remoteToken);
+      setTokenConfigured(configured);
       setMode(nextMode);
       setRemoteUrl(cfg.remoteUrl ?? "");
-      setRemoteToken(cfg.remoteToken ?? "");
+      setRemoteToken("");
       setAttachLocalNode(Boolean(cfg.attachLocalNode));
     } catch {
       // 忽略首次读取异常，保持表单可交互
@@ -85,7 +86,7 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
     mode !== savedMode ||
     trimmedUrl !== savedRemoteUrl.trim() ||
     attachLocalNode !== savedAttachLocalNode ||
-    (mode === "remote" && remoteToken.length > 0 && !tokenConfigured);
+    (mode === "remote" && remoteToken.trim().length > 0);
 
   const handleSelectMode = (next: DesktopMode) => {
     if (next === "local" && !localEngineAvailable) return;
@@ -138,6 +139,7 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
       setSavedRemoteUrl(info.remoteUrl);
       setSavedAttachLocalNode(info.attachLocalNode);
       setTokenConfigured(info.remoteTokenConfigured);
+      setRemoteToken("");
       setLocalEngineAvailable(info.localEngineAvailable);
       toast(
         info.mode === "remote"

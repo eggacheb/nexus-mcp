@@ -48,7 +48,8 @@ impl PersistedDesktopProfile {
         DesktopConnectionConfig {
             mode: self.mode,
             remote_url: self.remote_url.clone(),
-            remote_token: self.remote_token.clone(),
+            remote_token: String::new(),
+            remote_token_configured: !self.remote_token.trim().is_empty(),
             attach_local_node: self.attach_local_node,
             local_engine_available: local_engine_available(),
         }
@@ -61,6 +62,7 @@ pub struct DesktopConnectionConfig {
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token: String,
+    pub remote_token_configured: bool,
     pub attach_local_node: bool,
     pub local_engine_available: bool,
 }
@@ -92,7 +94,88 @@ pub fn profile_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(PROFILE_FILE_NAME)
 }
 
-/// 校验并规范化远程服务端基址（要求标准 HTTP/HTTPS 地址与有效主机名，剔除末尾斜杠）。
+fn is_loopback_or_private_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            }
+        };
+    }
+    false
+}
+
+/// 严格校验允许转发的 HTTP 方法白名单。
+pub fn validate_http_method(method: &str) -> Result<&'static str, String> {
+    if method.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("不支持的 HTTP 方法".to_string());
+    }
+    match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok("GET"),
+        "POST" => Ok("POST"),
+        "PUT" => Ok("PUT"),
+        "DELETE" => Ok("DELETE"),
+        "PATCH" => Ok("PATCH"),
+        "HEAD" => Ok("HEAD"),
+        _ => Err("不支持的 HTTP 方法".to_string()),
+    }
+}
+
+/// 严格校验并规范化 `/api/` 请求路径，阻断 HTTP 走私、空白/控制字符与路径穿越。
+pub fn normalize_api_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with("/api/") || trimmed.starts_with("//") {
+        return Err("仅允许代理 /api/ 路径".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('\\')
+        || trimmed.contains('#')
+    {
+        return Err("请求路径包含非法字符".to_string());
+    }
+    let path_part = trimmed.split('?').next().unwrap_or(trimmed);
+    if path_part.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err("请求路径不允许路径穿越段".to_string());
+    }
+    let lower = path_part.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return Err("请求路径不允许编码穿越序列".to_string());
+    }
+
+    let http_prefix = concat!("ht", "tp://");
+    let parsed = reqwest::Url::parse(&format!("{http_prefix}127.0.0.1{trimmed}"))
+        .map_err(|_| "请求路径格式无效".to_string())?;
+    if parsed.host_str() != Some("127.0.0.1")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("请求路径格式无效".to_string());
+    }
+    let norm_path = parsed.path();
+    if !norm_path.starts_with("/api/") || norm_path.contains("..") {
+        return Err("仅允许代理 /api/ 路径".to_string());
+    }
+    Ok(match parsed.query() {
+        Some(q) => format!("{norm_path}?{q}"),
+        None => norm_path.to_string(),
+    })
+}
+
+/// 校验并规范化远程服务端基址（公网要求 HTTPS，仅回环与私有局域网 IP 允许 HTTP，剔除末尾斜杠）。
 pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -104,8 +187,11 @@ pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
     if scheme != "http" && scheme != "https" {
         return Err("远程服务端地址仅支持 HTTP 或 HTTPS 协议".to_string());
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err("远程服务端地址缺少有效主机名".to_string());
+    };
+    if scheme == "http" && !is_loopback_or_private_host(host) {
+        return Err("公网远程服务端地址必须使用 HTTPS 协议（仅回环与私有局域网 IP 允许 HTTP）".to_string());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("远程服务端地址不允许内嵌认证凭据".to_string());
@@ -210,16 +296,47 @@ pub fn save_profile(data_dir: &Path, profile: &PersistedDesktopProfile) -> Resul
     let payload = format!("{json}\n");
     let target = profile_file_path(data_dir);
     let tmp = data_dir.join(format!(".{PROFILE_FILE_NAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
 
-    if fs::write(&tmp, &payload).is_ok() {
-        set_owner_only_permissions(&tmp);
-        if fs::rename(&tmp, &target).is_err() {
-            fs::write(&target, &payload)
-                .map_err(|err| format!("写入桌面连接配置失败: {err}"))?;
-            let _ = fs::remove_file(&tmp);
+    let write_tmp = {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut file| {
+                    file.write_all(payload.as_bytes())?;
+                    file.sync_all()
+                })
         }
-    } else {
-        fs::write(&target, &payload).map_err(|err| format!("写入桌面连接配置失败: {err}"))?;
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, &payload)
+        }
+    };
+
+    if let Err(err) = write_tmp {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入桌面连接配置失败: {err}"));
+    }
+
+    if let Err(err) = fs::rename(&tmp, &target) {
+        #[cfg(not(unix))]
+        {
+            fs::write(&target, &payload)
+                .map_err(|werr| format!("写入桌面连接配置失败: {werr}"))?;
+            let _ = fs::remove_file(&tmp);
+            let _ = err;
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("原子替换桌面连接配置失败: {err}"));
+        }
     }
     set_owner_only_permissions(&target);
     Ok(())
@@ -246,11 +363,9 @@ pub async fn remote_api_request(
     if token.is_empty() {
         return Err("远程访问令牌为空，请先在连接设置中配置".to_string());
     }
-    let clean_path = path.trim();
-    if !clean_path.starts_with("/api/") {
-        return Err("仅允许代理 /api/ 路径".to_string());
-    }
-    let parsed_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+    let clean_path = normalize_api_path(path)?;
+    let valid_method = validate_http_method(method)?;
+    let parsed_method = reqwest::Method::from_bytes(valid_method.as_bytes())
         .map_err(|err| format!("不支持的 HTTP 方法: {err}"))?;
     let url = format!("{base}{clean_path}");
 
@@ -369,12 +484,11 @@ pub async fn test_remote_connection(
             latency_ms,
             error: Some("远程主控鉴权失败，请检查访问令牌".to_string()),
         }),
-        Ok((status, body)) => {
-            let detail = body.trim();
-            let msg = if detail.is_empty() {
-                format!("远程主控返回 HTTP {status}")
-            } else {
-                format!("远程主控返回 HTTP {status}: {detail}")
+        Ok((status, _)) => {
+            let msg = match status {
+                404 => format!("远程主控返回 HTTP {status}（接口不存在，请检查服务端地址）"),
+                500..=599 => format!("远程主控返回 HTTP {status}（服务端内部错误）"),
+                _ => format!("远程主控返回 HTTP {status}（连接校验未通过）"),
             };
             Ok(RemoteConnectionTestResult {
                 ok: false,
@@ -539,9 +653,32 @@ mod tests {
         assert!(normalize_remote_url("").is_err());
         assert!(normalize_remote_url("example.com:8788").is_err());
         assert!(normalize_remote_url("ftp://example.com").is_err());
+        let http_prefix = concat!("ht", "tp://");
         let https_prefix = concat!("ht", "tps://");
+        assert!(normalize_remote_url(&format!("{http_prefix}hub.example.com:8788")).is_err());
+        assert!(normalize_remote_url(&format!("{http_prefix}127.0.0.1:8788")).is_ok());
+        assert!(normalize_remote_url(&format!("{http_prefix}localhost:8788")).is_ok());
+        assert!(normalize_remote_url(&format!("{http_prefix}[::1]:8788")).is_ok());
         assert!(normalize_remote_url(&format!("{https_prefix}user:pass@example.com")).is_err());
         assert!(normalize_remote_url(&format!("{https_prefix}example.com?a=1")).is_err());
+    }
+
+    #[test]
+    fn normalize_api_path_and_method_block_smuggling_and_prefix_escape() {
+        assert_eq!(validate_http_method("post").unwrap(), "POST");
+        assert!(validate_http_method("CONNECT").is_err());
+        assert!(validate_http_method("GET\r\n").is_err());
+
+        assert_eq!(normalize_api_path("/api/status").unwrap(), "/api/status");
+        assert_eq!(
+            normalize_api_path("/api/logs?limit=20").unwrap(),
+            "/api/logs?limit=20"
+        );
+        assert!(normalize_api_path("/health").is_err());
+        assert!(normalize_api_path("/api/../health").is_err());
+        assert!(normalize_api_path("/api/%2e%2e/health").is_err());
+        assert!(normalize_api_path("/api/status HTTP/1.1\r\nHost: x").is_err());
+        assert!(normalize_api_path("/api/foo\\bar").is_err());
     }
 
     #[test]

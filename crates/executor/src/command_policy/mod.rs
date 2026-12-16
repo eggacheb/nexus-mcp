@@ -133,6 +133,17 @@ pub enum Decision {
 /// 一条简单命令段：wrapper/赋值剥离后的词序列（首词是待执行的可执行名）。
 pub(super) struct Segment {
     pub(super) words: Vec<String>,
+    /// 若该段是无法静态展开内部命令的嵌套 Shell（如无 `-c`/`-Command`/`/c` 的 stdin/heredoc/脚本文件调用），记录原因以便 fail-closed 要求弹窗授权。
+    pub(super) uninspectable_reason: Option<String>,
+}
+
+impl Segment {
+    pub(super) fn new(words: Vec<String>) -> Self {
+        Self {
+            words,
+            uninspectable_reason: None,
+        }
+    }
 }
 
 // ── 通配匹配 ─────────────────────────────────────────────────────────────────
@@ -188,6 +199,7 @@ fn match_wildcard(text: &[char], pattern: &[char]) -> bool {
 
 // ── 可执行名归一化 ───────────────────────────────────────────────────────────
 
+#[cfg(test)]
 pub fn executable_lookup_key(raw: &str) -> Option<String> {
     let p = TargetPlatform::current();
     executable_lookup_key_for_platform(raw, p.is_windows, p.fold_case)
@@ -258,6 +270,7 @@ pub fn evaluate_for_platform(
     let mut raw_segments: Vec<Segment> = Vec::new();
     let mut collector = SegmentCollector {
         shell,
+        platform,
         out: &mut raw_segments,
     };
     if let Err(reason) = collector.collect_segments(command, 0) {
@@ -336,6 +349,22 @@ pub fn evaluate_for_platform(
                     });
                 }
                 break;
+            }
+        }
+
+        if let Some(ref why) = segment.uninspectable_reason {
+            let grant_key = "builtin:uninspectable_shell".to_string();
+            if !hits
+                .iter()
+                .any(|h| h.grant_key == grant_key && h.segment == safe_target)
+            {
+                hits.push(AskHit {
+                    rule: "不可静态审计的嵌套 Shell 调用".to_string(),
+                    grant_key,
+                    executable: exec.clone(),
+                    why: why.clone(),
+                    segment: safe_target.clone(),
+                });
             }
         }
 

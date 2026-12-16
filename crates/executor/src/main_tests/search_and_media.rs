@@ -237,14 +237,14 @@ fn read_op_rejects_oversized_media_over_40mib_without_blocking_large_text() {
         "错误文案应说明 40 MiB 上限: {pdf_resp}"
     );
 
-    // 超 40 MiB 的纯文本文件不受媒体大小上限影响，仍可正常分页读取
+    // 超 32 MiB 的纯文本文件触发内存防 OOM 上限，返回明确错误提示
     let big_txt = root.join("huge.txt");
     {
         use std::io::Write;
         let mut f = fs::File::create(&big_txt).unwrap();
         let chunk = vec![b'a'; 1024 * 1024];
         f.write_all(b"first-line\n").unwrap();
-        for _ in 0..41 {
+        for _ in 0..33 {
             f.write_all(&chunk).unwrap();
             f.write_all(b"\n").unwrap();
         }
@@ -260,8 +260,28 @@ fn read_op_rejects_oversized_media_over_40mib_without_blocking_large_text() {
         })
         .to_string(),
     );
-    assert_eq!(txt_resp["ok"], json!(true), "超 40 MiB 纯文本应可正常分页读取: {txt_resp}");
-    assert!(txt_resp["content"].as_str().unwrap().contains("first-line"));
+    assert_eq!(txt_resp["ok"], json!(false), "超 32 MiB 纯文本应触发 OOM 防护拒绝: {txt_resp}");
+    assert!(
+        txt_resp["error"].as_str().unwrap().contains("32 MiB"),
+        "错误文案应说明 32 MiB 上限: {txt_resp}"
+    );
+
+    // 32 MiB 以内的纯文本仍可正常分页读取
+    let ok_txt = root.join("normal.txt");
+    fs::write(&ok_txt, "first-line\nsecond-line\n").unwrap();
+    let ok_resp = handle_request(
+        &json!({
+            "id": 3,
+            "op": "read",
+            "root": root.to_string_lossy(),
+            "path": ok_txt.to_string_lossy(),
+            "offset": 1,
+            "limit": 1
+        })
+        .to_string(),
+    );
+    assert_eq!(ok_resp["ok"], json!(true), "常规纯文本应可正常分页读取: {ok_resp}");
+    assert!(ok_resp["content"].as_str().unwrap().contains("first-line"));
 
     cleanup(&root);
 }
