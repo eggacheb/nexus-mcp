@@ -11,7 +11,6 @@ import type {
 import {
   IconActivity,
   IconArchive,
-  IconFilter,
   IconHistory,
   IconMonitor,
   IconMoon,
@@ -19,10 +18,9 @@ import {
   IconNavGear,
   IconNavNewChat,
   IconNexusLogo,
-  IconSearch,
   IconSun,
 } from "../../components/Icons";
-import { Collapse, TextInput, useToast } from "../../components/ui";
+import { useToast } from "../../components/ui";
 import { SidebarSessionTree } from "./SidebarSessionTree";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -36,7 +34,7 @@ import {
   type SettingsSubTab,
 } from "./workspaceTypes";
 import { formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
-import { useDesktopConnectionInfo } from "../../lib/tauriDesktop";
+import { isTauriDesktop, useDesktopConnectionInfo } from "../../lib/tauriDesktop";
 
 function extractRemoteHost(remoteUrl: string): string {
   const raw = remoteUrl.trim();
@@ -296,6 +294,8 @@ export function SidebarRail({
   const themeShortLabel =
     themeMode === "light" ? "浅色" : themeMode === "dark" ? "深色" : "自动";
 
+  const inDesktopShell = isTauriDesktop();
+
   return (
     <aside
       className="vgo-rail uni-rail"
@@ -303,53 +303,29 @@ export function SidebarRail({
       onContextMenu={(e) => openContextMenu(e, { x: 0, y: 0, kind: "blank" })}
     >
       <div className="uni-rail__card">
-        <div className="uni-rail__head">
-          <button
-            type="button"
-            className="uni-brand"
-            onClick={() => {
-              setAgentFilter("ALL");
-              onSelectAgentFilter?.("ALL");
-              setMainView("workspace");
-              if (logicalSessions.length > 0) {
-                setSelection({ kind: "session", id: logicalSessions[0].id });
-              } else {
-                setSelection({ kind: "workspace", id: DEFAULT_WORKSPACE_ID });
-              }
-            }}
-          >
-            <span className="uni-brand__mark">
-              <IconNexusLogo size={26} theme={resolvedTheme} />
-            </span>
-            <strong className="uni-brand__title">Nexus MCP</strong>
-          </button>
-
-          <div className="ws-pane__tools">
+        {!inDesktopShell && (
+          <div className="uni-rail__head">
             <button
               type="button"
-              className={`ws-tool-btn ${focusActive ? "is-active" : ""}`}
-              title={focusActive ? "当前仅看活跃 AI（点击显示全部）" : "聚焦当前活跃 AI"}
-              aria-pressed={focusActive}
-              onClick={() => setFocusActive((v) => !v)}
-            >
-              <IconFilter size={15} />
-              {focusActive && <span className="ws-tool-btn__dot" />}
-            </button>
-            <button
-              type="button"
-              className={`ws-tool-btn ${showSearch ? "is-active" : ""}`}
-              title="搜索项目或会话"
+              className="uni-brand"
               onClick={() => {
-                setShowSearch((v) => {
-                  if (v) setSearch("");
-                  return !v;
-                });
+                setAgentFilter("ALL");
+                onSelectAgentFilter?.("ALL");
+                setMainView("workspace");
+                if (logicalSessions.length > 0) {
+                  setSelection({ kind: "session", id: logicalSessions[0].id });
+                } else {
+                  setSelection({ kind: "workspace", id: DEFAULT_WORKSPACE_ID });
+                }
               }}
             >
-              <IconSearch size={15} />
+              <span className="uni-brand__mark">
+                <IconNexusLogo size={26} theme={resolvedTheme} />
+              </span>
+              <strong className="uni-brand__title">Nexus MCP</strong>
             </button>
           </div>
-        </div>
+        )}
 
         <nav className="uni-rail__quick" aria-label="快捷入口">
           <button
@@ -427,19 +403,6 @@ export function SidebarRail({
               />
             )}
           </button>
-
-          <Collapse open={showSearch}>
-            <div className="uni-rail__search">
-              <TextInput
-                autoFocus
-                size="sm"
-                value={search}
-                onChange={(val) => setSearch(val)}
-                placeholder="搜索项目或会话…"
-                prefix={<IconSearch size={14} />}
-              />
-            </div>
-          </Collapse>
         </nav>
 
         <div className="ws-pane__body">
@@ -452,6 +415,16 @@ export function SidebarRail({
             sessionsByFolder={sessionsByFolder} showDefaultFolder={showDefaultFolder}
             visibleProjects={visibleProjects} nodeMap={nodeMap} defaultRoot={defaultRoot}
             activeLogicalCount={activeLogicalCount} focusActive={focusActive}
+            onToggleFocusActive={() => setFocusActive((v) => !v)}
+            showSearch={showSearch}
+            onToggleSearch={() => {
+              setShowSearch((v) => {
+                if (v) setSearch("");
+                return !v;
+              });
+            }}
+            search={search}
+            setSearch={setSearch}
             bgJobs={bgJobs} toolCalls={toolCalls} nowTick={nowTick} ctxMenu={ctxMenu}
             resolveSessionTitle={resolveSessionTitle} isSessionPinned={isSessionPinned}
             openNewChatView={openNewChatView} openCreateProject={openCreateProject}

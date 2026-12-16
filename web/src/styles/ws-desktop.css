@@ -44,6 +44,10 @@ html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-rail.uni-rail {
   height: calc(100% - 14px);
 }
 
+html[data-desktop-shell="1"][data-desktop-role="main"] .uni-rail__card {
+  padding-top: 10px;
+}
+
 html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage,
 html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage.is-fixed {
   padding-top: 2px;
@@ -85,11 +89,34 @@ html[data-desktop-platform="macos"] .dt-bar,
   pointer-events: none;
 }
 
+.dt-bar__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding-left: 2px;
+  color: var(--vgo-text);
+  min-width: 0;
+}
+
+.dt-bar__logo {
+  flex-shrink: 0;
+}
+
+.dt-bar__title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--vgo-text);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .dt-bar__appr-pill {
   pointer-events: auto;
   height: 20px;
   padding: 0 8px;
-  margin-left: 2px;
+  margin-left: 10px;
   border-radius: var(--vgo-radius-pill);
   border: 1px solid color-mix(in srgb, var(--vgo-warning) 30%, transparent);
   background: var(--vgo-warning-soft);

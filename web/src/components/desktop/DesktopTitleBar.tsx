@@ -1,6 +1,7 @@
 import type React from "react";
 import type { StatusPayload } from "../../lib/api";
 import type { TauriWindowChromeController } from "../../lib/tauriDesktop";
+import { IconNexusLogo } from "../Icons";
 
 export interface DesktopTitleBarProps {
   chrome: TauriWindowChromeController;
@@ -61,6 +62,15 @@ export function DesktopTitleBar({
             aria-hidden="true"
           />
         ) : null}
+
+        <div className="dt-bar__brand" data-tauri-drag-region>
+          <IconNexusLogo
+            size={18}
+            theme={resolvedTheme}
+            className="dt-bar__logo"
+          />
+          <span className="dt-bar__title">Nexus MCP</span>
+        </div>
 
         {pendingCount > 0 ? (
           <button

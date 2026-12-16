@@ -145,10 +145,12 @@
 .ws-pane__empty { padding: 24px 12px; text-align: center; }
 .ws-tree { display: flex; flex-direction: column; gap: 18px; }
 .ws-section { display: flex; flex-direction: column; gap: 3px; }
-.ws-section__head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px 10px; min-height: 24px; }
+.ws-section__head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 4px 4px 10px; min-height: 24px; }
 .ws-section__label { font-size: 12px; font-weight: 400; color: var(--vgo-text3); }
+.ws-section__tools { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
 
 .ws-section__add {
+  position: relative;
   width: 24px;
   height: 24px;
   padding: 0;
@@ -164,6 +166,8 @@
 }
 .ws-section__add:hover { background: var(--vgo-hover); color: var(--vgo-text); }
 .ws-section__add:active { background: var(--vgo-press); }
+.ws-section__add.is-active { background: var(--vgo-accent-soft); color: var(--vgo-accent); }
+.ws-section__add .ws-tool-btn__dot { top: 3px; right: 3px; }
 
 .ws-folder-block { display: flex; flex-direction: column; gap: 2px; }
 .ws-folder-block + .ws-folder-block { margin-top: 2px; }

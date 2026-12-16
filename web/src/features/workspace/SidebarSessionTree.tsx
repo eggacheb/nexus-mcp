@@ -2,10 +2,10 @@ import React, { useState } from "react";
 import { formatLiveElapsed } from "../../lib/api";
 import type { BackgroundJobItem, NodeItem, TargetItem, ToolCallRecord } from "../../lib/api";
 import {
-  IconArchive, IconCompose, IconFolder, IconFolderOpen,
-  IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSubagent,
+  IconArchive, IconCompose, IconFilter, IconFolder, IconFolderOpen,
+  IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSearch, IconSubagent,
 } from "../../components/Icons";
-import { Collapse } from "../../components/ui";
+import { Collapse, TextInput } from "../../components/ui";
 import { resolveSubagentDisplayInfo } from "./sessionClustering";
 import {
   DEFAULT_WORKSPACE_ID, MAX_VISIBLE_CHILDREN, type AgentLaneFilter, type ContextMenuState,
@@ -47,6 +47,11 @@ export interface SidebarSessionTreeProps {
   defaultRoot: string;
   activeLogicalCount: number;
   focusActive: boolean;
+  onToggleFocusActive: () => void;
+  showSearch: boolean;
+  onToggleSearch: () => void;
+  search: string;
+  setSearch: (val: string) => void;
   bgJobs: BackgroundJobItem[];
   toolCalls: ToolCallRecord[];
   nowTick: number;
@@ -66,7 +71,8 @@ export function SidebarSessionTree({
   loading, mainView, setMainView, inspectorTab, setInspectorTab, setJobsScope,
   effectiveAgentFilter, setAgentFilter, selection, setSelection, selectedSession,
   pinnedList, sessionsByFolder, showDefaultFolder, visibleProjects, nodeMap,
-  defaultRoot, activeLogicalCount, focusActive, bgJobs, toolCalls, nowTick, ctxMenu,
+  defaultRoot, activeLogicalCount, focusActive, onToggleFocusActive,
+  showSearch, onToggleSearch, search, setSearch, bgJobs, toolCalls, nowTick, ctxMenu,
   resolveSessionTitle, isSessionPinned, openNewChatView, openCreateProject,
   openContextMenu, openAnchorMenu, busySid, onArchiveSession, pruning = false,
 }: SidebarSessionTreeProps) {
@@ -483,15 +489,48 @@ export function SidebarSessionTree({
           <span className="ws-section__label">
             {focusActive ? `活跃项目会话 (${activeLogicalCount})` : "工作区与会话"}
           </span>
-          <button
-            type="button"
-            className="ws-section__add"
-            title="新建工作项目"
-            onClick={openCreateProject}
-          >
-            <IconPlus size={14} />
-          </button>
+          <div className="ws-section__tools">
+            <button
+              type="button"
+              className={`ws-section__add ${focusActive ? "is-active" : ""}`}
+              title={focusActive ? "当前仅看活跃 AI（点击显示全部）" : "聚焦当前活跃 AI"}
+              aria-pressed={focusActive}
+              onClick={onToggleFocusActive}
+            >
+              <IconFilter size={13} />
+              {focusActive && <span className="ws-tool-btn__dot" />}
+            </button>
+            <button
+              type="button"
+              className={`ws-section__add ${showSearch ? "is-active" : ""}`}
+              title="搜索项目或会话"
+              onClick={onToggleSearch}
+            >
+              <IconSearch size={13} />
+            </button>
+            <button
+              type="button"
+              className="ws-section__add"
+              title="新建工作项目"
+              onClick={openCreateProject}
+            >
+              <IconPlus size={14} />
+            </button>
+          </div>
         </div>
+
+        <Collapse open={showSearch}>
+          <div className="uni-rail__search">
+            <TextInput
+              autoFocus
+              size="sm"
+              value={search}
+              onChange={(val) => setSearch(val)}
+              placeholder="搜索项目或会话…"
+              prefix={<IconSearch size={14} />}
+            />
+          </div>
+        </Collapse>
 
         {showDefaultFolder &&
           renderFolderBlock({
