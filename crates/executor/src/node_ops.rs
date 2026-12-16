@@ -435,7 +435,7 @@ pub(crate) fn run_list_dir(request: &ListDirRequest, policy: Option<&CompiledPat
     }
 
     let canonical_dir = match fs::canonicalize(&clean_target) {
-        Ok(p) => p,
+        Ok(p) => PathBuf::from(display_path(&p)),
         Err(err) => {
             return error_response(
                 id,
