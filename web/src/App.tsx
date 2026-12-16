@@ -3,14 +3,27 @@ import { resolveTheme, useTheme } from "./design/theme";
 import type { ThemeMode, ThemeTransitionOrigin } from "./design/theme";
 import { apiGet, apiPost } from "./lib/api";
 import type { StatusPayload } from "./lib/api";
+import { isApprovalWindowMode, useTauriWindowChrome } from "./lib/tauriDesktop";
+import { DesktopResizeHandles } from "./components/desktop/DesktopResizeHandles";
+import { DesktopTitleBar } from "./components/desktop/DesktopTitleBar";
 import { ToastProvider, useToast } from "./components/ui";
+import { DesktopApprovalWindow } from "./features/approvals/DesktopApprovalWindow";
 import { WorkspacePage } from "./pages/WorkspacePage";
 
 function Shell() {
   const toast = useToast();
   const { mode, resolved, setMode } = useTheme();
+  const desktopChrome = useTauriWindowChrome();
+  const approvalMode = isApprovalWindowMode();
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [svcBusy, setSvcBusy] = useState(false);
+
+  const syncBackgroundTheme = desktopChrome?.syncBackgroundTheme;
+  useEffect(() => {
+    if (syncBackgroundTheme) {
+      syncBackgroundTheme(resolved);
+    }
+  }, [syncBackgroundTheme, resolved]);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -21,13 +34,14 @@ function Shell() {
     }
   }, []);
 
+  const pollIntervalMs = approvalMode ? 2000 : 5000;
   useEffect(() => {
     void loadStatus();
     const timer = setInterval(() => {
       void loadStatus();
-    }, 5000);
+    }, pollIntervalMs);
     return () => clearInterval(timer);
-  }, [loadStatus]);
+  }, [loadStatus, pollIntervalMs]);
 
   const handleServiceAction = async (action: "start" | "stop" | "restart" | "reload") => {
     setSvcBusy(true);
@@ -74,7 +88,18 @@ function Shell() {
     }
   };
 
-  return (
+  if (approvalMode) {
+    return (
+      <DesktopApprovalWindow
+        chrome={desktopChrome}
+        status={status}
+        resolvedTheme={resolved}
+        onRefreshStatus={() => void loadStatus()}
+      />
+    );
+  }
+
+  const workspaceNode = (
     <WorkspacePage
       status={status}
       svcBusy={svcBusy}
@@ -85,6 +110,22 @@ function Shell() {
       onCycleTheme={handleCycleTheme}
     />
   );
+
+  if (desktopChrome) {
+    return (
+      <div className="desktop-shell-frame">
+        <DesktopTitleBar
+          chrome={desktopChrome}
+          status={status}
+          resolvedTheme={resolved}
+        />
+        {workspaceNode}
+        <DesktopResizeHandles chrome={desktopChrome} />
+      </div>
+    );
+  }
+
+  return workspaceNode;
 }
 
 export function App() {

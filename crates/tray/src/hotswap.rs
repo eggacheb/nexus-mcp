@@ -435,6 +435,41 @@ fn parse_request(stream: &mut TcpStream) -> Option<(String, String, Option<Strin
     Some((method, path, token, body))
 }
 
+pub struct ControlHooks {
+    pub on_quit: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_show: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_hotswapped: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// 尝试通过 `.tray-control.json` 唤醒已运行的桌面实例主窗口；成功送达返回 `true`。
+pub fn notify_existing_instance_show(data_dir: &Path) -> bool {
+    let file = data_dir.join(CONTROL_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(file) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<ControlEndpointInfo>(&raw) else {
+        return false;
+    };
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], info.port).into();
+    let timeout = Duration::from_millis(1200);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "POST /show HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Tray-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        info.port, info.token
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let head = String::from_utf8_lossy(&resp);
+    head.starts_with("HTTP/1.1 200")
+}
+
 pub fn start_control_server(
     data_dir: PathBuf,
     bin_dir: PathBuf,
@@ -443,6 +478,30 @@ pub fn start_control_server(
     server_slot: Arc<Mutex<Option<ManagedServer>>>,
     shutdown_timeout: Duration,
     on_quit: Arc<dyn Fn(bool) + Send + Sync>,
+) -> io::Result<ControlServerHandle> {
+    start_control_server_with_hooks(
+        data_dir,
+        bin_dir,
+        log_dir,
+        spec,
+        server_slot,
+        shutdown_timeout,
+        ControlHooks {
+            on_quit,
+            on_show: None,
+            on_hotswapped: None,
+        },
+    )
+}
+
+pub fn start_control_server_with_hooks(
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
+    log_dir: PathBuf,
+    spec: ServerLaunchSpec,
+    server_slot: Arc<Mutex<Option<ManagedServer>>>,
+    shutdown_timeout: Duration,
+    hooks: ControlHooks,
 ) -> io::Result<ControlServerHandle> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -565,6 +624,7 @@ pub fn start_control_server(
                         let bin_dir_c = bin_dir.clone();
                         let log_c = log_path.clone();
                         let busy_c = Arc::clone(&busy);
+                        let on_swapped = hooks.on_hotswapped.clone();
                         thread::spawn(move || {
                             thread::sleep(delay);
                             let plan = HotswapPlan {
@@ -575,9 +635,17 @@ pub fn start_control_server(
                                 health_timeout,
                                 log_path: &log_c,
                             };
-                            let _ = perform_hotswap(&slot, &spec_c, &plan);
+                            let ok = perform_hotswap(&slot, &spec_c, &plan).is_ok();
                             busy_c.store(false, Ordering::SeqCst);
+                            if ok && let Some(cb) = on_swapped {
+                                cb();
+                            }
                         });
+                    } else if method == "POST" && path == "/show" {
+                        if let Some(cb) = &hooks.on_show {
+                            cb();
+                        }
+                        write_http(stream, 200, "OK", r#"{"ok":true}"#);
                     } else if method == "POST" && path == "/spawn-worker" {
                         let Ok(req) = serde_json::from_str::<SpawnWorkerRequest>(&body) else {
                             write_http(stream, 400, "Bad Request", r#"{"error":"invalid json"}"#);
@@ -638,7 +706,7 @@ pub fn start_control_server(
                             "OK",
                             &format!(r#"{{"ok":true,"includeTunnel":{}}}"#, req.include_tunnel),
                         );
-                        let quit_cb = Arc::clone(&on_quit);
+                        let quit_cb = Arc::clone(&hooks.on_quit);
                         let inc = req.include_tunnel;
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(80));

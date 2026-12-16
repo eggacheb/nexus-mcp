@@ -48,7 +48,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "现在启动 nexus-mcp（自动打开控制面板并常驻右下角托盘）"
+!define MUI_FINISHPAGE_RUN_TEXT "现在启动 nexus-mcp（打开桌面工作台并常驻右下角托盘）"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM

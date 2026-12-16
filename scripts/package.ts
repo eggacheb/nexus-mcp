@@ -92,7 +92,7 @@ function writeRuntimeFiles(): void {
     [
       `${APP_NAME} ${VERSION}（100% 纯 Rust 多节点架构版）—— 三步上手`,
       "",
-      `1. 双击「${TRAY_EXE}」，程序无黑框常驻系统托盘，自动打开本地控制面板。`,
+      `1. 双击「${TRAY_EXE}」，无黑框启动 Tauri 2 跨平台桌面工作台并常驻系统托盘（点右上角关闭自动驻留后台，亦可在浏览器访问本地面板）。`,
       "2. 单机使用开箱即用（进程内 0ms 执行器直调）；多机协作可在面板「设备节点」页：",
       "   - 局域网免码敲门：在其他电脑运行 nexus-node --knock http://<主控局域网IP>:8787，主控面板一键点「允许接入」；",
       "   - 跨网一次性配对码：主控面板生成 nxp1_ 配对码，子节点运行 nexus-node --pair <配对码> 自动建立反向 WebSocket。",
@@ -148,7 +148,10 @@ async function main(): Promise<void> {
   if (process.platform !== "win32") fail(`Windows 打包入口暂不支持平台：${process.platform}`);
 
   const releaseBinDir = path.join(root, "crates", "target", "release");
-  const traySrc = path.join(releaseBinDir, TRAY_EXE);
+  const tauriTraySrc = path.join(root, "src-tauri", "target", "release", TRAY_EXE);
+  const legacyTraySrc = path.join(releaseBinDir, TRAY_EXE);
+  const traySrc =
+    existsSync(tauriTraySrc) || !existsSync(legacyTraySrc) ? tauriTraySrc : legacyTraySrc;
   const serverSrc = path.join(releaseBinDir, SERVER_EXE);
   const nodeSrc = path.join(releaseBinDir, NODE_EXE);
   const execSrc = path.join(releaseBinDir, EXECUTOR);
@@ -156,7 +159,7 @@ async function main(): Promise<void> {
   requireFile(serverSrc, "请先运行 cargo build --release --manifest-path crates/Cargo.toml。");
   requireFile(nodeSrc, "请先运行 cargo build --release --manifest-path crates/Cargo.toml。");
   requireFile(execSrc, "请先运行 cargo build --release --manifest-path crates/Cargo.toml。");
-  requireFile(traySrc, "请先运行 cargo build --release --manifest-path crates/Cargo.toml。");
+  requireFile(traySrc, "请先运行 cargo build --release --manifest-path src-tauri/Cargo.toml。");
 
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });

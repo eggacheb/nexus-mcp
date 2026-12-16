@@ -3,11 +3,7 @@ name = "nexus-tray"
 version = "0.7.0"
 edition = "2024"
 license = "AGPL-3.0"
-description = "nexus-mcp 托盘宿主：Windows / macOS 常驻托盘入口，托管协议层与隧道生命周期"
-
-[[bin]]
-name = "nexus-mcp"
-path = "src/main.rs"
+description = "nexus-mcp 桌面宿主进程监管与免断连热切换支撑库（纯跨平台逻辑，零系统原生 GUI 胶水）"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -16,21 +12,13 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-tao = "0.34"
-tray-icon = "0.21"
 
 [lints.rust]
 warnings = "deny"

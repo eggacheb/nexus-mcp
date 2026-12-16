@@ -35,6 +35,7 @@ function runCmd(cmd, args) {
 
 if (!skipWeb) {
   runCmd("pnpm", ["--dir", "web", "build"]);
+  runNode(["scripts/sync-web.mjs"]);
 }
 
 runCmd("cargo", [
@@ -48,9 +49,8 @@ runCmd("cargo", [
   "nexus-node",
   "-p",
   "nexus-executor",
-  "-p",
-  "nexus-tray",
 ]);
+runCmd("cargo", ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml"]);
 
 runCmd("npx", ["tsx", "scripts/package.ts", "--stage-only"]);
 

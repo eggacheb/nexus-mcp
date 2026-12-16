@@ -17,6 +17,7 @@ import "./styles/ws-jobs.css";
 import "./styles/ws-dir-browser.css";
 import "./styles/ws-approvals.css";
 import "./styles/ws-history.css";
+import "./styles/ws-desktop.css";
 
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";

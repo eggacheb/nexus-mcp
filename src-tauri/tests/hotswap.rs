@@ -204,6 +204,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
 
     let mut tray = Command::new(tray_bin())
         .env("NEXUS_TRAY_HEADLESS", "1")
+        .env("NEXUS_TRAY_NO_BROWSER", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
         .env("NEXUS_TRAY_MCP_PORT", mcp_port.to_string())
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
@@ -309,6 +310,70 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
 
     // 通过 /quit 优雅关闭托盘
     let (quit_status, _) = post_control(ctrl.port, &ctrl.token, "/quit", r#"{"includeTunnel":true}"#);
+    assert_eq!(quit_status, 200);
+    let exit = tray.wait().expect("等待托盘退出");
+    assert!(exit.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn control_server_show_endpoint_returns_ok_with_valid_token() {
+    let _lock = SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = unique_temp_dir("nexus-tray-show");
+    let mcp_port = free_port();
+    let panel_port = free_port();
+    let shutdown_log = dir.join("shutdown.log");
+
+    let config_content =
+        format!(r#"{{"port":{mcp_port},"panelPort":{panel_port},"token":"show-test"}}"#);
+    fs::write(dir.join("config.json"), &config_content).unwrap();
+
+    let runtime_server = dir.join("server-show.cjs");
+    fs::write(
+        &runtime_server,
+        make_stub_server_js(mcp_port, panel_port, "v1", &shutdown_log),
+    )
+    .unwrap();
+
+    assert!(
+        !nexus_tray::hotswap::notify_existing_instance_show(&dir),
+        "控制文件尚未生成时应返回 false"
+    );
+
+    let mutex_name = format!("Local\\nexus-tray-show-{}", std::process::id());
+    let args_json =
+        serde_json::to_string(&vec![runtime_server.to_string_lossy().to_string()]).unwrap();
+
+    let mut tray = Command::new(tray_bin())
+        .env("NEXUS_TRAY_HEADLESS", "1")
+        .env("NEXUS_TRAY_NO_BROWSER", "1")
+        .env("NEXUS_TRAY_MUTEX", &mutex_name)
+        .env("NEXUS_TRAY_MCP_PORT", mcp_port.to_string())
+        .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
+        .env("NEXUS_TRAY_SERVER_BIN", "node")
+        .env("NEXUS_TRAY_SERVER_ARGS", &args_json)
+        .env("NEXUS_TRAY_WORKDIR", &dir)
+        .env("NEXUS_MCP_CONFIG", dir.join("config.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动无头托盘宿主");
+
+    let ctrl = wait_for_control(&dir, Duration::from_secs(6));
+    wait_health_contains(mcp_port, "\"v1\"", Duration::from_secs(6));
+
+    let (denied, _) = post_control(ctrl.port, "wrong-token", "/show", "{}");
+    assert_eq!(denied, 403, "错误 token 访问 POST /show 应返回 403");
+
+    assert!(
+        nexus_tray::hotswap::notify_existing_instance_show(&dir),
+        "有效控制文件唤醒已运行实例应返回 true"
+    );
+
+    let (quit_status, _) =
+        post_control(ctrl.port, &ctrl.token, "/quit", r#"{"includeTunnel":true}"#);
     assert_eq!(quit_status, 200);
     let exit = tray.wait().expect("等待托盘退出");
     assert!(exit.success());

@@ -1,0 +1,420 @@
+//! Nexus MCP — Tauri 2 跨平台桌面工作台与常驻系统托盘入口。
+
+pub mod approval_window;
+pub mod commands;
+pub mod state;
+pub mod tray;
+pub mod webview_visibility;
+pub mod window_state;
+
+use std::env;
+use std::io::{self, BufRead};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tauri::{Emitter, Manager, WindowEvent};
+
+use nexus_tray::autostart;
+use nexus_tray::hotswap::{self, ControlHooks, ControlServerHandle};
+use nexus_tray::http_client;
+use nexus_tray::platform;
+use nexus_tray::server_proc::ManagedServer;
+use nexus_tray::single_instance::{self, AcquireResult, DEFAULT_MUTEX_NAME};
+use nexus_tray::status_mapper::{MappedStatus, map_status_json, unreachable_status};
+
+use crate::state::{
+    DesktopSharedState, initial_mapped_status, intercept_open_url_for_test, resolve_launch_spec,
+    resolve_log_dir, resolve_runtime_dirs, resolve_shutdown_timeout,
+};
+
+struct ManagedControlGuard(#[allow(dead_code)] Option<ControlServerHandle>);
+
+fn fallback_open_external_browser(url: &str) {
+    if intercept_open_url_for_test(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn poll_once(panel_port: u16, mcp_port: u16) -> MappedStatus {
+    match http_client::get(panel_port, "/api/status", Duration::from_secs(5)) {
+        Ok(resp) if resp.status == 200 => map_status_json(&resp.body, mcp_port),
+        _ => unreachable_status(mcp_port),
+    }
+}
+
+fn format_approval_notification_body(mapped: &MappedStatus) -> String {
+    let cmd = mapped
+        .pending_approval_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("检测到高危命令执行请求");
+    let rule_tag = mapped
+        .pending_approval_rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("（规则 {r}）"))
+        .unwrap_or_default();
+    if mapped.pending_approvals_count > 1 {
+        format!(
+            "{cmd}{rule_tag} 等共 {} 项待确认，请在授权弹窗中处理。",
+            mapped.pending_approvals_count
+        )
+    } else {
+        format!("{cmd}{rule_tag}，请在授权弹窗中允许或拒绝。")
+    }
+}
+
+fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
+    let quit_flag = Arc::new(AtomicBool::new(false));
+    let quit_include_tunnel = Arc::new(AtomicBool::new(true));
+
+    let q_flag = Arc::clone(&quit_flag);
+    let q_inc = Arc::clone(&quit_include_tunnel);
+    let shared_for_quit = Arc::clone(&shared);
+    let on_quit: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |include_tunnel| {
+        q_inc.store(include_tunnel, Ordering::SeqCst);
+        shared_for_quit.shutdown_server(include_tunnel);
+        q_flag.store(true, Ordering::SeqCst);
+    });
+
+    let _control_guard = hotswap::start_control_server(
+        shared.data_dir.clone(),
+        shared.bin_dir.clone(),
+        shared.log_dir.clone(),
+        shared.spec.clone(),
+        Arc::clone(&shared.server),
+        shared.shutdown_timeout,
+        on_quit,
+    )
+    .ok();
+
+    if !shared.start_minimized {
+        let panel_port = shared.spec.panel_port;
+        let panel_url = shared.panel_url_for(None);
+        let stop_probe = Arc::clone(&quit_flag);
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && !stop_probe.load(Ordering::Relaxed) {
+                if matches!(
+                    http_client::get(panel_port, "/api/status", Duration::from_secs(2)),
+                    Ok(resp) if resp.status == 200
+                ) {
+                    fallback_open_external_browser(&panel_url);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
+    }
+
+    if watch_stdin {
+        let stdin_quit = Arc::clone(&quit_flag);
+        thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(text) if text.trim().eq_ignore_ascii_case("quit") => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            stdin_quit.store(true, Ordering::SeqCst);
+        });
+    }
+
+    while !quit_flag.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(40));
+    }
+    let inc = quit_include_tunnel.load(Ordering::SeqCst);
+    shared.shutdown_server(inc);
+}
+
+pub fn run() {
+    let (bin_dir, data_dir) = resolve_runtime_dirs();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let spec = resolve_launch_spec(&bin_dir, &data_dir);
+    let log_dir = resolve_log_dir(&data_dir, spec.config_path.as_deref().unwrap_or(&data_dir));
+    let start_minimized = env::args().any(|a| a == "--minimized");
+
+    let custom_mutex = env::var("NEXUS_TRAY_MUTEX")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mutex_name = custom_mutex
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MUTEX_NAME.to_string());
+
+    let _instance_guard = match single_instance::acquire_in(&data_dir, &mutex_name) {
+        Ok(AcquireResult::Acquired(guard)) => guard,
+        Ok(AcquireResult::AlreadyRunning) => {
+            if !start_minimized {
+                let scheme = concat!("ht", "tp://");
+                let panel_url = format!("{scheme}127.0.0.1:{}", spec.panel_port);
+                if !intercept_open_url_for_test(&panel_url)
+                    && !hotswap::notify_existing_instance_show(&data_dir)
+                {
+                    fallback_open_external_browser(&panel_url);
+                }
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let managed = match ManagedServer::spawn(&spec) {
+        Ok(s) => s,
+        Err(_) => std::process::exit(1),
+    };
+
+    if let Ok(pid_file) = env::var("NEXUS_TRAY_CHILD_PID_FILE") {
+        let trimmed = pid_file.trim();
+        if !trimmed.is_empty() {
+            let _ = std::fs::write(trimmed, format!("{}\n", managed.pid()));
+        }
+    }
+
+    let self_exe =
+        env::current_exe().unwrap_or_else(|_| bin_dir.join(platform::bin_name("nexus-mcp")));
+    let shared = Arc::new(DesktopSharedState {
+        bin_dir,
+        data_dir,
+        log_dir,
+        self_exe,
+        spec: spec.clone(),
+        start_minimized,
+        server: Arc::new(StdMutex::new(Some(managed))),
+        latest_status: Mutex::new(initial_mapped_status(spec.mcp_port)),
+        full_exit_requested: AtomicBool::new(false),
+        shutdown_timeout: resolve_shutdown_timeout(),
+    });
+
+    let headless_mode = env::var("NEXUS_TRAY_HEADLESS").ok();
+    if matches!(headless_mode.as_deref(), Some("1") | Some("detached")) {
+        run_headless_mode(shared, headless_mode.as_deref() == Some("1"));
+        return;
+    }
+
+    let stop_poller = Arc::new(AtomicBool::new(false));
+    let stop_poller_on_exit = Arc::clone(&stop_poller);
+    let shared_for_setup = Arc::clone(&shared);
+    let shared_for_events = Arc::clone(&shared);
+    let shared_for_run = Arc::clone(&shared);
+
+    let mut builder = tauri::Builder::default();
+    if custom_mutex.is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if !argv.iter().any(|a| a == "--minimized") {
+                window_state::show_main(app);
+            }
+        }));
+    }
+
+    let app = builder
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(Arc::clone(&shared))
+        .invoke_handler(tauri::generate_handler![
+            commands::panel_api_request,
+            commands::desktop_get_info,
+            commands::desktop_set_always_on_top,
+            commands::desktop_hide_window,
+            commands::desktop_open_in_browser,
+            commands::desktop_focus_main,
+            commands::desktop_dismiss_approval_if_empty,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let _ = tray::install(&handle, &shared_for_setup);
+            let _ = window_state::ensure_main_window(
+                &handle,
+                &shared_for_setup.data_dir,
+                shared_for_setup.start_minimized,
+            )?;
+
+            let quit_handle = handle.clone();
+            let quit_state = Arc::clone(&shared_for_setup);
+            let quit_poller = Arc::clone(&stop_poller);
+            let on_quit: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |include_tunnel| {
+                quit_poller.store(true, Ordering::Relaxed);
+                quit_state.shutdown_server(include_tunnel);
+                quit_handle.exit(0);
+            });
+
+            let show_handle = handle.clone();
+            let on_show: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                window_state::show_main(&show_handle);
+            });
+
+            let swap_handle = handle.clone();
+            let on_hotswapped: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = swap_handle.emit("nexus://server-hotswapped", ());
+            });
+
+            let control_guard = hotswap::start_control_server_with_hooks(
+                shared_for_setup.data_dir.clone(),
+                shared_for_setup.bin_dir.clone(),
+                shared_for_setup.log_dir.clone(),
+                shared_for_setup.spec.clone(),
+                Arc::clone(&shared_for_setup.server),
+                shared_for_setup.shutdown_timeout,
+                ControlHooks {
+                    on_quit,
+                    on_show: Some(on_show),
+                    on_hotswapped: Some(on_hotswapped),
+                },
+            )
+            .ok();
+            app.manage(ManagedControlGuard(control_guard));
+
+            // 后台轮询：驱动跨平台系统托盘状态灯与独立置顶高危授权小窗
+            let poll_handle = handle.clone();
+            let poll_state = Arc::clone(&shared_for_setup);
+            let poll_stop = Arc::clone(&stop_poller);
+            thread::spawn(move || {
+                let mut last_notified_seq: u64 = 0;
+                let mut last_instance_key = String::new();
+                let panel_port = poll_state.spec.panel_port;
+                let mcp_port = poll_state.spec.mcp_port;
+
+                while !poll_stop.load(Ordering::Relaxed) {
+                    let mapped = poll_once(panel_port, mcp_port);
+                    if !mapped.server_instance_key.is_empty()
+                        && mapped.server_instance_key != last_instance_key
+                    {
+                        last_instance_key = mapped.server_instance_key.clone();
+                        last_notified_seq = 0;
+                    }
+                    let auto_on = autostart::startup_dir()
+                        .map(|d| autostart::is_enabled_in(&d))
+                        .unwrap_or(false);
+                    *poll_state.latest_status.lock() = mapped.clone();
+                    tray::sync_tray_ui(&poll_handle, &mapped, auto_on);
+
+                    if mapped.pending_approvals_count == 0
+                        && mapped.pending_approval_latest_seq == 0
+                    {
+                        if last_notified_seq > 0 {
+                            approval_window::dismiss(&poll_handle);
+                        }
+                        last_notified_seq = 0;
+                    } else if mapped.pending_approvals_count == 0 {
+                        approval_window::dismiss(&poll_handle);
+                    } else if mapped.pending_approval_latest_seq > last_notified_seq {
+                        last_notified_seq = mapped.pending_approval_latest_seq;
+                        let body = format_approval_notification_body(&mapped);
+                        tray::notify_pending_approval(
+                            &poll_handle,
+                            "Nexus MCP 高危命令待授权",
+                            &body,
+                        );
+                        let (main_visible, main_focused) =
+                            window_state::is_main_visible_and_focused(&poll_handle);
+                        if !main_visible || !main_focused {
+                            approval_window::present(&poll_handle);
+                        }
+                    }
+
+                    let ticks = if mapped.pending_approvals_count > 0 {
+                        15
+                    } else {
+                        30
+                    };
+                    for _ in 0..ticks {
+                        if poll_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            webview_visibility::on_window_event(window, event);
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == approval_window::APPROVAL_LABEL {
+                        api.prevent_close();
+                        approval_window::dismiss(window.app_handle());
+                    } else if window.label() == window_state::MAIN_LABEL
+                        && tray::is_ready()
+                        && !shared_for_events
+                            .full_exit_requested
+                            .load(Ordering::Relaxed)
+                    {
+                        api.prevent_close();
+                        window_state::hide_main(window.app_handle(), &shared_for_events.data_dir);
+                    }
+                }
+                WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                    if window.label() == window_state::MAIN_LABEL =>
+                {
+                    window_state::capture_and_save(
+                        window.app_handle(),
+                        &shared_for_events.data_dir,
+                    );
+                }
+                _ => {}
+            }
+        })
+        .build(tauri::tauri_build_context!())
+        .expect("启动 Tauri 2 桌面运行时失败");
+
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::Exit => {
+            stop_poller_on_exit.store(true, Ordering::Relaxed);
+            if !shared_for_run.full_exit_requested.load(Ordering::SeqCst) {
+                shared_for_run.shutdown_server(true);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            window_state::show_main(app_handle);
+        }
+        _ => {
+            let _ = app_handle;
+        }
+    });
+}
