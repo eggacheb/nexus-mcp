@@ -1,0 +1,43 @@
+[package]
+name = "nexus-desktop"
+version = "0.7.0"
+edition = "2024"
+license = "AGPL-3.0"
+description = "nexus-mcp 基于 Tauri 2 的跨平台桌面工作台与常驻托盘宿主"
+default-run = "nexus-mcp"
+
+[lib]
+name = "nexus_desktop_lib"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "nexus-mcp"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = ["codegen"] }
+
+[workspace]
+members = ["."]
+resolver = "2"
+
+[dependencies]
+nexus-tray = { path = "../crates/tray" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = ["custom-protocol", "local-engine"]
+custom-protocol = ["tauri/custom-protocol"]
+local-engine = []
+
+[lints.rust]
+warnings = "deny"

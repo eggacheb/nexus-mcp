@@ -1,0 +1,269 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::Response;
+use serde_json::{Value, json};
+
+use crate::config::TunnelMode;
+use crate::log_store::sanitize_single_line;
+use crate::tunnels::probe_public_tunnel;
+
+use super::{PanelDeps, collect_config_secrets};
+use super::guards::{panel_json, parse_write_json};
+
+pub(super) async fn handle_service_tunnel_route(
+    deps: &Arc<PanelDeps>,
+    method: Method,
+    pathname: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    // 6. 服务控制（/api/service）
+    if method == Method::POST && pathname == "/api/service" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let action = body_map.get("action").and_then(Value::as_str).unwrap_or("");
+        let op_res = match action {
+            "stop" => {
+                let r = deps.service_ctrl.stop_mcp().await;
+                if r.is_ok() {
+                    deps.logs.info("panel.service", &[("action", json!("stop"))]);
+                }
+                r
+            }
+            "start" => {
+                let r = deps.service_ctrl.start_mcp().await;
+                if r.is_ok() {
+                    deps.logs.info("panel.service", &[("action", json!("start"))]);
+                }
+                r
+            }
+            "restart" => {
+                let _ = deps.service_ctrl.stop_mcp().await;
+                let r = deps.service_ctrl.start_mcp().await;
+                if r.is_ok() {
+                    deps.logs.info("panel.service", &[("action", json!("restart"))]);
+                }
+                r
+            }
+            "reload" => match deps.service_ctrl.reload_runtime_config().await {
+                Ok(loaded_panel_port) => {
+                    let cfg = deps.config.read().await;
+                    deps.logs.info(
+                        "panel.service",
+                        &[
+                            ("action", json!("reload")),
+                            ("root", json!(cfg.root)),
+                            ("logLevel", json!(cfg.log_level.as_str())),
+                        ],
+                    );
+                    drop(cfg);
+                    if loaded_panel_port != deps.panel_port {
+                        deps.logs.warn(
+                            "panel.reload_port_pending",
+                            &[("panelPort", json!(loaded_panel_port))],
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            _ => {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("未知操作: {action}") }),
+                );
+            }
+        };
+
+        if let Err(err) = op_res {
+            let secrets = {
+                let cfg = deps.config.read().await;
+                collect_config_secrets(&cfg)
+            };
+            let safe = sanitize_single_line(&err, 240, &secrets);
+            deps.logs
+                .error("panel.service_error", &[("action", json!(action)), ("err", json!(safe))]);
+            return panel_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("操作失败: {safe}") }),
+            );
+        }
+        return panel_json(StatusCode::OK, &deps.status_payload().await);
+    }
+
+    // 7. 内置隧道控制（/api/tunnel）
+    if method == Method::POST && pathname == "/api/tunnel" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let action = body_map.get("action").and_then(Value::as_str).unwrap_or("");
+        let mcp_port = deps.service_ctrl.mcp_port();
+
+        match action {
+            "mode" => {
+                let Some(mode_raw) = body_map.get("mode").and_then(Value::as_str) else {
+                    return panel_json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "缺少合法的 mode 参数（none / quick / tailscale / named）" }),
+                    );
+                };
+                let next_mode = match TunnelMode::parse_str(mode_raw) {
+                    Ok(m) => m,
+                    Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+                };
+                let _lock = deps.config_write_lock.lock().await;
+                match deps.tunnels.switch_mode(next_mode, mcp_port).await {
+                    Ok((from, to)) => {
+                        deps.logs.info(
+                            "panel.tunnel",
+                            &[
+                                ("action", json!("mode")),
+                                ("from", json!(from.as_str())),
+                                ("to", json!(to.as_str())),
+                            ],
+                        );
+                    }
+                    Err(e) => {
+                        let code = if e.bad_request {
+                            StatusCode::BAD_REQUEST
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        return panel_json(code, &json!({ "error": e.message }));
+                    }
+                }
+            }
+            "detect-tailscale" => {
+                let ts = deps.tunnels.detect_tailscale(mcp_port).await;
+                return panel_json(
+                    StatusCode::OK,
+                    &json!({
+                        "tailscale": ts,
+                        "status": deps.status_payload().await,
+                    }),
+                );
+            }
+            "start" => {
+                let _lock = deps.config_write_lock.lock().await;
+                match deps.tunnels.start(mcp_port).await {
+                    Ok(res) => {
+                        let m = deps.tunnels.active_mode().await;
+                        deps.logs.info(
+                            "panel.tunnel",
+                            &[
+                                ("action", json!("start")),
+                                ("mode", json!(m.as_str())),
+                                ("started", json!(res.started)),
+                                ("pid", json!(res.pid)),
+                                ("reason", json!(res.reason)),
+                            ],
+                        );
+                    }
+                    Err(e) => {
+                        let code = if e.bad_request {
+                            StatusCode::BAD_REQUEST
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        return panel_json(code, &json!({ "error": e.message }));
+                    }
+                }
+            }
+            "stop" => match deps.tunnels.stop().await {
+                Ok(()) => {
+                    let m = deps.tunnels.active_mode().await;
+                    deps.logs.info(
+                        "panel.tunnel",
+                        &[("action", json!("stop")), ("mode", json!(m.as_str()))],
+                    );
+                }
+                Err(e) => {
+                    let code = if e.bad_request {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    return panel_json(code, &json!({ "error": e.message }));
+                }
+            },
+            "probe" => {
+                let tun_pub = deps.tunnels.active_public_url().await;
+                let cfg_pub = {
+                    let cfg = deps.config.read().await;
+                    cfg.public_url
+                        .clone()
+                        .or_else(|| cfg.tunnel_url.clone())
+                };
+                let target = if !tun_pub.trim().is_empty() {
+                    Some(tun_pub)
+                } else {
+                    cfg_pub
+                };
+                let probe =
+                    probe_public_tunnel(target.as_deref(), deps.ingress.probe_token()).await;
+                if probe.ok {
+                    deps.logs.info(
+                        "tunnel.probe",
+                        &[
+                            ("ok", json!(true)),
+                            ("status", json!(probe.status)),
+                            ("ms", json!(probe.ms)),
+                        ],
+                    );
+                } else {
+                    deps.logs.warn(
+                        "tunnel.probe",
+                        &[
+                            ("ok", json!(false)),
+                            ("ms", json!(probe.ms)),
+                            ("err", json!(probe.error)),
+                        ],
+                    );
+                }
+                return panel_json(StatusCode::OK, &json!({ "probe": probe }));
+            }
+            _ => {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("未知操作: {action}") }),
+                );
+            }
+        }
+        return panel_json(StatusCode::OK, &deps.status_payload().await);
+    }
+
+    // 14. 进程优雅关停（/api/shutdown — 立即 200 返回以支持托盘 <800ms 热切换）
+    if method == Method::POST && pathname == "/api/shutdown" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let include_tunnel = match body_map.get("includeTunnel") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "includeTunnel 必须是布尔值" }),
+                );
+            }
+        };
+        deps.logs
+            .info("panel.shutdown", &[("includeTunnel", json!(include_tunnel))]);
+        deps.service_ctrl.trigger_shutdown(include_tunnel);
+        return panel_json(
+            StatusCode::OK,
+            &json!({ "ok": true, "includeTunnel": include_tunnel }),
+        );
+    }
+
+    panel_json(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": format!("没有这个接口: {pathname}") }),
+    )
+}

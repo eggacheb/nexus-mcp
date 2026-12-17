@@ -18,8 +18,8 @@ use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 
 #[cfg(windows)]
@@ -39,7 +39,9 @@ impl JobObject {
         // SAFETY: 句柄已校验非空
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // 允许受管命名隧道 cloudflared 显式使用 CREATE_BREAKAWAY_FROM_JOB 脱离 Job，确保热切换保隧道不断线
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         // SAFETY: info 与 handle 有效
         let ok = unsafe {
             SetInformationJobObject(
@@ -81,6 +83,7 @@ pub struct ManagedServer {
     #[cfg(windows)]
     job: Option<JobObject>,
     panel_port: u16,
+    data_dir: PathBuf,
 }
 
 impl ManagedServer {
@@ -113,11 +116,20 @@ impl ManagedServer {
             _ => None,
         };
 
+        let data_dir = spec
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| spec.working_dir.clone());
+
         Ok(Self {
             child,
             #[cfg(windows)]
             job,
             panel_port: spec.panel_port,
+            data_dir,
         })
     }
 
@@ -137,10 +149,12 @@ impl ManagedServer {
         } else {
             r#"{"includeTunnel":false}"#
         };
-        let _ = http_client::post_json(
+        let panel_token = http_client::read_panel_token(&self.data_dir);
+        let _ = http_client::post_json_with_token(
             self.panel_port,
             "/api/shutdown",
             body,
+            panel_token.as_deref(),
             Duration::from_millis(800),
         );
 

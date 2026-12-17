@@ -1,0 +1,338 @@
+/* ============================================================================
+ * Client Destructive-Command Approval Modal, Floating Pill & Policy Rule Tags
+ * ============================================================================ */
+
+.appr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.appr-title__badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.appr-queue-nav {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface2);
+  color: var(--vgo-text2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.appr-queue-nav__btn {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vgo-text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.appr-queue-nav__btn:hover:not(:disabled) {
+  background: var(--vgo-hover);
+}
+
+.appr-queue-nav__btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.appr-min-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--vgo-border);
+  background: transparent;
+  color: var(--vgo-text2);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
+}
+
+.appr-min-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.appr-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.appr-progress {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--vgo-surface3);
+  overflow: hidden;
+}
+
+.appr-progress__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--vgo-warning);
+  transition: width 260ms linear;
+}
+
+.appr-progress__fill.is-urgent {
+  background: var(--vgo-danger);
+}
+
+.appr-alert-box {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 0;
+  background: color-mix(in srgb, var(--vgo-warning) 7%, var(--vgo-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.appr-alert-box__head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.appr-alert-box__why {
+  font-size: 13px;
+  color: var(--vgo-text);
+  line-height: 1.5;
+}
+
+.appr-hits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.appr-hit-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--vgo-surface);
+  border: 1px solid var(--vgo-border);
+  font-size: 12px;
+  color: var(--vgo-text2);
+}
+
+.appr-hit-chip code {
+  font-family: var(--font-mono);
+  color: var(--sh-cmd-danger);
+  font-weight: 600;
+}
+
+.appr-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--vgo-border);
+  background: transparent;
+  border-radius: 0;
+}
+
+.appr-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.appr-meta-item--full {
+  grid-column: 1 / -1;
+}
+
+.appr-meta-item__k {
+  font-size: 11.5px;
+  color: var(--vgo-text3);
+}
+
+.appr-meta-item__v {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.appr-cmd-section {
+  padding: 2px 0 10px;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.appr-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.appr-footer__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.appr-footer__actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Floating Minimized Approval Countdown Pill */
+.appr-float-pill {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 9290;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--vgo-warning) 42%, var(--vgo-border));
+  background: var(--vgo-surface);
+  box-shadow: var(--vgo-shadow);
+  color: var(--vgo-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    transform var(--vgo-fast) var(--vgo-ease),
+    border-color var(--vgo-fast) var(--vgo-ease);
+}
+
+.appr-float-pill:hover {
+  transform: translateY(-1px);
+  border-color: var(--vgo-warning);
+}
+
+.appr-float-pill.is-urgent {
+  border-color: var(--vgo-danger);
+}
+
+.appr-float-pill__icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.appr-float-pill.is-urgent .appr-float-pill__icon {
+  background: var(--vgo-danger-soft);
+  color: var(--vgo-danger);
+}
+
+.appr-float-pill__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.appr-float-pill__text strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.appr-float-pill__text small {
+  font-size: 12px;
+  color: var(--vgo-text3);
+  font-variant-numeric: tabular-nums;
+}
+
+.appr-float-pill__cta {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--vgo-accent-soft);
+  color: var(--vgo-accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Settings Policy Rule Chips */
+.pol-rule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.pol-rule-editor:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.pol-rule-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pol-rule-chip {
+  height: 26px;
+  padding: 0 6px 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface2);
+  color: var(--vgo-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pol-rule-chip__rm {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vgo-text3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.pol-rule-chip__rm:hover {
+  background: var(--vgo-danger-soft);
+  color: var(--vgo-danger);
+}

@@ -90,13 +90,21 @@ function readEnvWithWindowsFallback(name) {
   return "";
 }
 
+function authHeadersForUrl(url, token) {
+  try {
+    return new URL(url).origin === API_BASE ? { "x-auth-token": token } : {};
+  } catch {
+    return {};
+  }
+}
+
 async function apiJson(path, token, init = {}) {
   const url = path.startsWith("http") ? path : `${API_BASE}${path}`;
   const res = await fetch(url, {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      "x-auth-token": token,
+      ...authHeadersForUrl(url, token),
       ...(init.headers || {}),
     },
   });
@@ -189,7 +197,7 @@ async function printFailedActions(buildId, token) {
           : "");
       if (logUrl) {
         try {
-          const logRes = await fetch(logUrl, { headers: { "x-auth-token": token } });
+          const logRes = await fetch(logUrl, { headers: authHeadersForUrl(logUrl, token) });
           if (logRes.ok) {
             const logText = await logRes.text();
             const lines = logText.trimEnd().split(/\r?\n/);
@@ -249,7 +257,7 @@ async function downloadArtifacts(build, outDir, token) {
     if (!url || !rawName) continue;
     const dest = resolve(absOut, basename(rawName));
     console.log(`下载产物: ${basename(rawName)} -> ${dest}`);
-    const res = await fetch(url, { headers: { "x-auth-token": token } });
+    const res = await fetch(url, { headers: authHeadersForUrl(url, token) });
     if (!res.ok || !res.body) {
       throw new Error(`下载产物 ${rawName} 失败 (HTTP ${res.status})`);
     }

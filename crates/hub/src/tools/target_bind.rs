@@ -1,0 +1,287 @@
+use serde_json::{Map, Value};
+
+use crate::config::{AppConfig, configured_shell_label, get_runtime_identity, host_os_label};
+use crate::sessions::{SessionWebMeta, WebSessionPatch, merge_web_session_meta};
+
+use super::BuiltinToolsEnv;
+use super::formatting::{check_allowed_keys, fail_result, ok_result, opt_bool, opt_str};
+
+fn format_targets_list(config: &AppConfig) -> String {
+    if config.targets.is_empty() {
+        return "可用目标：无（尚未在 config.json 或面板中配置 targets）".to_string();
+    }
+    let lines: Vec<String> = config
+        .targets
+        .values()
+        .map(|t| {
+            let label_part = t
+                .label
+                .as_ref()
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default();
+            let node_part = if t.node_id != "local" {
+                format!(" [节点: {}]", t.node_id)
+            } else {
+                String::new()
+            };
+            format!("- {}{label_part}: {}{node_part}", t.id, t.path)
+        })
+        .collect();
+    format!("可用目标（共 {} 个）：\n{}", lines.len(), lines.join("\n"))
+}
+
+fn format_web_meta_lines(meta: &SessionWebMeta) -> Vec<String> {
+    let mut lines = Vec::new();
+    if meta.agent_role.is_some() || meta.is_subagent == Some(true) {
+        let role = meta.agent_role.as_deref().unwrap_or("子代理");
+        let kind_tag = if meta.is_subagent == Some(true) && meta.agent_role.is_some() {
+            "（子代理）"
+        } else {
+            ""
+        };
+        lines.push(format!("代理角色：{role}{kind_tag}"));
+    }
+    let mut parts = Vec::new();
+    if let Some(ref p) = meta.web_provider {
+        parts.push(p.as_str());
+    }
+    if let Some(ref c) = meta.web_chat_id {
+        parts.push(c.as_str());
+    }
+    if let Some(ref t) = meta.web_title {
+        parts.push(t.as_str());
+    }
+    if !parts.is_empty() {
+        lines.push(format!("网页对话：{}", parts.join(" · ")));
+    }
+    if let Some(ref u) = meta.web_url {
+        lines.push(format!("直达链接：{u}"));
+    }
+    lines
+}
+
+pub(super) async fn exec_target_bind(
+    env: &BuiltinToolsEnv<'_>,
+    args: &Map<String, Value>,
+) -> (Value, Option<String>) {
+    if let Err(e) = check_allowed_keys(
+        args,
+        &[
+            "target_id",
+            "clear",
+            "web_url",
+            "web_chat_id",
+            "web_title",
+            "agent_role",
+            "is_subagent",
+            "parent_session_id",
+        ],
+    ) {
+        return (fail_result(e), None);
+    }
+    let target_id = match opt_str(args, "target_id") {
+        Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
+        Err(e) => return (fail_result(e), None),
+    };
+    let clear = match opt_bool(args, "clear") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return (fail_result(e), None),
+    };
+    let web_url = match opt_str(args, "web_url") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+    let web_chat_id = match opt_str(args, "web_chat_id") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+    let web_title = match opt_str(args, "web_title") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+    let agent_role = match opt_str(args, "agent_role") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+    let is_subagent = match opt_bool(args, "is_subagent") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+    let parent_session_id = match opt_str(args, "parent_session_id") {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
+
+    if clear && target_id.is_some() {
+        return (fail_result("不能同时传入 target_id 与 clear: true"), None);
+    }
+
+    let has_web_patch = web_url.is_some()
+        || web_chat_id.is_some()
+        || web_title.is_some()
+        || agent_role.is_some()
+        || is_subagent.is_some()
+        || parent_session_id.is_some();
+    let patch = if has_web_patch {
+        let p = WebSessionPatch {
+            web_url: web_url.map(|s| Some(s.to_string())),
+            web_chat_id: web_chat_id.map(|s| Some(s.to_string())),
+            web_provider: None,
+            web_title: web_title.map(|s| Some(s.to_string())),
+            agent_role: agent_role.map(|s| Some(s.to_string())),
+            is_subagent: is_subagent.map(Some),
+            parent_session_id: parent_session_id.map(|s| Some(s.to_string())),
+        };
+        if let Err(e) = merge_web_session_meta(&env.session.get_meta(), Some(&p)) {
+            return (fail_result(e), None);
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let os_label = host_os_label();
+    let shell_label = configured_shell_label(&env.config.shell);
+
+    if clear {
+        env.session.set_target(None);
+        if let Some(ref p) = patch
+            && let Err(e) = env.session.set_meta(Some(p))
+        {
+            return (fail_result(e), None);
+        }
+        let fallback_note = if env.config.require_target_binding == Some(true) {
+            "当前服务已开启强制目标绑定（requireTargetBinding），后续执行工具前需重新绑定目标或传 target_id。".to_string()
+        } else {
+            format!("后续将默认使用沙箱根：{}", env.config.root)
+        };
+        let web_lines = format_web_meta_lines(&env.session.get_meta());
+        let extra_web = if web_lines.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", web_lines.join("\n"))
+        };
+        return (
+            ok_result(format!(
+                "已清除当前会话的工作目标绑定。\n{fallback_note}\n系统：{os_label}\nShell：{shell_label}{extra_web}"
+            )),
+            None,
+        );
+    }
+
+    let resolve_node_os_shell = |node_id: &str| -> (String, String) {
+        if node_id == "local" {
+            return (os_label.to_string(), shell_label.clone());
+        }
+        let n_os = env
+            .router
+            .node_hub()
+            .get_online_node_os(node_id)
+            .or_else(|| env.config.nodes.get(node_id).and_then(|n| n.os.clone()))
+            .unwrap_or_else(|| "远端节点".to_string());
+        let n_sh = env
+            .router
+            .node_hub()
+            .get_online_node_shell(node_id)
+            .unwrap_or_else(|| "auto".to_string());
+        (n_os, n_sh)
+    };
+
+    if let Some(tid) = target_id {
+        let Some(target) = env.config.targets.get(tid) else {
+            let avail: Vec<String> = env.config.targets.keys().cloned().collect();
+            let avail_text = if avail.is_empty() {
+                "当前未配置任何目标（config.targets 为空）".to_string()
+            } else {
+                format!("当前可用目标：{}", avail.join("、"))
+            };
+            return (fail_result(format!("工作目标 \"{tid}\" 不存在。{avail_text}")), None);
+        };
+        env.session.set_target(Some(target.id.clone()));
+        if let Some(ref p) = patch
+            && let Err(e) = env.session.set_meta(Some(p))
+        {
+            return (fail_result(e), Some(target.id.clone()));
+        }
+
+        let (target_os, target_shell) = resolve_node_os_shell(&target.node_id);
+
+        let label_part = target
+            .label
+            .as_ref()
+            .map(|l| format!("（{l}）"))
+            .unwrap_or_default();
+        let web_lines = format_web_meta_lines(&env.session.get_meta());
+        let extra_web = if web_lines.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", web_lines.join("\n"))
+        };
+        return (
+            ok_result(format!(
+                "已将当前会话绑定到工作目标：{}{label_part}\n路径：{}\n节点：{}\n系统：{target_os}\nShell：{target_shell}{extra_web}",
+                target.id, target.path, target.node_id
+            )),
+            Some(target.id.clone()),
+        );
+    }
+
+    if let Some(ref p) = patch
+        && let Err(e) = env.session.set_meta(Some(p))
+    {
+        return (fail_result(e), None);
+    }
+
+    let current_id = env.session.get_target();
+    let mut status_lines = if let Some(ref cid) = current_id {
+        if let Some(t) = env.config.targets.get(cid) {
+            let (t_os, t_sh) = resolve_node_os_shell(&t.node_id);
+            let label_part = t
+                .label
+                .as_ref()
+                .map(|l| format!("（{l}）"))
+                .unwrap_or_default();
+            vec![
+                format!("当前绑定目标：{}{label_part}", t.id),
+                format!("路径：{}", t.path),
+                format!("节点：{}", t.node_id),
+                format!("系统：{t_os}"),
+                format!("Shell：{t_sh}"),
+            ]
+        } else {
+            vec![
+                format!("当前绑定目标：{cid}（已失效，不在当前 config.targets 中；请重新绑定或传 clear: true 清除）"),
+                format!("系统：{os_label}"),
+                format!("Shell：{shell_label}"),
+            ]
+        }
+    } else {
+        let mode_note = if env.config.require_target_binding == Some(true) {
+            "未绑定（已开启 requireTargetBinding，执行工具前需先绑定目标）"
+        } else {
+            "未绑定（默认使用沙箱根）"
+        };
+        vec![
+            format!("当前绑定目标：{mode_note}"),
+            format!("路径：{}", env.config.root),
+            format!("系统：{os_label}"),
+            format!("Shell：{shell_label}"),
+        ]
+    };
+
+    status_lines.extend(format_web_meta_lines(&env.session.get_meta()));
+    let id_info = get_runtime_identity();
+    status_lines.push(format!(
+        "服务版本：v{} · 指纹：{} · 启动：{}",
+        id_info.version, id_info.build_id, id_info.started_at
+    ));
+
+    (
+        ok_result(format!(
+            "{}\n\n{}",
+            status_lines.join("\n"),
+            format_targets_list(env.config)
+        )),
+        current_id,
+    )
+}

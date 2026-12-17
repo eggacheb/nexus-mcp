@@ -1,0 +1,247 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::Response;
+use nexus_executor::PathGrant;
+use serde_json::{Value, json};
+
+use crate::node_hub::detect_lan_ipv4_urls;
+
+use super::PanelDeps;
+use super::guards::{
+    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json,
+};
+
+pub(super) async fn handle_nodes_route(
+    deps: &Arc<PanelDeps>,
+    method: Method,
+    pathname: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    // 1) GET /api/nodes -> { nodes, knocks, hubUrl, lanUrls }
+    if method == Method::GET && pathname == "/api/nodes" {
+        let (nodes, knocks) = deps.node_hub.list_nodes_and_knocks().await;
+        let hub_url = deps.effective_hub_base_url().await;
+        let lan_urls = detect_lan_ipv4_urls(deps.service_ctrl.mcp_port());
+        return panel_json(
+            StatusCode::OK,
+            &json!({
+                "nodes": nodes,
+                "knocks": knocks,
+                "hubUrl": hub_url,
+                "lanUrls": lan_urls,
+            }),
+        );
+    }
+
+    // 2) POST /api/nodes/pair-code -> PairCodeView
+    if method == Method::POST && pathname == "/api/nodes/pair-code" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let preset_label = body_map
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let hub_url = body_map
+            .get("hubUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(deps.effective_hub_base_url().await);
+        let pair_view = deps.node_hub.issue_pair_code(&hub_url, preset_label);
+        return panel_json(
+            StatusCode::OK,
+            &serde_json::to_value(pair_view).unwrap_or_else(|_| json!({})),
+        );
+    }
+
+    // 3) POST /api/nodes/knocks/:id/approve
+    if method == Method::POST
+        && let Some(rest) = pathname.strip_prefix("/api/nodes/knocks/")
+        && let Some(raw_id) = rest.strip_suffix("/approve")
+    {
+        let _body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let Some(knock_id) = decode_path_segment(raw_id) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的敲门请求 ID" }));
+        };
+        let hub_url = deps.effective_hub_base_url().await;
+        return match deps.node_hub.approve_knock(&knock_id, &hub_url).await {
+            Ok(node) => panel_json(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "node": {
+                        "id": node.id,
+                        "label": node.label,
+                        "restricted": node.restricted,
+                        "grants": node.grants,
+                    }
+                }),
+            ),
+            Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    // 4) POST /api/nodes/knocks/:id/reject
+    if method == Method::POST
+        && let Some(rest) = pathname.strip_prefix("/api/nodes/knocks/")
+        && let Some(raw_id) = rest.strip_suffix("/reject")
+    {
+        let _body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let Some(knock_id) = decode_path_segment(raw_id) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的敲门请求 ID" }));
+        };
+        return match deps.node_hub.reject_knock(&knock_id) {
+            Ok(()) => panel_json(StatusCode::OK, &json!({ "ok": true })),
+            Err(e) => panel_json(StatusCode::NOT_FOUND, &json!({ "error": e })),
+        };
+    }
+
+    // 5) POST /api/nodes/:id/update
+    if method == Method::POST
+        && let Some(rest) = pathname.strip_prefix("/api/nodes/")
+        && let Some(raw_id) = rest.strip_suffix("/update")
+    {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let Some(node_id) = decode_path_segment(raw_id) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
+        };
+        let label = body_map
+            .get("label")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let restricted = body_map.get("restricted").and_then(Value::as_bool);
+        let grants: Option<Vec<PathGrant>> = match body_map.get("grants") {
+            None => None,
+            Some(v) => match serde_json::from_value::<Vec<PathGrant>>(v.clone()) {
+                Ok(mut list) => {
+                    for g in &mut list {
+                        let mut p = g.path.trim().replace('\\', "/");
+                        if p.len() == 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.ends_with(':') {
+                            p.push('/');
+                        }
+                        let b = p.as_bytes();
+                        let is_abs = p.starts_with('/')
+                            || p.starts_with("//")
+                            || (b.len() >= 3
+                                && b[0].is_ascii_alphabetic()
+                                && b[1] == b':'
+                                && b[2] == b'/');
+                        if !is_abs {
+                            return panel_json(
+                                StatusCode::BAD_REQUEST,
+                                &json!({
+                                    "error": format!(
+                                        "节点白名单路径必须是绝对路径（如 D:/Projects 或 /Users/name/work），收到 {:?}",
+                                        g.path
+                                    )
+                                }),
+                            );
+                        }
+                        g.path = p;
+                    }
+                    Some(list)
+                }
+                Err(e) => {
+                    return panel_json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("grants 格式非法: {e}") }),
+                    );
+                }
+            },
+        };
+        return match deps
+            .node_hub
+            .update_node_settings(&node_id, label, restricted, grants)
+            .await
+        {
+            Ok(updated) => panel_json(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "node": {
+                        "id": updated.id,
+                        "label": updated.label,
+                        "restricted": updated.restricted,
+                        "grants": updated.grants,
+                    }
+                }),
+            ),
+            Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    // 6) POST /api/nodes/:id/browse -> 远程或本机目录树浏览
+    if method == Method::POST
+        && let Some(rest) = pathname.strip_prefix("/api/nodes/")
+        && let Some(raw_id) = rest.strip_suffix("/browse")
+    {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let Some(node_id) = decode_path_segment(raw_id) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
+        };
+        let path_opt = body_map
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let bypass_grants = body_map
+            .get("bypassGrants")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return match deps.router.browse_dir(&node_id, path_opt, bypass_grants).await {
+            Ok(resp) => panel_json(StatusCode::OK, &resp),
+            Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    // 7) DELETE /api/nodes/:id
+    if method == Method::DELETE && let Some(rest) = pathname.strip_prefix("/api/nodes/") {
+        if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
+            return r;
+        }
+        let Some(node_id) = decode_path_segment(rest) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
+        };
+        return match deps.node_hub.remove_node(&node_id).await {
+            Ok(true) => {
+                // 同步清理引用了已删除节点的目标？不主动静默删用户项目，只通知列表刷新
+                let _ = deps.targets_list_vec().await;
+                panel_json(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "removed": true, "id": node_id }),
+                )
+            }
+            Ok(false) => panel_json(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": format!("设备节点不存在: {node_id}") }),
+            ),
+            Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    panel_json(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": format!("没有这个多节点接口: {pathname}") }),
+    )
+}

@@ -1,0 +1,551 @@
+//! 内置公网隧道单通道互斥编排器（`none` / `quick` / `tailscale` / `named`）与公网可达性探测。
+//!
+//! 100% 对齐 `crates/tray` 三色状态灯映射（`state: "up" | "down" | "connecting" | "unavailable" | "unconfigured"`）
+//! 与 WebUI `AccessPage` 控制契约。
+
+mod cloudflared_bin;
+mod named_tunnel;
+mod probe;
+mod quick_tunnel;
+mod tailscale;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use crate::config::{AppConfig, TunnelMode, save_config_to_path};
+use crate::log_store::LogStore;
+
+use self::named_tunnel::NamedManager;
+use self::quick_tunnel::QuickManager;
+use self::tailscale::TailscaleManager;
+
+pub use cloudflared_bin::{
+    CLOUDFLARED_DARWIN_ARM64_SHA256, CLOUDFLARED_DARWIN_ARM64_URL, CLOUDFLARED_VERSION,
+    CLOUDFLARED_WIN_AMD64_SHA256, CLOUDFLARED_WIN_AMD64_URL, default_cloudflared_cache_dir,
+};
+pub use probe::{
+    DEFAULT_METRICS_PORT, MetricsProbe, ProbeResult, probe_cloudflared_metrics,
+    probe_public_tunnel,
+};
+
+#[derive(Debug, Clone)]
+pub struct TunnelOpError {
+    pub bad_request: bool,
+    pub message: String,
+}
+
+impl TunnelOpError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            bad_request: true,
+            message: msg.into(),
+        }
+    }
+
+    pub fn runtime(msg: impl Into<String>) -> Self {
+        Self {
+            bad_request: false,
+            message: msg.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStartResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelProcessInfo {
+    pub running: bool,
+    pub managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exit_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_restarting: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<String>,
+    pub cloudflared_path: String,
+    pub config_path: String,
+    pub exe_missing: bool,
+    pub config_missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickTunnelInfo {
+    pub running: bool,
+    pub downloading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleInfo {
+    pub installed: bool,
+    pub logged_in: bool,
+    pub funnel_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStatus {
+    pub mode: String,
+    pub state: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<TunnelProcessInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick: Option<QuickTunnelInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleInfo>,
+}
+
+// ============================================================================
+// Unified TunnelCoordinator
+// ============================================================================
+
+pub struct TunnelCoordinator {
+    config: Arc<RwLock<AppConfig>>,
+    config_path: PathBuf,
+    op_lock: tokio::sync::Mutex<()>,
+    quick: QuickManager,
+    named: NamedManager,
+    tailscale: TailscaleManager,
+    on_public_urls_change: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+    logs: Arc<LogStore>,
+}
+
+impl TunnelCoordinator {
+    pub fn new(
+        config: Arc<RwLock<AppConfig>>,
+        config_path: PathBuf,
+        log_dir: PathBuf,
+        logs: Arc<LogStore>,
+        on_public_urls_change: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            config_path,
+            op_lock: tokio::sync::Mutex::new(()),
+            quick: QuickManager::new(Arc::clone(&logs)),
+            named: NamedManager::new(log_dir),
+            tailscale: TailscaleManager::new(Arc::clone(&logs)),
+            on_public_urls_change,
+            logs,
+        })
+    }
+
+    pub async fn active_mode(&self) -> TunnelMode {
+        self.config.read().await.effective_tunnel_mode()
+    }
+
+    pub async fn is_ephemeral(&self) -> bool {
+        self.active_mode().await == TunnelMode::Quick
+    }
+
+    pub async fn active_public_url(&self) -> String {
+        let cfg = self.config.read().await;
+        match cfg.effective_tunnel_mode() {
+            TunnelMode::None => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
+            TunnelMode::Quick => self.quick.current_url().unwrap_or_default(),
+            TunnelMode::Named => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
+            TunnelMode::Tailscale => self
+                .tailscale
+                .cached_info()
+                .and_then(|t| t.url)
+                .or_else(|| cfg.tailscale_url.clone())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        }
+    }
+
+    /// 供临时媒体链签发使用的活跃公网入口纯 Origin（如 `https://mcp.example.com`，自动剥离 `/mcp` 等尾路径；Tailscale 仅在 `funnel_active == true` 时返回）。
+    pub async fn active_media_url(&self) -> Option<String> {
+        fn normalize_media_origin(raw: &str) -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(parsed) = url::Url::parse(trimmed)
+                && matches!(parsed.scheme(), "http" | "https")
+                && let Some(host) = parsed.host_str()
+            {
+                return Some(match parsed.port() {
+                    Some(p) => format!("{}://{host}:{p}", parsed.scheme()),
+                    None => format!("{}://{host}", parsed.scheme()),
+                });
+            }
+            let stripped = trimmed
+                .trim_end_matches('/')
+                .trim_end_matches("/mcp")
+                .trim_end_matches('/');
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        }
+
+        let cfg = self.config.read().await;
+        if let Some(ref pub_url) = cfg.public_url
+            && let Some(origin) = normalize_media_origin(pub_url)
+        {
+            return Some(origin);
+        }
+        match cfg.effective_tunnel_mode() {
+            TunnelMode::None => None,
+            TunnelMode::Named => cfg
+                .tunnel_url
+                .as_deref()
+                .and_then(normalize_media_origin),
+            TunnelMode::Quick => self.quick.current_url().as_deref().and_then(normalize_media_origin),
+            TunnelMode::Tailscale => {
+                let ts = self.tailscale.cached_info()?;
+                if !ts.funnel_active {
+                    return None;
+                }
+                ts.url
+                    .or_else(|| cfg.tailscale_url.clone())
+                    .as_deref()
+                    .and_then(normalize_media_origin)
+            }
+        }
+    }
+
+    fn sync_dynamic_urls(&self) {
+        let mut urls = Vec::new();
+        if let Some(u) = self.quick.current_url() {
+            urls.push(u);
+        }
+        if let Some(u) = self.tailscale.cached_info().and_then(|t| t.url) {
+            urls.push(u);
+        }
+        (self.on_public_urls_change)(urls);
+    }
+
+    pub async fn switch_mode(
+        &self,
+        next_mode: TunnelMode,
+        local_port: u16,
+    ) -> Result<(TunnelMode, TunnelMode), TunnelOpError> {
+        let _guard = self.op_lock.lock().await;
+        let cfg_snapshot = self.config.read().await.clone();
+        let active_mode = cfg_snapshot.effective_tunnel_mode();
+
+        if next_mode == TunnelMode::Named && cfg_snapshot.tunnel.is_none() {
+            return Err(TunnelOpError::bad_request(
+                "未启用命名隧道（config.json 里没有 tunnel 段）",
+            ));
+        }
+
+        if active_mode != next_mode {
+            match active_mode {
+                TunnelMode::None => {}
+                TunnelMode::Quick => self.quick.stop().await,
+                TunnelMode::Tailscale => self.tailscale.stop().await,
+                TunnelMode::Named => self.named.stop_managed().await,
+            }
+            if active_mode != TunnelMode::Quick && self.quick.is_running() {
+                self.quick.stop().await;
+            }
+        }
+
+        let mut new_ts_url: Option<String> = None;
+        match next_mode {
+            TunnelMode::None => {}
+            TunnelMode::Quick => {
+                let _ = self.quick.start(local_port, &cfg_snapshot).await?;
+            }
+            TunnelMode::Tailscale => {
+                let res = self.tailscale.start(local_port).await?;
+                new_ts_url = res.tailscale_url;
+            }
+            TunnelMode::Named => {
+                let _ = self.named.start(&cfg_snapshot).await?;
+            }
+        }
+
+        {
+            let mut cfg = self.config.write().await;
+            cfg.tunnel_mode = Some(next_mode);
+            if let Some(ts_u) = new_ts_url {
+                cfg.tailscale_url = Some(ts_u);
+            }
+            let _ = save_config_to_path(&self.config_path, &cfg);
+        }
+        self.sync_dynamic_urls();
+        Ok((active_mode, next_mode))
+    }
+
+    pub async fn start(&self, local_port: u16) -> Result<TunnelStartResult, TunnelOpError> {
+        let _guard = self.op_lock.lock().await;
+        let cfg_snapshot = self.config.read().await.clone();
+        let mode = cfg_snapshot.effective_tunnel_mode();
+        let res = match mode {
+            TunnelMode::None => {
+                return Err(TunnelOpError::bad_request(
+                    "当前未启用隧道管理（请先选择一种隧道渠道）",
+                ));
+            }
+            TunnelMode::Quick => {
+                let info = self.quick.start(local_port, &cfg_snapshot).await?;
+                TunnelStartResult {
+                    started: Some(info.running),
+                    pid: info.pid,
+                    reason: None,
+                    active: Some(info.running),
+                    tailscale_url: None,
+                }
+            }
+            TunnelMode::Tailscale => {
+                let r = self.tailscale.start(local_port).await?;
+                if let Some(ref ts_u) = r.tailscale_url {
+                    let mut cfg = self.config.write().await;
+                    if cfg.tailscale_url.as_deref() != Some(ts_u.as_str()) {
+                        cfg.tailscale_url = Some(ts_u.clone());
+                        let _ = save_config_to_path(&self.config_path, &cfg);
+                    }
+                }
+                r
+            }
+            TunnelMode::Named => self.named.start(&cfg_snapshot).await?,
+        };
+        self.sync_dynamic_urls();
+        Ok(res)
+    }
+
+    pub async fn stop(&self) -> Result<(), TunnelOpError> {
+        let _guard = self.op_lock.lock().await;
+        let mode = self.config.read().await.effective_tunnel_mode();
+        match mode {
+            TunnelMode::None => {
+                return Err(TunnelOpError::bad_request(
+                    "当前未启用隧道管理（请先选择一种隧道渠道）",
+                ));
+            }
+            TunnelMode::Quick => self.quick.stop().await,
+            TunnelMode::Tailscale => self.tailscale.stop().await,
+            TunnelMode::Named => self.named.stop_managed().await,
+        }
+        self.sync_dynamic_urls();
+        Ok(())
+    }
+
+    pub async fn detect_tailscale(&self, local_port: u16) -> TailscaleInfo {
+        let info = self.tailscale.detect(local_port).await;
+        self.sync_dynamic_urls();
+        info
+    }
+
+    pub async fn status(&self, local_port: u16) -> TunnelStatus {
+        let cfg = self.config.read().await.clone();
+        let mode = cfg.effective_tunnel_mode();
+        let st = match mode {
+            TunnelMode::None => {
+                let named_url = cfg
+                    .tunnel_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let has_named = named_url.is_some();
+                // 若配置了自定义外部 publicUrl（如 SSH 反向隧道 / VPS 反代），不在未开启隧道时报错红灯，保持黄/就绪说明
+                let custom_pub = cfg
+                    .public_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                TunnelStatus {
+                    mode: "none".to_string(),
+                    state: "unconfigured".to_string(),
+                    label: if custom_pub.is_some() {
+                        "外部入口".to_string()
+                    } else if has_named {
+                        "未启用管理".to_string()
+                    } else {
+                        "未开启".to_string()
+                    },
+                    detail: Some(if let Some(ref pub_u) = custom_pub {
+                        format!("使用自定义公网入口 {pub_u}")
+                    } else if has_named {
+                        "config.json 加 tunnel 段或切换上方渠道，面板才能管理并验证隧道连通性".to_string()
+                    } else {
+                        "当前仅本机与局域网可访问，可选择公网隧道渠道一键开启".to_string()
+                    }),
+                    ephemeral: None,
+                    url: custom_pub.clone().or(named_url.clone()),
+                    public_url: custom_pub.or(named_url),
+                    process: None,
+                    quick: Some(self.quick.info()),
+                    tailscale: None,
+                }
+            }
+            TunnelMode::Quick => {
+                let q = self.quick.info();
+                if q.downloading {
+                    TunnelStatus {
+                        mode: "quick".to_string(),
+                        state: "connecting".to_string(),
+                        label: "下载中".to_string(),
+                        detail: Some("正在按需下载并校验 cloudflared…".to_string()),
+                        ephemeral: Some(true),
+                        url: None,
+                        public_url: None,
+                        process: None,
+                        quick: Some(q),
+                        tailscale: None,
+                    }
+                } else if q.running
+                    && let Some(ref u) = q.url
+                {
+                    TunnelStatus {
+                        mode: "quick".to_string(),
+                        state: "up".to_string(),
+                        label: "临时在线".to_string(),
+                        detail: Some("临时域名，重启后会变更".to_string()),
+                        ephemeral: Some(true),
+                        url: Some(u.clone()),
+                        public_url: Some(u.clone()),
+                        process: None,
+                        quick: Some(q),
+                        tailscale: None,
+                    }
+                } else if q.running {
+                    TunnelStatus {
+                        mode: "quick".to_string(),
+                        state: "connecting".to_string(),
+                        label: "连接中".to_string(),
+                        detail: Some("正在向 Cloudflare 申请临时域名…".to_string()),
+                        ephemeral: Some(true),
+                        url: None,
+                        public_url: None,
+                        process: None,
+                        quick: Some(q),
+                        tailscale: None,
+                    }
+                } else {
+                    let detail = q
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "临时隧道未运行".to_string());
+                    TunnelStatus {
+                        mode: "quick".to_string(),
+                        state: "down".to_string(),
+                        label: "已停止".to_string(),
+                        detail: Some(detail),
+                        ephemeral: Some(true),
+                        url: None,
+                        public_url: None,
+                        process: None,
+                        quick: Some(q),
+                        tailscale: None,
+                    }
+                }
+            }
+            TunnelMode::Tailscale => self.tailscale.status(local_port, &cfg).await,
+            TunnelMode::Named => {
+                let mut s = self.named.status(&cfg).await;
+                s.quick = Some(self.quick.info());
+                s
+            }
+        };
+        self.sync_dynamic_urls();
+        st
+    }
+
+    pub async fn auto_start_if_configured(&self) {
+        let _guard = self.op_lock.lock().await;
+        let cfg = self.config.read().await.clone();
+        if cfg.effective_tunnel_mode() == TunnelMode::Named
+            && let Some(ref tun) = cfg.tunnel
+            && tun.auto_start != Some(false)
+        {
+            match self.named.start(&cfg).await {
+                Ok(r) => {
+                    self.logs.info(
+                        "tunnel.autostart",
+                        &[
+                            ("started", json!(r.started)),
+                            ("pid", json!(r.pid)),
+                            ("reason", json!(r.reason)),
+                        ],
+                    );
+                }
+                Err(e) => {
+                    self.logs
+                        .warn("tunnel.autostart_failed", &[("err", json!(e.message))]);
+                }
+            }
+            self.sync_dynamic_urls();
+        }
+    }
+
+    /// 优雅关停隧道进程：
+    /// - 临时隧道（`quick`）依附当前进程生命周期，始终退出回收；
+    /// - 命名隧道（`named`）仅在 `include_tunnel == true` 时停止受管子进程（热切换 `include_tunnel == false` 时保留隧道不断线！）；
+    /// - Tailscale Funnel 由系统守护进程维护，退出时不主动关闭。
+    pub async fn shutdown(&self, include_tunnel: bool) {
+        let _guard = self.op_lock.lock().await;
+        self.quick.stop().await;
+        if include_tunnel {
+            self.named.stop_managed().await;
+        }
+    }
+
+    /// 供热切换 / 快速退出使用的非阻塞关停：不等待 `op_lock` 且最多等待 200ms，确保 `/api/shutdown` 在 `<300ms` 内完成。
+    pub async fn shutdown_fast(&self, include_tunnel: bool) {
+        self.quick.stop_fast().await;
+        if include_tunnel {
+            self.named.stop_managed_fast().await;
+        }
+    }
+}

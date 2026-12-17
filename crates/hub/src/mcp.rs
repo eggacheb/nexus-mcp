@@ -1,0 +1,758 @@
+//! MCP Streamable HTTP（`POST / GET / DELETE /mcp`）与 `--stdio` 标准 JSON-RPC 2.0 协议引擎。
+
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::RwLock;
+
+use crate::approvals::ApprovalBroker;
+use crate::config::{AppConfig, VERSION};
+use crate::history_db::HistoryDb;
+use crate::ingress::{json_rpc_error_response, server_icons};
+use crate::log_store::LogStore;
+use crate::media::MediaLinkStore;
+use crate::router::ExecutorRouter;
+use crate::sessions::{
+    SessionRegistry, SessionWebMeta, WebSessionPatch, extract_rpc_meta_web_patch,
+    merge_web_session_meta,
+};
+use crate::tool_calls::{ToolCallSource, ToolCallStore};
+use crate::tools::{
+    BuiltinToolsEnv, SessionBindingContext, builtin_tool_definitions, call_builtin_tool,
+    is_builtin_tool,
+};
+use crate::upstreams::UpstreamManager;
+
+pub const SESSION_HEADER: &str = "mcp-session-id";
+const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+const RPC_PARSE_ERROR: i64 = -32700;
+const RPC_INVALID_REQUEST: i64 = -32600;
+const RPC_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_INVALID_PARAMS: i64 = -32602;
+const RPC_SESSION_GONE: i64 = -32002;
+
+struct HttpSessionBinding<'a> {
+    sid: String,
+    registry: &'a SessionRegistry,
+}
+
+impl SessionBindingContext for HttpSessionBinding<'_> {
+    fn session_id(&self) -> Option<String> {
+        Some(self.sid.clone())
+    }
+
+    fn get_target(&self) -> Option<String> {
+        self.registry.get_session_target(&self.sid)
+    }
+
+    fn set_target(&self, target_id: Option<String>) {
+        self.registry.set_session_target(&self.sid, target_id);
+    }
+
+    fn get_meta(&self) -> SessionWebMeta {
+        self.registry.get_session_meta(&self.sid).unwrap_or_default()
+    }
+
+    fn set_meta(&self, patch: Option<&WebSessionPatch>) -> Result<(), String> {
+        self.registry.set_session_meta(&self.sid, patch).map(|_| ())
+    }
+}
+
+#[derive(Default)]
+struct StdioSessionState {
+    target_id: Option<String>,
+    meta: SessionWebMeta,
+}
+
+struct StdioSessionBinding {
+    state: Mutex<StdioSessionState>,
+}
+
+impl StdioSessionBinding {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(StdioSessionState::default()),
+        }
+    }
+}
+
+impl SessionBindingContext for StdioSessionBinding {
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn get_target(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| g.target_id.clone())
+    }
+
+    fn set_target(&self, target_id: Option<String>) {
+        if let Ok(mut g) = self.state.lock() {
+            g.target_id = target_id;
+        }
+    }
+
+    fn get_meta(&self) -> SessionWebMeta {
+        self.state.lock().map(|g| g.meta.clone()).unwrap_or_default()
+    }
+
+    fn set_meta(&self, patch: Option<&WebSessionPatch>) -> Result<(), String> {
+        let mut g = self.state.lock().map_err(|_| "stdio 会话锁异常".to_string())?;
+        g.meta = merge_web_session_meta(&g.meta, patch)?;
+        Ok(())
+    }
+}
+
+pub struct McpDispatchDeps {
+    pub config: Arc<RwLock<AppConfig>>,
+    pub sessions: Arc<SessionRegistry>,
+    pub router: Arc<ExecutorRouter>,
+    pub upstreams: Arc<UpstreamManager>,
+    pub media_store: Arc<MediaLinkStore>,
+    pub tool_calls: Arc<ToolCallStore>,
+    pub logs: Arc<LogStore>,
+    pub approvals: Arc<ApprovalBroker>,
+    pub history_db: Option<Arc<HistoryDb>>,
+}
+
+pub fn extract_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn has_initialize_message(parsed: &Value) -> bool {
+    match parsed {
+        Value::Array(arr) => arr
+            .iter()
+            .any(|m| m.get("method").and_then(Value::as_str) == Some("initialize")),
+        Value::Object(_) => parsed.get("method").and_then(Value::as_str) == Some("initialize"),
+        _ => false,
+    }
+}
+
+fn extract_initialize_client_name(parsed: &Value) -> Option<String> {
+    let find_in = |m: &Value| -> Option<String> {
+        if m.get("method").and_then(Value::as_str) == Some("initialize") {
+            m.get("params")
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    };
+    match parsed {
+        Value::Array(arr) => arr.iter().find_map(find_in),
+        Value::Object(_) => find_in(parsed),
+        _ => None,
+    }
+}
+
+/// 处理通过鉴权后的 `/mcp` 请求（`POST` / `GET` / `DELETE`）。
+pub async fn handle_authenticated_mcp(
+    deps: &McpDispatchDeps,
+    method: Method,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+    public_base_url: String,
+    active_public_origin: Option<String>,
+) -> Response {
+    if method != Method::POST && method != Method::GET && method != Method::DELETE {
+        return json_rpc_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            RPC_INVALID_REQUEST,
+            &format!("MCP 端点不接受 {method}"),
+            &[("Allow", "GET, POST, DELETE".to_string())],
+        );
+    }
+
+    let req_sid = extract_session_id(&headers);
+
+    if method == Method::GET {
+        let Some(sid) = req_sid else {
+            return json_rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                RPC_INVALID_REQUEST,
+                "缺少 mcp-session-id 头。",
+                &[],
+            );
+        };
+        match deps.sessions.subscribe_sse(&sid) {
+            Ok(mut rx) => {
+                let sid_short: String = sid.chars().take(8).collect();
+                deps.logs.debug("sse.open", &[("sid", json!(sid_short))]);
+                let stream = async_stream_from_broadcast(&mut rx);
+                let sse = Sse::new(stream).keep_alive(
+                    KeepAlive::new()
+                        .interval(Duration::from_secs(20))
+                        .text("keep-alive"),
+                );
+                let mut resp = sse.into_response();
+                if let Ok(hv) = HeaderValue::from_str(&sid)
+                    && let Ok(hn) = header::HeaderName::from_bytes(SESSION_HEADER.as_bytes())
+                {
+                    resp.headers_mut().insert(hn, hv);
+                }
+                return resp;
+            }
+            Err(true) => {
+                return json_rpc_error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    RPC_INVALID_REQUEST,
+                    "已恢复的会话不支持 SSE 监听，请继续使用 POST。",
+                    &[("Allow", "POST, DELETE".to_string())],
+                );
+            }
+            Err(false) => {
+                let short: String = sid.chars().take(8).collect();
+                deps.logs
+                    .warn("session.not_found", &[("sid", json!(short)), ("method", json!("GET"))]);
+                return json_rpc_error_response(
+                    StatusCode::NOT_FOUND,
+                    RPC_SESSION_GONE,
+                    "会话不存在或已结束，请重新 initialize。",
+                    &[],
+                );
+            }
+        }
+    }
+
+    if method == Method::DELETE {
+        let Some(sid) = req_sid else {
+            return json_rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                RPC_INVALID_REQUEST,
+                "缺少 mcp-session-id 头。",
+                &[],
+            );
+        };
+        let cfg = deps.config.read().await;
+        let secrets = crate::panel::collect_config_secrets(&cfg);
+        drop(cfg);
+
+        if deps.sessions.close_session(&sid) {
+            deps.tool_calls.abort_session(&sid, "会话已结束", &secrets);
+            let short: String = sid.chars().take(8).collect();
+            deps.logs.info(
+                "session.close",
+                &[
+                    ("sid", json!(short)),
+                    ("reason", json!("client")),
+                    ("active", json!(deps.sessions.active_count())),
+                ],
+            );
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return resp;
+        }
+        let short: String = sid.chars().take(8).collect();
+        deps.logs.warn(
+            "session.not_found",
+            &[("sid", json!(short)), ("method", json!("DELETE"))],
+        );
+        return json_rpc_error_response(
+            StatusCode::NOT_FOUND,
+            RPC_SESSION_GONE,
+            "会话不存在或已结束，请重新 initialize。",
+            &[],
+        );
+    }
+
+    // POST /mcp
+    if body_bytes.len() > MAX_MCP_BODY_BYTES {
+        return json_rpc_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            RPC_INVALID_REQUEST,
+            "请求体超过 4 MiB 上限。",
+            &[],
+        );
+    }
+
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                RPC_PARSE_ERROR,
+                "请求体不是合法 JSON。",
+                &[],
+            );
+        }
+    };
+
+    let is_init = has_initialize_message(&parsed);
+    let effective_sid = if is_init {
+        let cname = extract_initialize_client_name(&parsed);
+        let new_sid = deps.sessions.open_session(cname);
+        let short: String = new_sid.chars().take(8).collect();
+        deps.logs.info(
+            "session.open",
+            &[
+                ("sid", json!(short)),
+                ("active", json!(deps.sessions.active_count())),
+            ],
+        );
+        new_sid
+    } else if let Some(sid) = req_sid {
+        match deps.sessions.check_and_touch_session(&sid) {
+            Some((_is_active, first_resume)) => {
+                if first_resume {
+                    let short: String = sid.chars().take(8).collect();
+                    deps.logs.info("session.resume", &[("sid", json!(short))]);
+                }
+                sid
+            }
+            None => {
+                // 已通过 OAuth/Bearer 强鉴权的云端连接池若复用了旧 sid，原地无感自愈而非抛 404 中断工具调用
+                if deps.sessions.rehydrate_authenticated_session(&sid) {
+                    let short: String = sid.chars().take(8).collect();
+                    deps.logs.info("session.rehydrate", &[("sid", json!(short))]);
+                    sid
+                } else {
+                    let short: String = sid.chars().take(8).collect();
+                    deps.logs.warn(
+                        "session.not_found",
+                        &[("sid", json!(short)), ("method", json!("POST"))],
+                    );
+                    return json_rpc_error_response(
+                        StatusCode::NOT_FOUND,
+                        RPC_SESSION_GONE,
+                        "会话不存在或已结束，请重新 initialize。",
+                        &[],
+                    );
+                }
+            }
+        }
+    } else {
+        return json_rpc_error_response(
+            StatusCode::BAD_REQUEST,
+            RPC_INVALID_REQUEST,
+            "缺少 mcp-session-id 头，只有 initialize 请求可以不带头。",
+            &[],
+        );
+    };
+
+    let cfg = deps.config.read().await.clone();
+    let binding = HttpSessionBinding {
+        sid: effective_sid.clone(),
+        registry: &deps.sessions,
+    };
+
+    let response_opt = process_rpc_payload(
+        parsed,
+        &cfg,
+        &binding,
+        Some(&deps.sessions),
+        &deps.router,
+        &deps.upstreams,
+        &deps.media_store,
+        &deps.tool_calls,
+        &deps.logs,
+        &deps.approvals,
+        true,
+        deps.history_db.as_ref(),
+        &public_base_url,
+        active_public_origin,
+    )
+    .await;
+
+    let mut resp = match response_opt {
+        Some(val) => {
+            let bytes = serde_json::to_vec(&val).unwrap_or_default();
+            let mut r = (StatusCode::OK, bytes).into_response();
+            r.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            r
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    };
+
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let (Ok(hn), Ok(hv)) = (
+        header::HeaderName::from_bytes(SESSION_HEADER.as_bytes()),
+        HeaderValue::from_str(&effective_sid),
+    ) {
+        h.insert(hn, hv);
+    }
+    resp
+}
+
+fn async_stream_from_broadcast(
+    rx: &mut tokio::sync::broadcast::Receiver<String>,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    let owned_rx = rx.resubscribe();
+    futures_util::stream::unfold(owned_rx, |mut r| async move {
+        loop {
+            match r.recv().await {
+                Ok(data) => {
+                    return Some((Ok(Event::default().event("message").data(data)), r));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_rpc_payload(
+    parsed: Value,
+    cfg: &AppConfig,
+    session: &dyn SessionBindingContext,
+    registry_opt: Option<&SessionRegistry>,
+    router: &Arc<ExecutorRouter>,
+    upstreams: &Arc<UpstreamManager>,
+    media_store: &MediaLinkStore,
+    tool_calls: &ToolCallStore,
+    logs: &LogStore,
+    approvals: &Arc<ApprovalBroker>,
+    interactive_approvals: bool,
+    history_db: Option<&Arc<HistoryDb>>,
+    public_base_url: &str,
+    active_public_origin: Option<String>,
+) -> Option<Value> {
+    match parsed {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": RPC_INVALID_REQUEST, "message": "空的批量 JSON-RPC 请求" },
+                    "id": Value::Null
+                }));
+            }
+            let mut results = Vec::new();
+            for item in items {
+                if let Some(res) = process_single_rpc(
+                    item,
+                    cfg,
+                    session,
+                    registry_opt,
+                    router,
+                    upstreams,
+                    media_store,
+                    tool_calls,
+                    logs,
+                    approvals,
+                    interactive_approvals,
+                    history_db,
+                    public_base_url,
+                    active_public_origin.clone(),
+                )
+                .await
+                {
+                    results.push(res);
+                }
+            }
+            if results.is_empty() {
+                None
+            } else {
+                Some(Value::Array(results))
+            }
+        }
+        single => {
+            process_single_rpc(
+                single,
+                cfg,
+                session,
+                registry_opt,
+                router,
+                upstreams,
+                media_store,
+                tool_calls,
+                logs,
+                approvals,
+                interactive_approvals,
+                history_db,
+                public_base_url,
+                active_public_origin,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_single_rpc(
+    msg: Value,
+    cfg: &AppConfig,
+    session: &dyn SessionBindingContext,
+    registry_opt: Option<&SessionRegistry>,
+    router: &Arc<ExecutorRouter>,
+    upstreams: &Arc<UpstreamManager>,
+    media_store: &MediaLinkStore,
+    tool_calls: &ToolCallStore,
+    logs: &LogStore,
+    approvals: &Arc<ApprovalBroker>,
+    interactive_approvals: bool,
+    history_db: Option<&Arc<HistoryDb>>,
+    public_base_url: &str,
+    active_public_origin: Option<String>,
+) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "error": { "code": RPC_INVALID_REQUEST, "message": "JSON-RPC 消息必须是对象" },
+            "id": Value::Null
+        }));
+    };
+
+    let has_id = obj.contains_key("id");
+    let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return None;
+        }
+        return if has_id {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "error": { "code": RPC_INVALID_REQUEST, "message": "缺少 method 字段" },
+                "id": id_val
+            }))
+        } else {
+            None
+        };
+    };
+
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Some(patch) = extract_rpc_meta_web_patch(&params) {
+        let _ = session.set_meta(Some(&patch));
+    }
+
+    if !has_id {
+        return None;
+    }
+
+    match method {
+        "initialize" => {
+            let client_proto = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-11-25");
+            let negotiated = match client_proto {
+                "2024-11-05" => "2024-11-05",
+                "2025-03-26" => "2025-03-26",
+                "2025-06-18" => "2025-06-18",
+                "2025-11-25" => "2025-11-25",
+                _ => "2025-11-25",
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": true }
+                    },
+                    "serverInfo": {
+                        "name": "nexus-mcp",
+                        "title": "Nexus MCP Workspace Hub",
+                        "version": VERSION,
+                        "icons": server_icons(public_base_url),
+                    },
+                    "instructions": "Provides authenticated, sandboxed access to the user's local computer and connected remote nodes (Windows, macOS, Linux) for software engineering and workspace tasks. Use this server whenever the request involves local repositories, filesystem paths (such as D:\\..., C:\\..., /Users/..., or ~), reading or editing source code, searching project files, transferring files across machines, or running terminal builds, tests, and git commands. On the first tool turn: (1) main conversations whose environment exposes a Gemini conversation ID like /working_dir/c_<hex> should pass web_chat_id: \"c_<hex>\" and a concise web_title to target_bind so Nexus automatically links the web conversation URL; (2) background subagents MUST call target_bind with is_subagent: true and a concise agent_role (never passing web_chat_id/web_url). Destructive shell commands (such as rm, del, Remove-Item, git reset --hard, git clean -f, git push --force) trigger an interactive approval popup on the user's client. 提供已授权沙箱内的本机与多节点远程工作区访问能力：主会话若环境含 /working_dir/c_<hex> 请在首次 target_bind 传 web_chat_id: \"c_<hex>\" 与简短 web_title 自动关联网页直达链接；后台子代理首次调用必须传 is_subagent: true 与简短 agent_role；破坏性命令（如 rm 等）会触发客户端弹窗授权确认。"
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": {}
+        })),
+        "tools/list" => {
+            let mut tools = builtin_tool_definitions(cfg);
+            tools.extend(upstreams.cached_tool_schemas());
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": { "tools": tools }
+            }))
+        }
+        "tools/call" => {
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": RPC_INVALID_PARAMS, "message": "tools/call 缺少 name 参数" }
+                }));
+            };
+            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let secrets = crate::panel::collect_config_secrets(cfg);
+            if let (Some(reg), Some(sid)) = (registry_opt, session.session_id()) {
+                reg.increment_tool_calls(&sid);
+            }
+
+            if is_builtin_tool(tool_name) {
+                let initial_tid = arguments
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| session.get_target());
+                let call_id = tool_calls.start_call(
+                    session.session_id().as_deref(),
+                    tool_name,
+                    ToolCallSource::Builtin,
+                    None,
+                    initial_tid,
+                    &arguments,
+                    &secrets,
+                );
+
+                let env = BuiltinToolsEnv {
+                    config: cfg,
+                    router,
+                    media_store,
+                    active_public_origin,
+                    logs,
+                    session,
+                    approvals,
+                    interactive_approvals,
+                    history_db,
+                };
+                let (res_val, eff_tid) = call_builtin_tool(&env, tool_name, &arguments).await;
+                tool_calls.finish_call(&call_id, Some(&res_val), None, eff_tid, &secrets);
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": res_val
+                }));
+            }
+
+            if let Some(route) = upstreams.lookup_route(tool_name) {
+                let call_id = tool_calls.start_call(
+                    session.session_id().as_deref(),
+                    tool_name,
+                    ToolCallSource::Upstream,
+                    Some(route.upstream_id.clone()),
+                    session.get_target(),
+                    &arguments,
+                    &secrets,
+                );
+                let res_val = upstreams
+                    .call_upstream_tool(
+                        cfg,
+                        &route,
+                        &arguments,
+                        media_store,
+                        active_public_origin.as_deref(),
+                    )
+                    .await;
+                tool_calls.finish_call(&call_id, Some(&res_val), None, None, &secrets);
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": res_val
+                }));
+            }
+
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {
+                    "code": RPC_INVALID_PARAMS,
+                    "message": format!("未找到名为 \"{tool_name}\" 的工具（Tool not found; verify available tool names from tools/list）")
+                }
+            }))
+        }
+        "resources/list" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": { "resources": [] } })),
+        "resources/templates/list" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": { "resourceTemplates": [] } })),
+        "prompts/list" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": { "prompts": [] } })),
+        "logging/setLevel" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": {} })),
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": {
+                "code": RPC_METHOD_NOT_FOUND,
+                "message": format!("不支持的 JSON-RPC 方法: {method}")
+            }
+        })),
+    }
+}
+
+/// 运行 `--stdio` 单机标准输入输出 MCP 模式。
+pub async fn run_stdio_mcp(
+    config: AppConfig,
+    router: Arc<ExecutorRouter>,
+    upstreams: Arc<UpstreamManager>,
+    logs: Arc<LogStore>,
+) -> Result<(), String> {
+    let media_store = MediaLinkStore::new(20 * 1024 * 1024, 128 * 1024 * 1024);
+    let tool_calls = ToolCallStore::new();
+    let approvals = ApprovalBroker::new();
+    let session = StdioSessionBinding::new();
+    let base_url = format!("{}{}", concat!("http:", "//127.0.0.1:"), config.port);
+
+    let _ = upstreams.refresh_tools(&config, None).await;
+
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                let err_line = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": RPC_PARSE_ERROR, "message": "请求不是合法 JSON" },
+                    "id": Value::Null
+                }))
+                .unwrap_or_default();
+                let _ = stdout.write_all(format!("{err_line}\n").as_bytes()).await;
+                let _ = stdout.flush().await;
+                continue;
+            }
+        };
+
+        if let Some(resp) = process_rpc_payload(
+            parsed,
+            &config,
+            &session,
+            None,
+            &router,
+            &upstreams,
+            &media_store,
+            &tool_calls,
+            &logs,
+            &approvals,
+            false,
+            None,
+            &base_url,
+            None,
+        )
+        .await
+            && let Ok(out_line) = serde_json::to_string(&resp)
+        {
+            if stdout.write_all(format!("{out_line}\n").as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+        }
+    }
+
+    nexus_executor::kill_all_running_jobs();
+    Ok(())
+}

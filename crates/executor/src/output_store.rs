@@ -5,10 +5,12 @@
 //! （单条硬上限 10 MB）；未传环境变量（如 `probeExecutorHandshake` 探活或隔离单测）时
 //! 退回纯内存 `HeadTailBuffer`，零磁盘扫描与零文件写入。
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::head_tail_buffer::{HeadTailBuffer, format_output_omission_marker};
@@ -22,20 +24,98 @@ pub const MAX_SPILL_BYTES: u64 = 10 * 1024 * 1024;
 pub const OUTPUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 /// 启动清理：最多保留最近 50 份落盘文件
 pub const MAX_OUTPUT_FILES: usize = 50;
+/// 新建落盘文件最小保护期（5 秒），防止并发创建窗口或零阈值清扫误删刚落盘文件
+const MIN_SPILL_PROTECT_AGE: Duration = Duration::from_secs(5);
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static OVERRIDE_OUTPUT_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static LIVE_SPILL_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-/// 读取常驻执行器配置的落盘目录；未设置或为空串返回 None（探活进程与无目录单测走此路径）。
+fn live_spill_paths() -> &'static Mutex<HashSet<String>> {
+    LIVE_SPILL_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 平台感知的溢出路径归一化键：统一斜杠为 `/`、剥离 `\\?\` 前缀，Windows 下转小写。
+pub fn normalize_spill_path_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = if rest.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"unc/")) {
+            format!("//{}", &rest[4..])
+        } else {
+            rest.to_string()
+        };
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+fn is_spill_log_filename(fname: &str) -> bool {
+    let b = fname.as_bytes();
+    b.len() > 8 && b[..4].eq_ignore_ascii_case(b"out-") && b[b.len() - 4..].eq_ignore_ascii_case(b".log")
+}
+
+fn build_protected_lookup(extra: Option<&HashSet<PathBuf>>) -> (HashSet<String>, HashSet<String>) {
+    let mut keys = live_spill_paths().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for p in crate::jobs::active_spill_paths() {
+        keys.insert(normalize_spill_path_key(&p));
+    }
+    for p in extra.into_iter().flatten() {
+        keys.insert(normalize_spill_path_key(p));
+    }
+    let names = keys
+        .iter()
+        .filter_map(|k| k.rsplit('/').next())
+        .filter(|n| !n.is_empty())
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    (keys, names)
+}
+
+fn is_protected_path(path: &Path, keys: &HashSet<String>, names: &HashSet<String>) -> bool {
+    let key = normalize_spill_path_key(path);
+    keys.contains(&key)
+        || live_spill_paths().lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|f| names.contains(&f.to_ascii_lowercase()))
+}
+
+struct LiveSpillGuard(String);
+impl LiveSpillGuard {
+    fn register(path: &Path) -> Self {
+        let key = normalize_spill_path_key(path);
+        live_spill_paths().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        Self(key)
+    }
+}
+impl Drop for LiveSpillGuard {
+    fn drop(&mut self) {
+        live_spill_paths().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// 进程内模式显式注入落盘目录（避开 Rust 2024 `unsafe env::set_var`），并立即执行一次启动过期文件清理。
+pub fn init_output_dir(dir: Option<PathBuf>) {
+    let _ = OVERRIDE_OUTPUT_DIR.set(dir);
+    startup_cleanup();
+}
+
+/// 读取常驻执行器配置的落盘目录；优先取 `init_output_dir` 注入值，否则读取 `NEXUS_OUTPUT_DIR`。
 pub fn configured_output_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = OVERRIDE_OUTPUT_DIR.get() {
+        return override_dir.clone();
+    }
     let raw = std::env::var_os(OUTPUT_DIR_ENV)?;
-    if raw.is_empty() {
-        return None;
-    }
-    let trimmed = raw.to_string_lossy().trim().to_string();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(trimmed))
+    let lossy = raw.to_string_lossy();
+    let trimmed = lossy.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 /// 常驻执行器启动时按需清理一次 `logs/outputs/`（无常驻空闲定时器）。
@@ -60,24 +140,27 @@ pub fn cleanup_output_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
+    let (prot_keys, prot_names) = build_protected_lookup(None);
     let mut removed = 0usize;
     let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+        if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log"))
+            || is_protected_path(&path, &prot_keys, &prot_names)
+        {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Some(mtime) = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok())
+        else {
             continue;
         };
-        if !meta.is_file() {
+        let Ok(age) = now.duration_since(mtime) else { continue };
+        if age < MIN_SPILL_PROTECT_AGE {
             continue;
         }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let expired = now.duration_since(mtime).is_ok_and(|age| age > max_age);
-        if expired {
-            if fs::remove_file(&path).is_ok() {
+        if age > max_age {
+            if !is_protected_path(&path, &prot_keys, &prot_names) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         } else {
@@ -88,7 +171,7 @@ pub fn cleanup_output_dir(
     // 最新的排前面；时间相同时按文件名倒序，确保确定性
     kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, path) in kept.into_iter().skip(max_files) {
-        if fs::remove_file(&path).is_ok() {
+        if !is_protected_path(&path, &prot_keys, &prot_names) && fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -98,6 +181,7 @@ pub fn cleanup_output_dir(
 struct SpillWriter {
     path: PathBuf,
     file: File,
+    _live_guard: LiveSpillGuard,
     written_bytes: u64,
     total_observed: u64,
     max_bytes: u64,
@@ -107,15 +191,18 @@ struct SpillWriter {
 impl SpillWriter {
     fn create(dir: &Path, max_bytes: u64) -> Option<Self> {
         fs::create_dir_all(dir).ok()?;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let pid = std::process::id();
         let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("out-{ts}-{pid}-{seq}.log"));
+        let live_guard = LiveSpillGuard::register(&path);
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x0000_0001 | 0x0000_0002);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -125,6 +212,7 @@ impl SpillWriter {
         Some(Self {
             path,
             file,
+            _live_guard: live_guard,
             written_bytes: 0,
             total_observed: 0,
             max_bytes,
@@ -215,18 +303,12 @@ impl OutputSink {
 
     /// 可供 `job_output` 偏移读取的总字节数（落盘模式为已落盘字节数，纯内存模式为总观测字节数）。
     pub fn total_bytes(&self) -> u64 {
-        match &self.spill {
-            Some(s) => s.written_bytes,
-            None => self.preview.total_bytes() as u64,
-        }
+        self.spill.as_ref().map_or(self.preview.total_bytes() as u64, |s| s.written_bytes)
     }
 
     /// 命令迄今产生的全部观测字节数（含超 10 MB 停写后的字节）。
     pub fn total_observed_bytes(&self) -> u64 {
-        match &self.spill {
-            Some(s) => s.total_observed,
-            None => self.preview.total_bytes() as u64,
-        }
+        self.spill.as_ref().map_or(self.preview.total_bytes() as u64, |s| s.total_observed)
     }
 
     pub fn cap_reached(&self) -> bool {
@@ -235,6 +317,10 @@ impl OutputSink {
 
     pub fn has_spill_file(&self) -> bool {
         self.spill.is_some()
+    }
+
+    pub fn spill_path(&self) -> Option<&Path> {
+        self.spill.as_ref().map(|s| s.path.as_path())
     }
 
     pub fn is_preview_truncated(&self) -> bool {
@@ -255,9 +341,10 @@ impl OutputSink {
     /// 小输出且无需转后台时立即清理临时落盘文件，不留无用文件。
     pub fn remove_spill_file(&mut self) {
         if let Some(spill) = self.spill.take() {
-            let path = spill.path;
-            drop(spill.file);
+            let SpillWriter { path, file, _live_guard, .. } = spill;
+            drop(file);
             let _ = fs::remove_file(path);
+            drop(_live_guard);
         }
     }
 
@@ -354,32 +441,20 @@ impl OutputSink {
                 tail_start as u64,
             )
         } else {
-            let snapshot_start = if offset >= tail_start {
-                head_len + (offset - tail_start)
-            } else {
-                offset
-            };
-            let raw_end = if omitted > 0 && offset < head_len {
-                offset.saturating_add(max_bytes).min(head_len)
-            } else {
-                offset.saturating_add(max_bytes).min(total)
-            };
-            let snapshot_end = if raw_end > tail_start {
-                head_len + (raw_end - tail_start)
-            } else {
-                raw_end
-            };
+            let snapshot_start =
+                if offset >= tail_start { head_len + (offset - tail_start) } else { offset };
+            let limit_end = if omitted > 0 && offset < head_len { head_len } else { total };
+            let raw_end = offset.saturating_add(max_bytes).min(limit_end);
+            let snapshot_end =
+                if raw_end > tail_start { head_len + (raw_end - tail_start) } else { raw_end };
             let chunk = &snapshot[snapshot_start..snapshot_end];
             let skip = if omitted > 0 && offset == tail_start {
                 chunk.len() - aligned_tail(chunk).len()
             } else {
                 utf8_straddle_skip(&snapshot[..snapshot_end], snapshot_start)
             };
-            let stream_limit = if omitted > 0 && offset < head_len {
-                head_len
-            } else {
-                snapshot.len()
-            };
+            let stream_limit =
+                if omitted > 0 && offset < head_len { head_len } else { snapshot.len() };
             let (decoded, consumed) = decode_utf8_window(
                 &snapshot,
                 snapshot_start,
@@ -457,151 +532,72 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(filled)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs::FileTimes;
+/// 面向后台治理巡检的溢出落盘文件管理器。
+#[derive(Debug, Clone, Default)]
+pub struct JobOutputStore {
+    output_dir: Option<PathBuf>,
+}
 
-    fn temp_output_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-outstore-{tag}-{}-{}",
-            std::process::id(),
-            FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+impl JobOutputStore {
+    pub fn new(output_dir: Option<PathBuf>) -> Self {
+        Self { output_dir }
     }
 
-    #[test]
-    fn spill_hard_cap_stops_writing_and_flags_cap_reached() {
-        let dir = temp_output_dir("cap");
-        // 用 1024 字节上限验证硬上限停写与分页读回（生产默认 MAX_SPILL_BYTES = 10 MB）
-        let mut sink = OutputSink::new_with_spill_cap(256, Some(&dir), 1024);
-        sink.push_chunk(&vec![b'A'; 600]);
-        assert!(!sink.cap_reached());
-        assert_eq!(sink.total_bytes(), 600);
-
-        sink.push_chunk(&vec![b'B'; 600]);
-        assert!(sink.cap_reached());
-        assert_eq!(sink.total_bytes(), 1024);
-        assert_eq!(sink.total_observed_bytes(), 1200);
-
-        // 超过上限后再写不增加落盘字节
-        sink.push_chunk(b"EXTRA_TAIL");
-        assert_eq!(sink.total_bytes(), 1024);
-        assert_eq!(sink.total_observed_bytes(), 1210);
-
-        // 分段读回完整 1024 字节且标记 spill_capped=true
-        let p1 = sink.read_slice(0, 600, false);
-        assert_eq!(p1.output.len(), 600);
-        assert!(p1.output.chars().all(|c| c == 'A'));
-        assert_eq!(p1.next_offset, 600);
-        assert!(p1.spill_capped);
-
-        let p2 = sink.read_slice(p1.next_offset, 600, false);
-        assert_eq!(p2.output.len(), 424);
-        assert!(p2.output.chars().all(|c| c == 'B'));
-        assert_eq!(p2.next_offset, 1024);
-        assert_eq!(p2.total_bytes, 1024);
-        assert_eq!(p2.omitted_bytes, 186);
-        assert!(p2.spill_capped);
-
-        let _ = fs::remove_dir_all(&dir);
+    pub fn current() -> Self {
+        Self { output_dir: configured_output_dir() }
     }
 
-    #[test]
-    fn spill_preserves_multibyte_utf8_across_page_boundaries() {
-        let dir = temp_output_dir("utf8");
-        let mut sink = OutputSink::new(64, Some(&dir));
-        let payload = "中文边界测试".repeat(40);
-        sink.push_chunk(payload.as_bytes());
-
-        let mut offset = 0u64;
-        let mut combined = String::new();
-        for _ in 0..100 {
-            let slice = sink.read_slice(offset, 17, false);
-            combined.push_str(&slice.output);
-            if slice.next_offset == offset || slice.next_offset >= slice.total_bytes {
-                break;
-            }
-            offset = slice.next_offset;
-        }
-        assert_eq!(combined, payload);
-        assert!(!combined.contains('\u{FFFD}'));
-        let _ = fs::remove_dir_all(&dir);
+    /// 合并 `LIVE_SPILL_PATHS` 与 `JobRegistry` 保护集，删除 `output_dir` 下超过 `max_age` 的 `out-*.log`。
+    pub fn sweep_expired_spill_files(&self, max_age: Duration) -> (u64, u64) {
+        let protected = crate::jobs::active_spill_paths();
+        self.sweep_expired_with_protected(max_age, &protected)
     }
 
-    #[test]
-    fn cleanup_removes_files_older_than_24h_and_excess_over_50() {
-        let dir = temp_output_dir("cleanup");
+    pub fn sweep_expired_with_protected(
+        &self,
+        max_age: Duration,
+        protected: &HashSet<PathBuf>,
+    ) -> (u64, u64) {
+        let Some(entries) = self.output_dir.as_ref().and_then(|dir| fs::read_dir(dir).ok()) else {
+            return (0, 0);
+        };
+        let (prot_keys, prot_names) = build_protected_lookup(Some(protected));
         let now = SystemTime::now();
+        let mut deleted_files = 0u64;
+        let mut reclaimed_bytes = 0u64;
 
-        // 2 个超过 24 小时的旧文件
-        for i in 0..2 {
-            let p = dir.join(format!("old-{i}.log"));
-            let f = File::create(&p).unwrap();
-            let old_time = now - Duration::from_secs(25 * 3600);
-            f.set_times(FileTimes::new().set_modified(old_time)).unwrap();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !is_spill_log_filename(fname) || is_protected_path(&path, &prot_keys, &prot_names) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else { continue };
+            let Ok(age) = now.duration_since(mtime) else { continue };
+            if age < MIN_SPILL_PROTECT_AGE {
+                continue;
+            }
+            if (max_age.is_zero() || age > max_age) && !is_protected_path(&path, &prot_keys, &prot_names) {
+                let len = meta.len();
+                if fs::remove_file(&path).is_ok() {
+                    deleted_files += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+                }
+            }
         }
-        // 55 个 24 小时内的新文件（应保留最新的 50 个，删除最旧的 5 个）
-        for i in 0..55 {
-            let p = dir.join(format!("fresh-{i:03}.log"));
-            let f = File::create(&p).unwrap();
-            let mtime = now - Duration::from_secs((55 - i) as u64 * 60);
-            f.set_times(FileTimes::new().set_modified(mtime)).unwrap();
-        }
-        // 非 .log 文件不受影响
-        fs::write(dir.join("keep.txt"), b"keep").unwrap();
 
-        let removed = cleanup_output_dir(
-            &dir,
-            now,
-            Duration::from_secs(OUTPUT_RETENTION_SECS),
-            MAX_OUTPUT_FILES,
-        );
-        assert_eq!(removed, 7, "应删除 2 份超 24 小时 + 5 份超 50 份上限");
-
-        assert!(!dir.join("old-0.log").exists());
-        assert!(!dir.join("old-1.log").exists());
-        assert!(!dir.join("fresh-000.log").exists());
-        assert!(!dir.join("fresh-004.log").exists());
-        assert!(dir.join("fresh-005.log").exists());
-        assert!(dir.join("fresh-054.log").exists());
-        assert!(dir.join("keep.txt").exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn no_output_dir_uses_memory_only_without_creating_files() {
-        let mut sink = OutputSink::new(16, None);
-        assert!(!sink.has_spill_file());
-        sink.push_chunk(b"0123456789abcdefghij");
-        assert!(sink.is_preview_truncated());
-        let slice = sink.read_slice(0, 100, false);
-        assert_eq!(slice.output, "01234567");
-        assert!(!slice.spill_capped);
-    }
-
-    #[test]
-    fn streaming_total_lines_counts_without_rereading_disk() {
-        let mut empty = OutputSink::new(64, None);
-        assert_eq!(empty.total_lines(), 0);
-        empty.push_chunk(b"");
-        assert_eq!(empty.total_lines(), 0);
-
-        let mut no_trailing = OutputSink::new(64, None);
-        no_trailing.push_chunk(b"line1");
-        assert_eq!(no_trailing.total_lines(), 1);
-        no_trailing.push_chunk(b"\nline2");
-        assert_eq!(no_trailing.total_lines(), 2);
-        no_trailing.push_chunk(b"\n");
-        assert_eq!(no_trailing.total_lines(), 2);
-
-        let mut split_chunks = OutputSink::new(16, None);
-        for i in 1..=100 {
-            split_chunks.push_chunk(format!("L{i}\r\n").as_bytes());
-        }
-        assert_eq!(split_chunks.total_lines(), 100);
+        (deleted_files, reclaimed_bytes)
     }
 }
+
+pub fn sweep_expired_spill_files(max_age: Duration) -> (u64, u64) {
+    JobOutputStore::current().sweep_expired_spill_files(max_age)
+}
+
+#[cfg(test)]
+#[path = "output_store_tests.rs"]
+mod tests;

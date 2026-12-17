@@ -1,0 +1,1018 @@
+/* ============================================================================
+ * Tauri 2 Frameless Rounded Desktop Chrome (study 3.0 + Scheme A Hairline UI)
+ * 1. .desktop-shell-frame & 1px zero-error top alignment between Sidebar & PageHead
+ * 2. 34px translucent aurora titlebar (.dt-bar) + Pin / Win controls
+ * 3. 8-way frameless resize handles (.dt-resize-handle)
+ * 4. Standalone always-on-top approval window (.dt-appr-*) single-layer hairline layout
+ * 5. Dual-mode desktop connection settings (.dm-*) Scheme A hairline layout
+ * ============================================================================ */
+
+.desktop-shell-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--vgo-bg);
+  overflow: hidden;
+  position: relative;
+}
+
+/* Crisp 1px window perimeter inner stroke when non-maximized; auto-hidden when maximized */
+html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .desktop-shell-frame::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border: 1px solid var(--vgo-glass-border);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 9400;
+}
+
+html[data-desktop-maximized="1"] .desktop-shell-frame::after {
+  display: none;
+}
+
+/* Main Workbench Shell — exact 1px horizontal top alignment between left glass card & right 64px PageHead */
+html[data-desktop-shell="1"][data-desktop-role="main"] .desktop-shell-frame > .app-canvas {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-rail.uni-rail {
+  margin-top: 2px;
+  height: calc(100% - 14px);
+}
+
+html[data-desktop-shell="1"][data-desktop-role="main"] .uni-rail__card {
+  padding-top: 10px;
+}
+
+html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage,
+html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage.is-fixed {
+  padding-top: 2px;
+}
+
+/* ---------------- 1. 34px Ambient Aurora Frameless Titlebar (.dt-bar) ---------------- */
+.dt-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0 6px 0 14px;
+  background: transparent;
+  border: 0;
+  position: relative;
+  z-index: 40;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html[data-desktop-platform="macos"] .dt-bar,
+.dt-bar:has(.dt-bar__mac-spacer) {
+  padding-left: 0;
+}
+
+.dt-bar__lead {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.dt-bar__mac-spacer {
+  width: 74px;
+  flex: 0 0 74px;
+  height: 100%;
+  pointer-events: none;
+}
+
+.dt-bar__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding-left: 2px;
+  color: var(--vgo-text);
+  min-width: 0;
+}
+
+.dt-bar__logo {
+  flex-shrink: 0;
+}
+
+.dt-bar__title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--vgo-text);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.dt-bar__appr-pill {
+  pointer-events: auto;
+  height: 20px;
+  padding: 0 8px;
+  margin-left: 10px;
+  border-radius: var(--vgo-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--vgo-warning) 30%, transparent);
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    border-color var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dt-bar__appr-pill:hover {
+  border-color: color-mix(in srgb, var(--vgo-warning) 52%, transparent);
+  background: color-mix(in srgb, var(--vgo-warning) 18%, var(--vgo-surface));
+}
+
+.dt-bar__spacer {
+  flex: 1;
+  min-width: 16px;
+  height: 100%;
+}
+
+.dt-bar__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.dt-bar__tool-btn {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dt-bar__tool-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.dt-bar__tool-btn:active {
+  background: var(--vgo-press);
+}
+
+.dt-bar__tool-btn.is-active {
+  background: var(--vgo-accent-soft);
+  color: var(--vgo-accent);
+}
+
+.dt-bar__tool-btn.is-active:hover {
+  background: var(--vgo-accent-soft-hover);
+  color: var(--vgo-accent-strong);
+}
+
+.dt-bar__pin-icon {
+  transform: rotate(38deg);
+  transform-origin: 50% 50%;
+  transition: transform var(--vgo-base) var(--vgo-ease);
+}
+
+.dt-bar__tool-btn.is-active .dt-bar__pin-icon {
+  transform: rotate(0deg);
+}
+
+.dt-bar__divider {
+  width: 1px;
+  height: 12px;
+  margin: 0 4px;
+  background: var(--vgo-border-strong);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.dt-bar__win-btn {
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dt-bar__win-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.dt-bar__win-btn:active {
+  background: var(--vgo-press);
+}
+
+.dt-bar__win-btn--close:hover {
+  background: #e5484d;
+  color: #ffffff;
+}
+
+.dt-bar__win-btn--close:active {
+  background: #cf383d;
+  color: #ffffff;
+}
+
+/* ---------------- 2. 8-Direction Invisible Window Resize Handles ---------------- */
+.dt-resize-handle {
+  position: fixed;
+  z-index: 9600;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dt-resize-handle--n {
+  top: 0;
+  left: 7px;
+  right: 7px;
+  height: 4px;
+  cursor: ns-resize;
+}
+
+.dt-resize-handle--s {
+  bottom: 0;
+  left: 7px;
+  right: 7px;
+  height: 4px;
+  cursor: ns-resize;
+}
+
+.dt-resize-handle--e {
+  top: 7px;
+  bottom: 7px;
+  right: 0;
+  width: 4px;
+  cursor: ew-resize;
+}
+
+.dt-resize-handle--w {
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 4px;
+  cursor: ew-resize;
+}
+
+.dt-resize-handle--nw {
+  top: 0;
+  left: 0;
+  width: 7px;
+  height: 7px;
+  z-index: 9601;
+  cursor: nwse-resize;
+}
+
+.dt-resize-handle--ne {
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  z-index: 9601;
+  cursor: nesw-resize;
+}
+
+.dt-resize-handle--sw {
+  bottom: 0;
+  left: 0;
+  width: 7px;
+  height: 7px;
+  z-index: 9601;
+  cursor: nesw-resize;
+}
+
+.dt-resize-handle--se {
+  bottom: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  z-index: 9601;
+  cursor: nwse-resize;
+}
+
+/* ---------------- 3. Standalone Always-on-Top Approval Window (.dt-appr-*) ----------------
+ * Scheme A Single-Layer Frameless Hairline Layout:
+ * - 40px top drag bar
+ * - 2px countdown progress bar
+ * - 1px hairline segmented alert / metadata / full-bleed frameless command stream
+ * - Bottom decision bar (adaptive light & dark)
+ * ------------------------------------------------------------------------------------------ */
+html[data-desktop-shell="1"][data-desktop-role="approval"],
+html[data-desktop-shell="1"][data-desktop-role="approval"] body,
+html[data-desktop-shell="1"][data-desktop-role="approval"] #root {
+  background: var(--vgo-surface);
+}
+
+.dt-appr,
+.dt-appr-shell,
+.dt-appr-window {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--vgo-surface);
+  color: var(--vgo-text);
+  overflow: hidden;
+}
+
+html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr::after,
+html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr-shell::after,
+html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr-window::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border: 1px solid var(--vgo-glass-border);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 9400;
+}
+
+/* 40px Top Drag Bar */
+.dt-appr-bar,
+.dt-appr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 40px;
+  flex: 0 0 40px;
+  padding: 0 10px 0 14px;
+  background: var(--vgo-surface);
+  border-bottom: 1px solid var(--vgo-border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html[data-desktop-platform="macos"] .dt-appr-bar,
+html[data-desktop-platform="macos"] .dt-appr-head,
+.dt-appr-bar:has(.dt-appr-bar__mac-spacer),
+.dt-appr-head:has(.dt-appr-bar__mac-spacer) {
+  padding-left: 0;
+}
+
+.dt-appr-bar__mac-spacer {
+  width: 68px;
+  flex: 0 0 68px;
+  height: 100%;
+  pointer-events: none;
+}
+
+.dt-appr-bar__lead,
+.dt-appr-bar__title,
+.dt-appr-head__left,
+.dt-appr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--vgo-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dt-appr-bar__badge,
+.dt-appr-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dt-appr-bar__badge.is-urgent,
+.dt-appr-badge.is-urgent {
+  background: var(--vgo-danger-soft);
+  color: var(--vgo-danger);
+}
+
+.dt-appr-bar__spacer {
+  flex: 1;
+  min-width: 8px;
+  height: 100%;
+}
+
+.dt-appr-bar__controls,
+.dt-appr-bar__actions,
+.dt-appr-head__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dt-appr-queue {
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface2);
+  color: var(--vgo-text2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dt-appr-queue__btn {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vgo-text);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.dt-appr-queue__btn:hover:not(:disabled) {
+  background: var(--vgo-hover);
+}
+
+.dt-appr-queue__btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.dt-appr-timer,
+.dt-appr-countdown {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--vgo-radius-pill);
+  background: var(--vgo-warning-soft);
+  color: var(--vgo-warning);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.dt-appr-timer.is-urgent,
+.dt-appr-countdown.is-urgent {
+  background: var(--vgo-danger-soft);
+  color: var(--vgo-danger);
+}
+
+.dt-appr-bar__btn,
+.dt-appr-icon-btn,
+.dt-appr-close {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dt-appr-bar__btn:hover,
+.dt-appr-icon-btn:hover,
+.dt-appr-close:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.dt-appr-close.is-danger:hover {
+  background: #e5484d;
+  color: #ffffff;
+}
+
+/* 2px Full-Bleed Countdown Bar */
+.dt-appr-progress,
+.dt-appr-meter {
+  width: 100%;
+  height: 2px;
+  flex: 0 0 2px;
+  background: var(--vgo-surface3);
+  overflow: hidden;
+}
+
+.dt-appr-progress__fill,
+.dt-appr-meter__fill {
+  height: 100%;
+  background: var(--vgo-warning);
+  transition:
+    width 240ms linear,
+    background var(--vgo-fast) var(--vgo-ease);
+}
+
+.dt-appr-progress__fill.is-urgent,
+.dt-appr-meter__fill.is-urgent {
+  background: var(--vgo-danger);
+}
+
+/* Single-Layer Hairline Scrollable Body (Zero Nested Cards) */
+.dt-appr-body,
+.dt-appr-main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--vgo-surface);
+}
+
+.dt-appr-alert,
+.dt-appr-rule,
+.dt-appr-banner {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--vgo-border);
+  background: color-mix(in srgb, var(--vgo-warning) 6%, var(--vgo-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dt-appr-alert.is-urgent,
+.dt-appr-rule.is-urgent,
+.dt-appr-banner.is-urgent {
+  background: color-mix(in srgb, var(--vgo-danger) 6%, var(--vgo-surface));
+}
+
+.dt-appr-alert__head,
+.dt-appr-rule__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dt-appr-alert__why,
+.dt-appr-rule__why {
+  font-size: 13px;
+  color: var(--vgo-text);
+  line-height: 1.5;
+}
+
+.dt-appr-hits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dt-appr-hit-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--vgo-border);
+  background: var(--vgo-surface);
+  font-size: 12px;
+  color: var(--vgo-text2);
+}
+
+.dt-appr-hit-chip code {
+  font-family: var(--font-mono);
+  color: var(--sh-cmd-danger, var(--vgo-danger));
+  font-weight: 600;
+}
+
+/* Hairline Metadata Section */
+.dt-appr-meta,
+.dt-appr-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--vgo-border);
+  background: var(--vgo-surface);
+}
+
+.dt-appr-meta__item,
+.dt-appr-kv__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dt-appr-meta__item--full,
+.dt-appr-kv__item--full {
+  grid-column: 1 / -1;
+}
+
+.dt-appr-meta__k,
+.dt-appr-kv__k {
+  font-size: 11.5px;
+  color: var(--vgo-text3);
+}
+
+.dt-appr-meta__v,
+.dt-appr-kv__v {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--vgo-text);
+}
+
+/* Full-Bleed Frameless Command Zone */
+.dt-appr-cmd,
+.dt-appr-command {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px 12px;
+  border-bottom: 1px solid var(--vgo-border);
+  background: var(--vgo-surface-subtle);
+  min-width: 0;
+}
+
+[data-theme="dark"] .dt-appr-cmd,
+[data-theme="dark"] .dt-appr-command {
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.dt-appr-cmd .sh-card,
+.dt-appr-command .sh-card {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.dt-appr-cmd .sh-card__head,
+.dt-appr-command .sh-card__head {
+  min-height: 24px;
+  padding: 0 0 6px;
+  background: transparent;
+  border-bottom: 0;
+}
+
+.dt-appr-cmd .sh-card__pre,
+.dt-appr-command .sh-card__pre,
+.dt-appr-cmd__pre {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--vgo-text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  user-select: text;
+}
+
+.dt-appr-cmd__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--vgo-text2);
+}
+
+.dt-appr-cmd__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vgo-text2);
+}
+
+/* Optional Reject Note Hairline Row */
+.dt-appr-note {
+  padding: 9px 16px;
+  background: var(--vgo-surface);
+}
+
+/* Bottom Decision Action Bar */
+.dt-appr-foot,
+.dt-appr-footer {
+  flex-shrink: 0;
+  min-height: 52px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--vgo-border);
+  background: var(--vgo-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dt-appr-foot__left,
+.dt-appr-footer__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--vgo-text3);
+  min-width: 0;
+}
+
+.dt-appr-foot__actions,
+.dt-appr-footer__actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dt-appr-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--vgo-text3);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* ---------------- 4. Dual-Mode Desktop Connection Settings (.dm-*) ----------------
+ * Scheme A Single-Layer Hairline Layout:
+ * - Single outer .st-group-card container + 1px var(--vgo-border) horizontal dividers
+ * - Zero nested rounded bordered cards, zero left vertical accent stripes
+ * - Royal / Cobalt blue accent (--vgo-accent) & 14px base body (--fs-body)
+ * ---------------------------------------------------------------------------------- */
+.dm-card {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-body, 14px);
+}
+
+.dm-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.dm-card__head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dm-card__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.3;
+}
+
+.dm-card__meta {
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-text3);
+}
+
+.dm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--vgo-border);
+}
+
+.dm-row__info {
+  min-width: 0;
+  flex: 1;
+}
+
+.dm-row__title {
+  display: block;
+  font-size: var(--fs-body, 14px);
+  font-weight: 600;
+  color: var(--vgo-text);
+  line-height: 1.4;
+}
+
+.dm-row__desc {
+  margin-top: 2px;
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-text3);
+  line-height: 1.5;
+}
+
+.dm-row__warn {
+  margin-top: 4px;
+  font-size: var(--fs-caption, 12.5px);
+  color: var(--vgo-warning);
+  line-height: 1.45;
+}
+
+.dm-row__ctrl {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dm-row__ctrl--field {
+  width: min(360px, 48%);
+  min-width: 220px;
+}
+
+.dm-input {
+  width: 100%;
+}
+
+.dm-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--vgo-radius-md, 10px);
+  background: var(--vgo-surface2);
+  border: 1px solid var(--vgo-border);
+  gap: 2px;
+}
+
+.dm-mode-switch__btn {
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vgo-text2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dm-mode-switch__btn:hover:not(:disabled):not(.is-active) {
+  color: var(--vgo-text);
+  background: var(--vgo-hover);
+}
+
+.dm-mode-switch__btn.is-active {
+  background: var(--vgo-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.dm-mode-switch__btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.dm-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vgo-text3);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--vgo-fast) var(--vgo-ease),
+    color var(--vgo-fast) var(--vgo-ease);
+}
+
+.dm-eye-btn:hover {
+  background: var(--vgo-hover);
+  color: var(--vgo-text);
+}
+
+.dm-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: var(--vgo-surface-subtle);
+}
+
+.dm-card__status {
+  min-width: 0;
+  flex: 1;
+}
+
+.dm-card__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dm-test-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.dm-test-msg.is-ok {
+  color: var(--vgo-status-success);
+  font-weight: 500;
+}
+
+.dm-test-msg.is-err {
+  color: var(--vgo-status-error);
+  font-weight: 500;
+}
+
+.dm-test-msg.is-hint {
+  color: var(--vgo-text3);
+}
+
+.dm-test-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.dm-test-dot.is-ok {
+  background: var(--vgo-status-success);
+}
+
+.dm-test-dot.is-err {
+  background: var(--vgo-status-error);
+}
+
+@media (max-width: 760px) {
+  .dm-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .dm-row__ctrl--field {
+    width: 100%;
+    min-width: 0;
+  }
+}

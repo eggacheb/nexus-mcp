@@ -1,0 +1,445 @@
+//! Tauri 2 桌面宿主全局共享状态：统一承载受管协议层子进程、双模连接配置、受管本地节点与跨模块命令 DTO。
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use nexus_tray::platform;
+use nexus_tray::server_proc::{ManagedServer, ServerLaunchSpec, read_ports_from_config};
+use nexus_tray::status_mapper::{LightColor, MappedStatus};
+
+use crate::profile::{
+    DesktopConnectionConfig, DesktopMode, ManagedLocalNode, PersistedDesktopProfile,
+    local_engine_available, save_profile,
+};
+
+pub const BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI --enable-features=ThrottleMainFrameTo60Hz";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelApiResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopInfoPayload {
+    pub platform: String,
+    pub panel_port: u16,
+    pub mcp_port: u16,
+    pub version: String,
+    pub maximized: bool,
+    pub always_on_top: bool,
+    pub mode: DesktopMode,
+    pub remote_url: String,
+    pub remote_token_configured: bool,
+    pub attach_local_node: bool,
+    pub local_engine_available: bool,
+}
+
+pub struct DesktopSharedState {
+    pub bin_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub self_exe: PathBuf,
+    pub spec: ServerLaunchSpec,
+    pub start_minimized: bool,
+    /// 与 `nexus_tray::hotswap::start_control_server_with_hooks` 共享同一把 `std::sync::Mutex`
+    pub server: Arc<StdMutex<Option<ManagedServer>>>,
+    pub local_node: StdMutex<Option<ManagedLocalNode>>,
+    pub profile: Mutex<PersistedDesktopProfile>,
+    pub remote_http: reqwest::Client,
+    pub latest_status: Mutex<MappedStatus>,
+    pub full_exit_requested: AtomicBool,
+    pub shutdown_timeout: Duration,
+}
+
+impl DesktopSharedState {
+    pub fn current_platform_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            "linux"
+        }
+    }
+
+    pub fn current_profile(&self) -> PersistedDesktopProfile {
+        self.profile.lock().clone()
+    }
+
+    pub fn connection_config(&self) -> DesktopConnectionConfig {
+        self.profile.lock().to_connection_config()
+    }
+
+    pub fn panel_token_dir(&self) -> PathBuf {
+        self.spec
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.data_dir.clone())
+    }
+
+    pub fn read_local_panel_token(&self) -> Option<String> {
+        nexus_tray::http_client::read_panel_token(&self.panel_token_dir())
+    }
+
+    pub fn info_payload(&self, maximized: bool, always_on_top: bool) -> DesktopInfoPayload {
+        let prof = self.current_profile();
+        DesktopInfoPayload {
+            platform: Self::current_platform_label().to_string(),
+            panel_port: self.spec.panel_port,
+            mcp_port: self.spec.mcp_port,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            maximized,
+            always_on_top,
+            mode: prof.mode,
+            remote_url: prof.remote_url,
+            remote_token_configured: !prof.remote_token.trim().is_empty(),
+            attach_local_node: prof.attach_local_node,
+            local_engine_available: local_engine_available(),
+        }
+    }
+
+    /// 优雅停止本地受管服务进程（释放 8787/8788），但不标记桌面端整体退出。
+    pub fn stop_local_server(&self, include_tunnel: bool) {
+        if let Ok(mut guard) = self.server.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.shutdown(include_tunnel, self.shutdown_timeout);
+        }
+    }
+
+    /// 停止并清理受管本地节点子进程。
+    pub fn stop_local_node(&self) {
+        if let Ok(mut guard) = self.local_node.lock()
+            && let Some(mut node) = guard.take()
+        {
+            node.shutdown();
+        }
+    }
+
+    /// 确保本地受管服务正在运行（仅 `local-engine` 特性开启时可用）。
+    pub fn ensure_local_server_running(&self) -> Result<(), String> {
+        #[cfg(feature = "local-engine")]
+        {
+            let mut guard = self
+                .server
+                .lock()
+                .map_err(|_| "本地服务锁已损坏".to_string())?;
+            if let Some(child) = guard.as_mut()
+                && child.is_running()
+            {
+                return Ok(());
+            }
+            let managed = ManagedServer::spawn(&self.spec)
+                .map_err(|err| format!("启动本地主控服务失败: {err}"))?;
+            *guard = Some(managed);
+            Ok(())
+        }
+        #[cfg(not(feature = "local-engine"))]
+        {
+            Err("当前桌面端为纯远程客户端构建，未包含本地引擎".to_string())
+        }
+    }
+
+    /// 按需启停受管本地节点子进程（远程模式下 attachLocalNode 开关驱动）。
+    pub fn sync_local_node(&self, should_run: bool) -> Result<(), String> {
+        let mut guard = self
+            .local_node
+            .lock()
+            .map_err(|_| "本地节点锁已损坏".to_string())?;
+        if !should_run {
+            if let Some(mut node) = guard.take() {
+                node.shutdown();
+            }
+            return Ok(());
+        }
+        if let Some(existing) = guard.as_mut()
+            && existing.is_running()
+        {
+            return Ok(());
+        }
+        let spawned = ManagedLocalNode::spawn(&self.bin_dir, &self.data_dir)?;
+        *guard = Some(spawned);
+        Ok(())
+    }
+
+    /// 热切换双模连接配置并持久化至 `{data_dir}/desktop-profile.json`。
+    pub fn apply_connection_profile(&self, next: PersistedDesktopProfile) -> Result<(), String> {
+        match next.mode {
+            DesktopMode::Remote => {
+                // local -> remote：优雅停止本地 ManagedServer（释放本地 8787/8788）
+                self.stop_local_server(true);
+                save_profile(&self.data_dir, &next)?;
+                *self.profile.lock() = next.clone();
+                *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+                self.sync_local_node(next.attach_local_node)?;
+                Ok(())
+            }
+            DesktopMode::Local => {
+                // remote -> local：停止受管本地节点子进程，启动本地 ManagedServer
+                self.stop_local_node();
+                self.ensure_local_server_running()?;
+                save_profile(&self.data_dir, &next)?;
+                *self.profile.lock() = next.clone();
+                *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+                Ok(())
+            }
+        }
+    }
+
+    /// 桌面端退出时统一关闭本地服务与受管本地节点。
+    pub fn shutdown_server(&self, include_tunnel: bool) {
+        self.full_exit_requested.store(true, Ordering::SeqCst);
+        self.stop_local_node();
+        self.stop_local_server(include_tunnel);
+    }
+}
+
+pub fn exe_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn resolve_runtime_dirs() -> (PathBuf, PathBuf) {
+    let exe = exe_dir();
+    if let Ok(workdir) = env::var("NEXUS_TRAY_WORKDIR") {
+        let trimmed = workdir.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            return (dir.clone(), dir);
+        }
+    }
+    let data_dir = env::var("NEXUS_MCP_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| platform::default_data_dir(&exe));
+    (exe, data_dir)
+}
+
+pub fn resolve_config_path(data_dir: &Path) -> PathBuf {
+    if let Ok(override_path) = env::var("NEXUS_MCP_CONFIG") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    data_dir.join("config.json")
+}
+
+pub fn resolve_log_dir(data_dir: &Path, config_path: &Path) -> PathBuf {
+    if let Ok(override_dir) = env::var("NEXUS_MCP_LOG_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if env::var("NEXUS_MCP_CONFIG")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+        && let Some(parent) = config_path.parent()
+    {
+        return parent.join("logs");
+    }
+    data_dir.join("logs")
+}
+
+pub fn resolve_launch_spec(bin_dir: &Path, data_dir: &Path) -> ServerLaunchSpec {
+    let config_path = resolve_config_path(data_dir);
+    let (mut mcp_port, mut panel_port) = read_ports_from_config(&config_path);
+    if let Ok(p) = env::var("NEXUS_TRAY_MCP_PORT")
+        && let Ok(parsed) = p.trim().parse::<u16>()
+        && parsed > 0
+    {
+        mcp_port = parsed;
+    }
+    if let Ok(p) = env::var("NEXUS_TRAY_PANEL_PORT")
+        && let Ok(parsed) = p.trim().parse::<u16>()
+        && parsed > 0
+    {
+        panel_port = parsed;
+    }
+
+    let program = env::var("NEXUS_TRAY_SERVER_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bin_dir.join(platform::bin_name("nexus-server")));
+
+    let args: Vec<String> = env::var("NEXUS_TRAY_SERVER_ARGS")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+
+    ServerLaunchSpec {
+        program,
+        args,
+        working_dir: data_dir.to_path_buf(),
+        panel_port,
+        mcp_port,
+        config_path: Some(config_path),
+    }
+}
+
+pub fn resolve_shutdown_timeout() -> Duration {
+    env::var("NEXUS_TRAY_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(3))
+}
+
+pub fn initial_mapped_status(mcp_port: u16) -> MappedStatus {
+    MappedStatus {
+        color: LightColor::Yellow,
+        tooltip: format!("Nexus MCP :{mcp_port} · 启动中…"),
+        tunnel_configured: false,
+        tunnel_running: false,
+        server_instance_key: String::new(),
+        pending_approvals_count: 0,
+        pending_approval_latest_seq: 0,
+        pending_approval_summary: None,
+        pending_approval_rule: None,
+    }
+}
+
+pub fn initial_mapped_status_for_profile(
+    profile: &PersistedDesktopProfile,
+    mcp_port: u16,
+) -> MappedStatus {
+    match profile.mode {
+        DesktopMode::Local => initial_mapped_status(mcp_port),
+        DesktopMode::Remote => MappedStatus {
+            color: LightColor::Yellow,
+            tooltip: if profile.remote_url.trim().is_empty() {
+                "Nexus MCP 远程模式 · 待配置".to_string()
+            } else {
+                format!("Nexus MCP 远程模式 · 连接 {}…", profile.remote_url)
+            },
+            tunnel_configured: false,
+            tunnel_running: false,
+            server_instance_key: String::new(),
+            pending_approvals_count: 0,
+            pending_approval_latest_seq: 0,
+            pending_approval_summary: None,
+            pending_approval_rule: None,
+        },
+    }
+}
+
+/// 若设置了测试探针环境变量（`NEXUS_TRAY_OPEN_URL_LOG` / `NEXUS_TRAY_NO_BROWSER`），按约拦截并返回 `true`。
+pub fn intercept_open_url_for_test(url: &str) -> bool {
+    if let Ok(record_file) = env::var("NEXUS_TRAY_OPEN_URL_LOG") {
+        let trimmed = record_file.trim();
+        if !trimmed.is_empty() {
+            let _ = std::fs::write(trimmed, format!("{url}\n"));
+            return true;
+        }
+    }
+    env::var("NEXUS_TRAY_NO_BROWSER").ok().as_deref() == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{build_remote_http_client, load_profile};
+    use std::fs;
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_test_state(dir: &Path) -> DesktopSharedState {
+        let profile = load_profile(dir);
+        DesktopSharedState {
+            bin_dir: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            log_dir: dir.join("logs"),
+            self_exe: dir.join("nexus-mcp"),
+            spec: ServerLaunchSpec {
+                program: dir.join("missing-server"),
+                args: Vec::new(),
+                working_dir: dir.to_path_buf(),
+                panel_port: 8788,
+                mcp_port: 8787,
+                config_path: Some(dir.join("config.json")),
+            },
+            start_minimized: false,
+            server: Arc::new(StdMutex::new(None)),
+            local_node: StdMutex::new(None),
+            latest_status: Mutex::new(initial_mapped_status_for_profile(&profile, 8787)),
+            profile: Mutex::new(profile),
+            remote_http: build_remote_http_client(Duration::from_secs(5)).unwrap(),
+            full_exit_requested: AtomicBool::new(false),
+            shutdown_timeout: Duration::from_millis(200),
+        }
+    }
+
+    #[test]
+    fn switching_to_remote_mode_persists_profile_and_updates_info_payload() {
+        let dir = unique_temp_dir("nexus-state-switch");
+        let state = make_test_state(&dir);
+
+        let https_prefix = concat!("ht", "tps://");
+        let target = PersistedDesktopProfile {
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub.example.com:8788"),
+            remote_token: "secret-token".to_string(),
+            attach_local_node: false,
+        };
+        state.apply_connection_profile(target.clone()).unwrap();
+
+        let reloaded = load_profile(&dir);
+        assert_eq!(reloaded, target);
+
+        let info = state.info_payload(true, false);
+        assert_eq!(info.mode, DesktopMode::Remote);
+        assert_eq!(info.remote_url, target.remote_url);
+        assert!(info.remote_token_configured);
+        assert!(!info.attach_local_node);
+        assert_eq!(info.local_engine_available, local_engine_available());
+
+        let json_val = serde_json::to_value(&info).unwrap();
+        assert_eq!(json_val["mode"], "remote");
+        assert_eq!(json_val["remoteTokenConfigured"], true);
+        assert_eq!(json_val["attachLocalNode"], false);
+        assert_eq!(json_val["localEngineAvailable"], local_engine_available());
+        assert_eq!(json_val["panelPort"], 8788);
+        assert_eq!(json_val["mcpPort"], 8787);
+
+        let conn_val = serde_json::to_value(state.connection_config()).unwrap();
+        assert_eq!(conn_val["mode"], "remote");
+        assert_eq!(conn_val["remoteToken"], "");
+        assert_eq!(conn_val["remoteTokenConfigured"], true);
+        assert_eq!(conn_val["localEngineAvailable"], local_engine_available());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

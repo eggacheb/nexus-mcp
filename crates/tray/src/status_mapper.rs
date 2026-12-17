@@ -1,4 +1,4 @@
-//! 将面板 /api/status JSON 映射为托盘三色状态灯与菜单状态。
+//! 将面板 /api/status JSON 映射为托盘三色状态灯、待授权摘要与菜单状态。
 
 use serde::Deserialize;
 
@@ -15,6 +15,11 @@ pub struct MappedStatus {
     pub tooltip: String,
     pub tunnel_configured: bool,
     pub tunnel_running: bool,
+    pub server_instance_key: String,
+    pub pending_approvals_count: usize,
+    pub pending_approval_latest_seq: u64,
+    pub pending_approval_summary: Option<String>,
+    pub pending_approval_rule: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -22,6 +27,18 @@ struct PanelStatusJson {
     service: ServiceJson,
     executor: ComponentJson,
     tunnel: TunnelJson,
+    #[serde(default)]
+    pid: u32,
+    #[serde(default, rename = "startedAt")]
+    started_at: String,
+    #[serde(default, rename = "pendingApprovalsCount")]
+    pending_approvals_count: usize,
+    #[serde(default, rename = "pendingApprovalLatestSeq")]
+    pending_approval_latest_seq: u64,
+    #[serde(default, rename = "pendingApprovalSummary")]
+    pending_approval_summary: Option<String>,
+    #[serde(default, rename = "pendingApprovalRule")]
+    pending_approval_rule: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,9 +72,9 @@ struct TunnelJson {
 }
 
 /// 根据 /api/status 响应体计算三色状态灯与提示文案：
-/// - 绿：服务运行中 + 执行器就绪 + 隧道已连接（up）
+/// - 绿：服务运行中 + 执行器就绪 + 隧道已连接（up）且无待授权阻塞
+/// - 黄：存在待授权命令、启动中、隧道连接中（connecting）、未配置（unconfigured）或不可用（unavailable）
 /// - 红：服务已停止 / 执行器异常（down）/ 隧道离线（down）
-/// - 黄：启动中、隧道连接中（connecting）、未配置（unconfigured）或不可用（unavailable）
 pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
     let Ok(parsed) = serde_json::from_str::<PanelStatusJson>(raw) else {
         return unreachable_status(fallback_port);
@@ -78,6 +95,8 @@ pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
         || parsed.tunnel.state == "down"
     {
         LightColor::Red
+    } else if parsed.pending_approvals_count > 0 {
+        LightColor::Yellow
     } else if executor_ok && parsed.tunnel.state == "up" {
         LightColor::Green
     } else {
@@ -106,12 +125,28 @@ pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
     } else {
         format!(" · 执行器:{}", parsed.executor.state)
     };
+    let approval_part = if parsed.pending_approvals_count > 0 {
+        format!(" · 待授权:{}", parsed.pending_approvals_count)
+    } else {
+        String::new()
+    };
 
     MappedStatus {
         color,
-        tooltip: format!("nexus-mcp :{port} · 服务:{svc_label} · 隧道:{tun_label}{exec_part}"),
+        tooltip: format!(
+            "nexus-mcp :{port} · 服务:{svc_label} · 隧道:{tun_label}{exec_part}{approval_part}"
+        ),
         tunnel_configured,
         tunnel_running,
+        server_instance_key: if parsed.pid > 0 || !parsed.started_at.is_empty() {
+            format!("{}:{}", parsed.pid, parsed.started_at)
+        } else {
+            String::new()
+        },
+        pending_approvals_count: parsed.pending_approvals_count,
+        pending_approval_latest_seq: parsed.pending_approval_latest_seq,
+        pending_approval_summary: parsed.pending_approval_summary,
+        pending_approval_rule: parsed.pending_approval_rule,
     }
 }
 
@@ -121,6 +156,11 @@ pub fn unreachable_status(port: u16) -> MappedStatus {
         tooltip: format!("nexus-mcp :{port} · 面板未响应"),
         tunnel_configured: false,
         tunnel_running: false,
+        server_instance_key: String::new(),
+        pending_approvals_count: 0,
+        pending_approval_latest_seq: 0,
+        pending_approval_summary: None,
+        pending_approval_rule: None,
     }
 }
 
@@ -139,8 +179,29 @@ mod tests {
         assert_eq!(mapped.color, LightColor::Green);
         assert!(mapped.tunnel_configured);
         assert!(mapped.tunnel_running);
+        assert_eq!(mapped.pending_approvals_count, 0);
         assert!(mapped.tooltip.contains("8787"));
         assert!(mapped.tooltip.contains("已连接"));
+    }
+
+    #[test]
+    fn pending_approvals_turns_green_to_yellow_and_appends_tooltip() {
+        let json = r#"{
+            "service": { "state": "running", "label": "运行中", "port": 8787 },
+            "executor": { "state": "up", "label": "正常" },
+            "tunnel": { "state": "up", "label": "已连接", "process": { "running": true } },
+            "pendingApprovalsCount": 2,
+            "pendingApprovalLatestSeq": 9,
+            "pendingApprovalSummary": "rm -rf ./tmp",
+            "pendingApprovalRule": "builtin:rm"
+        }"#;
+        let mapped = map_status_json(json, 8787);
+        assert_eq!(mapped.color, LightColor::Yellow);
+        assert_eq!(mapped.pending_approvals_count, 2);
+        assert_eq!(mapped.pending_approval_latest_seq, 9);
+        assert_eq!(mapped.pending_approval_summary.as_deref(), Some("rm -rf ./tmp"));
+        assert_eq!(mapped.pending_approval_rule.as_deref(), Some("builtin:rm"));
+        assert!(mapped.tooltip.contains("待授权:2"));
     }
 
     #[test]

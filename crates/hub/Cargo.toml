@@ -1,0 +1,48 @@
+[package]
+name = "nexus-hub"
+version = "0.7.0"
+edition = "2024"
+license = "AGPL-3.0"
+description = "nexus-mcp 纯 Rust 主控协议与多节点调度核心库"
+
+[lib]
+name = "nexus_hub"
+path = "src/lib.rs"
+
+[dependencies]
+nexus-executor = { path = "../executor" }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+    "fs",
+    "io-util",
+    "io-std",
+    "process",
+    "signal",
+] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+axum = { version = "0.7", features = ["ws"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+regex = "1"
+globset = "0.4"
+bytes = "1"
+http = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+flate2 = "1.1"
+
+[dev-dependencies]
+nexus-node = { path = "../node" }
+
+[lints.rust]
+warnings = "deny"

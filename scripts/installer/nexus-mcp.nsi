@@ -18,6 +18,7 @@ Unicode true
 !define APP_NAME "nexus-mcp"
 !define APP_EXE "nexus-mcp.exe"
 !define APP_SERVER "nexus-server.exe"
+!define APP_NODE "nexus-node.exe"
 !define APP_EXECUTOR "nexus-executor.exe"
 !define APP_PUBLISHER "nexus-mcp"
 !define APP_ID "nexus-mcp"
@@ -47,7 +48,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "现在启动 nexus-mcp（自动打开控制面板并常驻右下角托盘）"
+!define MUI_FINISHPAGE_RUN_TEXT "现在启动 nexus-mcp（打开桌面工作台并常驻右下角托盘）"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -57,7 +58,9 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 
 ; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道），缺失或超时再 taskkill 兜底
 !macro StopRunningApp includeTunnel
-  nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f = Join-Path \"$INSTDIR\" \".tray-control.json\"; if (Test-Path $$f) { try { $$c = Get-Content $$f -Raw | ConvertFrom-Json; Invoke-RestMethod -Method Post -Uri (\"http://127.0.0.1:\" + $$c.port + \"/quit\") -Headers @{ \"X-Tray-Token\" = $$c.token } -ContentType \"application/json\" -Body \"{\\\"includeTunnel\\\":${includeTunnel}}\" -TimeoutSec 3 | Out-Null; Start-Sleep -Milliseconds 1500 } catch {} }"'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", t "$INSTDIR")'
+  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f = Join-Path $$env:NEXUS_INSTDIR \".tray-control.json\"; if (Test-Path $$f) { try { $$c = Get-Content $$f -Raw | ConvertFrom-Json; Invoke-RestMethod -Method Post -Uri (\"http://127.0.0.1:\" + $$c.port + \"/quit\") -Headers @{ \"X-Tray-Token\" = $$c.token } -ContentType \"application/json\" -Body \"{\\\"includeTunnel\\\":${includeTunnel}}\" -TimeoutSec 3 | Out-Null; Start-Sleep -Milliseconds 1500 } catch {} }"'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", i 0)'
   nsExec::Exec 'taskkill /F /IM ${APP_EXE}'
   nsExec::Exec 'taskkill /F /IM ${APP_SERVER}'
   nsExec::Exec 'taskkill /F /IM ${APP_EXECUTOR}'
@@ -87,7 +90,7 @@ Section "安装" SecInstall
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 95000
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 22000
 SectionEnd
 
 Section "Uninstall"
@@ -105,9 +108,11 @@ Section "Uninstall"
   ; 只删程序文件与热切换/控制残留；config.json、oauth-store.json、sessions-store.json 与 workspace 属于用户数据，卸载不碰
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_SERVER}"
+  Delete "$INSTDIR\${APP_NODE}"
   Delete "$INSTDIR\${APP_EXECUTOR}"
   Delete "$INSTDIR\${APP_EXE}.prev"
   Delete "$INSTDIR\${APP_SERVER}.prev"
+  Delete "$INSTDIR\${APP_NODE}.prev"
   Delete "$INSTDIR\${APP_EXECUTOR}.prev"
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\.tray-control.json"
