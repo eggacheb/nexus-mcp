@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{IngressGuard, extract_client_ip};
-use crate::oauth::{now_ms, safe_equal, sha256_hex};
+use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
+use crate::oauth::{now_ms, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
 use super::types::{ConnectedNode, HEARTBEAT_INTERVAL_SECS, NodeHub, PendingRpc};
@@ -132,28 +132,36 @@ impl NodeHub {
         headers: HeaderMap,
         ingress: &IngressGuard,
     ) -> Response {
+        let is_pub = is_public_request(remote_addr, &headers);
         let remote_ip = extract_client_ip(remote_addr, &headers);
         let client_ip = remote_ip.as_deref().unwrap_or("unknown");
         let now = now_ms();
         if ingress.is_ip_locked(client_ip, now) {
             self.logs
                 .warn("node.ws.brute_lock", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(
                 StatusCode::TOO_MANY_REQUESTS,
                 &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
             );
         }
         let Some(node_cfg) = self.authenticate_node_bearer(&headers).await else {
-            if ingress.record_invalid_token(client_ip, now) {
-                self.logs
-                    .warn("node.ws.brute_lock", &[("ip", json!(client_ip))]);
+            let locked = ingress.record_invalid_token(client_ip, now);
+            self.logs.warn(
+                if locked { "node.ws.brute_lock" } else { "node.ws.auth_deny" },
+                &[("ip", json!(client_ip))],
+            );
+            if is_pub {
+                return stealth_404_response();
+            }
+            if locked {
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
                     &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
                 );
             }
-            self.logs
-                .warn("node.ws.auth_deny", &[("ip", json!(client_ip))]);
             return json_status(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "节点鉴权失败：无效的 node_token" }),
@@ -164,6 +172,9 @@ impl NodeHub {
         else {
             self.logs
                 .warn("node.ws.pre_hello_cap", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(
                 StatusCode::TOO_MANY_REQUESTS,
                 &json!({ "error": "待握手节点连接数已达上限，请稍后再试" }),

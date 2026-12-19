@@ -47,12 +47,21 @@ use crate::upstreams::UpstreamManager;
 
 pub use hub_runtime::{HubRuntime, HubServer, HubStartOptions, LifecycleSweepOutcome};
 
-/// CLI 启动入口（支持默认全功能模式、`--mode hub` 无头主控模式与 `--stdio` 直连模式）。
-pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHubCliArgs {
+    pub config_path: PathBuf,
+    pub force_stdio: bool,
+    pub enable_panel: bool,
+    pub open_panel: bool,
+    pub enable_lan_discovery: bool,
+}
+
+pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, String> {
     let mut cfg_path = config_file_path();
     let mut force_stdio = false;
     let mut open_panel = false;
     let mut no_panel = false;
+    let mut hub_only_mode = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -64,8 +73,10 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
             }
             "--mode" if i + 1 < args.len() => {
                 let m = args[i + 1].as_str();
-                if !m.eq_ignore_ascii_case("hub") && !m.eq_ignore_ascii_case("all") {
-                    return Err(format!("未知的 --mode 参数: {m}（支持 hub / node）"));
+                if m.eq_ignore_ascii_case("hub") {
+                    hub_only_mode = true;
+                } else if !m.eq_ignore_ascii_case("all") {
+                    return Err(format!("未知的 --mode 参数: {m}（支持 hub / all / node）"));
                 }
                 i += 2;
                 continue;
@@ -91,11 +102,29 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // `--mode hub` 云端无头主控预设：默认关闭本地回环管理端口（等价 --no-panel）且关闭局域网 UDP 广播发现
+    let enable_panel = !no_panel && !hub_only_mode;
+    let enable_lan_discovery = !hub_only_mode;
+
+    Ok(ParsedHubCliArgs {
+        config_path: cfg_path,
+        force_stdio,
+        enable_panel,
+        open_panel: open_panel && enable_panel,
+        enable_lan_discovery,
+    })
+}
+
+/// CLI 启动入口（支持默认全功能模式、`--mode hub` 无头主控模式与 `--stdio` 直连模式）。
+pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
+    let parsed = parse_hub_cli_args(args)?;
+    let cfg_path = parsed.config_path;
+
     let cfg = load_config_from_path(&cfg_path)?;
     let log_dir = resolve_log_dir(&cfg_path);
     nexus_executor::init_output_dir(Some(log_dir.join("outputs")));
 
-    if force_stdio || cfg.transport == "stdio" {
+    if parsed.force_stdio || cfg.transport == "stdio" {
         let secrets = collect_config_secrets(&cfg);
         let logs = Arc::new(LogStore::new(cfg.log_level, Some(log_dir), secrets));
         let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
@@ -116,10 +145,32 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
 
     let server = HubServer::start(HubStartOptions {
         config_path: cfg_path,
-        enable_panel: !no_panel,
-        open_panel,
+        enable_panel: parsed.enable_panel,
+        open_panel: parsed.open_panel,
+        enable_lan_discovery: parsed.enable_lan_discovery,
     })
     .await?;
     server.wait_for_shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn mode_hub_preset_disables_panel_and_lan_discovery() {
+        let default_parsed = parse_hub_cli_args(&[]).unwrap();
+        assert!(default_parsed.enable_panel);
+        assert!(default_parsed.enable_lan_discovery);
+
+        let hub_args: Vec<String> = vec!["--mode".into(), "hub".into()];
+        let hub_parsed = parse_hub_cli_args(&hub_args).unwrap();
+        assert!(!hub_parsed.enable_panel, "--mode hub 应默认关闭本地面板");
+        assert!(!hub_parsed.open_panel);
+        assert!(
+            !hub_parsed.enable_lan_discovery,
+            "--mode hub 应关闭局域网 UDP 自动发现广播"
+        );
+    }
 }

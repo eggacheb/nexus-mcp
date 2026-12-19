@@ -1,23 +1,23 @@
 /* Custom Dropdown Select (36px md / 32px sm + Portal Glass Menu) */
-.vgo-dropdown {
+.nx-dropdown {
   position: relative;
   display: inline-flex;
   flex-direction: column;
 }
 
-.vgo-field > .vgo-dropdown {
+.nx-field > .nx-dropdown {
   display: flex;
   width: 100%;
 }
 
-.vgo-dropdown__trigger {
+.nx-dropdown__trigger {
   height: 36px;
   width: 100%;
   padding: 0 12px;
-  border-radius: var(--vgo-radius-md);
-  border: 1px solid var(--vgo-border-control);
-  background: var(--vgo-surface);
-  color: var(--vgo-text);
+  border-radius: var(--nx-radius-md);
+  border: 1px solid var(--nx-border-control);
+  background: var(--nx-surface);
+  color: var(--nx-text);
   font-size: var(--fs-body);
   display: inline-flex;
   align-items: center;
@@ -26,33 +26,33 @@
   cursor: pointer;
   text-align: left;
   transition:
-    border-color var(--vgo-fast) var(--vgo-ease),
-    background var(--vgo-fast) var(--vgo-ease);
+    border-color var(--nx-fast) var(--nx-ease),
+    background var(--nx-fast) var(--nx-ease);
 }
 
-.vgo-dropdown__trigger--sm {
+.nx-dropdown__trigger--sm {
   height: 32px;
   padding: 0 10px;
   font-size: 13px;
-  border-radius: var(--vgo-radius-sm);
+  border-radius: var(--nx-radius-sm);
 }
 
-.vgo-dropdown__trigger:hover:not(:disabled) {
-  border-color: var(--vgo-border-hover);
+.nx-dropdown__trigger:hover:not(:disabled) {
+  border-color: var(--nx-border-hover);
 }
 
-.vgo-dropdown__trigger.is-open,
-.vgo-dropdown__trigger:focus-visible {
+.nx-dropdown__trigger.is-open,
+.nx-dropdown__trigger:focus-visible {
   outline: none;
-  border-color: var(--vgo-accent);
+  border-color: var(--nx-accent);
 }
 
-.vgo-dropdown__trigger:disabled {
+.nx-dropdown__trigger:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.vgo-dropdown__value {
+.nx-dropdown__value {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -60,25 +60,25 @@
   white-space: nowrap;
 }
 
-.vgo-dropdown__value.is-placeholder {
-  color: var(--vgo-text3);
+.nx-dropdown__value.is-placeholder {
+  color: var(--nx-text3);
 }
 
-.vgo-dropdown__chevron {
+.nx-dropdown__chevron {
   display: inline-flex;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   flex-shrink: 0;
   transition:
-    transform var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    transform var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
-.vgo-dropdown__chevron.is-open {
+.nx-dropdown__chevron.is-open {
   transform: rotate(180deg);
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
 }
 
-@keyframes vgo-pop-in {
+@keyframes nx-pop-in {
   from {
     opacity: 0;
     transform: scale(0.96) translateY(-4px);
@@ -89,7 +89,7 @@
   }
 }
 
-@keyframes vgo-pop-in-up {
+@keyframes nx-pop-in-up {
   from {
     opacity: 0;
     transform: scale(0.96) translateY(4px);
@@ -100,7 +100,7 @@
   }
 }
 
-@keyframes vgo-pop-out {
+@keyframes nx-pop-out {
   from {
     opacity: 1;
     transform: none;
@@ -111,7 +111,7 @@
   }
 }
 
-.vgo-dropdown__menu {
+.nx-dropdown__menu {
   position: fixed;
   width: max-content;
   max-width: min(340px, calc(100vw - 24px));
@@ -119,36 +119,36 @@
   overflow-y: auto;
   padding: 5px;
   border-radius: 12px;
-  border: 1px solid var(--vgo-border-strong);
-  background: var(--vgo-glass-strong);
-  backdrop-filter: var(--vgo-blur);
-  -webkit-backdrop-filter: var(--vgo-blur);
-  box-shadow: var(--vgo-shadow-lg);
+  border: 1px solid var(--nx-border-strong);
+  background: var(--nx-glass-strong);
+  backdrop-filter: var(--nx-blur);
+  -webkit-backdrop-filter: var(--nx-blur);
+  box-shadow: var(--nx-shadow-lg);
   z-index: 9500;
   display: flex;
   flex-direction: column;
   gap: 2px;
   transform-origin: top center;
-  animation: vgo-pop-in var(--vgo-fast) var(--vgo-ease) both;
+  animation: nx-pop-in var(--nx-fast) var(--nx-ease) both;
 }
 
-.vgo-dropdown__menu.is-up {
+.nx-dropdown__menu.is-up {
   transform-origin: bottom center;
-  animation-name: vgo-pop-in-up;
+  animation-name: nx-pop-in-up;
 }
 
-.vgo-dropdown__menu[data-state="closing"] {
+.nx-dropdown__menu[data-state="closing"] {
   pointer-events: none;
-  animation: vgo-pop-out var(--vgo-exit) var(--vgo-ease-in) both;
+  animation: nx-pop-out var(--nx-exit) var(--nx-ease-in) both;
 }
 
-.vgo-dropdown__item {
+.nx-dropdown__item {
   width: 100%;
   padding: 7px 10px;
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-size: 13.5px;
   display: flex;
   align-items: center;
@@ -157,49 +157,49 @@
   cursor: pointer;
   text-align: left;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
-.vgo-dropdown__item:hover,
-.vgo-dropdown__item.is-highlighted {
-  background: var(--vgo-hover);
+.nx-dropdown__item:hover,
+.nx-dropdown__item.is-highlighted {
+  background: var(--nx-hover);
 }
 
-.vgo-dropdown__item.is-selected {
-  background: var(--vgo-accent-soft);
-  color: var(--vgo-accent);
+.nx-dropdown__item.is-selected {
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
   font-weight: 600;
 }
 
-.vgo-dropdown__item-text {
+.nx-dropdown__item-text {
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
 }
 
-.vgo-dropdown__hint {
+.nx-dropdown__hint {
   font-size: 12px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.vgo-dropdown__check {
+.nx-dropdown__check {
   display: inline-flex;
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
   flex-shrink: 0;
 }
 
 
 /* ============================================================================
- * study feat/3.0 EmptyState, Translucent Glass Dialog & Animated Toast
+ * Nexus UI EmptyState, Translucent Glass Dialog & Animated Toast
  * ============================================================================ */
 
-.vgo-empty {
+.nx-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -215,41 +215,41 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--vgo-surface2);
-  border: 1px solid var(--vgo-border);
-  color: var(--vgo-text3);
+  background: var(--nx-surface2);
+  border: 1px solid var(--nx-border);
+  color: var(--nx-text3);
   margin-bottom: 4px;
 }
 
-.vgo-empty__title {
+.nx-empty__title {
   font-size: 14.5px;
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
 }
 
-.vgo-empty__desc {
+.nx-empty__desc {
   font-size: var(--fs-caption);
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   max-width: 400px;
   line-height: 1.6;
 }
 
-.vgo-empty__action {
+.nx-empty__action {
   margin-top: 8px;
 }
 
 /* Modal / Dialog (3-zone glass-strong structure matching study _element.scss:314-322) */
-@keyframes vgo-scrim-in {
+@keyframes nx-scrim-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
 
-@keyframes vgo-scrim-out {
+@keyframes nx-scrim-out {
   from { opacity: 1; }
   to { opacity: 0; }
 }
 
-@keyframes vgo-dialog-in {
+@keyframes nx-dialog-in {
   from {
     opacity: 0;
     transform: translateY(8px) scale(0.975);
@@ -260,7 +260,7 @@
   }
 }
 
-@keyframes vgo-dialog-out {
+@keyframes nx-dialog-out {
   from {
     opacity: 1;
     transform: none;
@@ -271,10 +271,10 @@
   }
 }
 
-.vgo-modal-backdrop {
+.nx-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--vgo-scrim);
+  background: var(--nx-scrim);
   backdrop-filter: blur(5px);
   -webkit-backdrop-filter: blur(5px);
   display: flex;
@@ -284,12 +284,12 @@
   overscroll-behavior: contain;
   padding: 24px 20px;
   z-index: 9000;
-  animation: vgo-scrim-in 180ms var(--vgo-ease) both;
+  animation: nx-scrim-in 180ms var(--nx-ease) both;
 }
 
-.vgo-modal-backdrop[data-state="closing"] {
+.nx-modal-backdrop[data-state="closing"] {
   pointer-events: none;
-  animation: vgo-scrim-out var(--vgo-exit) var(--vgo-ease-in) both;
+  animation: nx-scrim-out var(--nx-exit) var(--nx-ease-in) both;
 }
 
 .app-dialog {
@@ -297,20 +297,20 @@
   max-width: 520px;
   margin: auto;
   max-height: calc(100dvh - 48px);
-  background: var(--vgo-glass-strong);
-  backdrop-filter: var(--vgo-blur);
-  -webkit-backdrop-filter: var(--vgo-blur);
-  border: 1px solid var(--vgo-border-strong);
-  border-radius: var(--vgo-radius-xl);
-  box-shadow: var(--vgo-shadow-lg);
+  background: var(--nx-glass-strong);
+  backdrop-filter: var(--nx-blur);
+  -webkit-backdrop-filter: var(--nx-blur);
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-xl);
+  box-shadow: var(--nx-shadow-lg);
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  animation: vgo-dialog-in var(--vgo-base) var(--vgo-ease) both;
+  animation: nx-dialog-in var(--nx-base) var(--nx-ease) both;
 }
 
 .app-dialog[data-state="closing"] {
-  animation: vgo-dialog-out var(--vgo-exit) var(--vgo-ease-in) both;
+  animation: nx-dialog-out var(--nx-exit) var(--nx-ease-in) both;
 }
 
 .app-dialog__header {
@@ -326,7 +326,7 @@
   margin: 0;
   font-size: var(--fs-title);
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
 }
 
 .app-dialog__close {
@@ -336,23 +336,23 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .app-dialog__close:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .app-dialog__close:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .app-dialog__body {
@@ -382,7 +382,7 @@
 .app-dialog__message {
   margin: 0;
   font-size: var(--fs-body);
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   line-height: 1.65;
 }
 
@@ -390,11 +390,11 @@
   margin: 0;
   font-size: var(--fs-caption);
   line-height: 1.65;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 /* Toast (glass-strong + crisp enter/exit motion) */
-@keyframes vgo-toast-in {
+@keyframes nx-toast-in {
   from {
     opacity: 0;
     transform: translateY(8px) scale(0.97);
@@ -405,7 +405,7 @@
   }
 }
 
-@keyframes vgo-toast-out {
+@keyframes nx-toast-out {
   from {
     opacity: 1;
     transform: none;
@@ -416,7 +416,7 @@
   }
 }
 
-.vgo-toast-stack {
+.nx-toast-stack {
   position: fixed;
   right: 22px;
   bottom: 22px;
@@ -427,26 +427,26 @@
   pointer-events: none;
 }
 
-.vgo-toast {
+.nx-toast {
   pointer-events: auto;
   padding: 9px 15px;
-  border-radius: var(--vgo-radius-md);
-  background: var(--vgo-glass-strong);
-  backdrop-filter: var(--vgo-blur);
-  -webkit-backdrop-filter: var(--vgo-blur);
-  border: 1px solid var(--vgo-border-strong);
-  color: var(--vgo-text);
-  box-shadow: var(--vgo-shadow-lg);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-glass-strong);
+  backdrop-filter: var(--nx-blur);
+  -webkit-backdrop-filter: var(--nx-blur);
+  border: 1px solid var(--nx-border-strong);
+  color: var(--nx-text);
+  box-shadow: var(--nx-shadow-lg);
   font-size: 13.5px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  animation: vgo-toast-in 180ms var(--vgo-ease) both;
+  animation: nx-toast-in 180ms var(--nx-ease) both;
 }
 
-.vgo-toast.is-leaving {
+.nx-toast.is-leaving {
   pointer-events: none;
-  animation: vgo-toast-out 150ms var(--vgo-ease-in) both;
+  animation: nx-toast-out 150ms var(--nx-ease-in) both;
 }
 

@@ -25,6 +25,17 @@ fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+pub(crate) fn ensure_known_window_label(label: &str) -> Result<(), String> {
+    match label {
+        MAIN_LABEL | APPROVAL_LABEL => Ok(()),
+        _ => Err("未授权的窗口来源".to_string()),
+    }
+}
+
+fn ensure_known_window(window: &WebviewWindow) -> Result<(), String> {
+    ensure_known_window_label(window.label())
+}
+
 fn is_approval_window_allowed_path(normalized_path: &str) -> bool {
     let path_only = normalized_path.split('?').next().unwrap_or(normalized_path);
     path_only == "/api/status"
@@ -147,11 +158,13 @@ pub async fn panel_api_request(
 
 #[tauri::command]
 pub fn desktop_get_info(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
-) -> DesktopInfoPayload {
+) -> Result<DesktopInfoPayload, String> {
+    ensure_known_window(&window)?;
     let (maximized, always_on_top) = read_main_window_flags(&app);
-    state.info_payload(maximized, always_on_top)
+    Ok(state.info_payload(maximized, always_on_top))
 }
 
 #[tauri::command]
@@ -239,6 +252,7 @@ pub fn desktop_hide_window(
     state: State<'_, Arc<DesktopSharedState>>,
     label: Option<String>,
 ) -> Result<(), String> {
+    ensure_known_window(&window)?;
     if window.label() == APPROVAL_LABEL || label.as_deref() == Some(APPROVAL_LABEL) {
         crate::approval_window::dismiss(&app);
     } else {
@@ -249,16 +263,19 @@ pub fn desktop_hide_window(
 }
 
 #[tauri::command]
-pub fn desktop_focus_main(app: AppHandle) -> Result<(), String> {
+pub fn desktop_focus_main(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    ensure_known_window(&window)?;
     crate::window_state::show_main(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn desktop_dismiss_approval_if_empty(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
 ) -> Result<(), String> {
+    ensure_known_window(&window)?;
     let profile = state.current_profile();
     let empty_now = match profile.mode {
         DesktopMode::Remote => match remote_api_request(
@@ -317,4 +334,18 @@ pub async fn desktop_dismiss_approval_if_empty(
         crate::approval_window::dismiss(&app);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_known_window_label_allows_only_main_and_approval() {
+        assert!(ensure_known_window_label(MAIN_LABEL).is_ok());
+        assert!(ensure_known_window_label(APPROVAL_LABEL).is_ok());
+        assert!(ensure_known_window_label("popup").is_err());
+        assert!(ensure_known_window_label("").is_err());
+        assert!(ensure_known_window_label("MAIN").is_err());
+    }
 }

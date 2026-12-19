@@ -1,5 +1,5 @@
 /**
- * 1:1 对齐 study (feat/3.0) `apps/sso/webui-admin/src/styles/_tokens.scss` 与 `_element.scss`：
+ * Nexus MCP 桌面工作台语义化调色板与控件令牌：
  * 珠光灰底 (#f3f4f8)、极淡固定光晕、藏青墨色 (#1a2440)、低饱和雾霭品牌蓝 (#5165c2 / 深色 #93a3e8 + #5f72cf)。
  */
 export const lightPalette = {
@@ -168,12 +168,12 @@ export function applyPaletteToRoot(resolved: "light" | "dark"): void {
   root.setAttribute("data-theme", resolved);
   root.style.colorScheme = resolved;
   for (const [k, v] of Object.entries(palette)) {
-    root.style.setProperty(`--vgo-${toKebab(k)}`, v);
+    root.style.setProperty(`--nx-${toKebab(k)}`, v);
   }
   for (const [k, v] of Object.entries(hues)) {
     root.style.setProperty(`--rail-${k}`, v);
   }
-  root.style.setProperty("--vgo-brand-claude", resolved === "dark" ? "#eb9578" : "#d97757");
-  root.style.setProperty("--vgo-brand-gemini", resolved === "dark" ? "#93a3e8" : "#5165c2");
-  root.style.setProperty("--vgo-brand-chatgpt", resolved === "dark" ? "#4cc68a" : "#1f9d63");
+  root.style.setProperty("--nx-brand-claude", resolved === "dark" ? "#eb9578" : "#d97757");
+  root.style.setProperty("--nx-brand-gemini", resolved === "dark" ? "#93a3e8" : "#5165c2");
+  root.style.setProperty("--nx-brand-chatgpt", resolved === "dark" ? "#4cc68a" : "#1f9d63");
 }

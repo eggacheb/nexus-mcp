@@ -175,7 +175,7 @@ export function SessionInspectorHead({
               <Button
                 size="sm"
                 variant="ghost"
-                className="vgo-btn--hover-danger"
+                className="nx-btn--hover-danger"
                 onClick={onDeletePermanent}
               >
                 <IconTrash size={14} />

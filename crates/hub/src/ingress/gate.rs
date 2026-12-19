@@ -366,12 +366,19 @@ impl IngressGuard {
         oauth: &OAuthProvider,
         logs: &LogStore,
     ) -> Option<Response> {
+        let is_pub = is_public_request(remote_addr, headers);
         let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         let raw_auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
 
-        if !static_token.is_empty() && raw_auth.is_some_and(|s| !s.trim().is_empty()) && self.is_ip_locked(&client_ip, now) {
+        if !static_token.is_empty()
+            && self.is_ip_locked(&client_ip, now)
+            && (is_pub || raw_auth.is_some_and(|s| !s.trim().is_empty()))
+        {
             logs.warn("auth.brute_lock", &[("status", json!(429)), ("ip", json!(client_ip))]);
+            if is_pub {
+                return Some(stealth_404_response());
+            }
             return Some(json_rpc_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 RPC_AUTH_FAILED,
@@ -445,6 +452,9 @@ impl IngressGuard {
 
         if self.record_invalid_token(&client_ip, now) {
             logs.warn("auth.brute_lock", &[("status", json!(429)), ("ip", json!(client_ip))]);
+            if is_pub {
+                return Some(stealth_404_response());
+            }
             return Some(json_rpc_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 RPC_AUTH_FAILED,

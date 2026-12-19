@@ -16,6 +16,7 @@ use crate::oauth::now_ms;
 
 const SESSION_GRANT_TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_RECENT_DECISIONS: usize = 60;
+pub const MAX_PENDING_APPROVALS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -250,41 +251,52 @@ impl ApprovalBroker {
         let clamped_sec = timeout_sec.clamp(15, 600);
         let now = now_ms();
         let expires_at_ms = now.saturating_add(clamped_sec.saturating_mul(1_000));
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let id = format!("appr-{seq}");
         let sid_short: String = if params.session_id.is_empty() || params.session_id == "stdio" {
             "stdio".to_string()
         } else {
             params.session_id.chars().take(8).collect()
         };
 
-        let view = PendingApprovalView {
-            id: id.clone(),
-            seq,
-            created_at_ms: now,
-            expires_at_ms,
-            remaining_ms: clamped_sec.saturating_mul(1_000),
-            tool_name: params.tool_name,
-            session_id: params.session_id,
-            sid: sid_short,
-            agent_role: params.agent_role,
-            is_subagent: params.is_subagent,
-            node_id: params.node_id,
-            node_label: params.node_label,
-            target_id: params.target_id,
-            target_label: params.target_label,
-            cwd: params.cwd.replace('\\', "/"),
-            shell_kind: params.shell_kind,
-            command: redact_command(&params.raw_command),
-            command_summary: redact_command_summary(&params.raw_command),
-            matched_rule: params.matched_rule,
-            reason: params.reason,
-            hits: params.hits,
-        };
-
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.seq_by_id.insert(id.clone(), seq);
+        let seq = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return ApprovalOutcome::Denied {
+                    note: Some("审批队列状态异常，请稍后重试".to_string()),
+                };
+            };
+            if guard.pending.len() >= MAX_PENDING_APPROVALS {
+                return ApprovalOutcome::Denied {
+                    note: Some(format!(
+                        "待审批高危命令队列已满（上限 {MAX_PENDING_APPROVALS} 条），已拒绝本次请求；请先在客户端处理待审队列后重试。"
+                    )),
+                };
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let id = format!("appr-{seq}");
+            let view = PendingApprovalView {
+                id: id.clone(),
+                seq,
+                created_at_ms: now,
+                expires_at_ms,
+                remaining_ms: clamped_sec.saturating_mul(1_000),
+                tool_name: params.tool_name,
+                session_id: params.session_id,
+                sid: sid_short,
+                agent_role: params.agent_role,
+                is_subagent: params.is_subagent,
+                node_id: params.node_id,
+                node_label: params.node_label,
+                target_id: params.target_id,
+                target_label: params.target_label,
+                cwd: params.cwd.replace('\\', "/"),
+                shell_kind: params.shell_kind,
+                command: redact_command(&params.raw_command),
+                command_summary: redact_command_summary(&params.raw_command),
+                matched_rule: params.matched_rule,
+                reason: params.reason,
+                hits: params.hits,
+            };
+            guard.seq_by_id.insert(id, seq);
             guard.pending.insert(
                 seq,
                 PendingEntry {
@@ -293,7 +305,8 @@ impl ApprovalBroker {
                     tx,
                 },
             );
-        }
+            seq
+        };
 
         let mut cleanup = PendingCleanupGuard {
             broker: Arc::clone(self),
@@ -541,5 +554,74 @@ mod tests {
             segment: "rm -rf dist".into(),
         };
         assert!(!broker.has_scoped_grant("sid-11112222", "local", "D:/repo", &[rf_hit]));
+    }
+
+    #[tokio::test]
+    async fn approval_broker_rejects_21st_pending_request_when_queue_is_full() {
+        let broker = ApprovalBroker::new();
+        let make_params = |idx: usize| ApprovalCreateParams {
+            tool_name: "bash".into(),
+            session_id: format!("sid-{idx}"),
+            agent_role: None,
+            is_subagent: false,
+            node_id: "local".into(),
+            node_label: "本机主控".into(),
+            scope_key: "D:/repo".into(),
+            target_id: None,
+            target_label: None,
+            cwd: "D:/repo".into(),
+            shell_kind: "git-bash".into(),
+            raw_command: format!("rm temp-{idx}.tmp"),
+            matched_rule: "文件/目录删除 (rm)".into(),
+            reason: "测试队列上限".into(),
+            hits: vec![AskHit {
+                rule: "文件/目录删除 (rm)".into(),
+                grant_key: "builtin:rm".into(),
+                executable: "rm".into(),
+                why: "删除文件".into(),
+                segment: format!("rm temp-{idx}.tmp"),
+            }],
+        };
+
+        let mut waiters = Vec::with_capacity(MAX_PENDING_APPROVALS);
+        for idx in 0..MAX_PENDING_APPROVALS {
+            let b = Arc::clone(&broker);
+            let params = make_params(idx);
+            waiters.push(tokio::spawn(async move {
+                b.wait_for_approval(params, 30).await
+            }));
+        }
+
+        // 等待 20 条全部进入待审队列
+        for _ in 0..50 {
+            if broker.status_digest().pending_count == MAX_PENDING_APPROVALS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(broker.status_digest().pending_count, MAX_PENDING_APPROVALS);
+
+        // 第 21 条应被立即拒绝并返回清晰可读提示，队列长度保持 20
+        let overflow = broker.wait_for_approval(make_params(MAX_PENDING_APPROVALS), 30).await;
+        match overflow {
+            ApprovalOutcome::Denied { note: Some(msg) } => {
+                assert!(
+                    msg.contains(&MAX_PENDING_APPROVALS.to_string()) && msg.contains("队列已满"),
+                    "unexpected overflow rejection note: {msg}"
+                );
+            }
+            other => panic!("expected Denied with queue-full note, got {other:?}"),
+        }
+        assert_eq!(broker.status_digest().pending_count, MAX_PENDING_APPROVALS);
+
+        // 释放全部挂起请求，确保无泄漏
+        let (pending, _, _) = broker.list_snapshot();
+        for item in pending {
+            let _ = broker.decide(&item.id, ApprovalDecisionKind::Deny, None);
+        }
+        for handle in waiters {
+            let _ = handle.await;
+        }
+        assert_eq!(broker.status_digest().pending_count, 0);
     }
 }

@@ -115,8 +115,8 @@ export function Collapse({
   if (unmountOnExit && !mounted && !open) return null;
 
   return (
-    <div className={`vgo-collapse ${expanded ? "is-open" : ""} ${className}`.trim()}>
-      <div className={`vgo-collapse__inner ${innerClassName}`.trim()}>{children}</div>
+    <div className={`nx-collapse ${expanded ? "is-open" : ""} ${className}`.trim()}>
+      <div className={`nx-collapse__inner ${innerClassName}`.trim()}>{children}</div>
     </div>
   );
 }
@@ -166,7 +166,7 @@ export function TabStage<T extends string>({
     <div
       key={activeKey}
       data-tab-dir={dir}
-      className={`vgo-tab-stage ${className}`.trim()}
+      className={`nx-tab-stage ${className}`.trim()}
     >
       {children}
     </div>
@@ -194,9 +194,9 @@ export function TabKeepAlivePanel({
   useLayoutEffect(() => {
     if (active && !wasActiveRef.current && panelRef.current) {
       const el = panelRef.current;
-      el.classList.remove("vgo-tab-stage");
+      el.classList.remove("nx-tab-stage");
       void el.offsetWidth;
-      el.classList.add("vgo-tab-stage");
+      el.classList.add("nx-tab-stage");
     }
     wasActiveRef.current = active;
   }, [active]);
@@ -206,7 +206,7 @@ export function TabKeepAlivePanel({
       ref={panelRef}
       data-tab-dir={dir}
       aria-hidden={!active || undefined}
-      className={`vgo-tab-stage ${className}`.trim()}
+      className={`nx-tab-stage ${className}`.trim()}
       style={active ? undefined : { display: "none" }}
     >
       {children}
@@ -252,21 +252,21 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toastNode = (
-    <div className="vgo-toast-stack" aria-live="polite">
+    <div className="nx-toast-stack" aria-live="polite">
       {items.map((item) => (
         <div
           key={item.id}
-          className={`vgo-toast ${item.leaving ? "is-leaving" : ""}`.trim()}
+          className={`nx-toast ${item.leaving ? "is-leaving" : ""}`.trim()}
         >
           <span
-            className="vgo-status__dot"
+            className="nx-status__dot"
             style={{
               background:
                 item.tone === "error"
-                  ? "var(--vgo-status-error)"
+                  ? "var(--nx-status-error)"
                   : item.tone === "success"
-                    ? "var(--vgo-status-success)"
-                    : "var(--vgo-status-info)",
+                    ? "var(--nx-status-success)"
+                    : "var(--nx-status-info)",
             }}
           />
           <span>{item.text}</span>
@@ -334,15 +334,15 @@ export function CopyButton({
       size={size}
       variant={variant}
       disabled={disabled || !text}
-      className={`vgo-copy-btn ${copied ? "is-copied" : ""} ${className}`.trim()}
+      className={`nx-copy-btn ${copied ? "is-copied" : ""} ${className}`.trim()}
       onClick={handleCopy}
     >
-      <span className="vgo-copy-btn__stack">
-        <span className="vgo-copy-btn__sizer" aria-hidden="true">
+      <span className="nx-copy-btn__stack">
+        <span className="nx-copy-btn__sizer" aria-hidden="true">
           <IconCopy size={14} />
           <span>{label.length >= copiedLabel.length ? label : copiedLabel}</span>
         </span>
-        <span className="vgo-copy-btn__live">
+        <span className="nx-copy-btn__live">
           {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
           <span>{copied ? copiedLabel : label}</span>
         </span>
@@ -409,7 +409,7 @@ export function Modal({
   return createPortal(
     <div
       data-state={state}
-      className="vgo-modal-backdrop"
+      className="nx-modal-backdrop"
       style={zIndex !== undefined ? { zIndex } : undefined}
       onMouseDown={(e) => {
         mouseDownOnBackdropRef.current = e.target === e.currentTarget;

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use crate::config::{
     UpstreamConfig, UpstreamMediaConfig, UpstreamTransport, save_config_to_path,
-    validate_upstream_id,
+    validate_upstream_headers, validate_upstream_id, validate_upstream_media,
+    validate_upstream_url,
 };
 
 use super::{PanelDeps, collect_config_secrets};
@@ -63,21 +64,12 @@ pub(super) async fn handle_upstreams_route(
 
             let existing = cfg.upstreams.get(id).cloned();
             let url_str = match body_map.get("url") {
-                Some(Value::String(u)) => {
-                    let t = u.trim();
-                    if t.is_empty() {
-                        return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "url 不能为空" }));
+                Some(Value::String(u)) => match validate_upstream_url(u) {
+                    Ok(valid) => valid,
+                    Err(e) => {
+                        return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
                     }
-                    match url::Url::parse(t) {
-                        Ok(p) if p.scheme() == "http" || p.scheme() == "https" => t.to_string(),
-                        _ => {
-                            return panel_json(
-                                StatusCode::BAD_REQUEST,
-                                &json!({ "error": "上游 MCP url 必须是合法的 http:// 或 https:// 地址" }),
-                            );
-                        }
-                    }
-                }
+                },
                 None if !is_create => existing.as_ref().map(|e| e.url.clone()).unwrap_or_default(),
                 _ => {
                     return panel_json(
@@ -101,11 +93,16 @@ pub(super) async fn handle_upstreams_route(
                 Some(Value::String(s)) if s.trim() == "streamable-http" => {
                     UpstreamTransport::StreamableHttp
                 }
-                Some(Value::String(s)) if s.trim() == "sse" => UpstreamTransport::Sse,
+                Some(Value::String(s)) if s.trim() == "sse" => {
+                    return panel_json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "按 ADR-0017 仅支持 streamable-http 传输，不再支持已废弃的 sse" }),
+                    );
+                }
                 _ => {
                     return panel_json(
                         StatusCode::BAD_REQUEST,
-                        &json!({ "error": "transport 只支持 streamable-http 或 sse" }),
+                        &json!({ "error": "transport 仅支持 streamable-http" }),
                     );
                 }
             };
@@ -134,7 +131,12 @@ pub(super) async fn handle_upstreams_route(
                                         merged_headers.insert(k_trim.to_string(), sv.clone());
                                     }
                                 }
-                                _ => {}
+                                _ => {
+                                    return panel_json(
+                                        StatusCode::BAD_REQUEST,
+                                        &json!({ "error": format!("headers.{k_trim} 必须是字符串或 null") }),
+                                    );
+                                }
                             }
                         }
                     }
@@ -145,6 +147,9 @@ pub(super) async fn handle_upstreams_route(
                         );
                     }
                 }
+            }
+            if let Err(e) = validate_upstream_headers(&merged_headers) {
+                return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
             }
 
             let timeout_ms = match body_map.get("timeoutMs") {
@@ -176,9 +181,17 @@ pub(super) async fn handle_upstreams_route(
                 }
             };
 
-            let prefix = match parse_opt_str("prefix", existing.as_ref().and_then(|e| e.prefix.clone())) {
-                Ok(v) => v,
-                Err(r) => return r,
+            // prefix 语义：省略保持原值；null 恢复默认（使用上游 ID）；"" 显式免前缀；非空字符串为自定义前缀
+            let prefix = match body_map.get("prefix") {
+                None => existing.as_ref().and_then(|e| e.prefix.clone()),
+                Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.trim().to_string()),
+                _ => {
+                    return panel_json(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "prefix 必须是字符串或 null" }),
+                    );
+                }
             };
             let description_hint = match parse_opt_str(
                 "descriptionHint",
@@ -407,20 +420,14 @@ pub(super) async fn handle_upstreams_route(
                 &json!({ "error": "maxTotalMb 必须是正整数（1-512）" }),
             );
         };
-        if !(1..=40).contains(&max_image_mb) || !(1..=512).contains(&max_total_mb) || max_total_mb < max_image_mb {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": "媒体缓存上限超出范围（maxImageMb 1..40，maxTotalMb >= maxImageMb 且 <= 512）" }),
-            );
-        }
         let max_text_kb = match body_map.get("maxTextKb") {
             None | Some(Value::Null) => Some(64),
             Some(v) => match v.as_u64() {
-                Some(kb) if (4..=1024).contains(&kb) => Some(kb),
-                _ => {
+                Some(kb) => Some(kb),
+                None => {
                     return panel_json(
                         StatusCode::BAD_REQUEST,
-                        &json!({ "error": "maxTextKb 必须在 4..1024 之间" }),
+                        &json!({ "error": "maxTextKb 必须是正整数（4..=1024）" }),
                     );
                 }
             },
@@ -430,6 +437,9 @@ pub(super) async fn handle_upstreams_route(
             max_total_mb,
             max_text_kb,
         };
+        if let Err(e) = validate_upstream_media(&next_media) {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+        }
         deps.media_store.update_limits(
             next_media.resolved_max_image_bytes(),
             next_media.resolved_max_total_bytes(),

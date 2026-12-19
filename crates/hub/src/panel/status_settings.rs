@@ -13,9 +13,11 @@ use crate::config::{
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
 
-use super::guards::{get_query_param, panel_json, parse_query_params, parse_write_json};
+use super::guards::{
+    get_query_param, is_remote_authenticated, panel_json, parse_query_params, parse_write_json,
+};
 use super::history_queries_api::handle_tool_calls_query;
-use super::{PanelDeps, collect_config_secrets};
+use super::{PanelDeps, collect_config_secrets, collect_effective_secrets};
 
 pub(super) async fn handle_status_settings_route(
     deps: &Arc<PanelDeps>,
@@ -34,7 +36,7 @@ pub(super) async fn handle_status_settings_route(
     if method == Method::GET && pathname == "/api/hotswap" {
         let (token, secrets) = {
             let cfg = deps.config.read().await;
-            (cfg.token.clone(), collect_config_secrets(&cfg))
+            (cfg.token.clone(), collect_effective_secrets(&cfg, &deps.logs))
         };
         let log_dir = deps.log_dir.clone();
         let mut last = tokio::task::spawn_blocking(move || read_last_hotswap(&log_dir, &token))
@@ -109,7 +111,7 @@ pub(super) async fn handle_status_settings_route(
         let q = get_query_param(&params, "q");
         let secrets = {
             let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
+            collect_effective_secrets(&cfg, &deps.logs)
         };
         let out = deps.logs.query_ext(level, sids_opt, q, after_seq, limit);
         let lines: Vec<String> = out
@@ -140,6 +142,27 @@ pub(super) async fn handle_status_settings_route(
             Ok(m) => m,
             Err(r) => return r,
         };
+
+        if is_remote_authenticated() {
+            const LOCKED_REMOTE_FIELDS: &[&str] = &[
+                "commandPolicy",
+                "ingressMode",
+                "shell",
+                "token",
+                "remoteAdminToken",
+            ];
+            if let Some(field) = LOCKED_REMOTE_FIELDS
+                .iter()
+                .find(|&&k| body_map.contains_key(k))
+            {
+                return panel_json(
+                    StatusCode::FORBIDDEN,
+                    &json!({
+                        "error": format!("远程管理模式禁止修改安全策略字段（{field}），请在本机面板操作")
+                    }),
+                );
+            }
+        }
 
         let mut next_shell: Option<String> = None;
         let mut next_max_out: Option<u64> = None;
@@ -332,6 +355,7 @@ pub(super) async fn handle_status_settings_route(
                 );
             }
             let secrets = collect_config_secrets(&candidate);
+            let pinned_remote = candidate.remote_admin_token.clone();
             let log_level = candidate.log_level;
             let log_fields = [
                 ("shell", json!(candidate.shell)),
@@ -349,6 +373,9 @@ pub(super) async fn handle_status_settings_route(
                 deps.sessions.set_retention_days(days);
             }
             deps.logs.update_config(log_level, secrets);
+            if let Some(rat) = pinned_remote {
+                deps.logs.add_pinned_secret(rat);
+            }
             deps.logs.info("panel.settings", &log_fields);
         }
 

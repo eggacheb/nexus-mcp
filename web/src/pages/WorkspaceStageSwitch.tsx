@@ -281,7 +281,7 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
   }
 
   return (
-    <main className={`vgo-inset-stage ${p.isFixedViewportStage ? "is-fixed" : ""}`.trim()}>
+    <main className={`nx-inset-stage ${p.isFixedViewportStage ? "is-fixed" : ""}`.trim()}>
       {content}
     </main>
   );

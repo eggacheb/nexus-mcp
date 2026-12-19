@@ -133,8 +133,8 @@ export function WorkspaceModals({
             if (!webLinkModal.saving) void onSaveWebLink();
           }}
         >
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="web-link-url-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="web-link-url-input">
               网页对话地址（支持 Gemini / ChatGPT / Claude 或任意网页会话链接）
             </label>
             <TextInput
@@ -147,8 +147,8 @@ export function WorkspaceModals({
               placeholder="https://gemini.google.com/app/..."
             />
           </div>
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="web-link-id-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="web-link-id-input">
               网页会话短 ID（可选，留空将从链接自动提取）
             </label>
             <TextInput
@@ -185,8 +185,8 @@ export function WorkspaceModals({
             void onSaveRename();
           }}
         >
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="rename-session-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="rename-session-input">
               会话名称
             </label>
             <TextInput
@@ -236,8 +236,8 @@ export function WorkspaceModals({
           }}
         >
           {(remoteNodes.length > 0 || projectModal.nodeId !== "local") && (
-            <div className="vgo-field">
-              <label className="vgo-field-label">所在设备节点</label>
+            <div className="nx-field">
+              <label className="nx-field-label">所在设备节点</label>
               <Select
                 value={projectModal.nodeId}
                 onChange={(nextNodeId) =>
@@ -267,8 +267,8 @@ export function WorkspaceModals({
             </div>
           )}
 
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="project-path-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="project-path-input">
               {projectModal.nodeId === "local" ? "本地目录路径" : "远端节点目录路径"}
             </label>
             <div className="nx-row" style={{ flexWrap: "nowrap" }}>
@@ -290,8 +290,8 @@ export function WorkspaceModals({
             </div>
           </div>
 
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="project-label-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="project-label-input">
               项目名称（可选）
             </label>
             <TextInput

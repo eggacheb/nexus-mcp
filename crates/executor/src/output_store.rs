@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::head_tail_buffer::{HeadTailBuffer, format_output_omission_marker};
@@ -28,7 +28,7 @@ pub const MAX_OUTPUT_FILES: usize = 50;
 const MIN_SPILL_PROTECT_AGE: Duration = Duration::from_secs(5);
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(1);
-static OVERRIDE_OUTPUT_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static OVERRIDE_OUTPUT_DIR: RwLock<Option<Option<PathBuf>>> = RwLock::new(None);
 static LIVE_SPILL_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn live_spill_paths() -> &'static Mutex<HashSet<String>> {
@@ -101,15 +101,24 @@ impl Drop for LiveSpillGuard {
     }
 }
 
-/// 进程内模式显式注入落盘目录（避开 Rust 2024 `unsafe env::set_var`），并立即执行一次启动过期文件清理。
+/// 进程内模式显式注入或更新落盘目录（避开 Rust 2024 `unsafe env::set_var` 与 `OnceLock` 初始化顺序锁死），
+/// 并立即执行一次启动过期文件清理。
 pub fn init_output_dir(dir: Option<PathBuf>) {
-    let _ = OVERRIDE_OUTPUT_DIR.set(dir);
+    let mut guard = OVERRIDE_OUTPUT_DIR
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(dir);
+    drop(guard);
     startup_cleanup();
 }
 
 /// 读取常驻执行器配置的落盘目录；优先取 `init_output_dir` 注入值，否则读取 `NEXUS_OUTPUT_DIR`。
 pub fn configured_output_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = OVERRIDE_OUTPUT_DIR.get() {
+    if let Some(override_dir) = OVERRIDE_OUTPUT_DIR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         return override_dir.clone();
     }
     let raw = std::env::var_os(OUTPUT_DIR_ENV)?;

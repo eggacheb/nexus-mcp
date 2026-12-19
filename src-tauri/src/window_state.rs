@@ -274,8 +274,10 @@ pub fn ensure_main_window(
         .always_on_top(persisted.always_on_top)
         .visible(!start_minimized)
         .focused(!start_minimized)
-        .background_color(Color(0xf4, 0xf5, 0xf8, 0xff))
-        .additional_browser_args(crate::state::BROWSER_ARGS);
+        .background_color(Color(0xf4, 0xf5, 0xf8, 0xff));
+
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args(crate::state::BROWSER_ARGS);
 
     let builder = match (persisted.x, persisted.y) {
         (Some(x), Some(y)) => builder.position(f64::from(x), f64::from(y)),

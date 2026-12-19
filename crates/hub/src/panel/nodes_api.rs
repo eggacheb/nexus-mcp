@@ -10,7 +10,8 @@ use crate::node_hub::detect_lan_ipv4_urls;
 
 use super::PanelDeps;
 use super::guards::{
-    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json,
+    check_unsafe_origin, decode_path_segment, is_remote_authenticated, panel_json,
+    parse_write_json, reject_if_remote, validate_safe_directory_path,
 };
 
 pub(super) async fn handle_nodes_route(
@@ -67,6 +68,9 @@ pub(super) async fn handle_nodes_route(
         && let Some(rest) = pathname.strip_prefix("/api/nodes/knocks/")
         && let Some(raw_id) = rest.strip_suffix("/approve")
     {
+        if let Err(r) = reject_if_remote("批准局域网敲门设备接入") {
+            return r;
+        }
         let _body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -122,6 +126,14 @@ pub(super) async fn handle_nodes_route(
         let Some(node_id) = decode_path_segment(raw_id) else {
             return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
         };
+        if is_remote_authenticated()
+            && (body_map.contains_key("grants") || body_map.contains_key("restricted"))
+        {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "远程管理模式禁止修改工作节点目录白名单或限制开关，请在本机面板操作" }),
+            );
+        }
         let label = body_map
             .get("label")
             .and_then(Value::as_str)
@@ -132,29 +144,15 @@ pub(super) async fn handle_nodes_route(
             Some(v) => match serde_json::from_value::<Vec<PathGrant>>(v.clone()) {
                 Ok(mut list) => {
                     for g in &mut list {
-                        let mut p = g.path.trim().replace('\\', "/");
-                        if p.len() == 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.ends_with(':') {
-                            p.push('/');
+                        match validate_safe_directory_path(&g.path, false) {
+                            Ok(clean) => g.path = clean,
+                            Err(e) => {
+                                return panel_json(
+                                    StatusCode::BAD_REQUEST,
+                                    &json!({ "error": format!("节点白名单路径非法: {e}") }),
+                                );
+                            }
                         }
-                        let b = p.as_bytes();
-                        let is_abs = p.starts_with('/')
-                            || p.starts_with("//")
-                            || (b.len() >= 3
-                                && b[0].is_ascii_alphabetic()
-                                && b[1] == b':'
-                                && b[2] == b'/');
-                        if !is_abs {
-                            return panel_json(
-                                StatusCode::BAD_REQUEST,
-                                &json!({
-                                    "error": format!(
-                                        "节点白名单路径必须是绝对路径（如 D:/Projects 或 /Users/name/work），收到 {:?}",
-                                        g.path
-                                    )
-                                }),
-                            );
-                        }
-                        g.path = p;
                     }
                     Some(list)
                 }
@@ -205,10 +203,14 @@ pub(super) async fn handle_nodes_route(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let bypass_grants = body_map
-            .get("bypassGrants")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let bypass_grants = if is_remote_authenticated() {
+            false
+        } else {
+            body_map
+                .get("bypassGrants")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
         return match deps.router.browse_dir(&node_id, path_opt, bypass_grants).await {
             Ok(resp) => panel_json(StatusCode::OK, &resp),
             Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
@@ -224,14 +226,10 @@ pub(super) async fn handle_nodes_route(
             return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
         };
         return match deps.node_hub.remove_node(&node_id).await {
-            Ok(true) => {
-                // 同步清理引用了已删除节点的目标？不主动静默删用户项目，只通知列表刷新
-                let _ = deps.targets_list_vec().await;
-                panel_json(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "removed": true, "id": node_id }),
-                )
-            }
+            Ok(true) => panel_json(
+                StatusCode::OK,
+                &json!({ "ok": true, "removed": true, "id": node_id }),
+            ),
             Ok(false) => panel_json(
                 StatusCode::NOT_FOUND,
                 &json!({ "error": format!("设备节点不存在: {node_id}") }),

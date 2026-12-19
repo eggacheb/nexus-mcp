@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use nexus_executor::wire::{HubToNodeFrame, NodeToHubFrame};
@@ -18,6 +20,56 @@ use crate::pairing::{
 use crate::rpc_dispatch::{dispatch_exec_frame, dispatch_fs_browse_frame, dispatch_stream_open_frame};
 
 const LANE_CONCURRENCY: usize = 16;
+pub(super) const OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// 有界出站帧通道包装：固定容量 256；队满时判定 WS 写侧卡死，立刻触发 `stall_tx` 通知主循环断开并取消在途请求。
+#[derive(Clone)]
+pub(super) struct BoundedOutTx {
+    tx: mpsc::Sender<NodeToHubFrame>,
+    stall_tx: watch::Sender<bool>,
+}
+
+impl BoundedOutTx {
+    pub(super) fn new(tx: mpsc::Sender<NodeToHubFrame>, stall_tx: watch::Sender<bool>) -> Self {
+        Self { tx, stall_tx }
+    }
+
+    pub(super) fn try_send(&self, frame: NodeToHubFrame) -> bool {
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                eprintln!(
+                    "[nexus-node] WS 出站队列已满（容量 {OUTBOUND_QUEUE_CAPACITY}），判定连接卡死并触发主动断开重连"
+                );
+                let _ = self.stall_tx.send(true);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+/// 为重连退避时间施加 ±25% 随机抖动（`unit_sample ∈ [0.0, 1.0]` 映射至 `[0.75, 1.25]`）。
+pub(super) fn apply_backoff_jitter(base_ms: u64, unit_sample: f64) -> u64 {
+    let clamped = unit_sample.clamp(0.0, 1.0);
+    let factor = 0.75 + clamped * 0.50;
+    ((base_ms as f64) * factor).round().max(1.0) as u64
+}
+
+fn next_jitter_unit_sample() -> f64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u64(nanos);
+    hasher.write_u32(std::process::id());
+    let bits = hasher.finish();
+    (bits as f64) / (u64::MAX as f64)
+}
 
 pub struct NodeAgentOptions {
     pub credentials: NodeCredentials,
@@ -188,8 +240,9 @@ pub async fn run_node_agent(
         if connected_healthy {
             backoff_ms = 1_000;
         }
+        let wait_ms = apply_backoff_jitter(backoff_ms, next_jitter_unit_sample());
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     nexus_executor::kill_all_running_jobs();
@@ -225,7 +278,9 @@ async fn run_single_ws_session(
     };
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToHubFrame>();
+    let (out_tx_inner, mut out_rx) = mpsc::channel::<NodeToHubFrame>(OUTBOUND_QUEUE_CAPACITY);
+    let (stall_tx, mut stall_rx) = watch::channel(false);
+    let out_tx = BoundedOutTx::new(out_tx_inner, stall_tx);
 
     let hello = NodeToHubFrame::Hello {
         node_id: state.creds.node_id.clone(),
@@ -236,7 +291,9 @@ async fn run_single_ws_session(
         shell: detect_default_shell_label().to_string(),
         active_jobs: state.active_execs.load(Ordering::Relaxed),
     };
-    let _ = out_tx.send(hello);
+    if !out_tx.try_send(hello) {
+        return false;
+    }
 
     let inflight_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -266,6 +323,9 @@ async fn run_single_ws_session(
                     break;
                 }
             }
+            _ = stall_rx.wait_for(|&stalled| stalled) => {
+                break;
+            }
             timed_msg = tokio::time::timeout(idle_limit, ws_source.next()) => {
                 let Ok(Some(Ok(msg))) = timed_msg else {
                     break;
@@ -284,10 +344,12 @@ async fn run_single_ws_session(
                                 state.update_synced_policy(restricted, &grants);
                             }
                             HubToNodeFrame::Ping { ts } => {
-                                let _ = out_tx.send(NodeToHubFrame::Pong {
+                                if !out_tx.try_send(NodeToHubFrame::Pong {
                                     ts,
                                     active_jobs: state.active_execs.load(Ordering::Relaxed),
-                                });
+                                }) {
+                                    break;
+                                }
                             }
                             HubToNodeFrame::Cancel { req_id } => {
                                 if let Ok(map) = inflight_cancels.lock()
@@ -353,8 +415,20 @@ async fn run_single_ws_session(
         }
         map.clear();
     }
+    let stalled = *stall_rx.borrow();
     drop(out_tx);
-    let _ = writer_handle.await;
+    if stalled {
+        // 写侧已卡死（出站队列满），直接中止 writer 立即进入自动重连
+        writer_handle.abort();
+    } else {
+        let abort_handle = writer_handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), writer_handle)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+        }
+    }
     received_ack
 }
 
@@ -467,5 +541,49 @@ mod tests {
         assert!(ro_pol.verify_access(&other_str, None, false).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bounded_outbound_queue_signals_stall_at_capacity_256() {
+        let (tx_inner, _rx) = mpsc::channel::<NodeToHubFrame>(OUTBOUND_QUEUE_CAPACITY);
+        let (stall_tx, stall_rx) = watch::channel(false);
+        let out_tx = BoundedOutTx::new(tx_inner, stall_tx);
+
+        for i in 0..OUTBOUND_QUEUE_CAPACITY {
+            assert!(
+                out_tx.try_send(NodeToHubFrame::Pong {
+                    ts: i as u64,
+                    active_jobs: 0
+                }),
+                "第 {i} 帧应顺利入队"
+            );
+            assert!(!*stall_rx.borrow());
+        }
+
+        // 第 257 帧队满：应返回 false 并触发 stall_rx=true（断开连接并取消在途请求）
+        assert!(!out_tx.try_send(NodeToHubFrame::Pong {
+            ts: 999,
+            active_jobs: 0
+        }));
+        assert!(*stall_rx.borrow(), "出站队满后必须触发 stall 信号");
+    }
+
+    #[test]
+    fn reconnect_backoff_jitter_stays_within_plus_minus_25_percent() {
+        for base in [1_000u64, 2_000, 4_000, 8_000, 15_000] {
+            let min_val = apply_backoff_jitter(base, 0.0);
+            let mid_val = apply_backoff_jitter(base, 0.5);
+            let max_val = apply_backoff_jitter(base, 1.0);
+            assert_eq!(min_val, (base * 3) / 4);
+            assert_eq!(mid_val, base);
+            assert_eq!(max_val, (base * 5) / 4);
+            for _ in 0..32 {
+                let sample = apply_backoff_jitter(base, next_jitter_unit_sample());
+                assert!(
+                    (min_val..=max_val).contains(&sample),
+                    "jitter {sample} 超出 [{min_val}, {max_val}]"
+                );
+            }
+        }
     }
 }

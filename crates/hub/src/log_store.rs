@@ -4,11 +4,10 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,55 +47,8 @@ pub struct LogStore {
     inner: Mutex<LoggerInner>,
 }
 
-fn secret_patterns() -> &'static (Regex, Regex, Regex, Regex, Regex) {
-    static PATS: OnceLock<(Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
-    PATS.get_or_init(|| {
-        let bearer_re = Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+").unwrap();
-        let token_prefix_re = Regex::new(
-            r"(?:nexus_(?:at|rt|secret|code|node)_|nxp1_|nxn_|nxs_|nxprobe_|ps_|ksec_)[A-Za-z0-9._~+/=-]+",
-        )
-        .unwrap();
-        let media_link_re = Regex::new(r"/media/[A-Za-z0-9_-]{16,}").unwrap();
-        let kv_secret_re = Regex::new(
-            r#"(?i)\b([A-Za-z0-9_]*?(?:TOKEN|PASSWORD|SECRET|API_KEY))\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'&;]+)"#,
-        )
-        .unwrap();
-        let auth_word_re = Regex::new(r"(?i)authorization").unwrap();
-        (
-            bearer_re,
-            token_prefix_re,
-            media_link_re,
-            kv_secret_re,
-            auth_word_re,
-        )
-    })
-}
-
 pub fn redact_with_secrets(raw: &str, secrets: &[String]) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let mut out = raw.to_string();
-    if !secrets.is_empty() {
-        let mut sorted: Vec<&str> = secrets
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .collect();
-        sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for sec in sorted {
-            if out.contains(sec) {
-                out = out.replace(sec, "***");
-            }
-        }
-    }
-    let (bearer_re, token_prefix_re, media_link_re, kv_secret_re, auth_word_re) = secret_patterns();
-    out = bearer_re.replace_all(&out, "Bearer ***").into_owned();
-    out = token_prefix_re.replace_all(&out, "***").into_owned();
-    out = media_link_re.replace_all(&out, "/media/***").into_owned();
-    out = kv_secret_re.replace_all(&out, "$1=***").into_owned();
-    out = auth_word_re.replace_all(&out, "auth-hdr").into_owned();
-    out
+    nexus_executor::redact_text_with_secrets(raw, secrets)
 }
 
 pub fn redact_single(raw: &str, secret: &str) -> String {
@@ -221,6 +173,14 @@ impl LogStore {
         {
             guard.pinned_secrets.push(secret);
         }
+    }
+
+    /// 返回当前生效的全部脱敏密钥快照（配置密钥 + 持久固定的 `local_panel_token` / `remoteAdminToken`）。
+    pub fn effective_secrets(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|g| g.effective_secrets())
+            .unwrap_or_default()
     }
 
     pub fn redact(&self, raw: &str) -> String {

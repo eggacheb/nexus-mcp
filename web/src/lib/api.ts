@@ -208,6 +208,8 @@ export interface StatusPayload {
   pendingApprovalLatestSeq?: number;
   pendingApprovalSummary?: string;
   pendingApprovalRule?: string;
+  remoteAdminMode?: boolean;
+  oauthRecoveryWarning?: string | null;
 }
 
 export interface NodeGrantItem {
@@ -282,6 +284,7 @@ export interface CredentialsPayload {
   url: string;
   publicUrl: string;
   token: string;
+  tokenHidden?: boolean;
   tunnelMode: string;
   ephemeral: boolean;
   oauth: { url: string; available: boolean };

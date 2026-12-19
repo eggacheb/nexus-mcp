@@ -76,7 +76,7 @@ export function DashboardPage({
 
   return (
     <div className="st-page-container">
-      {/* 1. study 3.0 静止锁高 64px 顶部工具条（与左侧 64px 品牌区水平对齐，切页不跳动） */}
+      {/* 1. Nexus UI 静止锁高 64px 顶部工具条（与左侧 64px 品牌区水平对齐，切页不跳动） */}
       <PageHead
         meta={
           <>
@@ -141,7 +141,7 @@ export function DashboardPage({
 
       {/* 下方内容舞台独立轻滑淡入 */}
       <div className="st-stage-body st-stage-in">
-        {/* 2. study 3.0 一体式细线四格统计条 (.st-stat-strip) */}
+        {/* 2. Nexus UI 一体式细线四格统计条 (.st-stat-strip) */}
         <StatStrip>
           <StatItem
             label="活跃会话"
@@ -181,7 +181,7 @@ export function DashboardPage({
           />
         </StatStrip>
 
-        {/* 3. study 3.0 十二栅格 7 + 5 双栏明细卡 */}
+        {/* 3. Nexus UI 十二栅格 7 + 5 双栏明细卡 */}
         <div className="st-dash-grid">
           <Card className="st-dash-grid__main">
             <CardHead

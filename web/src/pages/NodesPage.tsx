@@ -41,6 +41,7 @@ export function NodesPage({
   onFusedChange?: (fused: boolean) => void;
 }) {
   const toast = useToast();
+  const isRemoteMode = Boolean(status?.remoteAdminMode);
   const [snapshot, setSnapshot] = useState<NodesSnapshot>({
     nodes: [],
     knocks: [],
@@ -170,11 +171,11 @@ export function NodesPage({
     >
       {active &&
         headMetaSlot &&
-        createPortal(<div className="nx-row vgo-fade-in">{headMetaContent}</div>, headMetaSlot)}
+        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
       {active &&
         headActionsSlot &&
         createPortal(
-          <div className="nx-row vgo-fade-in">{headActionsContent}</div>,
+          <div className="nx-row nx-fade-in">{headActionsContent}</div>,
           headActionsSlot
         )}
 
@@ -220,11 +221,12 @@ export function NodesPage({
               <Button
                 size="xs"
                 variant="primary"
-                disabled={busy}
+                disabled={busy || isRemoteMode}
+                title={isRemoteMode ? "远程管理模式禁止批准局域网敲门接入，请在本机面板操作" : undefined}
                 onClick={() => void handleApproveKnock(k)}
               >
                 <IconCheck size={14} />
-                允许接入
+                {isRemoteMode ? "仅限本机批准" : "允许接入"}
               </Button>
             </div>
           </div>
@@ -336,7 +338,7 @@ export function NodesPage({
                         <Button
                           size="xs"
                           variant="ghost"
-                          className="vgo-btn--hover-danger"
+                          className="nx-btn--hover-danger"
                           title="移除此节点"
                           onClick={() => setDeleteNode(node)}
                         >
@@ -371,6 +373,7 @@ export function NodesPage({
 
       <EditNodeGrantsModal
         node={editingNode}
+        remoteMode={isRemoteMode}
         onClose={() => setEditingNode(null)}
         onSaved={() => loadNodes(true)}
       />

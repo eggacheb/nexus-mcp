@@ -1,9 +1,9 @@
 /* ============================================================================
- * study feat/3.0 Universal Page Blocks (_blocks.scss port)
+ * Nexus UI Universal Page Blocks (_blocks.scss port)
  * ============================================================================ */
 
 .st-page-container,
-.vgo-container,
+.nx-container,
 .st-stage-body {
   width: 100%;
   display: flex;
@@ -20,12 +20,12 @@
   justify-content: space-between;
   gap: 10px 16px;
   min-height: 64px;
-  transition: border-radius 240ms var(--vgo-ease-glide), box-shadow 240ms var(--vgo-ease-glide);
+  transition: border-radius 240ms var(--nx-ease-glide), box-shadow 240ms var(--nx-ease-glide);
   padding: 11px 20px;
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-glass-border);
-  border-radius: var(--vgo-radius-lg);
-  box-shadow: var(--vgo-shadow);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-glass-border);
+  border-radius: var(--nx-radius-lg);
+  box-shadow: var(--nx-shadow);
   flex-shrink: 0;
 }
 
@@ -37,7 +37,7 @@
   flex-wrap: nowrap;
   gap: 12px;
   font-size: var(--fs-body);
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   overflow: hidden;
 }
 
@@ -49,7 +49,7 @@
 
 .st-page-head__meta strong {
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-variant-numeric: tabular-nums;
 }
 
@@ -57,7 +57,7 @@
   margin: 0;
   font-size: 16px;
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
@@ -87,17 +87,17 @@
 
 .st-page-head + .st-table-card,
 .st-table-card.is-fused-top {
-  border-top-color: var(--vgo-border);
+  border-top-color: var(--nx-border);
   border-top-left-radius: 0;
   border-top-right-radius: 0;
 }
 
 /* 2. Solid Surface Cards (.app-card) & Clean Typography Titles (.st-card-title) */
 .app-card {
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-glass-border);
-  border-radius: var(--vgo-radius-lg);
-  box-shadow: var(--vgo-shadow);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-glass-border);
+  border-radius: var(--nx-radius-lg);
+  box-shadow: var(--nx-shadow);
   padding: 20px 24px;
 }
 
@@ -111,7 +111,7 @@
 }
 
 .st-card-title,
-.vgo-card-head {
+.nx-card-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -120,27 +120,27 @@
 }
 
 .app-card--tile .st-card-title:last-child,
-.app-card--tile .vgo-card-head:last-child {
+.app-card--tile .nx-card-head:last-child {
   margin-bottom: 0;
 }
 
 .st-card-title__text,
-.vgo-card-head__title {
+.nx-card-head__title {
   margin: 0;
   font-size: var(--fs-heading);
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.35;
 }
 
 .st-card-title__meta {
   font-size: var(--fs-caption);
   font-weight: 400;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .st-card-title__tail,
-.vgo-card-head__trailing {
+.nx-card-head__trailing {
   margin-left: auto;
   display: flex;
   align-items: center;
@@ -148,13 +148,13 @@
   gap: 8px;
 }
 
-.vgo-accent-tile {
+.nx-accent-tile {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 30px;
   height: 30px;
-  border-radius: var(--vgo-radius-sm);
+  border-radius: var(--nx-radius-sm);
   flex-shrink: 0;
 }
 
@@ -172,7 +172,7 @@
   gap: 16px;
   min-height: 46px;
   padding: 9px 0;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .st-kv-row:first-child {
@@ -188,7 +188,7 @@
   flex: none;
   width: 112px;
   font-size: var(--fs-caption);
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .st-kv-v {
@@ -199,7 +199,7 @@
   flex-wrap: wrap;
   gap: 8px;
   font-size: var(--fs-body);
-  color: var(--vgo-text);
+  color: var(--nx-text);
   word-break: break-all;
   font-variant-numeric: tabular-nums;
 }
@@ -217,7 +217,7 @@
   justify-content: space-between;
   gap: 20px;
   padding: 13px 0;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .st-setting-row:first-child {
@@ -237,7 +237,7 @@
 .st-setting-row__title {
   font-size: var(--fs-body);
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -246,7 +246,7 @@
 .st-setting-row__desc {
   margin-top: 2px;
   font-size: var(--fs-caption);
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   line-height: 1.5;
 }
 
@@ -258,22 +258,22 @@
 }
 
 /* Legacy list classes aligned cleanly to study hairline rows */
-.vgo-list {
+.nx-list {
   display: flex;
   flex-direction: column;
 }
 
-.vgo-list-row {
+.nx-list-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   padding: 12px 0;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
   flex-wrap: wrap;
 }
 
-.vgo-list-row:last-child {
+.nx-list-row:last-child {
   border-bottom: none;
   padding-bottom: 2px;
 }
@@ -286,10 +286,10 @@
   flex-wrap: wrap;
   gap: 12px 16px;
   padding: 12px 20px;
-  border: 1px solid color-mix(in srgb, var(--vgo-warning) 26%, transparent);
-  border-radius: var(--vgo-radius-lg);
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  border: 1px solid color-mix(in srgb, var(--nx-warning) 26%, transparent);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   font-size: var(--fs-body);
 }
 

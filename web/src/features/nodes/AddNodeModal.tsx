@@ -196,8 +196,8 @@ export function AddNodeModal({
       <TabStage activeKey={pairTab} order={PAIR_TAB_ORDER} className="nx-stack">
         {pairTab === "code" ? (
           <>
-            <div className="vgo-field">
-              <label className="vgo-field-label" htmlFor="pair-label-input">
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="pair-label-input">
                 预设设备备注名（可选）
               </label>
               <div className="nx-row" style={{ flexWrap: "nowrap" }}>
@@ -229,10 +229,10 @@ export function AddNodeModal({
               </div>
             </div>
 
-            <div className="vgo-field">
+            <div className="nx-field">
               <div className="nx-row-between">
                 <div className="nx-row" style={{ gap: 6 }}>
-                  <span className="vgo-field-label">
+                  <span className="nx-field-label">
                     {installOs === "windows" ? "PowerShell 一行安装命令" : "终端一行安装命令"}
                   </span>
                   <Badge tone="success">推荐</Badge>
@@ -250,8 +250,8 @@ export function AddNodeModal({
               </div>
               <pre
                 key={installOs}
-                className="st-code-block vgo-fade-in"
-                style={{ border: 0, background: "var(--vgo-surface2)" }}
+                className="st-code-block nx-fade-in"
+                style={{ border: 0, background: "var(--nx-surface2)" }}
               >
                 {pairLoading
                   ? "正在生成安装命令…"
@@ -317,9 +317,9 @@ export function AddNodeModal({
           </>
         ) : (
           <>
-            <div className="vgo-field">
+            <div className="nx-field">
               <div className="nx-row-between">
-                <span className="vgo-field-label">
+                <span className="nx-field-label">
                   {installOs === "windows" ? "PowerShell 局域网免码安装" : "终端局域网免码安装"}
                 </span>
                 <CopyButton
@@ -335,8 +335,8 @@ export function AddNodeModal({
               </div>
               <pre
                 key={installOs}
-                className="st-code-block vgo-fade-in"
-                style={{ border: 0, background: "var(--vgo-surface2)" }}
+                className="st-code-block nx-fade-in"
+                style={{ border: 0, background: "var(--nx-surface2)" }}
               >
                 {installOs === "windows"
                   ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`

@@ -115,6 +115,9 @@ pub(super) struct OAuthInner {
     pub(super) register_hits: HashMap<String, Vec<u64>>,
     pub(super) last_used_persisted_at: HashMap<String, u64>,
     pub(super) pairing_open_until: Option<u64>,
+    pub(super) forced_pairing_lock: bool,
+    pub(super) persist_blocked: bool,
+    pub(super) recovery_warning: Option<String>,
 }
 
 pub struct OAuthProvider {
@@ -125,11 +128,43 @@ pub struct OAuthProvider {
 
 impl OAuthProvider {
     pub fn new(store_path: PathBuf) -> Self {
+        let mut forced_pairing_lock = false;
+        let mut persist_blocked = false;
+        let mut recovery_warning = None;
         let store = if store_path.exists() {
-            fs::read_to_string(&store_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<OAuthStore>(&s).ok())
-                .unwrap_or_default()
+            match fs::read_to_string(&store_path)
+                .map_err(|e| format!("读取失败: {e}"))
+                .and_then(|s| serde_json::from_str::<OAuthStore>(&s).map_err(|e| format!("JSON 解析失败: {e}")))
+            {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    forced_pairing_lock = true;
+                    let ts = super::now_ms();
+                    let base_name = store_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "oauth-store.json".to_string());
+                    let mut backup_name = format!("{base_name}.corrupt.{ts}");
+                    let mut backup_path = store_path.with_file_name(&backup_name);
+                    if backup_path.exists() {
+                        backup_name = format!("{base_name}.corrupt.{ts}.{}", super::random_hex_16());
+                        backup_path = store_path.with_file_name(&backup_name);
+                    }
+                    let warn = match fs::rename(&store_path, &backup_path) {
+                        Ok(()) => format!(
+                            "oauth-store.json 损坏（{reason}），已备份至 {backup_name} 并以空库降级启动；配对锁已强制上锁，请人工修复或在本机面板主动开放配对窗口"
+                        ),
+                        Err(rename_err) => {
+                            persist_blocked = true;
+                            format!(
+                                "oauth-store.json 损坏（{reason}），备份至 {backup_name} 失败（{rename_err}），已禁止覆盖原文件并以空库降级启动，配对锁已强制上锁"
+                            )
+                        }
+                    };
+                    recovery_warning = Some(warn);
+                    OAuthStore::default()
+                }
+            }
         } else {
             OAuthStore::default()
         };
@@ -150,11 +185,24 @@ impl OAuthProvider {
                 register_hits: HashMap::new(),
                 last_used_persisted_at: HashMap::new(),
                 pairing_open_until: None,
+                forced_pairing_lock,
+                persist_blocked,
+                recovery_warning,
             }),
         }
     }
 
+    pub fn recovery_warning(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|s| s.recovery_warning.clone())
+    }
+
     pub(super) fn persist_locked(&self, state: &mut OAuthInner, now: u64) {
+        if state.persist_blocked {
+            return;
+        }
         state.store.access_tokens.retain(|_, v| v.exp > now);
         state.store.refresh_tokens.retain(|_, v| v.exp > now);
         state.codes.retain(|_, v| v.exp > now);

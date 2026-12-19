@@ -241,7 +241,7 @@ export function HistoryRetentionSection({
             <Button
               size="xs"
               variant="ghost"
-              className="vgo-btn--hover-danger"
+              className="nx-btn--hover-danger"
               disabled={busyAction !== null}
               onClick={() => setPendingDangerClear("archived_sessions")}
             >
@@ -250,7 +250,7 @@ export function HistoryRetentionSection({
             <Button
               size="xs"
               variant="ghost"
-              className="vgo-btn--hover-danger"
+              className="nx-btn--hover-danger"
               disabled={busyAction !== null}
               onClick={() => setPendingDangerClear("all")}
             >

@@ -68,6 +68,9 @@ impl OAuthProvider {
             return false;
         };
         Self::expire_window_locked(&mut state, now);
+        if state.forced_pairing_lock {
+            return state.pairing_open_until.is_some();
+        }
         let active_count = Self::active_client_ids_locked(&state, now).len();
         active_count == 0 || state.pairing_open_until.is_some()
     }
@@ -85,7 +88,7 @@ impl OAuthProvider {
         let authorized_clients = Self::active_client_ids_locked(&state, now).len();
         let open_until = state.pairing_open_until;
         PairingStatus {
-            locked: authorized_clients > 0 && open_until.is_none(),
+            locked: (authorized_clients > 0 || state.forced_pairing_lock) && open_until.is_none(),
             open_until,
             authorized_clients,
         }

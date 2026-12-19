@@ -847,6 +847,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -905,6 +906,7 @@ dependencies = [
  "nexus-executor",
  "nexus-hub",
  "nexus-node",
+ "reqwest",
  "serde_json",
  "tokio",
 ]

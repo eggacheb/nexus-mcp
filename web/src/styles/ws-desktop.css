@@ -1,5 +1,5 @@
 /* ============================================================================
- * Tauri 2 Frameless Rounded Desktop Chrome (study 3.0 + Scheme A Hairline UI)
+ * Tauri 2 Frameless Rounded Desktop Chrome (Nexus UI + Scheme A Hairline UI)
  * 1. .desktop-shell-frame & 1px zero-error top alignment between Sidebar & PageHead
  * 2. 34px translucent aurora titlebar (.dt-bar) + Pin / Win controls
  * 3. 8-way frameless resize handles (.dt-resize-handle)
@@ -12,7 +12,7 @@
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: var(--vgo-bg);
+  background: var(--nx-bg);
   overflow: hidden;
   position: relative;
 }
@@ -22,7 +22,7 @@ html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .desktop-shell-fr
   content: "";
   position: fixed;
   inset: 0;
-  border: 1px solid var(--vgo-glass-border);
+  border: 1px solid var(--nx-glass-border);
   border-radius: inherit;
   pointer-events: none;
   z-index: 9400;
@@ -39,7 +39,7 @@ html[data-desktop-shell="1"][data-desktop-role="main"] .desktop-shell-frame > .a
   height: auto;
 }
 
-html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-rail.uni-rail {
+html[data-desktop-shell="1"][data-desktop-role="main"] .nx-rail.uni-rail {
   margin-top: 2px;
   height: calc(100% - 14px);
 }
@@ -48,8 +48,8 @@ html[data-desktop-shell="1"][data-desktop-role="main"] .uni-rail__card {
   padding-top: 10px;
 }
 
-html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage,
-html[data-desktop-shell="1"][data-desktop-role="main"] .vgo-inset-stage.is-fixed {
+html[data-desktop-shell="1"][data-desktop-role="main"] .nx-inset-stage,
+html[data-desktop-shell="1"][data-desktop-role="main"] .nx-inset-stage.is-fixed {
   padding-top: 2px;
 }
 
@@ -95,7 +95,7 @@ html[data-desktop-platform="macos"] .dt-bar,
   gap: 8px;
   height: 100%;
   padding-left: 2px;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   min-width: 0;
 }
 
@@ -107,7 +107,7 @@ html[data-desktop-platform="macos"] .dt-bar,
   font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1;
   white-space: nowrap;
 }
@@ -117,10 +117,10 @@ html[data-desktop-platform="macos"] .dt-bar,
   height: 20px;
   padding: 0 8px;
   margin-left: 10px;
-  border-radius: var(--vgo-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--vgo-warning) 30%, transparent);
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  border-radius: var(--nx-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--nx-warning) 30%, transparent);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -130,14 +130,14 @@ html[data-desktop-platform="macos"] .dt-bar,
   justify-content: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-bar__appr-pill:hover {
-  border-color: color-mix(in srgb, var(--vgo-warning) 52%, transparent);
-  background: color-mix(in srgb, var(--vgo-warning) 18%, var(--vgo-surface));
+  border-color: color-mix(in srgb, var(--nx-warning) 52%, transparent);
+  background: color-mix(in srgb, var(--nx-warning) 18%, var(--nx-surface));
 }
 
 .dt-bar__spacer {
@@ -161,40 +161,40 @@ html[data-desktop-platform="macos"] .dt-bar,
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-bar__tool-btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .dt-bar__tool-btn:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .dt-bar__tool-btn.is-active {
-  background: var(--vgo-accent-soft);
-  color: var(--vgo-accent);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
 }
 
 .dt-bar__tool-btn.is-active:hover {
-  background: var(--vgo-accent-soft-hover);
-  color: var(--vgo-accent-strong);
+  background: var(--nx-accent-soft-hover);
+  color: var(--nx-accent-strong);
 }
 
 .dt-bar__pin-icon {
   transform: rotate(38deg);
   transform-origin: 50% 50%;
-  transition: transform var(--vgo-base) var(--vgo-ease);
+  transition: transform var(--nx-base) var(--nx-ease);
 }
 
 .dt-bar__tool-btn.is-active .dt-bar__pin-icon {
@@ -205,7 +205,7 @@ html[data-desktop-platform="macos"] .dt-bar,
   width: 1px;
   height: 12px;
   margin: 0 4px;
-  background: var(--vgo-border-strong);
+  background: var(--nx-border-strong);
   opacity: 0.65;
   flex-shrink: 0;
 }
@@ -217,24 +217,24 @@ html[data-desktop-platform="macos"] .dt-bar,
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-bar__win-btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .dt-bar__win-btn:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .dt-bar__win-btn--close:hover {
@@ -334,7 +334,7 @@ html[data-desktop-platform="macos"] .dt-bar,
 html[data-desktop-shell="1"][data-desktop-role="approval"],
 html[data-desktop-shell="1"][data-desktop-role="approval"] body,
 html[data-desktop-shell="1"][data-desktop-role="approval"] #root {
-  background: var(--vgo-surface);
+  background: var(--nx-surface);
 }
 
 .dt-appr,
@@ -345,8 +345,8 @@ html[data-desktop-shell="1"][data-desktop-role="approval"] #root {
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: var(--vgo-surface);
-  color: var(--vgo-text);
+  background: var(--nx-surface);
+  color: var(--nx-text);
   overflow: hidden;
 }
 
@@ -356,7 +356,7 @@ html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr-window::
   content: "";
   position: fixed;
   inset: 0;
-  border: 1px solid var(--vgo-glass-border);
+  border: 1px solid var(--nx-glass-border);
   border-radius: inherit;
   pointer-events: none;
   z-index: 9400;
@@ -373,8 +373,8 @@ html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr-window::
   height: 40px;
   flex: 0 0 40px;
   padding: 0 10px 0 14px;
-  background: var(--vgo-surface);
-  border-bottom: 1px solid var(--vgo-border);
+  background: var(--nx-surface);
+  border-bottom: 1px solid var(--nx-border);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -403,7 +403,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -414,8 +414,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -424,8 +424,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 
 .dt-appr-bar__badge.is-urgent,
 .dt-appr-badge.is-urgent {
-  background: var(--vgo-danger-soft);
-  color: var(--vgo-danger);
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }
 
 .dt-appr-bar__spacer {
@@ -447,9 +447,9 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   height: 24px;
   padding: 0 5px;
   border-radius: 6px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface2);
-  color: var(--vgo-text2);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface2);
+  color: var(--nx-text2);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -465,7 +465,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-size: 13px;
   line-height: 1;
   display: inline-flex;
@@ -475,7 +475,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 }
 
 .dt-appr-queue__btn:hover:not(:disabled) {
-  background: var(--vgo-hover);
+  background: var(--nx-hover);
 }
 
 .dt-appr-queue__btn:disabled {
@@ -487,9 +487,9 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 .dt-appr-countdown {
   height: 22px;
   padding: 0 8px;
-  border-radius: var(--vgo-radius-pill);
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  border-radius: var(--nx-radius-pill);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -500,8 +500,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 
 .dt-appr-timer.is-urgent,
 .dt-appr-countdown.is-urgent {
-  background: var(--vgo-danger-soft);
-  color: var(--vgo-danger);
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }
 
 .dt-appr-bar__btn,
@@ -513,21 +513,21 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-appr-bar__btn:hover,
 .dt-appr-icon-btn:hover,
 .dt-appr-close:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .dt-appr-close.is-danger:hover {
@@ -541,22 +541,22 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   width: 100%;
   height: 2px;
   flex: 0 0 2px;
-  background: var(--vgo-surface3);
+  background: var(--nx-surface3);
   overflow: hidden;
 }
 
 .dt-appr-progress__fill,
 .dt-appr-meter__fill {
   height: 100%;
-  background: var(--vgo-warning);
+  background: var(--nx-warning);
   transition:
     width 240ms linear,
-    background var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease);
 }
 
 .dt-appr-progress__fill.is-urgent,
 .dt-appr-meter__fill.is-urgent {
-  background: var(--vgo-danger);
+  background: var(--nx-danger);
 }
 
 /* Single-Layer Hairline Scrollable Body (Zero Nested Cards) */
@@ -568,15 +568,15 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
-  background: var(--vgo-surface);
+  background: var(--nx-surface);
 }
 
 .dt-appr-alert,
 .dt-appr-rule,
 .dt-appr-banner {
   padding: 11px 16px;
-  border-bottom: 1px solid var(--vgo-border);
-  background: color-mix(in srgb, var(--vgo-warning) 6%, var(--vgo-surface));
+  border-bottom: 1px solid var(--nx-border);
+  background: color-mix(in srgb, var(--nx-warning) 6%, var(--nx-surface));
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -585,7 +585,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 .dt-appr-alert.is-urgent,
 .dt-appr-rule.is-urgent,
 .dt-appr-banner.is-urgent {
-  background: color-mix(in srgb, var(--vgo-danger) 6%, var(--vgo-surface));
+  background: color-mix(in srgb, var(--nx-danger) 6%, var(--nx-surface));
 }
 
 .dt-appr-alert__head,
@@ -599,7 +599,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 .dt-appr-alert__why,
 .dt-appr-rule__why {
   font-size: 13px;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.5;
 }
 
@@ -612,15 +612,15 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 .dt-appr-hit-chip {
   padding: 2px 8px;
   border-radius: 6px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface);
   font-size: 12px;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
 }
 
 .dt-appr-hit-chip code {
   font-family: var(--font-mono);
-  color: var(--sh-cmd-danger, var(--vgo-danger));
+  color: var(--sh-cmd-danger, var(--nx-danger));
   font-weight: 600;
 }
 
@@ -631,8 +631,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 14px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--vgo-border);
-  background: var(--vgo-surface);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface);
 }
 
 .dt-appr-meta__item,
@@ -651,7 +651,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 .dt-appr-meta__k,
 .dt-appr-kv__k {
   font-size: 11.5px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .dt-appr-meta__v,
@@ -662,7 +662,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   flex-wrap: wrap;
   min-width: 0;
   font-size: 12.5px;
-  color: var(--vgo-text);
+  color: var(--nx-text);
 }
 
 /* Full-Bleed Frameless Command Zone */
@@ -673,8 +673,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   flex-direction: column;
   gap: 6px;
   padding: 10px 16px 12px;
-  border-bottom: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface-subtle);
   min-width: 0;
 }
 
@@ -707,7 +707,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   border: 0;
   border-radius: 0;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.62;
@@ -724,19 +724,19 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   gap: 8px;
   min-height: 24px;
   font-size: 12px;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
 }
 
 .dt-appr-cmd__label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
 }
 
 /* Optional Reject Note Hairline Row */
 .dt-appr-note {
   padding: 9px 16px;
-  background: var(--vgo-surface);
+  background: var(--nx-surface);
 }
 
 /* Bottom Decision Action Bar */
@@ -745,8 +745,8 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   flex-shrink: 0;
   min-height: 52px;
   padding: 9px 16px;
-  border-top: 1px solid var(--vgo-border);
-  background: var(--vgo-surface);
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -760,7 +760,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   min-width: 0;
 }
 
@@ -781,16 +781,16 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   justify-content: center;
   gap: 8px;
   padding: 24px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-size: 13px;
   text-align: center;
 }
 
 /* ---------------- 4. Dual-Mode Desktop Connection Settings (.dm-*) ----------------
  * Scheme A Single-Layer Hairline Layout:
- * - Single outer .st-group-card container + 1px var(--vgo-border) horizontal dividers
+ * - Single outer .st-group-card container + 1px var(--nx-border) horizontal dividers
  * - Zero nested rounded bordered cards, zero left vertical accent stripes
- * - Royal / Cobalt blue accent (--vgo-accent) & 14px base body (--fs-body)
+ * - Royal / Cobalt blue accent (--nx-accent) & 14px base body (--fs-body)
  * ---------------------------------------------------------------------------------- */
 .dm-card {
   display: flex;
@@ -805,7 +805,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   gap: 12px;
   flex-wrap: wrap;
   padding: 14px 20px;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .dm-card__head-left {
@@ -819,13 +819,13 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.3;
 }
 
 .dm-card__meta {
   font-size: var(--fs-caption, 12.5px);
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .dm-row {
@@ -834,7 +834,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   justify-content: space-between;
   gap: 20px;
   padding: 14px 20px;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .dm-row__info {
@@ -846,21 +846,21 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   display: block;
   font-size: var(--fs-body, 14px);
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.4;
 }
 
 .dm-row__desc {
   margin-top: 2px;
   font-size: var(--fs-caption, 12.5px);
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   line-height: 1.5;
 }
 
 .dm-row__warn {
   margin-top: 4px;
   font-size: var(--fs-caption, 12.5px);
-  color: var(--vgo-warning);
+  color: var(--nx-warning);
   line-height: 1.45;
 }
 
@@ -884,9 +884,9 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   display: inline-flex;
   align-items: center;
   padding: 3px;
-  border-radius: var(--vgo-radius-md, 10px);
-  background: var(--vgo-surface2);
-  border: 1px solid var(--vgo-border);
+  border-radius: var(--nx-radius-md, 10px);
+  background: var(--nx-surface2);
+  border: 1px solid var(--nx-border);
   gap: 2px;
 }
 
@@ -896,23 +896,23 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dm-mode-switch__btn:hover:not(:disabled):not(.is-active) {
-  color: var(--vgo-text);
-  background: var(--vgo-hover);
+  color: var(--nx-text);
+  background: var(--nx-hover);
 }
 
 .dm-mode-switch__btn.is-active {
-  background: var(--vgo-accent);
+  background: var(--nx-accent);
   color: #ffffff;
   font-weight: 600;
 }
@@ -932,17 +932,17 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .dm-eye-btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .dm-card__foot {
@@ -952,7 +952,7 @@ html[data-desktop-platform="macos"] .dt-appr-head,
   gap: 14px;
   flex-wrap: wrap;
   padding: 12px 20px;
-  background: var(--vgo-surface-subtle);
+  background: var(--nx-surface-subtle);
 }
 
 .dm-card__status {
@@ -977,17 +977,17 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 }
 
 .dm-test-msg.is-ok {
-  color: var(--vgo-status-success);
+  color: var(--nx-status-success);
   font-weight: 500;
 }
 
 .dm-test-msg.is-err {
-  color: var(--vgo-status-error);
+  color: var(--nx-status-error);
   font-weight: 500;
 }
 
 .dm-test-msg.is-hint {
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .dm-test-dot {
@@ -998,11 +998,11 @@ html[data-desktop-platform="macos"] .dt-appr-head,
 }
 
 .dm-test-dot.is-ok {
-  background: var(--vgo-status-success);
+  background: var(--nx-status-success);
 }
 
 .dm-test-dot.is-err {
-  background: var(--vgo-status-error);
+  background: var(--nx-status-error);
 }
 
 @media (max-width: 760px) {

@@ -2,11 +2,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { initTheme } from "./design/theme";
 
-import "./styles/vgo-tokens.css";
-import "./styles/vgo-layout.css";
-import "./styles/vgo-data.css";
-import "./styles/vgo-controls.css";
-import "./styles/vgo-overlays.css";
+import "./styles/nexus-tokens.css";
+import "./styles/nexus-layout.css";
+import "./styles/nexus-data.css";
+import "./styles/nexus-controls.css";
+import "./styles/nexus-overlays.css";
 
 import "./styles/ws-shell.css";
 import "./styles/ws-menus.css";

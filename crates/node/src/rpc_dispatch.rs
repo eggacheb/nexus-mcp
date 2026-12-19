@@ -5,15 +5,14 @@ use std::sync::{Arc, Mutex};
 use nexus_executor::wire::{NodeToHubFrame, StreamDirection};
 use nexus_executor::{handle_value_with_policy, is_control_value};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::pairing::ensure_node_local_shell_spec;
 use crate::stream_server::handle_stream_open;
-use crate::ws_loop::NodeRuntimeState;
+use crate::ws_loop::{BoundedOutTx, NodeRuntimeState};
 
 pub(super) fn dispatch_fs_browse_frame(
     state: &Arc<NodeRuntimeState>,
-    out_tx: &mpsc::UnboundedSender<NodeToHubFrame>,
+    out_tx: &BoundedOutTx,
     req_id: u64,
     path: Option<String>,
     bypass_grants: bool,
@@ -38,13 +37,13 @@ pub(super) fn dispatch_fs_browse_frame(
         .unwrap_or_else(
             |e| json!({ "id": req_id, "ok": false, "error": format!("线程异常: {e}") }),
         );
-        let _ = tx.send(NodeToHubFrame::FsBrowseRes { req_id, response });
+        let _ = tx.try_send(NodeToHubFrame::FsBrowseRes { req_id, response });
     });
 }
 
 pub(super) fn dispatch_exec_frame(
     state: &Arc<NodeRuntimeState>,
-    out_tx: &mpsc::UnboundedSender<NodeToHubFrame>,
+    out_tx: &BoundedOutTx,
     inflight_cancels: &Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     req_id: u64,
     mut payload: Value,
@@ -74,7 +73,7 @@ pub(super) fn dispatch_exec_frame(
             if let Ok(mut map) = cancels.lock() {
                 map.remove(&req_id);
             }
-            let _ = tx.send(NodeToHubFrame::ExecRes {
+            let _ = tx.try_send(NodeToHubFrame::ExecRes {
                 req_id,
                 response: json!({ "id": req_id, "ok": false, "error": "请求在排队期间已取消" }),
             });
@@ -98,14 +97,14 @@ pub(super) fn dispatch_exec_frame(
         if let Ok(mut map) = cancels.lock() {
             map.remove(&req_id);
         }
-        let _ = tx.send(NodeToHubFrame::ExecRes { req_id, response });
+        let _ = tx.try_send(NodeToHubFrame::ExecRes { req_id, response });
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_stream_open_frame(
     state: &Arc<NodeRuntimeState>,
-    out_tx: &mpsc::UnboundedSender<NodeToHubFrame>,
+    out_tx: &BoundedOutTx,
     ticket: String,
     direction: StreamDirection,
     root: String,

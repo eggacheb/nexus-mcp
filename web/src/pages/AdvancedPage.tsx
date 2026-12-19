@@ -6,6 +6,7 @@ import {
   parseCommandPolicyJson,
   serializeCommandPolicyJson,
   type SettingsPayload,
+  type StatusPayload,
   type UpstreamItem,
   type UpstreamsSnapshot,
 } from "../lib/api";
@@ -57,18 +58,21 @@ function serializeEditableSettings(s: SettingsPayload | null): string {
 
 export function AdvancedPage({
   active = true,
+  status,
   onRefresh,
   tabSwitcher,
   headMetaSlot,
   headActionsSlot,
 }: {
   active?: boolean;
+  status?: StatusPayload | null;
   onRefresh: () => void;
   tabSwitcher?: React.ReactNode;
   headMetaSlot?: HTMLElement | null;
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
+  const isRemoteMode = Boolean(status?.remoteAdminMode);
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
@@ -132,16 +136,19 @@ export function AdvancedPage({
       const historyRetentionDays = settings.historyRetentionDays ?? 7;
       const logRetentionDays = settings.logRetentionDays ?? 7;
       const autoArchiveIdleHours = settings.autoArchiveIdleHours ?? 24;
-      await apiPost("/api/settings", {
-        shell: settings.shell,
+      const payload: Record<string, unknown> = {
         logLevel: settings.logLevel,
-        ingressMode: settings.ingressMode,
         defaultTimeoutMs: settings.defaultTimeoutMs,
-        commandPolicy: normalizedPolicy,
         historyRetentionDays,
         logRetentionDays,
         autoArchiveIdleHours,
-      });
+      };
+      if (!isRemoteMode) {
+        payload.shell = settings.shell;
+        payload.ingressMode = settings.ingressMode;
+        payload.commandPolicy = normalizedPolicy;
+      }
+      await apiPost("/api/settings", payload);
       const updated: SettingsPayload = {
         ...settings,
         commandPolicy: normalizedPolicy,
@@ -189,7 +196,7 @@ export function AdvancedPage({
     <>
       <Button
         variant="ghost"
-        className="vgo-btn--hover-danger"
+        className="nx-btn--hover-danger"
         onClick={() => setConfirmShutdown(true)}
       >
         <IconPower size={15} />
@@ -214,11 +221,11 @@ export function AdvancedPage({
     >
       {active &&
         headMetaSlot &&
-        createPortal(<div className="nx-row vgo-fade-in">{headMetaContent}</div>, headMetaSlot)}
+        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
       {active &&
         headActionsSlot &&
         createPortal(
-          <div className="nx-row vgo-fade-in">{headActionsContent}</div>,
+          <div className="nx-row nx-fade-in">{headActionsContent}</div>,
           headActionsSlot
         )}
 
@@ -236,26 +243,37 @@ export function AdvancedPage({
 
       <Card>
         <CardHead title="执行与安全参数" />
+        {isRemoteMode && (
+          <div className="st-banner" style={{ marginBottom: 12 }}>
+            <span className="nx-muted">
+              当前处于远程管理模式：入口门禁、默认解释器（Shell）与命令闸门仅限在服务端本机面板修改。
+            </span>
+          </div>
+        )}
         {settings ? (
           <div className="st-setting-list">
-            <SettingRow title="入站来源限制" desc="限制允许通过公网接入主控的 MCP 客户端来源">
-              <Segmented
-                size="sm"
-                value={settings.ingressMode === "any" ? "any" : "google"}
-                options={INGRESS_OPTIONS}
-                onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
-              />
-            </SettingRow>
+            {!isRemoteMode && (
+              <>
+                <SettingRow title="入站来源限制" desc="限制允许通过公网接入主控的 MCP 客户端来源">
+                  <Segmented
+                    size="sm"
+                    value={settings.ingressMode === "any" ? "any" : "google"}
+                    options={INGRESS_OPTIONS}
+                    onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
+                  />
+                </SettingRow>
 
-            <SettingRow title="默认解释器 (Shell)" desc="命令执行与后台进程默认使用的终端环境">
-              <Select
-                size="sm"
-                minWidth={168}
-                value={settings.shell}
-                options={shellOptions}
-                onChange={(shell) => setSettings({ ...settings, shell })}
-              />
-            </SettingRow>
+                <SettingRow title="默认解释器 (Shell)" desc="命令执行与后台进程默认使用的终端环境">
+                  <Select
+                    size="sm"
+                    minWidth={168}
+                    value={settings.shell}
+                    options={shellOptions}
+                    onChange={(shell) => setSettings({ ...settings, shell })}
+                  />
+                </SettingRow>
+              </>
+            )}
 
             <SettingRow
               title="前台命令超时"
@@ -293,15 +311,17 @@ export function AdvancedPage({
 
       {settings && (
         <>
-          <CommandPolicySection
-            policy={parsedPolicy}
-            onChange={(nextPolicy) =>
-              setSettings({
-                ...settings,
-                commandPolicy: serializeCommandPolicyJson(nextPolicy),
-              })
-            }
-          />
+          {!isRemoteMode && (
+            <CommandPolicySection
+              policy={parsedPolicy}
+              onChange={(nextPolicy) =>
+                setSettings({
+                  ...settings,
+                  commandPolicy: serializeCommandPolicyJson(nextPolicy),
+                })
+              }
+            />
+          )}
 
           <HistoryRetentionSection
             policy={{

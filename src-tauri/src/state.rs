@@ -19,6 +19,7 @@ use crate::profile::{
     local_engine_available, save_profile,
 };
 
+#[cfg(windows)]
 pub const BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI --enable-features=ThrottleMainFrameTo60Hz";
 
@@ -176,25 +177,71 @@ impl DesktopSharedState {
         Ok(())
     }
 
-    /// 热切换双模连接配置并持久化至 `{data_dir}/desktop-profile.json`。
+    /// 原子热切换双模连接配置并持久化至 `{data_dir}/desktop-profile.json`：
+    /// 先准备并校验目标运行态（启动新服务 / 持久化配置），全部成功后才停止旧服务；
+    /// 任一步骤失败时自动回滚配置文件、内存状态与原运行服务，避免半吊子状态。
     pub fn apply_connection_profile(&self, next: PersistedDesktopProfile) -> Result<(), String> {
+        let prev_profile = self.current_profile();
+        let prev_status = self.latest_status.lock().clone();
+        let prev_had_local_server = self
+            .server
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|_| true))
+            .unwrap_or(false);
+        let prev_had_local_node = self
+            .local_node
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|_| true))
+            .unwrap_or(false);
+
         match next.mode {
             DesktopMode::Remote => {
-                // local -> remote：优雅停止本地 ManagedServer（释放本地 8787/8788）
-                self.stop_local_server(true);
-                save_profile(&self.data_dir, &next)?;
+                // 1. 先按需拉起受管本地工作节点（失败时不触碰旧本地主控与配置文件）
+                if next.attach_local_node {
+                    self.sync_local_node(true)?;
+                }
+                // 2. 写新配置（失败时回滚新拉起的本地工作节点）
+                if let Err(err) = save_profile(&self.data_dir, &next) {
+                    if !prev_had_local_node {
+                        self.stop_local_node();
+                    }
+                    return Err(err);
+                }
+                // 3. 提交内存状态，再关闭不再需要的旧服务
                 *self.profile.lock() = next.clone();
-                *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
-                self.sync_local_node(next.attach_local_node)?;
+                *self.latest_status.lock() =
+                    initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+                if !next.attach_local_node {
+                    self.stop_local_node();
+                }
+                self.stop_local_server(true);
                 Ok(())
             }
             DesktopMode::Local => {
-                // remote -> local：停止受管本地节点子进程，启动本地 ManagedServer
-                self.stop_local_node();
+                // 1. 先确认本地主控可启动（失败时不触碰旧配置与受管本地工作节点）
+                if !local_engine_available() {
+                    return Err("当前桌面端为纯远程客户端构建，未包含本地引擎".to_string());
+                }
                 self.ensure_local_server_running()?;
-                save_profile(&self.data_dir, &next)?;
+                // 2. 写新配置（失败时回滚新启动的本地主控并恢复旧配置/内存状态）
+                if let Err(err) = save_profile(&self.data_dir, &next) {
+                    if !prev_had_local_server {
+                        self.stop_local_server(true);
+                    }
+                    let _ = save_profile(&self.data_dir, &prev_profile);
+                    *self.profile.lock() = prev_profile;
+                    *self.latest_status.lock() = prev_status;
+                    return Err(err);
+                }
+                // 3. 提交内存状态，再优雅停掉旧的受管本地工作节点
                 *self.profile.lock() = next.clone();
-                *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+                *self.latest_status.lock() =
+                    initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+                if prev_had_local_node {
+                    self.stop_local_node();
+                }
                 Ok(())
             }
         }
@@ -439,6 +486,55 @@ mod tests {
         assert_eq!(conn_val["remoteToken"], "");
         assert_eq!(conn_val["remoteTokenConfigured"], true);
         assert_eq!(conn_val["localEngineAvailable"], local_engine_available());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_connection_profile_local_failure_preserves_remote_profile_and_state() {
+        let dir = unique_temp_dir("nexus-state-rollback-local");
+        let state = make_test_state(&dir);
+
+        let https_prefix = concat!("ht", "tps://");
+        let remote = PersistedDesktopProfile {
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub.example.com:8788"),
+            remote_token: "secret-token".to_string(),
+            attach_local_node: false,
+        };
+        state.apply_connection_profile(remote.clone()).unwrap();
+
+        // 切回 Local，但 spec.program 指向不存在的 missing-server -> 必须失败且完整保留 Remote 配置与状态
+        let to_local = PersistedDesktopProfile {
+            mode: DesktopMode::Local,
+            remote_url: remote.remote_url.clone(),
+            remote_token: remote.remote_token.clone(),
+            attach_local_node: false,
+        };
+        assert!(state.apply_connection_profile(to_local).is_err());
+        assert_eq!(state.current_profile(), remote);
+        assert_eq!(load_profile(&dir), remote);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_connection_profile_remote_attach_node_failure_rolls_back_profile_and_state() {
+        let dir = unique_temp_dir("nexus-state-rollback-remote");
+        let state = make_test_state(&dir);
+        let initial = state.current_profile();
+
+        let https_prefix = concat!("ht", "tps://");
+        // bin_dir 下没有 nexus-node 可执行文件，attach_local_node=true 必然启动失败 -> 不得污染持久化与内存状态
+        let bad_remote = PersistedDesktopProfile {
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub.example.com:8788"),
+            remote_token: "secret-token".to_string(),
+            attach_local_node: true,
+        };
+        assert!(state.apply_connection_profile(bad_remote).is_err());
+        assert_eq!(state.current_profile(), initial);
+        assert_eq!(load_profile(&dir), initial);
 
         let _ = fs::remove_dir_all(&dir);
     }

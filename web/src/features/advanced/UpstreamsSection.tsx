@@ -29,6 +29,7 @@ export function UpstreamsSection({
   const [upId, setUpId] = useState("");
   const [upUrl, setUpUrl] = useState("");
   const [upPrefix, setUpPrefix] = useState("");
+  const [upNoPrefix, setUpNoPrefix] = useState(false);
   const [creatingUpstream, setCreatingUpstream] = useState(false);
 
   const handleCreateUpstream = async () => {
@@ -39,10 +40,15 @@ export function UpstreamsSection({
     }
     setCreatingUpstream(true);
     try {
+      const prefixPayload = upNoPrefix
+        ? { prefix: "" }
+        : upPrefix.trim()
+          ? { prefix: upPrefix.trim() }
+          : {};
       const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/create", {
         id: upId.trim(),
         url: upUrl.trim(),
-        ...(upPrefix.trim() ? { prefix: upPrefix.trim() } : {}),
+        ...prefixPayload,
         enabled: true,
       });
       setUpstreams(res.upstreams ?? res.servers ?? []);
@@ -50,6 +56,7 @@ export function UpstreamsSection({
       setUpId("");
       setUpUrl("");
       setUpPrefix("");
+      setUpNoPrefix(false);
       toast("已添加上游 MCP", "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -174,7 +181,7 @@ export function UpstreamsSection({
                         <Button
                           size="xs"
                           variant="ghost"
-                          className="vgo-btn--hover-danger"
+                          className="nx-btn--hover-danger"
                           title={`删除上游 ${u.id}`}
                           onClick={() => void handleDeleteUpstream(u.id)}
                         >
@@ -217,8 +224,8 @@ export function UpstreamsSection({
             void handleCreateUpstream();
           }}
         >
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-id-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-id-input">
               上游 ID
             </label>
             <TextInput
@@ -231,8 +238,8 @@ export function UpstreamsSection({
               placeholder="github"
             />
           </div>
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-url-input">
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-url-input">
               端点 URL
             </label>
             <TextInput
@@ -244,18 +251,29 @@ export function UpstreamsSection({
               placeholder={UPSTREAM_PLACEHOLDER}
             />
           </div>
-          <div className="vgo-field">
-            <label className="vgo-field-label" htmlFor="up-prefix-input">
-              工具名前缀（可选）
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-prefix-input">
+              工具名前缀（留空默认使用上游 ID）
             </label>
             <TextInput
               id="up-prefix-input"
               size="sm"
               mono
-              value={upPrefix}
+              disabled={upNoPrefix}
+              value={upNoPrefix ? "" : upPrefix}
               onChange={setUpPrefix}
-              placeholder="默认使用上游 ID"
+              placeholder={upNoPrefix ? "已启用显式免前缀（不加前缀）" : "留空则默认使用上游 ID"}
             />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
+              <Switch
+                checked={upNoPrefix}
+                onChange={setUpNoPrefix}
+                label="显式免前缀"
+              />
+              <span className="nx-muted" style={{ fontSize: 12 }}>
+                显式免前缀（直接暴露上游原始工具名，仍自动避让内置工具）
+              </span>
+            </div>
           </div>
           <button type="submit" hidden aria-hidden="true" />
         </form>

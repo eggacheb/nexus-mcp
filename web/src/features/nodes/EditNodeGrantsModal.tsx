@@ -23,12 +23,14 @@ export function formatNodeGrantPath(p: string): string {
 
 export interface EditNodeGrantsModalProps {
   node: NodeItem | null;
+  remoteMode?: boolean;
   onClose: () => void;
   onSaved: () => void | Promise<void>;
 }
 
 export function EditNodeGrantsModal({
   node,
+  remoteMode = false,
   onClose,
   onSaved,
 }: EditNodeGrantsModalProps) {
@@ -83,11 +85,14 @@ export function EditNodeGrantsModal({
     if (!displayNode || saving) return;
     setSaving(true);
     try {
-      await apiPost(`/api/nodes/${encodeURIComponent(displayNode.id)}/update`, {
-        label: label.trim() || displayNode.id,
-        restricted,
-        grants,
-      });
+      const bodyPayload = remoteMode
+        ? { label: label.trim() || displayNode.id }
+        : {
+            label: label.trim() || displayNode.id,
+            restricted,
+            grants,
+          };
+      await apiPost(`/api/nodes/${encodeURIComponent(displayNode.id)}/update`, bodyPayload);
       toast("节点设置已更新", "success");
       onClose();
       await onSaved();
@@ -127,8 +132,8 @@ export function EditNodeGrantsModal({
               void handleSave();
             }}
           >
-            <div className="vgo-field">
-              <label className="vgo-field-label" htmlFor="edit-node-label-input">
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="edit-node-label-input">
                 设备显示名称
               </label>
               <TextInput
@@ -142,22 +147,30 @@ export function EditNodeGrantsModal({
               />
             </div>
 
-            <SettingRow
-              title="启用节点目录白名单限制"
-              desc="开启后仅允许主控访问下方授权列表内的目录；关闭时按项目沙箱根隔离"
-            >
-              <Switch
-                checked={restricted}
-                label="启用节点目录白名单限制"
-                onChange={setRestricted}
-              />
-            </SettingRow>
+            {remoteMode ? (
+              <div className="st-banner" style={{ marginTop: 12 }}>
+                <span className="nx-muted">
+                  当前处于远程管理模式：禁止修改工作节点目录白名单与限制开关，请在本机面板操作。
+                </span>
+              </div>
+            ) : (
+              <>
+                <SettingRow
+                  title="启用节点目录白名单限制"
+                  desc="开启后仅允许主控访问下方授权列表内的目录；关闭时按项目沙箱根隔离"
+                >
+                  <Switch
+                    checked={restricted}
+                    label="启用节点目录白名单限制"
+                    onChange={setRestricted}
+                  />
+                </SettingRow>
 
-            {restricted && (
-              <div className="nx-stack">
-                <div className="vgo-field">
-                  <label className="vgo-field-label" htmlFor="edit-node-grant-input">
-                    新增授权目录
+                {restricted && (
+                  <div className="nx-stack">
+                    <div className="nx-field">
+                      <label className="nx-field-label" htmlFor="edit-node-grant-input">
+                        新增授权目录
                   </label>
                   <div className="nx-row" style={{ flexWrap: "nowrap" }}>
                     <div className="nx-flex-1">
@@ -203,9 +216,9 @@ export function EditNodeGrantsModal({
                     尚未添加授权目录（当前将拒绝一切文件与命令访问）
                   </p>
                 ) : (
-                  <div className="vgo-list">
+                  <div className="nx-list">
                     {grants.map((g, idx) => (
-                      <div key={g.path} className="vgo-list-row">
+                      <div key={g.path} className="nx-list-row">
                         <CodeTag>{g.path}</CodeTag>
                         <div className="nx-row">
                           <Button
@@ -224,7 +237,7 @@ export function EditNodeGrantsModal({
                           <Button
                             size="xs"
                             variant="ghost"
-                            className="vgo-btn--hover-danger"
+                            className="nx-btn--hover-danger"
                             onClick={() =>
                               setGrants((prev) => prev.filter((_, i) => i !== idx))
                             }
@@ -238,12 +251,14 @@ export function EditNodeGrantsModal({
                 )}
               </div>
             )}
+              </>
+            )}
             <button type="submit" hidden aria-hidden="true" />
           </form>
         )}
       </Modal>
 
-      {displayNode && (
+      {displayNode && !remoteMode && (
         <RemoteDirBrowserModal
           open={Boolean(node) && browseOpen}
           nodeId={displayNode.id}

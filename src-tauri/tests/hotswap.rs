@@ -1,3 +1,4 @@
+#![cfg(feature = "local-engine")]
 //! 票 04 端到端测试：托盘内无缝换核（保隧道、保护 config/oauth）与 10 秒 /health 失败自动回滚。
 
 use std::fs;

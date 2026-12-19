@@ -1,3 +1,4 @@
+#![cfg(feature = "local-engine")]
 //! 票 02 进程级无头集成测试：单实例 Mutex 拦截、无窗口拉起子进程、优雅退出与超时 Job Object 树杀兜底。
 
 use std::fs;

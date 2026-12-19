@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexus_executor::truncate_middle_utf8;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -97,13 +96,7 @@ pub struct ToolCallRecord {
 }
 
 fn sanitize_and_cap(raw: &str, max_bytes: usize, secrets: &[String]) -> (String, bool) {
-    let sanitized = redact_with_secrets(raw, secrets);
-    if sanitized.len() <= max_bytes {
-        (sanitized, false)
-    } else {
-        let capped = redact_with_secrets(&truncate_middle_utf8(&sanitized, max_bytes), secrets);
-        (capped, true)
-    }
+    crate::history_db::codec::sanitize_and_cap_for_storage(raw, max_bytes, secrets)
 }
 
 pub fn extract_result_content_preview(content: Option<&Value>) -> String {

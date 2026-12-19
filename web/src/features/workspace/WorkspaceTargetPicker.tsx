@@ -153,7 +153,7 @@ export function WorkspaceTargetPicker({
             ref={popRef}
             role="listbox"
             aria-label="选择目标工作区"
-            className="nc-picker-pop vgo-fade-in"
+            className="nc-picker-pop nx-fade-in"
             style={{
               top: pos.top,
               left: pos.left,

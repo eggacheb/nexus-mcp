@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use nexus_executor::truncate_middle_utf8;
+use nexus_executor::{
+    redact_text_with_secrets, scrub_boundary_secret_fragments, truncate_middle_utf8,
+};
 
 pub const ENCODING_RAW: i64 = 0;
 pub const ENCODING_ZLIB: i64 = 1;
@@ -17,6 +19,39 @@ pub const MAX_TOOL_RESULT_STORAGE_BYTES: usize = 32 * 1024;
 pub const MAX_JOB_COMMAND_STORAGE_BYTES: usize = 32 * 1024;
 pub const MAX_JOB_OUTPUT_STORAGE_BYTES: usize = 256 * 1024;
 pub const MAX_LOG_LINE_STORAGE_BYTES: usize = 4 * 1024;
+/// 超长文本入库初裁安全边距（4 KiB）：初裁保留比最终上限更宽的头尾窗口，确保初裁边界半截凭据在精裁时被丢弃或清理。
+pub const REDACT_PRETRIM_MARGIN_BYTES: usize = 4 * 1024;
+
+/// 严格按「安全边距初裁 → 统一脱敏 → 精裁并清理边界半截凭据」准备 `history.db` 落盘文本。
+pub fn sanitize_and_cap_for_storage(
+    raw: &str,
+    max_bytes: usize,
+    secrets: &[String],
+) -> (String, bool) {
+    let pretrim_limit = max_bytes.saturating_add(REDACT_PRETRIM_MARGIN_BYTES);
+    let (pretrimmed, pre_truncated) = if raw.len() > pretrim_limit {
+        (truncate_middle_utf8(raw, pretrim_limit), true)
+    } else {
+        (raw.to_string(), false)
+    };
+
+    let redacted = redact_text_with_secrets(&pretrimmed, secrets);
+
+    let (capped, final_truncated) = if redacted.len() > max_bytes {
+        (truncate_middle_utf8(&redacted, max_bytes), true)
+    } else {
+        (redacted, false)
+    };
+
+    let truncated = pre_truncated || final_truncated;
+    if !truncated {
+        return (capped, false);
+    }
+
+    let cleaned = scrub_boundary_secret_fragments(&capped, secrets);
+    let final_safe = redact_text_with_secrets(&cleaned, secrets);
+    (final_safe, true)
+}
 
 /// 将已脱敏字符串做 UTF-8 头尾有界截断，返回 `(截断后文本, 是否发生截断)`。
 pub fn cap_utf8_text(raw: &str, max_bytes: usize) -> (String, bool) {
@@ -89,5 +124,41 @@ mod tests {
         assert_eq!(enc_l, ENCODING_ZLIB);
         assert!(blob_l.len() * 3 < raw_l, "重复日志应显著压缩: {} vs {}", blob_l.len(), raw_l);
         assert_eq!(decode_text(enc_l, &blob_l, raw_l + 64), large);
+    }
+
+    #[test]
+    fn sanitize_and_cap_for_storage_pretrims_redacts_and_scrubs_boundary_fragments() {
+        let pinned = "remote_admin_secret_9988776655".to_string();
+        let secrets = vec![pinned.clone()];
+
+        // 构造超过 16 KiB 的超长参数：头部、尾部与截断边界各埋凭据
+        let head = format!("Bearer tok_head_123456 {} ", "a".repeat(7_900));
+        let mid_secret = format!("sk-proj-1234567890abcdefghij {}", "m".repeat(20_000));
+        let tail = format!("{} Basic dXNlcjpwYXNz {pinned}", "z".repeat(7_900));
+        let huge = format!("{head}{mid_secret}{tail}");
+
+        let (stored, truncated) =
+            sanitize_and_cap_for_storage(&huge, MAX_TOOL_ARGS_STORAGE_BYTES, &secrets);
+        assert!(truncated);
+        assert!(
+            stored.len() <= MAX_TOOL_ARGS_STORAGE_BYTES + 128,
+            "精裁后体积应贴近 16 KiB 上限: {}",
+            stored.len()
+        );
+        assert!(!stored.contains("tok_head_123456"));
+        assert!(!stored.contains("sk-proj-1234567890"));
+        assert!(!stored.contains("dXNlcjpwYXNz"));
+        assert!(!stored.contains(&pinned));
+
+        // 专门验证截断边界半截凭据被清理（secret 恰好跨过 8 KiB 中点边界）
+        let half_pad = "x".repeat(8 * 1024 - 8);
+        let boundary_payload = format!(
+            "{half_pad} ghp_1234567890abcdefghij1234567890 {}",
+            "y".repeat(20 * 1024)
+        );
+        let (b_stored, b_trunc) =
+            sanitize_and_cap_for_storage(&boundary_payload, MAX_TOOL_ARGS_STORAGE_BYTES, &secrets);
+        assert!(b_trunc);
+        assert!(!b_stored.contains("ghp_123456"), "边界半截凭据不得残留: {b_stored}");
     }
 }

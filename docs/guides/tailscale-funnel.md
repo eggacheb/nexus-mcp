@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-1. 已安装并启动 `nexus-mcp`，能正常打开本地面板 `http://127.0.0.1:8788`。
+1. 已安装并启动 `nexus-mcp` 桌面端，能正常打开内置**面板**。
 2. 一个免费的 [Tailscale](https://tailscale.com/) 账号（支持用 Google / GitHub / Apple 账号直接登录）。
 
 ---
@@ -27,10 +27,10 @@
 
 ---
 
-## 第二步：在面板一键切换为 Tailscale Funnel
+## 第二步：在桌面端面板一键切换为 Tailscale Funnel
 
-1. 打开面板 `http://127.0.0.1:8788`。
-2. 在 **「隧道」** 卡的「公网接入渠道」下拉框中选择 **「Tailscale Funnel（免买域名固定地址）」**。
+1. 打开 `nexus-mcp` 桌面端**面板**。
+2. 在 **「隧道」** 页面的「公网接入渠道」中选择 **「Tailscale Funnel」**。
 3. 点击 **「切换渠道」**（切换时会自动尝试启动 Tailscale Funnel；若需手动拉起或重试，再点 **「启动隧道」**）。
 
 ---
@@ -39,9 +39,9 @@
 
 如果你的 Tailscale 账号是**第一次**使用 Funnel 功能，Tailscale 不会直接放行，而是要求你在网页后台点一次启用：
 
-1. 此时面板「隧道」卡下方会出现提示链接 **「去 Tailscale 后台点一下启用 Funnel（完成后再点「启动隧道」）」**。
+1. 此时**面板**的隧道页下方会出现提示链接，引导前往 Tailscale 后台启用 Funnel。
 2. 点击该链接，在打开的 Tailscale 管理页点击 **Enable Funnel**（如页面同时提示开启 HTTPS Certificates / MagicDNS，按页面引导一并点启用即可）。
-3. 启用后回到面板，再次点击 **「启动隧道」**。
+3. 启用后回到桌面端**面板**，再次点击 **「启动隧道」**。
 
 ---
 
@@ -49,13 +49,13 @@
 
 开启成功后：
 
-1. 面板会自动获取并把你的固定公网地址（形如 `https://<机名>.<你的tailnet>.ts.net`）写入 `config.json` 的 `tailscaleUrl` 字段，且**连接信息**卡里的 MCP 地址会自动更新为 `https://<机名>.<你的tailnet>.ts.net/mcp`。
+1. **主控**会自动获取并把你的固定公网地址（形如 `https://<机名>.<你的tailnet>.ts.net`）写入 `config.json` 的 `tailscaleUrl` 字段，且连接信息中的公网 MCP 地址会自动更新为 `https://<机名>.<你的tailnet>.ts.net/mcp`。
 2. 点击 **「检测可达性」**，返回 HTTP `200` 即表示公网链路就绪。
 
-> **关于临时隧道（零账号试用）**：如果只想先 1 分钟体验，直接在面板「隧道」卡选择 **「临时隧道（零账号，重启换域名）」** 并点击 **「切换渠道」**，程序会按需自动下载固定校验版 `cloudflared` 并生成 `https://*.trycloudflare.com` 临时地址；体验完随时可以切回 Tailscale Funnel 或 Cloudflare 命名隧道（单通道互斥，切换时自动停掉旧渠道）。
+> **关于临时隧道（零账号试用）**：如果只想先 1 分钟体验，直接在桌面端**面板**的隧道页选择 **「临时隧道」** 并切换渠道，程序会按需自动下载固定校验版 `cloudflared` 并生成 `https://*.trycloudflare.com` 临时地址；体验完随时可以切回 Tailscale Funnel 或 Cloudflare **命名隧道**（单通道互斥，切换时自动停掉旧渠道）。
 
 ---
 
 ## 下一步
 
-前往 **[接入云端 AI（Gemini / ChatGPT）](./client-setup.md)** 把生成的 MCP 地址填进云端连接器。
+前往 **[接入云端 AI 与本地客户端](./client-setup.md)** 把生成的 MCP 地址填进云端**连接器**。

@@ -13,16 +13,16 @@
   height: 32px;
   padding: 0 3px 0 3px;
   border-radius: 8px;
-  background: var(--vgo-surface2);
-  border: 1px solid var(--vgo-border-control);
+  background: var(--nx-surface2);
+  border: 1px solid var(--nx-border-control);
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  transition: border-color var(--vgo-fast) var(--vgo-ease);
+  transition: border-color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-web-capsule:hover {
-  border-color: var(--vgo-border-hover);
+  border-color: var(--nx-border-hover);
 }
 
 .ws-web-capsule__main {
@@ -35,36 +35,36 @@
   align-items: center;
   gap: 7px;
   cursor: pointer;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-size: 13.5px;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-web-capsule__main:hover {
-  background: var(--vgo-hover);
+  background: var(--nx-hover);
 }
 
 .ws-web-capsule__main:hover .ws-web-capsule__id {
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
 }
 
 .ws-web-capsule__main:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .ws-web-capsule__dot {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--vgo-status-neutral);
+  background: var(--nx-status-neutral);
   flex-shrink: 0;
 }
 
 .ws-web-capsule__dot.is-bound {
-  background: var(--vgo-status-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vgo-status-success) 16%, transparent);
+  background: var(--nx-status-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nx-status-success) 16%, transparent);
 }
 
 .ws-web-capsule__provider {
@@ -72,25 +72,25 @@
   font-size: 13px;
 }
 
-.ws-web-capsule__provider.is-gemini { color: var(--vgo-brand-gemini); }
-.ws-web-capsule__provider.is-claude { color: var(--vgo-brand-claude); }
-.ws-web-capsule__provider.is-chatgpt { color: var(--vgo-brand-chatgpt); }
+.ws-web-capsule__provider.is-gemini { color: var(--nx-brand-gemini); }
+.ws-web-capsule__provider.is-claude { color: var(--nx-brand-claude); }
+.ws-web-capsule__provider.is-chatgpt { color: var(--nx-brand-chatgpt); }
 
 .ws-web-capsule__id {
   font-family: var(--font-mono);
   font-size: 13px;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: color var(--vgo-fast) var(--vgo-ease);
+  transition: color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-web-capsule__sep {
   width: 1px;
   height: 16px;
-  background: var(--vgo-border-strong);
+  background: var(--nx-border-strong);
   margin: 0 2px;
   flex-shrink: 0;
 }
@@ -102,28 +102,28 @@
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-web-capsule__btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .ws-web-capsule__btn:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .ws-web-capsule__btn.is-copied {
-  background: var(--vgo-success-soft);
-  color: var(--vgo-success);
+  background: var(--nx-success-soft);
+  color: var(--nx-success);
 }
 
 /* ---------------- Theme-Adaptive Session Inspector Floating Card ---------------- */
@@ -143,17 +143,17 @@
   flex-direction: column;
   border-radius: 16px;
   overflow: hidden;
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-glass-border);
-  box-shadow: var(--vgo-shadow);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-glass-border);
+  box-shadow: var(--nx-shadow);
 }
 
 .ws-terminal__bar {
   min-height: 56px;
   padding: 8px 20px;
-  background: var(--vgo-surface);
-  border-bottom: 1px solid var(--vgo-border);
-  color: var(--vgo-text2);
+  background: var(--nx-surface);
+  border-bottom: 1px solid var(--nx-border);
+  color: var(--nx-text2);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -174,28 +174,28 @@
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-lvl-pill:hover {
-  color: var(--vgo-text);
-  background: var(--vgo-hover);
+  color: var(--nx-text);
+  background: var(--nx-hover);
 }
 
 .ws-lvl-pill:active {
-  background: var(--vgo-press);
+  background: var(--nx-press);
 }
 
 .ws-lvl-pill.is-active {
-  background: var(--vgo-accent-soft);
-  color: var(--vgo-accent);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
   border-color: transparent;
 }
 
@@ -203,16 +203,16 @@
   width: 210px;
 }
 
-.ws-terminal__filter .vgo-input-wrap {
-  background: var(--vgo-surface);
-  border-color: var(--vgo-border-control);
+.ws-terminal__filter .nx-input-wrap {
+  background: var(--nx-surface);
+  border-color: var(--nx-border-control);
   height: 32px;
 }
 
 .ws-term-empty {
   padding: 48px 24px;
   text-align: center;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-size: 13.5px;
 }
 
@@ -223,8 +223,8 @@
   height: 24px;
   padding: 0 10px;
   border-radius: 999px;
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   font-size: 12px;
   font-weight: 550;
   white-space: nowrap;
@@ -247,32 +247,32 @@
   height: 32px;
   padding: 0 14px;
   border-radius: 999px;
-  border: 1px solid var(--vgo-border-strong);
-  background: var(--vgo-glass-strong);
-  backdrop-filter: var(--vgo-blur);
-  -webkit-backdrop-filter: var(--vgo-blur);
-  color: var(--vgo-accent);
+  border: 1px solid var(--nx-border-strong);
+  background: var(--nx-glass-strong);
+  backdrop-filter: var(--nx-blur);
+  -webkit-backdrop-filter: var(--nx-blur);
+  color: var(--nx-accent);
   font-size: 12.5px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  box-shadow: var(--vgo-shadow-lg);
+  box-shadow: var(--nx-shadow-lg);
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease),
-    transform var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease),
+    transform var(--nx-fast) var(--nx-ease);
 }
 
 .ws-jump-latest:hover {
-  background: var(--vgo-surface);
-  border-color: var(--vgo-accent-line);
+  background: var(--nx-surface);
+  border-color: var(--nx-accent-line);
   transform: translateY(-1px);
 }
 
 .ws-jump-latest:active {
-  background: var(--vgo-accent-soft);
+  background: var(--nx-accent-soft);
   transform: none;
 }
 
@@ -282,9 +282,9 @@
   height: 32px;
   padding: 0 11px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--vgo-status-success) 28%, transparent);
-  background: var(--vgo-success-soft);
-  color: var(--vgo-success);
+  border: 1px solid color-mix(in srgb, var(--nx-status-success) 28%, transparent);
+  background: var(--nx-success-soft);
+  color: var(--nx-success);
   font-size: 13px;
   font-weight: 560;
   display: inline-flex;
@@ -292,25 +292,25 @@
   gap: 7px;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-live-jobs-pill:hover {
-  background: color-mix(in srgb, var(--vgo-status-success) 18%, transparent);
-  border-color: color-mix(in srgb, var(--vgo-status-success) 44%, transparent);
+  background: color-mix(in srgb, var(--nx-status-success) 18%, transparent);
+  border-color: color-mix(in srgb, var(--nx-status-success) 44%, transparent);
 }
 
 .ws-live-jobs-pill:active {
-  background: color-mix(in srgb, var(--vgo-status-success) 24%, transparent);
+  background: color-mix(in srgb, var(--nx-status-success) 24%, transparent);
 }
 
 .ws-live-jobs-pill__dot {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--vgo-status-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vgo-status-success) 20%, transparent);
+  background: var(--nx-status-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nx-status-success) 20%, transparent);
   animation: ws-live-breathe 1.25s ease-in-out infinite;
 }
 
@@ -320,7 +320,7 @@
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--vgo-status-success) 14%, transparent);
+  background: color-mix(in srgb, var(--nx-status-success) 14%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
@@ -328,8 +328,8 @@
   width: 6.5px;
   height: 6.5px;
   border-radius: 999px;
-  background: var(--vgo-status-success);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--vgo-status-success) 22%, transparent);
+  background: var(--nx-status-success);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--nx-status-success) 22%, transparent);
   animation: ws-live-breathe 1.25s ease-in-out infinite;
 }
 
@@ -338,17 +338,17 @@
   border-radius: 4px;
   background: transparent;
   padding: 0 2px;
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
   font-size: inherit;
   font-weight: 560;
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
-  transition: color var(--vgo-fast) var(--vgo-ease);
+  transition: color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-inline-switch-link:hover {
-  color: var(--vgo-accent-strong);
+  color: var(--nx-accent-strong);
 }
 
 /* 4. Theme-Adaptive Inspector Subagent Swimlane Filter Bar & Agent Tags */
@@ -357,8 +357,8 @@
   align-items: center;
   gap: 6px;
   padding: 8px 14px;
-  background: var(--vgo-surface2);
-  border-bottom: 1px solid var(--vgo-border);
+  background: var(--nx-surface2);
+  border-bottom: 1px solid var(--nx-border);
   overflow-x: auto;
   flex-shrink: 0;
 }
@@ -368,9 +368,9 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface);
-  color: var(--vgo-text2);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+  color: var(--nx-text2);
   font-size: 12.5px;
   font-weight: 520;
   display: inline-flex;
@@ -379,21 +379,21 @@
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-lane-pill:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
-  border-color: var(--vgo-border-hover);
+  background: var(--nx-hover);
+  color: var(--nx-text);
+  border-color: var(--nx-border-hover);
 }
 
 .ws-lane-pill.is-active {
-  background: var(--vgo-accent-soft);
-  border-color: color-mix(in srgb, var(--vgo-accent) 30%, transparent);
-  color: var(--vgo-accent);
+  background: var(--nx-accent-soft);
+  border-color: color-mix(in srgb, var(--nx-accent) 30%, transparent);
+  color: var(--nx-accent);
   font-weight: 580;
 }
 
@@ -417,16 +417,16 @@
 [data-theme="dark"] .ws-lane-pill--sub.hue-5 { --lane-hue: #2dd4bf; }
 
 .ws-lane-pill--sub.is-active {
-  background: color-mix(in srgb, var(--lane-hue) 12%, var(--vgo-surface));
+  background: color-mix(in srgb, var(--lane-hue) 12%, var(--nx-surface));
   border-color: color-mix(in srgb, var(--lane-hue) 38%, transparent);
-  color: var(--vgo-text);
+  color: var(--nx-text);
 }
 
 .ws-lane-pill__dot.is-main {
   width: 6.5px;
   height: 6.5px;
   border-radius: 999px;
-  background: var(--vgo-text3);
+  background: var(--nx-text3);
 }
 
 .ws-lane-pill__btn {
@@ -453,12 +453,12 @@
 .ws-lane-pill__time {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-variant-numeric: tabular-nums;
 }
 
 .ws-lane-pill.is-active .ws-lane-pill__time {
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
 }
 
 .ws-lane-pill__kill {
@@ -468,19 +468,19 @@
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .ws-lane-pill__kill:hover:not(:disabled) {
-  background: var(--vgo-danger-soft);
-  color: var(--vgo-danger);
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }
 
 .ws-lane-pill__kill:disabled {
@@ -489,7 +489,7 @@
 }
 
 .ws-agent-tag {
-  --tag-hue: var(--vgo-text2);
+  --tag-hue: var(--nx-text2);
   padding: 1px 7px;
   border-radius: 6px;
   font-family: var(--font-sans);
@@ -505,7 +505,7 @@
 }
 
 .ws-agent-tag.is-main {
-  --tag-hue: var(--vgo-text2);
+  --tag-hue: var(--nx-text2);
 }
 
 .ws-agent-tag.hue-0 { --tag-hue: #2563eb; }

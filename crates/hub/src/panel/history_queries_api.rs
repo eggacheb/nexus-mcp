@@ -20,7 +20,7 @@ use crate::tool_calls::{
 };
 
 use super::guards::{get_query_param, panel_json, parse_query_params};
-use super::{PanelDeps, collect_config_secrets};
+use super::{PanelDeps, collect_effective_secrets};
 
 const ADJACENT_CLUSTER_WINDOW_MS: u64 = 30 * 60 * 1_000;
 
@@ -273,7 +273,7 @@ pub(super) async fn handle_history_sessions(
 
     let secrets = {
         let cfg = deps.config.read().await;
-        collect_config_secrets(&cfg)
+        collect_effective_secrets(&cfg, &deps.logs)
     };
     let needle = q.as_deref().map(|s| s.to_lowercase());
     let q_probes_secret = match (q.as_deref(), needle.as_deref()) {
@@ -411,7 +411,7 @@ pub(super) async fn handle_tool_calls_query(
 
     let secrets = {
         let cfg = deps.config.read().await;
-        collect_config_secrets(&cfg)
+        collect_effective_secrets(&cfg, &deps.logs)
     };
     let live_active_sids = deps.sessions.live_session_ids();
 

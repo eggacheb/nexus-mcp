@@ -7,7 +7,10 @@ use crate::config::resolve_shell_spec;
 use crate::history_db::{PersistedJobRow, make_job_history_key};
 use crate::log_store::redact_with_secrets;
 use crate::oauth::now_ms;
-use crate::panel::collect_config_secrets;
+use crate::history_db::codec::{
+    MAX_JOB_COMMAND_STORAGE_BYTES, MAX_JOB_OUTPUT_STORAGE_BYTES, sanitize_and_cap_for_storage,
+};
+use crate::panel::collect_effective_secrets;
 use crate::router::split_namespaced_job_id;
 
 use super::BuiltinToolsEnv;
@@ -139,7 +142,7 @@ pub(super) async fn exec_bash(
         if let Some(db) = env.history_db
             && !job_id.is_empty()
         {
-            let secrets = collect_config_secrets(env.config);
+            let secrets = collect_effective_secrets(env.config, env.logs);
             let (_, inner_jid) = split_namespaced_job_id(job_id, &resolved.node_id);
             let node_label = if resolved.node_id == "local" {
                 "本机主控".to_string()
@@ -177,8 +180,15 @@ pub(super) async fn exec_bash(
                 target_label,
                 session_id: env.session.session_id(),
                 command_summary: redact_with_secrets(&redact_command_summary(command), &secrets),
-                command: redact_with_secrets(&redact_command(command), &secrets),
-                output: Some(redact_with_secrets(output, &secrets)),
+                command: sanitize_and_cap_for_storage(
+                    &redact_command(command),
+                    MAX_JOB_COMMAND_STORAGE_BYTES,
+                    &secrets,
+                )
+                .0,
+                output: Some(
+                    sanitize_and_cap_for_storage(output, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0,
+                ),
             });
         }
 

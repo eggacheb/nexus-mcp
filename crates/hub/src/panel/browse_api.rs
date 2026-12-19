@@ -16,7 +16,7 @@ use tokio::process::Command;
 use crate::config::save_config_to_path;
 
 use super::PanelDeps;
-use super::guards::{REMOTE_AUTHENTICATED, panel_json, parse_write_json};
+use super::guards::{panel_json, parse_write_json, reject_if_remote, validate_safe_directory_path};
 
 static NATIVE_PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -189,12 +189,8 @@ pub(super) async fn handle_browse_route(
 ) -> Response {
     // 4. 目录选择与默认根目录切换
     if method == Method::POST && pathname == "/api/browse" {
-        let is_remote = REMOTE_AUTHENTICATED.try_with(|v| *v).unwrap_or(false);
-        if is_remote {
-            return panel_json(
-                StatusCode::FORBIDDEN,
-                &json!({ "error": "远程管理模式不支持弹出主控本地文件选择框，请使用远程目录浏览接口" }),
-            );
+        if let Err(r) = reject_if_remote("弹出主控本地文件选择框") {
+            return r;
         }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
@@ -224,6 +220,9 @@ pub(super) async fn handle_browse_route(
     }
 
     if method == Method::POST && pathname == "/api/root" {
+        if let Err(r) = reject_if_remote("修改沙箱根") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -233,23 +232,10 @@ pub(super) async fn handle_browse_route(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if input.is_empty() {
-            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "root 不能为空" }));
-        }
-        let p = Path::new(input);
-        if !p.is_absolute() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("root 需要绝对路径，收到的是 {input}") }),
-            );
-        }
-        if !p.is_dir() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("目录不存在: {}", p.display()) }),
-            );
-        }
-        let canonical = p.to_string_lossy().into_owned();
+        let canonical = match validate_safe_directory_path(input, true) {
+            Ok(c) => c,
+            Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
         {
             let _lock = deps.config_write_lock.lock().await;
             let mut cfg = deps.config.write().await;

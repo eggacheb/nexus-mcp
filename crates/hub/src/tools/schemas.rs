@@ -17,14 +17,14 @@ pub const TOOL_SUMMARY: &[(&str, &str)] = &[
     ("read", "读文本、位图/PDF 或列目录"),
     ("write", "覆盖写文件，自动建父目录"),
     ("edit", "按上下文替换文件片段"),
-    ("bash", "在沙箱里跑命令"),
+    ("bash", "在沙箱根内执行命令"),
     ("glob", "按通配符找文件"),
     ("grep", "按正则搜内容"),
     ("job_start", "起后台长任务"),
     ("job_output", "读后台任务输出"),
-    ("job_kill", "结束后台任务"),
+    ("job_kill", "树杀后台任务"),
     ("target_bind", "查看、切换或清除当前会话的工作目标"),
-    ("file_transfer", "跨节点或跨项目流式复制文件并校验 SHA-256"),
+    ("file_transfer", "跨机传输或跨工作目标流式复制文件并校验 SHA-256"),
 ];
 
 fn tool_annotations(
@@ -43,29 +43,29 @@ fn tool_annotations(
     })
 }
 
-/// 生成全部 11 个内置工具的 MCP `tools/list` 描述清单。
+/// 生成全部 11 个内置工具的 MCP `tools/list` 描述清单（纯中文简洁风格，无裸 ASCII 句点防 Gemini Web 截断）。
 pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
     let shell_label = configured_shell_label(&config.shell);
     let os_label = host_os_label();
     let env_suffix = format!(
-        " (Root: {} | OS: {os_label} | Shell: {shell_label}；沙箱根：{}｜系统：{os_label}｜Shell：{shell_label})",
-        config.root, config.root
+        "（沙箱根：{}｜系统：{os_label}｜Shell：{shell_label}）",
+        config.root
     );
     let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
 
     let target_id_prop = json!({
         "type": "string",
-        "description": "Optional workspace target ID returned by target_bind; omit to use the session's bound target or default root. 可选工作目标 ID（来自 target_bind，省略则沿用会话绑定或默认沙箱根）"
+        "description": "可选工作目标 ID（来自 target_bind，省略则沿用当前会话绑定或默认沙箱根）"
     });
 
     vec![
         json!({
             "name": "read",
-            "title": "Read file or list directory",
+            "title": "读取文件或列出目录",
             "description": format!(
-                "Read a UTF-8 text file (with 1-based line numbers), inspect an image/PDF via temporary media link, or list direct entries of a directory (pass \".\" for workspace root). Locate sections in large files with grep first and paginate using offset and limit.{env_suffix} 读取文本文件（带行号，行号前缀非文件内容）、位图/PDF 或列出目录直属子项。"
+                "读取文本文件（带行号，行号前缀非文件内容）、常见位图或 PDF（PNG / JPEG / WebP / GIF / PDF，通过临时媒体链下载）或列出目录直属子项（目录优先带 /，包含隐藏与 gitignore 条目）；大文件建议先用 grep 定位，支持 offset 与 limit 分页，列沙箱根传当前目录{env_suffix}"
             ),
-            "annotations": tool_annotations("Read file or list directory", true, false, true, false),
+            "annotations": tool_annotations("读取文件或列出目录", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -73,18 +73,18 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative path from workspace root or authorized absolute path (pass \".\" to list workspace root). 文件或目录路径，可传相对沙箱根路径或绝对路径（列沙箱根传 \".\"）"
+                        "description": "文件或目录路径，可传相对沙箱根路径或已授权绝对路径（列沙箱根传 \".\"）"
                     },
                     "offset": {
                         "type": "integer",
-                        "description": "1-based start line or directory entry index; negative values count from end of file (e.g. -50). Cannot be 0. 起始行号或目录项序号（从 1 开始，文件支持负数从末尾倒数，不能为 0）"
+                        "description": "起始行号或目录项序号（省略从第 1 项开始；仅文件支持负数从末尾倒数，如 -50，不能为 0）"
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_READ_LIMIT,
                         "description": format!(
-                            "Max lines or entries to return (1-{MAX_READ_LIMIT}; defaults to {DEFAULT_READ_FILE_LIMIT} for files, {DEFAULT_READ_DIR_LIMIT} for directories). 最多读取行数或目录项数"
+                            "最多读取多少行或目录项（1-{MAX_READ_LIMIT}；文件默认 {DEFAULT_READ_FILE_LIMIT}，目录默认 {DEFAULT_READ_DIR_LIMIT}）"
                         )
                     },
                     "target_id": target_id_prop
@@ -93,9 +93,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "write",
-            "title": "Create or overwrite file",
-            "description": "Create a new file or overwrite an entire file with complete content (missing parent directories are created automatically). Use edit instead for partial modifications to existing files. 把内容整体写入文件并覆盖原文件（自动创建父目录），局部修改已有文件请改用 edit。",
-            "annotations": tool_annotations("Create or overwrite file", false, true, true, false),
+            "title": "写入或覆盖文件",
+            "description": "把内容整体写入文件并覆盖原文件（沙箱根内缺失的父目录会自动创建），仅用于新建或整文件重写，局部修改请改用 edit",
+            "annotations": tool_annotations("写入或覆盖文件", false, true, false, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -103,11 +103,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative or authorized absolute file path to write. 文件路径，可传相对沙箱根路径或绝对路径"
+                        "description": "文件路径，可传相对沙箱根路径或已授权绝对路径"
                     },
                     "content": {
                         "type": "string",
-                        "description": "Complete UTF-8 file content to write. 完整文件内容"
+                        "description": "完整 UTF-8 文件内容"
                     },
                     "target_id": target_id_prop
                 }
@@ -115,9 +115,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "edit",
-            "title": "Edit file by exact snippet replacement",
-            "description": "Replace an exact code or text snippet in an existing file. Read the target lines with read first; old_string must match uniquely unless replace_all is true, and must never include line-number prefixes from read. 按上下文精确替换文件片段（修改代码的默认方式），old_string 必须唯一且勿带 read 行号前缀，换行统一写 \\n。",
-            "annotations": tool_annotations("Edit file by exact snippet replacement", false, true, false, false),
+            "title": "按上下文精确替换片段",
+            "description": "按上下文精确替换文件片段，old_string 必须在文件内唯一（除非 replace_all 为 true），这是修改代码的默认方式；old_string 与 new_string 勿带 read 行号前缀，换行统一写 \\n（自动保留原文件行尾）",
+            "annotations": tool_annotations("按上下文精确替换片段", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -125,19 +125,19 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative or authorized absolute file path to edit. 文件路径，可传相对沙箱根路径或绝对路径"
+                        "description": "文件路径，可传相对沙箱根路径或已授权绝对路径"
                     },
                     "old_string": {
                         "type": "string",
-                        "description": "Exact existing text to replace (must be unique unless replace_all is true; exclude read line-number prefixes). 要被替换的原文，必须唯一且勿包含 read 行号前缀"
+                        "description": "要被替换的原文，必须唯一且勿包含 read 行号前缀"
                     },
                     "new_string": {
                         "type": "string",
-                        "description": "Replacement text using \\n newlines (original CRLF/LF line endings are preserved automatically). 替换后的内容，勿包含 read 行号前缀"
+                        "description": "替换后的内容，勿包含 read 行号前缀，换行统一写 \\n"
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "Set true to replace every occurrence of old_string in the file (default false). 为 true 时替换全部匹配（默认 false）"
+                        "description": "为 true 时替换全部匹配（省略默认 false，仅允许唯一匹配）"
                     },
                     "target_id": target_id_prop
                 }
@@ -145,11 +145,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "bash",
-            "title": "Run shell command in sandbox",
+            "title": "在沙箱根内执行命令",
             "description": format!(
-                "Execute a shell command inside the workspace sandbox and return stdout/stderr and exit code. Commands running longer than {default_timeout_sec}s automatically promote to a background job and return a job_id for job_output (unless kill_on_timeout is true); use job_start directly for long builds or watchers.{env_suffix} 在沙箱内执行命令并返回输出与退出码。"
+                "在沙箱根内执行命令并返回输出与退出码，命令提前结束会立刻返回；普通命令省略 timeout_ms 即可（默认 {default_timeout_sec} 秒超时自动转入后台任务并返回 job_id，传 kill_on_timeout: true 改为超时直接树杀），输出已自动截断与落盘，不必手写 | head 或 | tail，长任务也可直接用 job_start{env_suffix}"
             ),
-            "annotations": tool_annotations("Run shell command in sandbox", false, true, false, true),
+            "annotations": tool_annotations("在沙箱根内执行命令", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -157,24 +157,24 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command string to execute (output is bounded automatically; avoid piping to head/tail). 要执行的命令"
+                        "description": "要执行的命令"
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Working directory relative to workspace root or authorized absolute path (defaults to workspace root). 执行目录（省略则默认沙箱根）"
+                        "description": "执行目录（省略则默认沙箱根）"
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": MIN_BASH_TIMEOUT_MS,
                         "maximum": MAX_BASH_TIMEOUT_MS,
                         "description": format!(
-                            "Timeout in milliseconds ({MIN_BASH_TIMEOUT_MS}-{MAX_BASH_TIMEOUT_MS}; defaults to {}). 超时毫秒数",
+                            "超时毫秒（{MIN_BASH_TIMEOUT_MS}-{MAX_BASH_TIMEOUT_MS}，省略默认 {}）",
                             config.default_timeout_ms
                         )
                     },
                     "kill_on_timeout": {
                         "type": "boolean",
-                        "description": "If true, terminate the process tree on timeout instead of promoting to a background job (default false). 为 true 时超时立即终止进程树（默认 false，超时转入后台任务）"
+                        "description": "为 true 时超时立即树杀进程树（省略默认 false，超时自动转入后台任务）"
                     },
                     "target_id": target_id_prop
                 }
@@ -182,9 +182,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "glob",
-            "title": "Find files by glob pattern",
-            "description": "Find file paths matching a glob pattern (e.g. **/*.rs, src/**/*.tsx) sorted newest-modified first, respecting .gitignore rules (.git is always excluded). 按通配符查找文件路径，遵循 gitignore 规则并按修改时间倒序返回。",
-            "annotations": tool_annotations("Find files by glob pattern", true, false, true, false),
+            "title": "按通配符查找文件",
+            "description": "按通配符查找文件路径，遵循 gitignore 规则（默认包含隐藏文件，传 hidden: false 可排除，git 元数据目录始终排除），支持 limit 控制返回数量，返回按修改时间倒序的列表",
+            "annotations": tool_annotations("按通配符查找文件", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -192,22 +192,22 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "Glob pattern such as **/*.ts or crates/**/*.rs (use **/ prefix for recursive search). 通配符模式，如 **/*.ts"
+                        "description": "通配符模式，例如 **/*.ts 或 crates/**/*.rs"
                     },
                     "path": {
                         "type": "string",
-                        "description": "Subdirectory to search from (defaults to workspace root). 搜索起点目录（省略则默认沙箱根）"
+                        "description": "搜索起点目录（省略则默认沙箱根）"
                     },
                     "hidden": {
                         "type": "boolean",
-                        "description": "Include dotfiles and hidden directories (default true; .git is always excluded). 是否包含隐藏文件（默认 true）"
+                        "description": "是否包含隐藏文件与隐藏目录（省略默认 true，始终排除 git 元数据目录）"
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_SEARCH_LIMIT,
                         "description": format!(
-                            "Maximum matched paths to return (1-{MAX_SEARCH_LIMIT}; default {DEFAULT_SEARCH_LIMIT}). 最多返回条数"
+                            "最多返回多少条路径（1-{MAX_SEARCH_LIMIT}，省略默认 {DEFAULT_SEARCH_LIMIT}）"
                         )
                     },
                     "target_id": target_id_prop
@@ -216,9 +216,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "grep",
-            "title": "Search file contents with ripgrep",
-            "description": "Search file contents using ripgrep regular expressions or literal strings, grouped by file with line numbers. Supports content, files_with_matches, and count output modes. 在文件内容里搜索正则或字面量（底层 ripgrep），按文件分组返回结果。",
-            "annotations": tool_annotations("Search file contents with ripgrep", true, false, true, false),
+            "title": "按正则或字面量搜索内容",
+            "description": "在文件内容里搜索正则或字面量，支持 content / files_with_matches / count 三种输出模式与 limit / hidden 开关，按文件分组返回结果，底层调用 ripgrep",
+            "annotations": tool_annotations("按正则或字面量搜索内容", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -226,47 +226,45 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "Regular expression pattern (or exact string when literal is true). 正则表达式（传 literal: true 时按字面量匹配）"
+                        "description": "正则表达式（传 literal: true 时按字面量匹配）"
                     },
                     "path": {
                         "type": "string",
-                        "description": "Directory or single file path to search (defaults to workspace root). 搜索起点目录或单文件"
+                        "description": "搜索起点目录或单文件（省略则默认沙箱根）"
                     },
                     "glob": {
                         "type": "string",
-                        "description": "Optional file name filter glob such as *.rs or *.{ts,tsx}. 限定文件范围，例如 *.ts"
+                        "description": "限定文件范围，例如 *.ts 或 *.rs（省略不额外过滤）"
                     },
                     "ignore_case": {
                         "type": "boolean",
-                        "description": "Case-insensitive matching when true (default false). 是否忽略大小写（默认 false）"
+                        "description": "是否忽略大小写（省略默认 false）"
                     },
                     "literal": {
                         "type": "boolean",
-                        "description": "Treat pattern as a literal string instead of regex when true (default false). 是否按字面量搜索（默认 false）"
+                        "description": "为 true 时按字面量搜索，不解析正则元字符（省略默认 false）"
                     },
                     "hidden": {
                         "type": "boolean",
-                        "description": "Search hidden files and directories (default true; .git is always excluded). 是否包含隐藏文件（默认 true）"
+                        "description": "是否包含隐藏文件与隐藏目录（省略默认 true）"
                     },
                     "output_mode": {
                         "type": "string",
                         "enum": ["content", "files_with_matches", "count"],
-                        "description": "Output format: \"content\" (matching lines, default), \"files_with_matches\" (file paths only), or \"count\" (match counts per file). 输出模式"
+                        "description": "输出模式（省略默认 content）：content 返回匹配行，files_with_matches 仅返回匹配文件路径，count 返回每文件匹配计数"
                     },
                     "context": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": MAX_GREP_CONTEXT,
-                        "description": format!(
-                            "Number of surrounding context lines to include (0-{MAX_GREP_CONTEXT}; default 0). 上下文行数"
-                        )
+                        "description": format!("可选上下文行数（0-{MAX_GREP_CONTEXT}，省略默认 0）")
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_SEARCH_LIMIT,
                         "description": format!(
-                            "Maximum matches or files to return (1-{MAX_SEARCH_LIMIT}; default {DEFAULT_SEARCH_LIMIT}). 最多返回匹配或文件数"
+                            "最多返回多少条匹配或文件数（1-{MAX_SEARCH_LIMIT}，省略默认 {DEFAULT_SEARCH_LIMIT}）"
                         )
                     },
                     "target_id": target_id_prop
@@ -275,11 +273,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "job_start",
-            "title": "Start background job",
+            "title": "启动后台长任务",
             "description": format!(
-                "Launch a long-running background command (builds, test suites, dev servers) and immediately return a job_id. Poll incremental output and exit status using job_output with that job_id.{env_suffix} 在后台启动长任务并立刻返回 job_id，随后用 job_output 查看进度。"
+                "在后台启动长任务（构建、测试、监听），立刻返回 job_id，随后用 job_output 查看进度{env_suffix}"
             ),
-            "annotations": tool_annotations("Start background job", false, true, false, true),
+            "annotations": tool_annotations("启动后台长任务", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -287,11 +285,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run in the background. 要在后台执行的命令"
+                        "description": "要在后台执行的命令"
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Working directory relative to workspace root or authorized absolute path. 执行目录（省略则默认沙箱根）"
+                        "description": "执行目录（省略则默认沙箱根）"
                     },
                     "target_id": target_id_prop
                 }
@@ -299,35 +297,35 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "job_output",
-            "title": "Read background job output or list jobs",
+            "title": "读取后台任务输出",
             "description": format!(
-                "Read incremental stdout/stderr and exit status for a background job using the exact job_id from job_start or bash, or omit job_id to list running and recently finished jobs. Waits up to {DEFAULT_JOB_WAIT_MS}ms by default for new output or exit. 读取后台任务的增量输出与退出状态（省略 job_id 则返回当前运行中与近期已完成任务的概览）。"
+                "读取后台任务的增量输出与退出状态（传入 job_id 且省略 wait_ms 时默认等待 {DEFAULT_JOB_WAIT_MS}ms，已退出任务立刻返回；省略 job_id 则返回当前运行中与近期已完成任务的概览），任务结束后保留结果供反复查看"
             ),
-            "annotations": tool_annotations("Read background job output or list jobs", true, false, true, false),
+            "annotations": tool_annotations("读取后台任务输出", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Exact job_id string returned by job_start or bash (remote jobs look like <nodeId>:job-1); omit to list active and recent jobs. job_start 或 bash 返回的任务 ID（省略则列出任务概览）"
+                        "description": "job_start 或 bash 转后台返回的任务 ID（省略则返回当前运行中与近期已完成任务的概览）"
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Byte offset to resume reading from (use next_offset from the previous job_output response; default 0). 字节偏移量（默认 0）"
+                        "description": "从第几个字节开始读（省略默认 0）"
                     },
                     "wait_ms": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": MAX_JOB_WAIT_MS,
                         "description": format!(
-                            "Milliseconds to long-poll for new output or exit (0-{MAX_JOB_WAIT_MS}; default {DEFAULT_JOB_WAIT_MS}, pass 0 for immediate snapshot). 等待毫秒数"
+                            "可选短等待毫秒数（0-{MAX_JOB_WAIT_MS}，传入 job_id 且省略时默认 {DEFAULT_JOB_WAIT_MS}；传 0 立刻返回）"
                         )
                     },
                     "wait_for_exit": {
                         "type": "boolean",
-                        "description": "If true, wait until the job exits or wait_ms elapses without waking early on partial output chunks (default false). 为 true 时等待任务退出或 wait_ms 到期才返回"
+                        "description": "为 true 时等待任务退出或 wait_ms 到期才返回，不被中途零碎输出提前唤醒（省略默认 false）"
                     },
                     "target_id": target_id_prop
                 }
@@ -335,9 +333,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "job_kill",
-            "title": "Terminate background job",
-            "description": "Terminate a running background job and its entire child process tree using the job_id from job_start, bash, or job_output. Call job_output afterwards to confirm exit status. 终止后台任务连同其派生的整个进程树。",
-            "annotations": tool_annotations("Terminate background job", false, true, true, false),
+            "title": "树杀后台任务",
+            "description": "树杀后台任务连同其派生的进程树，立刻返回回执，随后用 job_output 确认退出",
+            "annotations": tool_annotations("树杀后台任务", false, true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -345,7 +343,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Exact job_id string returned by job_start, bash, or job_output (supports remote <nodeId>:job-N). 要终止的任务 ID"
+                        "description": "job_start 或 bash 返回的任务 ID（远端工作节点任务形如 <nodeId>:job-N）"
                     },
                     "target_id": target_id_prop
                 }
@@ -353,53 +351,53 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "target_bind",
-            "title": "Inspect or switch bound workspace target",
-            "description": "List all available local and remote workspace targets and inspect current session binding (when called with no arguments), bind the current session to a specific target_id, or clear binding with clear: true. Subagents should pass is_subagent: true and agent_role on their first call. 查看、切换或清除当前会话绑定的工作目标。",
-            "annotations": tool_annotations("Inspect or switch bound workspace target", false, false, true, false),
+            "title": "查看或切换工作目标",
+            "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标，或传 clear: true 清除绑定；后台子代理首次调用须传 is_subagent: true 与 agent_role",
+            "annotations": tool_annotations("查看或切换工作目标", false, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "target_id": {
                         "type": "string",
-                        "description": "Workspace target ID to bind to this session; omit to inspect current binding and list all available targets. 要绑定的工作目标 ID（省略则查看当前绑定状态与可用目标列表）"
+                        "description": "要绑定的工作目标 ID（省略则查看当前绑定状态与可用工作目标列表）"
                     },
                     "clear": {
                         "type": "boolean",
-                        "description": "Set true to clear the session's current target binding (cannot be combined with target_id). 为 true 时清除当前会话的工作目标绑定"
+                        "description": "为 true 时清除当前会话的工作目标绑定（不可与 target_id 同传）"
                     },
                     "web_url": {
                         "type": "string",
-                        "description": "Optional full web conversation URL associated with this session. 可选：关联的网页对话完整链接"
+                        "description": "可选：关联的网页会话完整链接"
                     },
                     "web_chat_id": {
                         "type": "string",
-                        "description": "Optional short web conversation ID (e.g. pass \"c_<16hex>\" from /working_dir/c_<16hex> in main Gemini sessions to auto-synthesize the Gemini app link; omit in subagents). 可选：关联的网页对话短 ID（如 Gemini 主会话传 c_<16hex> 自动合成直达链接，子代理勿传）"
+                        "description": "可选：关联的网页会话短 ID（如主会话传 c_<16hex> 自动合成直达链接，子代理勿传）"
                     },
                     "web_title": {
                         "type": "string",
-                        "description": "Optional human-readable title for this conversation in the Nexus workbench. 可选：当前网页对话的简短标题"
+                        "description": "可选：当前网页会话的简短标题"
                     },
                     "agent_role": {
                         "type": "string",
-                        "description": "Optional short role label for this agent or subagent (e.g. \"Security Audit\", \"Frontend Build\"). 可选：当前代理或子代理的简短职责名称"
+                        "description": "可选：当前代理或子代理的简短职责名称"
                     },
                     "is_subagent": {
                         "type": "boolean",
-                        "description": "Optional flag marking this session as a background subagent spawned by a parent session. 可选：是否为宿主派发的后台子代理"
+                        "description": "可选：标记当前会话为后台派发的子代理"
                     },
                     "parent_session_id": {
                         "type": "string",
-                        "description": "Optional parent MCP session ID when known. 可选：父主控会话 ID"
+                        "description": "可选：父会话 ID"
                     }
                 }
             }
         }),
         json!({
             "name": "file_transfer",
-            "title": "Stream transfer file across targets or nodes",
-            "description": "Stream-copy a file directly between different workspace targets or remote machine nodes with zero hub disk buffering, zero LLM context token usage, and end-to-end SHA-256 integrity verification. 在同机不同项目或不同设备节点之间直接零落盘流式传输文件并校验 SHA-256。",
-            "annotations": tool_annotations("Stream transfer file across targets or nodes", false, true, true, false),
+            "title": "跨机传输或跨工作目标复制文件",
+            "description": "在同机不同工作目标或不同工作节点之间经主控零落盘流式跨机传输文件，并端到端校验 SHA-256 完整性",
+            "annotations": tool_annotations("跨机传输或跨工作目标复制文件", false, true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -407,23 +405,23 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "src_path": {
                         "type": "string",
-                        "description": "Source file path relative to src_target_id root or authorized absolute path. 源文件路径"
+                        "description": "源文件路径（相对 src_target_id 沙箱根或已授权绝对路径）"
                     },
                     "dst_path": {
                         "type": "string",
-                        "description": "Destination file path relative to dst_target_id root or authorized absolute path (missing parent directories are created). 目标文件路径（自动创建缺失父目录）"
+                        "description": "目标文件路径（相对 dst_target_id 沙箱根或已授权绝对路径，自动创建缺失父目录）"
                     },
                     "src_target_id": {
                         "type": "string",
-                        "description": "Optional source workspace target ID from target_bind; omit to use current session target or default root. 可选：源文件所在工作目标 ID"
+                        "description": "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）"
                     },
                     "dst_target_id": {
                         "type": "string",
-                        "description": "Optional destination workspace target ID from target_bind; omit to use current session target or default root. 可选：目标文件所在工作目标 ID"
+                        "description": "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）"
                     },
                     "overwrite": {
                         "type": "boolean",
-                        "description": "Allow overwriting dst_path when it already exists (default false). 目标文件已存在时是否允许覆盖（默认 false）"
+                        "description": "目标文件已存在时是否允许覆盖（默认 false）"
                     }
                 }
             }

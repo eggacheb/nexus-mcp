@@ -200,6 +200,7 @@ fn match_wildcard(text: &[char], pattern: &[char]) -> bool {
 // ── 可执行名归一化 ───────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub fn executable_lookup_key(raw: &str) -> Option<String> {
     let p = TargetPlatform::current();
     executable_lookup_key_for_platform(raw, p.is_windows, p.fold_case)
@@ -445,16 +446,19 @@ pub fn gate(
 // ── 话术 ─────────────────────────────────────────────────────────────────────
 
 fn fail_closed_message(command: &str, reason: &str) -> String {
+    let safe_cmd = crate::redact::redact_command(command);
+    let safe_reason = crate::redact::redact_command(reason);
     format!(
-        "命令被命令策略拒绝: {command}\n\
-         原因: 命令无法解析（{reason}）。闸门按 fail-closed 原则拒绝执行无法判定的命令。\n\
-         替代方案: 检查引号、括号与反引号是否配对；不要用变量、编码参数或命令替换拼接命令名，直接写命令字面量。"
+        "命令被命令策略拒绝: {safe_cmd}\n\
+         原因: 命令无法解析（{safe_reason}）。闸门按 fail-closed 原则拒绝执行无法判定的命令。\n\
+         替代方案: 请改写为直白命令——检查引号、括号与反引号是否配对，避免复杂引号嵌套、未知包装开关或动态变量拼接命令名。"
     )
 }
 
 fn danger_message(command: &str, rule: &str, why: &str, alternative: &str) -> String {
+    let safe_cmd = crate::redact::redact_command(command);
     format!(
-        "命令被命令策略拦截: {command}\n\
+        "命令被命令策略拦截: {safe_cmd}\n\
          命中规则: {rule}（内置危险命令硬拦截，不依赖用户配置）\n\
          原因: {why}\n\
          替代方案: {alternative}"
@@ -462,23 +466,28 @@ fn danger_message(command: &str, rule: &str, why: &str, alternative: &str) -> St
 }
 
 fn ask_unapproved_message(command: &str, rule: &str, reason: &str) -> String {
+    let safe_cmd = crate::redact::redact_command(command);
+    let safe_reason = crate::redact::redact_command(reason);
     format!(
-        "命令需客户端授权确认但未获批准: {command}\n\
+        "命令需客户端授权确认但未获批准: {safe_cmd}\n\
          命中规则: {rule}\n\
-         原因: {reason}\n\
+         原因: {safe_reason}\n\
          提示: 请通过 Nexus MCP 客户端授权弹窗确认放行，或改用非破坏性替代方案。"
     )
 }
 
 fn deny_message(command: &str, pattern: &str) -> String {
+    let safe_cmd = crate::redact::redact_command(command);
     format!(
-        "命令被命令策略拦截: {command}\n\
+        "命令被命令策略拦截: {safe_cmd}\n\
          命中规则: 黑名单模式 \"{pattern}\"（config.json 的 commandPolicy.deny）\n\
          替代方案: 如认为该命令应当放行，请让用户在系统设置中从 commandPolicy.deny 移除该模式。"
     )
 }
 
 fn unmatched_message(command: &str, target: &str, allow: &[String]) -> String {
+    let safe_cmd = crate::redact::redact_command(command);
+    let safe_target = crate::redact::redact_command(target);
     let shown = allow.len().min(MAX_ALLOW_PATTERNS_SHOWN);
     let listed = allow[..shown].join("、");
     let more = if allow.len() > shown {
@@ -486,11 +495,93 @@ fn unmatched_message(command: &str, target: &str, allow: &[String]) -> String {
     } else {
         String::new()
     };
-    let first_word = target.split(' ').next().unwrap_or(target);
+    let first_word = safe_target.split(' ').next().unwrap_or(&safe_target);
     format!(
-        "命令被命令策略拦截: {command}\n\
-         原因: 子命令 \"{target}\" 未命中白名单（config.json 的 commandPolicy.allow），按 onUnmatched=deny 拒绝。\n\
+        "命令被命令策略拦截: {safe_cmd}\n\
+         原因: 子命令 \"{safe_target}\" 未命中白名单（config.json 的 commandPolicy.allow），按 onUnmatched=deny 拒绝。\n\
          可用白名单前缀: {listed}{more}\n\
          替代方案: 请让用户在 commandPolicy.allow 里加入对应前缀（例如 \"{first_word} *\"），或把 onUnmatched 改为 \"allow\"。"
     )
+}
+
+#[cfg(test)]
+mod ticket05_gate_tests {
+    use super::*;
+
+    #[test]
+    fn posix_short_flag_combos_and_c_followed_by_flags_do_not_bypass_gate() {
+        let spec = CommandPolicySpec::default();
+        let linux = TargetPlatform {
+            is_windows: false,
+            fold_case: false,
+        };
+        for cmd in [
+            "bash -ce 'rm -rf /tmp/foo'",
+            "sh -c -e 'rm -rf /tmp/foo'",
+            "zsh -lc 'rm -rf /tmp/foo'",
+            "bash -co pipefail 'rm -rf /tmp/foo'",
+            "bash --command 'rm -rf /tmp/foo'",
+            "bash --command='rm -rf /tmp/foo'",
+            "bash -c -- 'rm -rf /tmp/foo'",
+        ] {
+            let dec = evaluate_for_platform(&spec, cmd, "bash", linux);
+            assert!(
+                matches!(dec, Decision::Ask { .. } | Decision::Deny(_)),
+                "POSIX 包装绕过未被拦截: {cmd} => {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_cmd_splits_operators_and_retokenizes_subsegments() {
+        let spec = CommandPolicySpec::default();
+        let win = TargetPlatform {
+            is_windows: true,
+            fold_case: true,
+        };
+        for cmd in [
+            r#"cmd /c echo "ok&del /f /q a.txt""#,
+            r#"cmd /r "echo ok" "&& del /f a.txt""#,
+            r#"cmd /k "echo ok|rmdir /s /q foo""#,
+            r#"cmd /c "echo ok || del /f a.txt""#,
+        ] {
+            let dec = evaluate_for_platform(&spec, cmd, "git-bash", win);
+            assert!(
+                matches!(dec, Decision::Ask { .. } | Decision::Deny(_)),
+                "Windows cmd 拆分后子段未被识别拦截: {cmd} => {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_denies_unknown_switches_and_nested_quotes_with_redacted_error() {
+        let spec = CommandPolicySpec::default();
+        let win = TargetPlatform {
+            is_windows: true,
+            fold_case: true,
+        };
+
+        let nested_cmd = r#"TOKEN="top secret 123" cmd /c '""del a.txt""'"#;
+        let dec1 = evaluate_for_platform(&spec, nested_cmd, "git-bash", win);
+        match dec1 {
+            Decision::Deny(msg) => {
+                assert!(msg.contains("直白命令"), "报错应引导改写为直白命令: {msg}");
+                assert!(!msg.contains("top secret 123"), "报错中命令未脱敏: {msg}");
+            }
+            other => panic!("复杂引号嵌套必须 fail-closed 拒绝，实际: {other:?}"),
+        }
+
+        let unknown_flag_cmd = r#"bash -Z -c 'echo sk-proj-1234567890abcdefghij'"#;
+        let dec2 = evaluate_for_platform(&spec, unknown_flag_cmd, "git-bash", win);
+        match dec2 {
+            Decision::Deny(msg) => {
+                assert!(msg.contains("直白命令"), "报错应引导改写为直白命令: {msg}");
+                assert!(
+                    !msg.contains("sk-proj-1234567890abcdefghij"),
+                    "报错中第三方密钥未脱敏: {msg}"
+                );
+            }
+            other => panic!("未知短开关必须 fail-closed 拒绝，实际: {other:?}"),
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crate::approvals::ApprovalDecisionKind;
 use crate::log_store::redact_with_secrets;
 
 use super::guards::{decode_path_segment, panel_json, parse_write_json};
-use super::{PanelDeps, collect_config_secrets};
+use super::{PanelDeps, collect_effective_secrets};
 
 pub(super) async fn handle_approvals_route(
     deps: &Arc<PanelDeps>,
@@ -23,7 +23,7 @@ pub(super) async fn handle_approvals_route(
     if method == Method::GET && pathname == "/api/approvals" {
         let secrets = {
             let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
+            collect_effective_secrets(&cfg, &deps.logs)
         };
         let (pending, recent, active_grants) = deps.approvals.list_snapshot_redacted(&secrets);
         return panel_json(
@@ -45,7 +45,7 @@ pub(super) async fn handle_approvals_route(
         deps.logs.info("panel.approval_grants_cleared", &[]);
         let secrets = {
             let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
+            collect_effective_secrets(&cfg, &deps.logs)
         };
         let (pending, recent, active_grants) = deps.approvals.list_snapshot_redacted(&secrets);
         return panel_json(
@@ -91,7 +91,7 @@ pub(super) async fn handle_approvals_route(
             Ok(mut resolved) => {
                 let secrets = {
                     let cfg = deps.config.read().await;
-                    collect_config_secrets(&cfg)
+                    collect_effective_secrets(&cfg, &deps.logs)
                 };
                 resolved.command_summary = redact_with_secrets(&resolved.command_summary, &secrets);
                 if let Some(ref n) = resolved.note {

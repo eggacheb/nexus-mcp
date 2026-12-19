@@ -3,10 +3,10 @@
  *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check]
  *
  * 流程：
- *   1. 若传入 <semver>，校验并同步更新 package.json、src/version.ts 与两个 Cargo.toml；
- *   2. 跑全量 npm run check → npm run package → npm run package:smoke（--skip-check 仅测试隔离用）；
- *   3. 为 release/ 下的安装包与绿色 zip 生成 SHA256SUMS.txt；
- *   4. 检测本机 gh CLI 登录态：可用时调用 gh release create（默认 --draft，传 --publish 直发）；
+ *   1. 若传入 <semver>，校验并同步更新 5 类版本号（package.json、web/package.json、src-tauri/Cargo.toml、src-tauri/tauri.conf.json、crates/{executor,hub,node,server,tray}/Cargo.toml）；
+ *   2. 跑全量 npm run check（复用 .git/last-check-ok）→ npm run package → npm run package:smoke（--skip-check 仅测试隔离用）；
+ *   3. 为 release/ 下的安装包、桌面绿色包与无头精简包生成 SHA256SUMS.txt；
+ *   4. 检测本机 gh CLI 登录态：可用时调用 gh release create（默认 --draft，人工 @ship-check 后传 --publish 直发）；
  *      不可用时打印产物清单与手动上传命令并以退出码 0 结束。
  */
 import { execFileSync, execSync } from "node:child_process";
@@ -97,39 +97,40 @@ export function isCheckStampFresh(root) {
   }
 }
 
-function hasBuiltArtifacts(root) {
+export function hasBuiltArtifacts(root) {
   return (
-    existsSync(path.join(root, "dist", "index.js")) &&
-    existsSync(path.join(root, "crates", "target", "release", "nexus-executor.exe")) &&
-    existsSync(path.join(root, "crates", "target", "release", "nexus-mcp.exe"))
+    existsSync(path.join(root, "src-tauri", "target", "release", "nexus-mcp.exe")) &&
+    existsSync(path.join(root, "crates", "target", "release", "nexus-server.exe")) &&
+    existsSync(path.join(root, "crates", "target", "release", "nexus-node.exe")) &&
+    existsSync(path.join(root, "crates", "target", "release", "nexus-executor.exe"))
   );
 }
 
-function syncVersion(root, nextVersion) {
+export function syncVersion(root, nextVersion) {
   if (!SEMVER_RE.test(nextVersion)) {
-    fail(`版本号格式不合法（需为语义化版本如 0.2.0）：${nextVersion}`);
+    fail(`版本号格式不合法（需为语义化版本如 0.8.0）：${nextVersion}`);
   }
 
-  // 1. package.json
-  const pkgPath = path.join(root, "package.json");
-  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-  pkg.version = nextVersion;
-  writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
-
-  // 2. src/version.ts
-  const versionTsPath = path.join(root, "src", "version.ts");
-  if (existsSync(versionTsPath)) {
-    const raw = readFileSync(versionTsPath, "utf8");
-    const updated = raw.replace(
-      /export const VERSION = "[^"]+";/,
-      `export const VERSION = "${nextVersion}";`,
-    );
-    writeFileSync(versionTsPath, updated, "utf8");
-  }
-
-  // 3. crates/{executor,tray}/Cargo.toml
+  // 1. package.json & 2. web/package.json & 4. src-tauri/tauri.conf.json
   for (const rel of [
+    "package.json",
+    path.join("web", "package.json"),
+    path.join("src-tauri", "tauri.conf.json"),
+  ]) {
+    const jsonPath = path.join(root, rel);
+    if (!existsSync(jsonPath)) continue;
+    const parsed = JSON.parse(readFileSync(jsonPath, "utf8"));
+    parsed.version = nextVersion;
+    writeFileSync(jsonPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+  }
+
+  // 3. src-tauri/Cargo.toml & 5. crates/{executor,hub,node,server,tray}/Cargo.toml
+  for (const rel of [
+    path.join("src-tauri", "Cargo.toml"),
     path.join("crates", "executor", "Cargo.toml"),
+    path.join("crates", "hub", "Cargo.toml"),
+    path.join("crates", "node", "Cargo.toml"),
+    path.join("crates", "server", "Cargo.toml"),
     path.join("crates", "tray", "Cargo.toml"),
   ]) {
     const cargoPath = path.join(root, rel);
@@ -186,8 +187,9 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
   }
   lines.push(
     "### Windows (x64)",
-    "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开控制面板）",
+    "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开桌面工作台）",
     "- **绿色便携版**：`" + zipName + "`（解压双击 `nexus-mcp.exe`）",
+    `- **无头精简包**：\`nexus-mcp-headless-${version}-win64.zip\`（仅含 \`nexus-server.exe\` + \`nexus-node.exe\`）`,
     "- **校验和**：`SHA256SUMS.txt`",
     "",
     "> 首次运行如遇 Windows SmartScreen 拦截，点「更多信息 → 仍要运行」即可。",
@@ -197,10 +199,13 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
     "  ```sh",
     `  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install-macos.sh | NEXUS_VERSION=${version} sh`,
     "  ```",
-    "- **手动下载**：`" + macZipName + "`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
+    "- **手动下载**：`" + macZipName + "` 与无头精简包 `nexus-mcp-headless-" + version + "-darwin-arm64.zip`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
     "  ```sh",
     '  xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"',
     "  ```",
+    "",
+    "### Linux (x64 无头服务端 / 工作节点)",
+    `- **无头精简包**：\`nexus-mcp-headless-${version}-linux-x64.tar.gz\`（含 \`nexus-server\` + \`nexus-node\`，校验和见 \`SHA256SUMS-linux-x64.txt\`）`,
   );
   return lines.join("\n");
 }
@@ -253,17 +258,12 @@ function main() {
       execSync("npm run check", { cwd: root, stdio: "inherit" });
     }
 
-    // npm run check 已完成 build，直接跑 scripts/package.ts 跳过重复 cargo/tsc 构建
-    step("打包 NSIS 安装包与绿色 zip（scripts/package.ts）");
-    const tsxCli = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
-    if (existsSync(tsxCli)) {
-      execFileSync(process.execPath, [tsxCli, path.join(root, "scripts", "package.ts")], {
-        cwd: root,
-        stdio: "inherit",
-      });
-    } else {
-      execSync("npm run package", { cwd: root, stdio: "inherit" });
+    step("打包 NSIS 安装包、桌面绿色包与无头精简包（scripts/package.mjs）");
+    const pkgArgs = [path.join(root, "scripts", "package.mjs")];
+    if (stamp.fresh && hasBuiltArtifacts(root)) {
+      pkgArgs.push("--skip-build");
     }
+    execFileSync(process.execPath, pkgArgs, { cwd: root, stdio: "inherit" });
 
     step("验证打包产物冒烟（npm run package:smoke）");
     execSync("npm run package:smoke", { cwd: root, stdio: "inherit" });
@@ -272,33 +272,35 @@ function main() {
   const releaseDir = path.join(root, "release");
   const setupName = `nexus-mcp_${version}_x64-setup.exe`;
   const zipName = `nexus-mcp-${version}-win64.zip`;
+  const headlessZipName = `nexus-mcp-headless-${version}-win64.zip`;
   const setupPath = path.join(releaseDir, setupName);
   const zipPath = path.join(releaseDir, zipName);
+  const headlessZipPath = path.join(releaseDir, headlessZipName);
 
-  for (const file of [setupPath, zipPath]) {
+  for (const file of [setupPath, zipPath, headlessZipPath]) {
     if (!existsSync(file)) fail(`缺少发布产物：${file}`);
   }
 
   step("生成 SHA256SUMS.txt");
   const setupSha = sha256File(setupPath);
   const zipSha = sha256File(zipPath);
+  const headlessSha = sha256File(headlessZipPath);
   const sumsPath = path.join(releaseDir, "SHA256SUMS.txt");
   writeFileSync(
     sumsPath,
-    `${setupSha}  ${setupName}\n${zipSha}  ${zipName}\n`,
+    `${setupSha}  ${setupName}\n${zipSha}  ${zipName}\n${headlessSha}  ${headlessZipName}\n`,
     "utf8",
   );
 
   const tag = `v${version}`;
   const notes = buildReleaseNotes(version, setupName, zipName, { subtitle, highlights });
+  const uploadFiles = [setupPath, zipPath, headlessZipPath, sumsPath];
 
   const ghArgs = [
     "release",
     "create",
     tag,
-    setupPath,
-    zipPath,
-    sumsPath,
+    ...uploadFiles,
     "--title",
     `nexus-mcp ${tag}`,
     "--notes",
@@ -306,14 +308,15 @@ function main() {
     ...(publish ? [] : ["--draft"]),
   ];
 
-  const uploadArgs = ["release", "upload", tag, setupPath, zipPath, sumsPath, "--clobber"];
+  const uploadArgs = ["release", "upload", tag, ...uploadFiles, "--clobber"];
   const editArgs = ["release", "edit", tag, "--draft=false", "--target", "main"];
 
   if (!isGhReady(root)) {
     console.log(`\n本地发布产物已就绪（未检测到已登录的 gh CLI，已跳过自动上传）：`);
-    console.log(`- 安装包: ${setupPath}`);
-    console.log(`- 绿色包: ${zipPath}`);
-    console.log(`- 校验和: ${sumsPath}`);
+    console.log(`- 安装包:   ${setupPath}`);
+    console.log(`- 绿色包:   ${zipPath}`);
+    console.log(`- 无头包:   ${headlessZipPath}`);
+    console.log(`- 校验和:   ${sumsPath}`);
     console.log(`\n安装并登录 GitHub CLI 后，可手动执行：`);
     if (updateDraft) {
       console.log(`  gh ${uploadArgs.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`);
@@ -322,7 +325,7 @@ function main() {
       }
     } else {
       console.log(
-        `  gh release create ${tag} "${setupPath}" "${zipPath}" "${sumsPath}" --title "nexus-mcp ${tag}"${publish ? "" : " --draft"}`,
+        `  gh release create ${tag} "${setupPath}" "${zipPath}" "${headlessZipPath}" "${sumsPath}" --title "nexus-mcp ${tag}"${publish ? "" : " --draft"}`,
       );
     }
     return;

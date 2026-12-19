@@ -277,20 +277,23 @@ async function forceKillPid(pid, logPath) {
 
 function forceKillTargetDirProcessesWin(targetDir, logPath) {
   if (process.platform !== "win32" || !targetDir) return;
-  try {
-    const escapedDir = path.resolve(targetDir).replace(/'/g, "''");
-    const ps = [
-      `$dir = '${escapedDir}'`,
-      "Get-Process nexus-mcp,nexus-server,nexus-executor -ErrorAction SilentlyContinue |",
-      "  Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } |",
-      "  ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }",
-    ].join(" ");
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
-      windowsHide: true,
-    });
-    appendLog(logPath, `worker.force_killed_target_dir dir=${targetDir}`);
-  } catch {
-    // ignore
+  const escapedDir = path.resolve(targetDir).replace(/'/g, "''");
+  const ps = [
+    `$dir = '${escapedDir}'`,
+    "Get-Process nexus-mcp,nexus-server,nexus-node,nexus-executor -ErrorAction SilentlyContinue |",
+    "  Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } |",
+    "  ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }",
+  ].join(" ");
+  for (const shell of ["pwsh.exe", "powershell.exe"]) {
+    try {
+      execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", ps], {
+        windowsHide: true,
+      });
+      appendLog(logPath, `worker.force_killed_target_dir dir=${targetDir} shell=${shell}`);
+      return;
+    } catch {
+      // pwsh.exe 不可用时回退 powershell.exe
+    }
   }
 }
 
@@ -383,7 +386,7 @@ async function runWorker(opts) {
   mkdirSync(targetDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
 
-  await stopRunningTray(dataDir, logPath);
+  await stopRunningTray(dataDir, logPath, targetDir);
   await sleep(250);
 
   // 仅备份并替换内容确有变化的文件（跳过哈希一致的大二进制，严格不碰 config.json / oauth-store.json）
@@ -420,7 +423,7 @@ async function runWorker(opts) {
     throw new Error(`新版本在 ${healthTimeoutMs}ms 内未通过 127.0.0.1:${mcpPort}/health 校验`);
   } catch (err) {
     appendLog(logPath, `worker.failed err=${err.message}，开始自动回滚`);
-    await stopRunningTray(dataDir, logPath);
+    await stopRunningTray(dataDir, logPath, targetDir);
     if (newPid && isPidAlive(newPid)) {
       await forceKillPid(newPid, logPath);
     }

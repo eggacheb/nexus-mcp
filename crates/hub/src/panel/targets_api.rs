@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -12,6 +11,7 @@ use crate::config::{TargetConfig, save_config_to_path, validate_target_id};
 use super::PanelDeps;
 use super::guards::{
     check_unsafe_origin, decode_path_segment, panel_json, parse_write_json, path_cmp_key,
+    reject_if_remote, validate_safe_directory_path,
 };
 
 pub(super) async fn handle_targets_route(
@@ -37,6 +37,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::POST && pathname == "/api/targets" {
+        if let Err(r) = reject_if_remote("新增或修改工作目标") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -64,7 +67,7 @@ pub(super) async fn handle_targets_route(
             None | Some(Value::Null) => "local".to_string(),
             Some(Value::String(s)) => {
                 let t = s.trim();
-                if t.is_empty() {
+                if t.is_empty() || t.eq_ignore_ascii_case("local") {
                     "local".to_string()
                 } else {
                     t.to_string()
@@ -96,22 +99,12 @@ pub(super) async fn handle_targets_route(
         };
 
         let resolved_path = if node_id == "local" {
-            let p = Path::new(raw_path);
-            if !p.is_absolute() {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("本机工作目标需要绝对路径，收到: {raw_path}") }),
-                );
+            match validate_safe_directory_path(raw_path, true) {
+                Ok(c) => c,
+                Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
             }
-            if !p.is_dir() {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": format!("本机目录不存在或不是文件夹: {raw_path}") }),
-                );
-            }
-            raw_path.replace('\\', "/")
         } else {
-            // 远端设备节点路径：主控校验 nodeId 已注册即可，不强制本机磁盘存在（兼容跨 Windows / macOS / Linux）
+            // 远端设备节点路径：主控校验 nodeId 已注册及路径安全边界，不强制本机磁盘存在（兼容跨 Windows / macOS / Linux）
             let exists = deps.config.read().await.nodes.contains_key(&node_id);
             if !exists {
                 return panel_json(
@@ -119,7 +112,10 @@ pub(super) async fn handle_targets_route(
                     &json!({ "error": format!("未注册的设备节点 ID: {node_id}（请先在「设备节点」页接入该设备）") }),
                 );
             }
-            raw_path.replace('\\', "/")
+            match validate_safe_directory_path(raw_path, false) {
+                Ok(c) => c,
+                Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
         };
 
         let target = TargetConfig {
@@ -158,6 +154,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::POST && pathname == "/api/targets/policy" {
+        if let Err(r) = reject_if_remote("修改工作目标绑定策略") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -197,6 +196,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::DELETE && let Some(rest) = pathname.strip_prefix("/api/targets/") {
+        if let Err(r) = reject_if_remote("删除工作目标") {
+            return r;
+        }
         if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
             return r;
         }
@@ -251,6 +253,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::POST && pathname == "/api/allowed-paths" {
+        if let Err(r) = reject_if_remote("新增外部授权目录") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -260,25 +265,10 @@ pub(super) async fn handle_targets_route(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if raw_path.is_empty() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": "授权目录 path 不能为空" }),
-            );
-        }
-        let p = Path::new(raw_path);
-        if !p.is_absolute() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("外部授权目录必须是绝对路径: {raw_path}") }),
-            );
-        }
-        if !p.is_dir() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("目录不存在或不是文件夹: {raw_path}") }),
-            );
-        }
+        let norm_path = match validate_safe_directory_path(raw_path, true) {
+            Ok(c) => c,
+            Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
         let readonly = body_map
             .get("readonly")
             .and_then(Value::as_bool)
@@ -289,7 +279,6 @@ pub(super) async fn handle_targets_route(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let norm_path = raw_path.replace('\\', "/");
         let target_key = path_cmp_key(&norm_path);
 
         let allowed_paths = {
@@ -319,6 +308,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::POST && pathname == "/api/allowed-paths/remove" {
+        if let Err(r) = reject_if_remote("移除外部授权目录") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,

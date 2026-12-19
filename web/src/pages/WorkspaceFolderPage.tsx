@@ -108,7 +108,7 @@ export function WorkspaceFolderPage({
                 </Button>
                 <Button
                   variant="ghost"
-                  className="vgo-btn--hover-danger"
+                  className="nx-btn--hover-danger"
                   onClick={() => onDeleteProject(selectedProject)}
                 >
                   <IconTrash size={15} />

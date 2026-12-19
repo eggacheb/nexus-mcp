@@ -9,7 +9,7 @@ use nexus_executor::wire::{
 use serde_json::json;
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{extract_client_ip, is_lan_direct_request};
+use crate::ingress::{extract_client_ip, is_lan_direct_request, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
@@ -114,6 +114,7 @@ impl NodeHub {
         headers: &HeaderMap,
         req: PairRedeemRequest,
     ) -> Response {
+        let is_pub = is_public_request(remote_addr, headers);
         let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
 
@@ -125,6 +126,10 @@ impl NodeHub {
                 !v.is_empty()
             });
             if fails.len() >= 1024 && !fails.contains_key(&client_ip) {
+                self.logs.warn("node.pair.rate_limit", &[("ip", json!(client_ip))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
                     &json!({ "error": "配对尝试过于频繁，请稍后再试" }),
@@ -133,6 +138,10 @@ impl NodeHub {
             if let Some(list) = fails.get(&client_ip)
                 && list.len() >= 10
             {
+                self.logs.warn("node.pair.rate_limit", &[("ip", json!(client_ip))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
                     &json!({ "error": "配对尝试过于频繁，请稍后再试" }),
@@ -143,6 +152,9 @@ impl NodeHub {
         let input_hash = sha256_hex(req.secret.trim());
         let matched = {
             let Ok(mut list) = self.pair_codes.lock() else {
+                if is_pub {
+                    return stealth_404_response();
+                }
                 return json_status(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({ "error": "内部锁异常" }),
@@ -160,6 +172,9 @@ impl NodeHub {
                 fails.entry(client_ip.clone()).or_default().push(now);
             }
             self.logs.warn("node.pair.invalid", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "一次性配对码无效或已过期" }),

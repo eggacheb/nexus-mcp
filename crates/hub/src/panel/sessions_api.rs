@@ -12,7 +12,7 @@ use super::guards::{
     check_unsafe_origin, decode_path_segment, get_query_param, panel_json, parse_query_params,
     parse_write_json,
 };
-use super::{PanelDeps, collect_config_secrets};
+use super::{PanelDeps, collect_effective_secrets};
 
 pub(super) fn redact_web_meta(mut m: SessionWebMeta, secrets: &[String]) -> SessionWebMeta {
     m.web_title = m.web_title.map(|v| redact_with_secrets(&v, secrets));
@@ -68,7 +68,7 @@ pub(super) async fn handle_sessions_route(
 ) -> Response {
     let secrets = {
         let cfg = deps.config.read().await;
-        collect_config_secrets(&cfg)
+        collect_effective_secrets(&cfg, &deps.logs)
     };
 
     if method == Method::GET && pathname == "/api/sessions" {

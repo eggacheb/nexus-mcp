@@ -35,7 +35,9 @@ fn configured_max_running_jobs() -> usize {
 pub struct JobRegistry {
     pub(super) next_id: u64,
     pub(super) max_running_jobs: usize,
-    pub(super) output_dir: Option<PathBuf>,
+    /// 测试专用覆写；`None` 表示每次启动任务时动态读取 `output_store::configured_output_dir()`，
+    /// 避免在 `init_output_dir` 之前访问 `JOB_REGISTRY`（如 `seed_job_sequence`）时将落盘目录永久锁死为 `None`。
+    pub(super) output_dir_override: Option<Option<PathBuf>>,
     pub(super) jobs: HashMap<u64, Arc<Job>>,
     pub(super) finished: VecDeque<u64>,
 }
@@ -45,9 +47,16 @@ impl JobRegistry {
         Self {
             next_id: 0,
             max_running_jobs: configured_max_running_jobs(),
-            output_dir: output_store::configured_output_dir(),
+            output_dir_override: None,
             jobs: HashMap::new(),
             finished: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn effective_output_dir(&self) -> Option<PathBuf> {
+        match &self.output_dir_override {
+            Some(over) => over.clone(),
+            None => output_store::configured_output_dir(),
         }
     }
 
@@ -56,7 +65,7 @@ impl JobRegistry {
         Self {
             next_id: 0,
             max_running_jobs: configured_max_running_jobs(),
-            output_dir: None,
+            output_dir_override: Some(None),
             jobs: HashMap::new(),
             finished: VecDeque::new(),
         }
@@ -87,8 +96,9 @@ impl JobRegistry {
         {
             return response;
         }
+        let output_dir = self.effective_output_dir();
         let spawned =
-            match spawn_job_process(command, resolved_cwd, request, self.output_dir.as_deref()) {
+            match spawn_job_process(command, resolved_cwd, request, output_dir.as_deref()) {
                 Ok(spawned) => spawned,
                 Err(response) => return response,
             };

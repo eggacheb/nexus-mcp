@@ -12,8 +12,8 @@
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -24,9 +24,9 @@
   height: 26px;
   padding: 0 6px;
   border-radius: 7px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface2);
-  color: var(--vgo-text2);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface2);
+  color: var(--nx-text2);
   font-family: var(--font-mono);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -41,7 +41,7 @@
   border: none;
   border-radius: 5px;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
@@ -51,7 +51,7 @@
 }
 
 .appr-queue-nav__btn:hover:not(:disabled) {
-  background: var(--vgo-hover);
+  background: var(--nx-hover);
 }
 
 .appr-queue-nav__btn:disabled {
@@ -63,20 +63,20 @@
   height: 26px;
   padding: 0 9px;
   border-radius: 7px;
-  border: 1px solid var(--vgo-border);
+  border: 1px solid var(--nx-border);
   background: transparent;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   font-size: 12px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: background var(--vgo-fast) var(--vgo-ease), color var(--vgo-fast) var(--vgo-ease);
+  transition: background var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease);
 }
 
 .appr-min-btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .appr-body {
@@ -89,26 +89,26 @@
   width: 100%;
   height: 4px;
   border-radius: 999px;
-  background: var(--vgo-surface3);
+  background: var(--nx-surface3);
   overflow: hidden;
 }
 
 .appr-progress__fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--vgo-warning);
+  background: var(--nx-warning);
   transition: width 260ms linear;
 }
 
 .appr-progress__fill.is-urgent {
-  background: var(--vgo-danger);
+  background: var(--nx-danger);
 }
 
 .appr-alert-box {
   padding: 9px 12px;
   border-radius: 8px;
   border: 0;
-  background: color-mix(in srgb, var(--vgo-warning) 7%, var(--vgo-surface));
+  background: color-mix(in srgb, var(--nx-warning) 7%, var(--nx-surface));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -123,7 +123,7 @@
 
 .appr-alert-box__why {
   font-size: 13px;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   line-height: 1.5;
 }
 
@@ -136,10 +136,10 @@
 .appr-hit-chip {
   padding: 2px 8px;
   border-radius: 6px;
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-border);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-border);
   font-size: 12px;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
 }
 
 .appr-hit-chip code {
@@ -153,8 +153,8 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px 12px;
   padding: 10px 0;
-  border-top: 1px solid var(--vgo-border);
-  border-bottom: 1px solid var(--vgo-border);
+  border-top: 1px solid var(--nx-border);
+  border-bottom: 1px solid var(--nx-border);
   background: transparent;
   border-radius: 0;
 }
@@ -172,7 +172,7 @@
 
 .appr-meta-item__k {
   font-size: 11.5px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .appr-meta-item__v {
@@ -185,7 +185,7 @@
 
 .appr-cmd-section {
   padding: 2px 0 10px;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .appr-footer {
@@ -219,35 +219,35 @@
   z-index: 9290;
   padding: 10px 14px;
   border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--vgo-warning) 42%, var(--vgo-border));
-  background: var(--vgo-surface);
-  box-shadow: var(--vgo-shadow);
-  color: var(--vgo-text);
+  border: 1px solid color-mix(in srgb, var(--nx-warning) 42%, var(--nx-border));
+  background: var(--nx-surface);
+  box-shadow: var(--nx-shadow);
+  color: var(--nx-text);
   display: inline-flex;
   align-items: center;
   gap: 11px;
   cursor: pointer;
   text-align: left;
   transition:
-    transform var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease);
+    transform var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease);
 }
 
 .appr-float-pill:hover {
   transform: translateY(-1px);
-  border-color: var(--vgo-warning);
+  border-color: var(--nx-warning);
 }
 
 .appr-float-pill.is-urgent {
-  border-color: var(--vgo-danger);
+  border-color: var(--nx-danger);
 }
 
 .appr-float-pill__icon {
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -255,8 +255,8 @@
 }
 
 .appr-float-pill.is-urgent .appr-float-pill__icon {
-  background: var(--vgo-danger-soft);
-  color: var(--vgo-danger);
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }
 
 .appr-float-pill__text {
@@ -272,15 +272,15 @@
 
 .appr-float-pill__text small {
   font-size: 12px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-variant-numeric: tabular-nums;
 }
 
 .appr-float-pill__cta {
   padding: 4px 10px;
   border-radius: 8px;
-  background: var(--vgo-accent-soft);
-  color: var(--vgo-accent-ink);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent-ink);
   font-size: 12px;
   font-weight: 600;
 }
@@ -291,7 +291,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 13px 0;
-  border-bottom: 1px solid var(--vgo-border);
+  border-bottom: 1px solid var(--nx-border);
 }
 
 .pol-rule-editor:last-child {
@@ -309,9 +309,9 @@
   height: 26px;
   padding: 0 6px 0 10px;
   border-radius: 7px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface2);
-  color: var(--vgo-text);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface2);
+  color: var(--nx-text);
   font-family: var(--font-mono);
   font-size: 12px;
   display: inline-flex;
@@ -325,7 +325,7 @@
   border: none;
   border-radius: 5px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -333,6 +333,6 @@
 }
 
 .pol-rule-chip__rm:hover {
-  background: var(--vgo-danger-soft);
-  color: var(--vgo-danger);
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }

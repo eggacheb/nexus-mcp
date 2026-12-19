@@ -56,10 +56,26 @@ if [ -f "$git_dir/private-patterns" ]; then
 fi
 
 # GLOSSARY.md 禁用词静态检查（仅扫描本次暂存新增行，避免误伤历史注释）
-glossary_hits=$(git diff --cached -U0 -- crates src-tauri web/src README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|桥接层|控制面板|公网入口门禁|热重载|子 MCP|下游 MCP|公网直链|图床' || true)
+glossary_hits=$(git diff --cached -U0 -- crates src-tauri web/src README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|内置黑名单|桥接层|控制面板|网页版面板|托盘客户端|无界面版|纯后端|热重载|重启部署|原地覆盖|子 MCP|下游 MCP|公网直链|图床|内网穿透|固定隧道|试用隧道|万能令牌' || true)
 if [ -n "$glossary_hits" ]; then
   echo "pre-commit: 暂存内容命中 GLOSSARY.md 禁用术语（请对照 GLOSSARY.md 改用标准术语）：" >&2
   printf '%s\n' "$glossary_hits" | sed 's/^/  /' >&2
+  exit 1
+fi
+
+# 外部项目残留与废弃脚本防回流检查（仅扫描本次暂存新增行，排除钩子自身、测试断言与 .scratch/；使用 POSIX ERE 兼容 macOS BSD grep，仅豁免指向 deploy-local.mjs 的 deploy:fast 别名）
+brand_backflow_hits=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' ':(exclude).scratch' ':(exclude)scripts/release-pipeline.test.mjs' | grep -E '^\+[^+]' | grep -Ev '"deploy:fast"[[:space:]]*:[[:space:]]*"node scripts/deploy-local\.mjs --skip-smoke"' | grep -Ein 'vgo-|--vgo-|study[[:space:](]+(feat/)?3\.0|apps/sso/webui-admin|(^|[^[:alnum:]_])(Vaultora|Vgo|vitest)([^[:alnum:]_]|$)|deploy-fast\.mjs' || true)
+if [ -n "$brand_backflow_hits" ]; then
+  echo "pre-commit: 暂存新增行命中外部项目残留或已废弃旧词（vgo-/--vgo-/study 3.0/Vaultora/vitest/deploy-fast.mjs），请清理后再提交：" >&2
+  printf '%s\n' "$brand_backflow_hits" | sed 's/^/  /' >&2
+  exit 1
+fi
+
+# 文档与代码/术语一致性检查（扫描公开文档暂存新增行，防止 v0.7 浏览器面板、Node SEA、旧协议层路径或已删除记忆文件回流）
+docs_consistency_hits=$(git diff --cached -U0 -- README.md AGENTS.md docs/guides | grep -E '^\+[^+]' | grep -Ev 'http://127\.0\.0\.1:8788/api/' | grep -Ein 'http://127\.0\.0\.1:8788([^/]|$)|Node[[:space:]]+SEA|dist/index\.js|src/config\.ts|NODE_USE_ENV_PROXY|docs/PROJECT_MEMORY\.md|协议层' || true)
+if [ -n "$docs_consistency_hits" ]; then
+  echo "pre-commit: 公开文档暂存新增行命中已废弃的 v0.7 架构表述（:8788 网页地址 / Node SEA / dist/index.js / src/config.ts / docs/PROJECT_MEMORY.md / 协议层），请按 v2 桌面端现状修正：" >&2
+  printf '%s\n' "$docs_consistency_hits" | sed 's/^/  /' >&2
   exit 1
 fi
 

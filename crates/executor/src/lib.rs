@@ -14,6 +14,7 @@ mod jobs;
 mod media_ops;
 mod node_ops;
 mod output_store;
+mod redact;
 mod ripgrep;
 mod runtime;
 mod sandbox;
@@ -37,8 +38,11 @@ pub use command_policy::{
     evaluate_for_platform as evaluate_command_for_platform,
 };
 pub use jobs::{
-    kill_all_running_jobs, redact_command, redact_command_summary, running_job_session_ids,
-    seed_job_sequence,
+    kill_all_running_jobs, running_job_session_ids, seed_job_sequence,
+};
+pub use redact::{
+    redact_command, redact_command_summary, redact_text_with_secrets,
+    scrub_boundary_secret_fragments,
 };
 pub use node_ops::{
     CompiledPathPolicy, PathGrant, VerifiedReadStream, VerifiedWriteStreamTarget,

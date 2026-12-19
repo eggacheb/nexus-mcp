@@ -148,7 +148,7 @@ export function Select({
   return (
     <div
       ref={rootRef}
-      className={`vgo-dropdown ${open ? "is-open" : ""}`.trim()}
+      className={`nx-dropdown ${open ? "is-open" : ""}`.trim()}
       style={minWidth ? { minWidth } : undefined}
     >
       <button
@@ -157,14 +157,14 @@ export function Select({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`vgo-dropdown__trigger ${size === "sm" ? "vgo-dropdown__trigger--sm" : ""} ${open ? "is-open" : ""}`.trim()}
+        className={`nx-dropdown__trigger ${size === "sm" ? "nx-dropdown__trigger--sm" : ""} ${open ? "is-open" : ""}`.trim()}
         onClick={handleToggle}
         onKeyDown={handleTriggerKeyDown}
       >
-        <span className={`vgo-dropdown__value ${selected ? "" : "is-placeholder"}`.trim()}>
+        <span className={`nx-dropdown__value ${selected ? "" : "is-placeholder"}`.trim()}>
           {selected ? selected.label : placeholder}
         </span>
-        <span className={`vgo-dropdown__chevron ${open ? "is-open" : ""}`.trim()}>
+        <span className={`nx-dropdown__chevron ${open ? "is-open" : ""}`.trim()}>
           <IconChevronDown size={15} />
         </span>
       </button>
@@ -177,7 +177,7 @@ export function Select({
             ref={menuRef}
             role="listbox"
             data-state={state}
-            className={`vgo-dropdown__menu is-portal ${coords.openUp ? "is-up" : ""}`.trim()}
+            className={`nx-dropdown__menu is-portal ${coords.openUp ? "is-up" : ""}`.trim()}
             style={{
               top: coords.top,
               bottom: coords.bottom,
@@ -199,7 +199,7 @@ export function Select({
                   role="option"
                   tabIndex={-1}
                   aria-selected={active}
-                  className={`vgo-dropdown__item ${active ? "is-selected" : ""} ${highlighted ? "is-highlighted" : ""}`.trim()}
+                  className={`nx-dropdown__item ${active ? "is-selected" : ""} ${highlighted ? "is-highlighted" : ""}`.trim()}
                   onMouseEnter={() => setHighlightIdx(idx)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
@@ -208,12 +208,12 @@ export function Select({
                     triggerRef.current?.focus();
                   }}
                 >
-                  <span className="vgo-dropdown__item-text">
+                  <span className="nx-dropdown__item-text">
                     <span>{opt.label}</span>
-                    {opt.hint && <span className="vgo-dropdown__hint">{opt.hint}</span>}
+                    {opt.hint && <span className="nx-dropdown__hint">{opt.hint}</span>}
                   </span>
                   {active && (
-                    <span className="vgo-dropdown__check">
+                    <span className="nx-dropdown__check">
                       <IconCheck size={15} />
                     </span>
                   )}

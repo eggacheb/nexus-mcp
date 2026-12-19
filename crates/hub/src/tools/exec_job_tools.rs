@@ -7,7 +7,10 @@ use crate::config::resolve_shell_spec;
 use crate::history_db::{PersistedJobRow, make_job_history_key};
 use crate::log_store::redact_with_secrets;
 use crate::oauth::now_ms;
-use crate::panel::collect_config_secrets;
+use crate::history_db::codec::{
+    MAX_JOB_COMMAND_STORAGE_BYTES, MAX_JOB_OUTPUT_STORAGE_BYTES, sanitize_and_cap_for_storage,
+};
+use crate::panel::collect_effective_secrets;
 use crate::router::split_namespaced_job_id;
 
 use super::BuiltinToolsEnv;
@@ -111,7 +114,7 @@ pub(super) async fn exec_job_start(
     if let Some(db) = env.history_db
         && !job_id.is_empty()
     {
-        let secrets = collect_config_secrets(env.config);
+        let secrets = collect_effective_secrets(env.config, env.logs);
         let (_, inner_jid) = split_namespaced_job_id(job_id, &resolved.node_id);
         let node_label = if resolved.node_id == "local" {
             "本机主控".to_string()
@@ -149,7 +152,12 @@ pub(super) async fn exec_job_start(
             target_label,
             session_id: env.session.session_id(),
             command_summary: redact_with_secrets(&redact_command_summary(command), &secrets),
-            command: redact_with_secrets(&redact_command(command), &secrets),
+            command: sanitize_and_cap_for_storage(
+                &redact_command(command),
+                MAX_JOB_COMMAND_STORAGE_BYTES,
+                &secrets,
+            )
+            .0,
             output: None,
         });
     }
@@ -324,7 +332,7 @@ pub(super) async fn exec_job_output(
     let raw_out = resp.get("output").and_then(Value::as_str).unwrap_or("");
 
     if let Some(db) = env.history_db {
-        let secrets = collect_config_secrets(env.config);
+        let secrets = collect_effective_secrets(env.config, env.logs);
         let started_ms = resp
             .get("started_at_ms")
             .and_then(Value::as_u64)
@@ -366,7 +374,7 @@ pub(super) async fn exec_job_output(
             .filter(|s| !s.is_empty())
             .unwrap_or(cmd_sum);
         let capture_out = if offset.unwrap_or(0) == 0 && !raw_out.is_empty() {
-            Some(redact_with_secrets(raw_out, &secrets))
+            Some(sanitize_and_cap_for_storage(raw_out, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0)
         } else {
             None
         };

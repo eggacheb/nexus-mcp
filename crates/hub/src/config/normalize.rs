@@ -8,7 +8,7 @@ use super::io::resolve_data_dir_from_config;
 use super::shell::validate_shell;
 use super::types::{
     AppConfig, IngressMode, LogLevel, NodeConfig, TargetConfig, TunnelConfig, TunnelMode,
-    UpstreamConfig, UpstreamMediaConfig,
+    UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 7;
@@ -82,6 +82,107 @@ pub fn validate_upstream_id(id: &str) -> Result<(), String> {
         return Err(format!(
             "upstreamId {id:?} 非法：只允许 1-32 位字母、数字、下划线与连字符"
         ));
+    }
+    Ok(())
+}
+
+pub const MAX_UPSTREAM_HEADERS: usize = 32;
+pub const MAX_UPSTREAM_HEADER_NAME_LEN: usize = 128;
+pub const MAX_UPSTREAM_HEADER_VALUE_LEN: usize = 8192;
+
+const RESERVED_UPSTREAM_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "content-type",
+];
+
+/// 按 ADR-0017 校验上游 MCP 端点 URL：仅放行 `https://` 与本机回环 `http://`，禁止内嵌凭据。
+pub fn validate_upstream_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("上游 MCP url 不能为空".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("上游 MCP url 不能包含空白字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "上游 MCP url 不是合法的 URL 地址".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("上游 MCP url 禁止内嵌凭据（username/password）".to_string());
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+            if !is_loopback {
+                return Err(
+                    "上游 MCP url 仅允许 https://，明文 http:// 仅限本机回环地址（127.0.0.1 / localhost / [::1]）"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err("上游 MCP url 仅支持 https:// 或本机回环 http:// 地址".to_string());
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("上游 MCP url 缺少有效主机名".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 按 ADR-0017 校验上游自定义请求头：禁止覆盖协议保留头、禁止控制字符与超限头。
+pub fn validate_upstream_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
+    if headers.len() > MAX_UPSTREAM_HEADERS {
+        return Err(format!("上游自定义请求头数量超出上限（最多 {MAX_UPSTREAM_HEADERS} 个）"));
+    }
+    for (k, v) in headers {
+        let k_trim = k.trim();
+        if k_trim.is_empty() || k_trim.len() > MAX_UPSTREAM_HEADER_NAME_LEN {
+            return Err(format!("上游请求头名称长度非法: {k:?}"));
+        }
+        if k_trim.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("上游请求头名称包含非法控制字符: {k:?}"));
+        }
+        if http::header::HeaderName::from_bytes(k_trim.as_bytes()).is_err() {
+            return Err(format!("上游请求头名称不合法: {k:?}"));
+        }
+        let lower = k_trim.to_ascii_lowercase();
+        if RESERVED_UPSTREAM_HEADERS.contains(&lower.as_str()) {
+            return Err(format!("上游请求头禁止覆盖协议保留头: {k_trim}"));
+        }
+        if v.len() > MAX_UPSTREAM_HEADER_VALUE_LEN {
+            return Err(format!(
+                "上游请求头 {k_trim} 值长度超出上限（最大 {MAX_UPSTREAM_HEADER_VALUE_LEN} 字节）"
+            ));
+        }
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(format!("上游请求头 {k_trim} 值包含非法控制字符"));
+        }
+        if http::header::HeaderValue::from_str(v).is_err() {
+            return Err(format!("上游请求头 {k_trim} 值包含非法字符"));
+        }
+    }
+    Ok(())
+}
+
+/// 按 ADR-0017 校验上游媒体预算区间：单图 1-40 MiB、总预算 1-512 MiB 且总预算 >= 单图、文本 4-1024 KiB。
+pub fn validate_upstream_media(media: &UpstreamMediaConfig) -> Result<(), String> {
+    if !(1..=40).contains(&media.max_image_mb) {
+        return Err("upstreamMedia.maxImageMb 必须在 1..=40 MiB 之间".to_string());
+    }
+    if !(1..=512).contains(&media.max_total_mb) || media.max_total_mb < media.max_image_mb {
+        return Err(
+            "upstreamMedia.maxTotalMb 必须在 1..=512 MiB 之间且不小于 maxImageMb".to_string(),
+        );
+    }
+    if let Some(kb) = media.max_text_kb
+        && !(4..=1024).contains(&kb)
+    {
+        return Err("upstreamMedia.maxTextKb 必须在 4..=1024 KiB 之间".to_string());
     }
     Ok(())
 }
@@ -160,6 +261,20 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
             env_tok
         }
         _ => file_token,
+    };
+
+    let remote_admin_token = match raw.get("remoteAdminToken") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                None
+            } else if s.chars().any(char::is_whitespace) {
+                return Err("config.json 的 remoteAdminToken 不能包含空白字符".to_string());
+            } else {
+                Some(s.clone())
+            }
+        }
+        Some(_) => return Err("config.json 的 remoteAdminToken 必须是字符串".to_string()),
     };
 
     let port: u16 = if let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
@@ -332,18 +447,34 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
             .ok_or_else(|| "config.json 的 upstreams 必须是对象映射".to_string())?;
         for (id, item) in obj {
             validate_upstream_id(id)?;
-            let cfg: UpstreamConfig = serde_json::from_value(item.clone())
+            let mut cfg: UpstreamConfig = serde_json::from_value(item.clone())
                 .map_err(|e| format!("config.json 的 upstreams.{id} 格式非法: {e}"))?;
+            // 按 ADR-0017：旧配置中的 sse 上游记告警并跳过，不阻断整体启动与内置工具
+            if cfg.transport == UpstreamTransport::Sse {
+                eprintln!(
+                    "[nexus-hub] 警告: upstreams.{id} 使用已移除的 transport=\"sse\"，按 ADR-0017 已跳过加载（请改为 streamable-http）"
+                );
+                continue;
+            }
+            cfg.url = validate_upstream_url(&cfg.url)
+                .map_err(|e| format!("config.json 的 upstreams.{id} 校验失败: {e}"))?;
+            if let Some(ref hdrs) = cfg.headers {
+                validate_upstream_headers(hdrs)
+                    .map_err(|e| format!("config.json 的 upstreams.{id} 校验失败: {e}"))?;
+            }
             upstreams.insert(id.clone(), cfg);
         }
     }
 
     let upstream_media: Option<UpstreamMediaConfig> = match raw.get("upstreamMedia") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(
-            serde_json::from_value(v.clone())
-                .map_err(|e| format!("config.json 的 upstreamMedia 格式非法: {e}"))?,
-        ),
+        Some(v) => {
+            let media: UpstreamMediaConfig = serde_json::from_value(v.clone())
+                .map_err(|e| format!("config.json 的 upstreamMedia 格式非法: {e}"))?;
+            validate_upstream_media(&media)
+                .map_err(|e| format!("config.json 的 upstreamMedia 校验失败: {e}"))?;
+            Some(media)
+        }
     };
 
     let mut targets = BTreeMap::new();
@@ -396,6 +527,12 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(_) => return Err("config.json 的 requireTargetBinding 必须是布尔值".to_string()),
     };
 
+    let lan_discovery = match raw.get("lanDiscovery") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("config.json 的 lanDiscovery 必须是布尔值".to_string()),
+    };
+
     let public_url = match raw.get("publicUrl") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => normalize_public_url(Some(s))?,
@@ -424,6 +561,7 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         port,
         panel_port,
         token,
+        remote_admin_token,
         shell,
         max_output_bytes,
         default_timeout_ms,
@@ -442,6 +580,7 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         targets,
         allowed_paths,
         require_target_binding,
+        lan_discovery,
         public_url,
         nodes,
     })

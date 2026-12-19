@@ -48,6 +48,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         config_path: cfg_path.clone(),
         enable_panel: true,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("启动纯 Rust HubServer 成功");
@@ -264,7 +265,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     assert!(
         init_json["result"]["instructions"]
             .as_str()
-            .is_some_and(|s| s.contains("Provides authenticated, sandboxed access"))
+            .is_some_and(|s| s.contains("提供已授权沙箱根内的本机与多工作节点"))
     );
 
     let payload_text = "Pure-Rust-Multi-Node-Stream-Pipe-OK!\n".repeat(7000);
@@ -569,6 +570,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     let test_mcp_port = alloc_free_port();
     let test_panel_port = alloc_free_port();
     let token = "remote_client_bearer_secret_token_2026";
+    let remote_admin_token = "remote_admin_bearer_secret_token_2026";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
         &cfg_path,
@@ -577,6 +579,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
             "port": test_mcp_port,
             "panelPort": test_panel_port,
             "token": token,
+            "remoteAdminToken": remote_admin_token,
             "ingressMode": "google",
         }))
         .unwrap(),
@@ -587,6 +590,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
         config_path: cfg_path.clone(),
         enable_panel: true,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("启动 HubServer 成功");
@@ -634,10 +638,10 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
         .unwrap();
     assert_eq!(bad_auth.status(), 401);
 
-    // 4. 主 MCP 端口 /api/status 正确 Bearer Token（模拟远程公网客户端非本机 Host/Origin）-> 200 有效状态数据
+    // 4. 主 MCP 端口 /api/status 正确远程管理令牌（模拟远程公网客户端非本机 Host/Origin）-> 200 有效状态数据
     let ok_auth = client
         .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
-        .header("Authorization", format!("Bearer {token}"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
         .header("CF-Connecting-IP", "8.8.8.8")
         .header("Host", "remote-hub.example.com")
         .header("Origin", REMOTE_ORIGIN_TEST)
@@ -650,10 +654,10 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     assert_eq!(st_json["service"]["port"], json!(mcp_port));
     assert_eq!(st_json["executor"]["state"], json!("up"));
 
-    // 5. 主 MCP 端口写接口：保留 Content-Type 校验（非 JSON -> 415），通过后允许远程 Host/Origin 写入
+    // 5. 主 MCP 端口写接口：保留 Content-Type 校验（非 JSON -> 415），通过后允许远程 Host/Origin 写入非安全策略字段
     let bad_ct = client
         .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/settings"))
-        .header("Authorization", format!("Bearer {token}"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
         .header("Host", "remote-hub.example.com")
         .header("Origin", REMOTE_ORIGIN_TEST)
         .header("Content-Type", "text/plain")
@@ -665,7 +669,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
 
     let ok_write = client
         .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/settings"))
-        .header("Authorization", format!("Bearer {token}"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
         .header("Host", "remote-hub.example.com")
         .header("Origin", REMOTE_ORIGIN_TEST)
         .json(&json!({ "logRetentionDays": 10 }))
@@ -678,7 +682,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
 
     hub.shutdown(false).await;
 
-    // 6. config.token 为空时，纯服务端主端口 /api/status 一律返回 401
+    // 6. 未配置 remoteAdminToken 时，纯服务端主端口 /api/status 局域网返回 403
     let empty_tok_mcp_port = alloc_free_port();
     let empty_cfg_path = tmp.join("config-empty-token.json");
     std::fs::write(
@@ -698,6 +702,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
         config_path: empty_cfg_path,
         enable_panel: false,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("启动空 token 纯服务端 HubServer 成功");
@@ -709,7 +714,7 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
         .send()
         .await
         .unwrap();
-    assert_eq!(empty_auth_resp.status(), 401);
+    assert_eq!(empty_auth_resp.status(), 403);
 
     empty_hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -753,6 +758,7 @@ async fn local_panel_requires_token_and_rejects_unauthenticated_requests() {
         config_path: cfg_path,
         enable_panel: true,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("启动 HubServer 成功");
@@ -839,5 +845,1165 @@ async fn local_panel_requires_token_and_rejects_unauthenticated_requests() {
         !tmp.join(crate::panel::PANEL_TOKEN_FILE_NAME).exists(),
         "Hub 关闭后应清理自身的 .panel-token 文件"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-adr0020-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    let extra_dir = tmp.join("extra-allowed");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let client = reqwest::Client::new();
+    let mcp_token = "mcp_master_token_secret_1234567890";
+    let remote_admin_token = "remote_admin_only_secret_9876543210";
+
+    // 1. 默认未配置 remoteAdminToken：携带 MCP 令牌访问 /api/* 一律拒绝（公网隐身 404，局域网/回环明确 403）
+    let cfg_default = tmp.join("config-default.json");
+    std::fs::write(
+        &cfg_default,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": alloc_free_port(),
+            "panelPort": alloc_free_port(),
+            "token": mcp_token,
+            "ingressMode": "google",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut hub_default = HubServer::start(HubStartOptions {
+        config_path: cfg_default,
+        enable_panel: false,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("默认配置启动成功");
+    let p_def = hub_default.mcp_port();
+    let pub_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{p_def}/api/status"))
+        .header("Authorization", format!("Bearer {mcp_token}"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), 404, "公网未开启远程管理应返回隐身 404");
+
+    let lan_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{p_def}/api/status"))
+        .header("Authorization", format!("Bearer {mcp_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lan_resp.status(), 403, "局域网未开启远程管理应返回明确 403");
+    hub_default.shutdown(false).await;
+
+    // 2. 误配保护：remoteAdminToken 与 token 同值或不足 16 字符 -> 记错误日志且拒绝访问
+    for (name, bad_val) in [
+        ("same", mcp_token),
+        ("short", "short_tok_12345"),
+    ] {
+        let cfg_bad = tmp.join(format!("config-bad-{name}.json"));
+        let bad_port_mcp = alloc_free_port();
+        let mut bad_port_panel = alloc_free_port();
+        while bad_port_panel == bad_port_mcp {
+            bad_port_panel = alloc_free_port();
+        }
+        std::fs::write(
+            &cfg_bad,
+            serde_json::to_string_pretty(&json!({
+                "root": workspace.to_string_lossy().replace('\\', "/"),
+                "port": bad_port_mcp,
+                "panelPort": bad_port_panel,
+                "token": mcp_token,
+                "remoteAdminToken": bad_val,
+                "ingressMode": "google",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut hub_bad = HubServer::start(HubStartOptions {
+            config_path: cfg_bad,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        })
+        .await
+        .expect("误配 remoteAdminToken 时仍应安全降级启动");
+        let bad_mcp_port = hub_bad.mcp_port();
+        let bad_panel_port = hub_bad.panel_port().unwrap();
+        let bad_panel_tok = hub_bad.panel_token().to_string();
+
+        let r = client
+            .get(format!("{HTTP_LOCAL_TEST}{bad_mcp_port}/api/status"))
+            .header("Authorization", format!("Bearer {bad_val}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "误配场景({name})必须拒绝非本机 /api/*");
+
+        let logs_resp: Value = client
+            .get(format!("{HTTP_LOCAL_TEST}{bad_panel_port}/api/logs?level=error"))
+            .header("Host", format!("127.0.0.1:{bad_panel_port}"))
+            .header("X-Nexus-Panel-Token", &bad_panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let joined = logs_resp["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("remote_admin_token_invalid"),
+            "误配场景({name})应记录错误日志，实际日志:\n{joined}"
+        );
+        assert!(
+            !joined.contains(bad_val),
+            "日志中绝不能出现未脱敏的 remoteAdminToken"
+        );
+        hub_bad.shutdown(false).await;
+    }
+
+    // 3. 合法独立 remoteAdminToken：运维放行、扩权/凭据/安全策略拦截、本机回环共享路径校验
+    let cfg_ok = tmp.join("config-ok.json");
+    std::fs::write(
+        &cfg_ok,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": alloc_free_port(),
+            "panelPort": alloc_free_port(),
+            "token": mcp_token,
+            "remoteAdminToken": remote_admin_token,
+            "ingressMode": "google",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut hub_ok = HubServer::start(HubStartOptions {
+        config_path: cfg_ok.clone(),
+        enable_panel: true,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("合法 remoteAdminToken 启动成功");
+    let mcp_port = hub_ok.mcp_port();
+    let panel_port = hub_ok.panel_port().unwrap();
+    let panel_token = hub_ok.panel_token().to_string();
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_origin = format!("http://{panel_host}");
+
+    // 3a. 用 MCP 令牌访问远程 /api/* 必须被拒
+    let mcp_tok_denied = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("Authorization", format!("Bearer {mcp_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_tok_denied.status(), 401, "不能复用 MCP 令牌访问远程 /api/*");
+
+    // 3b. 用 remoteAdminToken 访问运维接口放行
+    let st_ok = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_ok.status(), 200);
+    let st_json: Value = st_ok.json().await.unwrap();
+    assert_eq!(st_json["remoteAdminMode"], json!(true));
+
+    // 3c. 远程 GET /api/credentials 严禁回显 MCP token
+    let remote_creds: Value = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/credentials"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(remote_creds["token"], json!(""), "远程模式绝不能回显 MCP 令牌");
+
+    // 3d. 远程扩权接口一律 403
+    let extra_norm = extra_dir.to_string_lossy().replace('\\', "/");
+    for (method_name, path, body_val) in [
+        ("POST", "/api/root", json!({ "root": extra_norm })),
+        ("POST", "/api/targets", json!({ "id": "t1", "nodeId": "local", "path": extra_norm })),
+        ("POST", "/api/targets/policy", json!({ "requireTargetBinding": false })),
+        ("DELETE", "/api/targets/t1", json!({})),
+        ("POST", "/api/allowed-paths", json!({ "path": extra_norm, "readonly": true })),
+        ("POST", "/api/allowed-paths/remove", json!({ "path": extra_norm })),
+        ("POST", "/api/nodes/knocks/fake-id/approve", json!({})),
+        ("POST", "/api/nodes/fake-node/update", json!({ "grants": [{ "path": extra_norm, "readonly": false }] })),
+        ("POST", "/api/nodes/fake-node/update", json!({ "restricted": false })),
+        ("POST", "/api/settings", json!({ "shell": "auto" })),
+        ("POST", "/api/settings", json!({ "ingressMode": "any" })),
+        ("POST", "/api/settings", json!({ "commandPolicy": { "allow": [], "deny": [], "onUnmatched": "allow" } })),
+        ("POST", "/api/settings", json!({ "token": "hijack" })),
+        ("POST", "/api/settings", json!({ "remoteAdminToken": "hijack_remote_token_12345" })),
+    ] {
+        let req_builder = match method_name {
+            "DELETE" => client.delete(format!("{HTTP_LOCAL_TEST}{mcp_port}{path}")),
+            _ => client
+                .post(format!("{HTTP_LOCAL_TEST}{mcp_port}{path}"))
+                .json(&body_val),
+        };
+        let resp = req_builder
+            .header("Authorization", format!("Bearer {remote_admin_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "远程管理应拦截 {method_name} {path}（body={body_val}）"
+        );
+    }
+
+    // 3e. 远程非安全设置字段允许写入
+    let remote_set_ok = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/settings"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
+        .json(&json!({ "logRetentionDays": 12 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_set_ok.status(), 200);
+
+    // 3f. 本机回环保留完整权限，且共享路径安全校验拦截盘符根/系统目录/设备路径
+    let dangerous_paths: &[&str] = if cfg!(windows) {
+        &["C:/", "C:/Windows", r"\\.\PhysicalDrive0"]
+    } else {
+        &["/", "/etc", "/dev/null"]
+    };
+    for bad_path in dangerous_paths {
+        let r_root = client
+            .post(format!("{panel_origin}/api/root"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .json(&json!({ "root": bad_path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_root.status(), 400, "POST /api/root 应拦截危险路径 {bad_path}");
+
+        let r_allow = client
+            .post(format!("{panel_origin}/api/allowed-paths"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .json(&json!({ "path": bad_path, "readonly": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_allow.status(), 400, "POST /api/allowed-paths 应拦截危险路径 {bad_path}");
+
+        let r_target = client
+            .post(format!("{panel_origin}/api/targets"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .json(&json!({ "id": "bad-t", "nodeId": "local", "path": bad_path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_target.status(), 400, "本机 POST /api/targets 应拦截危险路径 {bad_path}");
+    }
+
+    // 合法本机目录可正常写入 POST /api/root 与 POST /api/allowed-paths
+    let r_root_ok = client
+        .post(format!("{panel_origin}/api/root"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({ "root": extra_norm }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_root_ok.status(), 200);
+
+    // 3g. 路径遍历与连续斜杠绕过 + "LOCAL" 大小写绕过拦截
+    for bypass_path in [
+        "C:/safe/../../Windows",
+        "C://Windows",
+        "/tmp/../etc",
+        "//",
+        "///",
+        "///etc/ssh/foo",
+        "//etc/ssh/foo",
+    ] {
+        let r_local_case = client
+            .post(format!("{panel_origin}/api/targets"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .json(&json!({ "id": "bad-case", "nodeId": "LOCAL", "path": bypass_path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_local_case.status(), 400, "应拦截绕过路径 {bypass_path}");
+
+        let r_grant = client
+            .post(format!("{panel_origin}/api/nodes/nonexistent/update"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .json(&json!({ "grants": [{ "path": bypass_path, "readonly": true }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_grant.status(), 400, "grants 应拦截绕过路径 {bypass_path}");
+    }
+
+    // 3h. 远端受限节点 bypassGrants=true：本机面板放行，远程管理令牌强制按 false 处理
+    let granted_dir = tmp.join("node-granted");
+    let secret_dir = tmp.join("node-ungranted");
+    std::fs::create_dir_all(&granted_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let granted_norm = granted_dir.to_string_lossy().replace('\\', "/");
+    let secret_norm = secret_dir.to_string_lossy().replace('\\', "/");
+
+    let pair_resp: Value = client
+        .post(format!("{panel_origin}/api/nodes/pair-code"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({
+            "label": "Restricted-Node",
+            "hubUrl": format!("{HTTP_LOCAL_TEST}{mcp_port}"),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pair_code = pair_resp["code"].as_str().unwrap();
+    let creds = redeem_pair_code(pair_code, None).await.expect("兑换配对码");
+    let node_id = creds.node_id.clone();
+
+    let upd_node = client
+        .post(format!("{panel_origin}/api/nodes/{node_id}/update"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({
+            "restricted": true,
+            "grants": [{ "path": granted_norm, "readonly": true }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_node.status(), 200);
+
+    let (node_stop_tx, node_stop_rx) = watch::channel(false);
+    let node_out = tmp.join("node-out-adr0020");
+    let node_handle = tokio::spawn(async move {
+        let _ = run_node_agent(
+            NodeAgentOptions {
+                credentials: creds,
+                output_dir: Some(node_out),
+            },
+            node_stop_rx,
+        )
+        .await;
+    });
+    let mut node_online = false;
+    for _ in 0..40 {
+        let snap: Value = client
+            .get(format!("{panel_origin}/api/nodes"))
+            .header("Host", &panel_host)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["nodes"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|n| n["id"] == node_id && n["online"] == true))
+        {
+            node_online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_online, "受限工作节点应上线");
+
+    // 本机面板携带 bypassGrants: true 可浏览未授权目录
+    let local_bypass = client
+        .post(format!("{panel_origin}/api/nodes/{node_id}/browse"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({ "path": secret_norm, "bypassGrants": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_bypass.status(), 200, "本机面板 bypassGrants=true 应放行");
+
+    // 远程管理携带 bypassGrants: true 必须强制忽略（按 false 处理，拒绝越界目录）
+    let remote_bypass = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/nodes/{node_id}/browse"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
+        .json(&json!({ "path": secret_norm, "bypassGrants": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        remote_bypass.status(),
+        400,
+        "远程模式 bypassGrants=true 必须被强制视为 false 并拒绝未授权目录"
+    );
+
+    let _ = node_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), node_handle).await;
+
+    // 3i. 重载配置改为短 remoteAdminToken 后：记错日志并立即关闭远程 /api/*
+    let mut cfg_val: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_ok).unwrap()).unwrap();
+    cfg_val["remoteAdminToken"] = json!("too_short_123");
+    std::fs::write(&cfg_ok, serde_json::to_string_pretty(&cfg_val).unwrap()).unwrap();
+    let reload_resp = client
+        .post(format!("{panel_origin}/api/service"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .json(&json!({ "action": "reload" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_resp.status(), 200);
+
+    let after_reload = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("Authorization", "Bearer too_short_123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_reload.status(), 403, "重载配置误配 remoteAdminToken 后应关闭远程管理");
+
+    let reload_logs: Value = client
+        .get(format!("{panel_origin}/api/logs?level=error"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reload_joined = reload_logs["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(reload_joined.contains("remote_admin_token_invalid"));
+    assert!(!reload_joined.contains("too_short_123"));
+
+    hub_ok.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ingress_stealth_404_multi_origin_and_oauth_corrupt_recovery() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket03-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // 预置损坏的 oauth-store.json
+    let oauth_store_path = tmp.join("oauth-store.json");
+    std::fs::write(&oauth_store_path, "{broken-json-corrupt!!!").unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let mcp_token = "ticket03_mcp_token_secret_1234567890";
+    let remote_admin_token = "ticket03_remote_admin_token_9876543210";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": alloc_free_port(),
+            "panelPort": alloc_free_port(),
+            "token": mcp_token,
+            "remoteAdminToken": remote_admin_token,
+            "ingressMode": "google",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: true,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("损坏 oauth-store.json 时应降级启动成功");
+
+    let mcp_port = hub.mcp_port();
+    let panel_port = hub.panel_port().unwrap();
+    let panel_token = hub.panel_token().to_string();
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_origin = format!("http://{panel_host}");
+    let client = reqwest::Client::new();
+
+    // 1. 验证损坏文件已被重命名备份为 oauth-store.json.corrupt.<ts>，且 /api/status 暴露告警并保持配对锁上锁
+    let has_corrupt_backup = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("oauth-store.json.corrupt.")
+        });
+    assert!(has_corrupt_backup, "损坏的 oauth-store.json 必须先备份为 .corrupt.<ts>");
+
+    let st: Value = client
+        .get(format!("{panel_origin}/api/status"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["security"]["locked"], json!(true), "损坏降级启动后配对锁必须强制上锁");
+    assert!(
+        st["oauthRecoveryWarning"].as_str().is_some_and(|s| s.contains("corrupt")),
+        "/api/status 应暴露 oauthRecoveryWarning 字段，实际: {st}"
+    );
+
+    let assert_stealth_404 = |resp_status: u16, headers: &reqwest::header::HeaderMap, body: &str, label: &str| {
+        assert_eq!(resp_status, 404, "{label} 应返回 404");
+        assert_eq!(body, "Not Found", "{label} 响应体必须为极简 Not Found");
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "{label} 必须含 Referrer-Policy: no-referrer"
+        );
+        assert_eq!(
+            headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+            Some("noindex, nofollow"),
+            "{label} 必须含 X-Robots-Tag: noindex, nofollow"
+        );
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{label} 必须含 Cache-Control: no-store"
+        );
+        assert_eq!(
+            headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{label} 必须含 X-Content-Type-Options: nosniff"
+        );
+        assert!(
+            headers.get("www-authenticate").is_none(),
+            "{label} 绝不能带 WWW-Authenticate"
+        );
+    };
+
+    // 2. 公网访问 /api/*（无效令牌）、/node/ws（非升级头）、/node/pair（非法 JSON/无效码）、/node/knock*（含非法 JSON）均回隐身 404 + 安全头
+    let pub_api = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .header("Authorization", "Bearer wrong_remote_token")
+        .send()
+        .await
+        .unwrap();
+    let h = pub_api.headers().clone();
+    let s = pub_api.status().as_u16();
+    let b = pub_api.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网 /api/status 无效令牌");
+
+    let pub_ws = client
+        .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/node/ws"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .send()
+        .await
+        .unwrap();
+    let h = pub_ws.headers().clone();
+    let s = pub_ws.status().as_u16();
+    let b = pub_ws.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网 /node/ws 非升级头");
+
+    let pub_pair_bad_json = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/node/pair"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .body("not-json")
+        .send()
+        .await
+        .unwrap();
+    let h = pub_pair_bad_json.headers().clone();
+    let s = pub_pair_bad_json.status().as_u16();
+    let b = pub_pair_bad_json.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网 /node/pair 非法 JSON");
+
+    let pub_knock_bad_json = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/node/knock"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .body("not-json-at-all")
+        .send()
+        .await
+        .unwrap();
+    let h = pub_knock_bad_json.headers().clone();
+    let s = pub_knock_bad_json.status().as_u16();
+    let b = pub_knock_bad_json.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网 /node/knock 读体前直拒");
+
+    let pub_knock_poll = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/node/knock/poll"))
+        .header("CF-Connecting-IP", "8.8.8.8")
+        .body("not-json-at-all")
+        .send()
+        .await
+        .unwrap();
+    let h = pub_knock_poll.headers().clone();
+    let s = pub_knock_poll.status().as_u16();
+    let b = pub_knock_poll.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网 /node/knock/poll 读体前直拒");
+
+    // 3. 多 Origin 头拒绝（前置在 /api/*、/node/*、/mcp 之前）：公网回隐身 404，本机/局域网回 403
+    for path in ["/api/status", "/node/pair", "/mcp"] {
+        let lan_multi = client
+            .get(format!("{HTTP_LOCAL_TEST}{mcp_port}{path}"))
+            .header("Authorization", format!("Bearer {remote_admin_token}"))
+            .header("Origin", "https://a.example.com")
+            .header("Origin", "https://b.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_multi.status(), 403, "本机/局域网多 Origin 访问 {path} 应回 403");
+
+        let pub_multi = client
+            .get(format!("{HTTP_LOCAL_TEST}{mcp_port}{path}"))
+            .header("CF-Connecting-IP", "8.8.8.8")
+            .header("Authorization", format!("Bearer {remote_admin_token}"))
+            .header("Origin", "https://a.example.com")
+            .header("Origin", "https://b.example.com")
+            .send()
+            .await
+            .unwrap();
+        let h = pub_multi.headers().clone();
+        let s = pub_multi.status().as_u16();
+        let b = pub_multi.text().await.unwrap();
+        assert_stealth_404(s, &h, &b, &format!("公网多 Origin 访问 {path}"));
+    }
+
+    // 4. 公网无码访问 /node/install.ps1、/node/install.sh、/node/bin 均回隐身 404 + 安全头
+    for dist_path in ["/node/install.ps1", "/node/install.sh", "/node/bin"] {
+        let r = client
+            .get(format!("{HTTP_LOCAL_TEST}{mcp_port}{dist_path}"))
+            .header("CF-Connecting-IP", "8.8.8.8")
+            .send()
+            .await
+            .unwrap();
+        let h = r.headers().clone();
+        let s = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        assert_stealth_404(s, &h, &b, &format!("公网无码访问 {dist_path}"));
+    }
+
+    // 5. 公网 IP 触发防爆破锁后，即使去掉 Authorization 访问 /mcp 也返回隐身 404（不回 401/WWW-Authenticate）
+    for _ in 0..12 {
+        let _ = client
+            .get(format!("{HTTP_LOCAL_TEST}{mcp_port}/api/status"))
+            .header("CF-Connecting-IP", "66.249.64.1")
+            .header("Authorization", "Bearer bad_guess_token")
+            .send()
+            .await
+            .unwrap();
+    }
+    let locked_mcp = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("CF-Connecting-IP", "66.249.64.1")
+        .header("User-Agent", "Google")
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    let h = locked_mcp.headers().clone();
+    let s = locked_mcp.status().as_u16();
+    let b = locked_mcp.text().await.unwrap();
+    assert_stealth_404(s, &h, &b, "公网防爆破锁定后无 Authorization 访问 /mcp");
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn delete_mcp_unauthenticated_known_sid_closes_session_while_unknown_returns_401() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket04-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let token = "ticket04_mcp_token_secret_1234567890";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": alloc_free_port(),
+            "panelPort": alloc_free_port(),
+            "token": token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: false,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("HubServer 启动成功");
+    let mcp_port = hub.mcp_port();
+    let client = reqwest::Client::new();
+
+    // 1. 正常 initialize 建立会话获取 Mcp-Session-Id
+    let init_resp = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "ticket04-client", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("initialize 必须返回 mcp-session-id")
+        .to_string();
+
+    // 2. 携带错误 Authorization 的 DELETE /mcp 必须落回 401
+    let bad_auth_del = client
+        .delete(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Authorization", "Bearer wrong_token")
+        .header("Mcp-Session-Id", &sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth_del.status(), 401, "带错凭据的 DELETE 必须返回 401");
+
+    // 3. 无 Authorization 且携带未知 sid 的 DELETE /mcp 必须返回 401
+    let unknown_del = client
+        .delete(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Mcp-Session-Id", "nonexistent-sid-9999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_del.status(), 401, "无凭据未知 sid 的 DELETE 必须返回 401");
+
+    // 4. 无 Authorization 且携带已知活跃 sid 的 DELETE /mcp 返回 200 并销毁会话
+    let known_del = client
+        .delete(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Mcp-Session-Id", &sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(known_del.status(), 200, "无凭据已知活跃 sid 的 DELETE 应返回 200");
+
+    // 5. 再次无凭据 DELETE 同一个已销毁 sid 应落回 401
+    let second_del = client
+        .delete(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Mcp-Session-Id", &sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_del.status(), 401, "已关闭的 sid 不再命中快速通道，应返回 401");
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket05_pinned_local_and_remote_tokens_redacted_across_logs_status_approvals_and_history() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket05-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let workspace = tmp.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let remote_admin_tok = "rat_ticket05_super_secret_token_999";
+    let cfg_path = tmp.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": workspace.to_string_lossy().replace('\\', "/"),
+            "port": alloc_free_port(),
+            "panelPort": alloc_free_port(),
+            "token": "mcp_ticket05_secret_123456",
+            "remoteAdminToken": remote_admin_tok,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: true,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("HubServer 启动成功");
+    let mcp_port = hub.mcp_port();
+    let panel_port = hub.panel_port().expect("panel 应已启动");
+    let local_panel_tok = hub.panel_token().to_string();
+    let mcp_token = "mcp_ticket05_secret_123456";
+
+    let client = reqwest::Client::new();
+
+    // 1. 通过真实 MCP 会话调用 bash 工具，在参数与输出中夹带 local_panel_token、remoteAdminToken、第三方密钥与带空格引号凭据
+    let init_resp = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Authorization", format!("Bearer {mcp_token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "ticket05-client", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_resp = client
+        .post(format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp"))
+        .header("Host", format!("127.0.0.1:{mcp_port}"))
+        .header("Authorization", format!("Bearer {mcp_token}"))
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "bash",
+                "arguments": {
+                    "command": format!(
+                        "TOKEN=\"space secret 42\" echo {local_panel_tok} {remote_admin_tok} sk-proj-1234567890abcdefghij"
+                    )
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), 200);
+
+    // 2. 查询 /api/tool-calls 与 /api/logs，确认固定令牌与凭据均被脱敏
+    let calls_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/api/tool-calls?limit=10"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(calls_resp.status(), 200);
+    let calls_body = calls_resp.text().await.unwrap();
+    assert!(
+        !calls_body.contains(&local_panel_tok),
+        "tool-calls 不得泄露 local_panel_token: {calls_body}"
+    );
+    assert!(
+        !calls_body.contains(remote_admin_tok),
+        "tool-calls 不得泄露 remoteAdminToken: {calls_body}"
+    );
+    assert!(
+        !calls_body.contains("space secret 42"),
+        "tool-calls 不得泄露带空格引号凭据: {calls_body}"
+    );
+    assert!(
+        !calls_body.contains("sk-proj-1234567890abcdefghij"),
+        "tool-calls 不得泄露第三方密钥: {calls_body}"
+    );
+
+    let logs_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/api/logs?limit=50"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logs_resp.status(), 200);
+    let logs_body = logs_resp.text().await.unwrap();
+    assert!(!logs_body.contains(&local_panel_tok));
+    assert!(!logs_body.contains(remote_admin_tok));
+    assert!(!logs_body.contains("sk-proj-1234567890abcdefghij"));
+
+    // 3. 写入含固定令牌的 last-hotswap.json，验证 /api/status、/api/hotswap 与 /api/approvals 均复用 pinned secrets 脱敏
+    let logs_dir = tmp.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    std::fs::write(
+        logs_dir.join("last-hotswap.json"),
+        serde_json::to_string(&json!({
+            "status": "ok",
+            "mode": "local",
+            "at": "2026-12-19T00:00:00Z",
+            "detail": format!("reloaded lp={local_panel_tok} rat={remote_admin_tok}")
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let status_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/api/status"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    let status_body = status_resp.text().await.unwrap();
+    assert!(!status_body.contains(&local_panel_tok));
+    assert!(!status_body.contains(remote_admin_tok));
+
+    let hotswap_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/api/hotswap"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hotswap_resp.status(), 200);
+    let hotswap_body = hotswap_resp.text().await.unwrap();
+    assert!(!hotswap_body.contains(&local_panel_tok));
+    assert!(!hotswap_body.contains(remote_admin_tok));
+
+    let appr_resp = client
+        .get(format!("{HTTP_LOCAL_TEST}{panel_port}/api/approvals"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appr_resp.status(), 200);
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn upstreams_panel_api_enforces_adr0017_validation_and_empty_prefix() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-upstreams-api-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let alloc_free_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let cfg_path = tmp.join("config.json");
+    let mcp_port = alloc_free_port();
+    let mut panel_port = alloc_free_port();
+    while panel_port == mcp_port {
+        panel_port = alloc_free_port();
+    }
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": tmp.to_string_lossy().replace('\\', "/"),
+            "port": mcp_port,
+            "panelPort": panel_port,
+            "token": "tok_up_api_test",
+            "tunnelMode": "none",
+            "ingressMode": "any"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start(HubStartOptions {
+        config_path: cfg_path,
+        enable_panel: true,
+        open_panel: false,
+        enable_lan_discovery: false,
+    })
+    .await
+    .expect("start hub");
+    let panel_port = hub.panel_port().expect("panel started");
+    let local_panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("{HTTP_LOCAL_TEST}{panel_port}");
+
+    // 1. 拒绝 transport: "sse" 返回 400
+    let sse_resp = client
+        .post(format!("{base}/api/upstreams/create"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "bad_sse",
+            "url": "https://mcp.example.com/mcp",
+            "transport": "sse"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 400);
+
+    // 2. 拒绝非回环明文 http:// 与内嵌凭据 URL
+    let http_resp = client
+        .post(format!("{base}/api/upstreams/create"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "bad_http",
+            "url": "http://example.com/mcp"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), 400);
+
+    let cred_resp = client
+        .post(format!("{base}/api/upstreams/create"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "bad_cred",
+            "url": "https://user:pass@mcp.example.com/mcp"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cred_resp.status(), 400);
+
+    // 3. 拒绝协议保留头 Host
+    let hdr_resp = client
+        .post(format!("{base}/api/upstreams/create"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "bad_hdr",
+            "url": "https://mcp.example.com/mcp",
+            "headers": { "Host": "evil.example" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hdr_resp.status(), 400);
+
+    // 4. 校验 prefix: "" 显式免前缀不被归一为 None
+    let ok_resp = client
+        .post(format!("{base}/api/upstreams/create"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "no_pref",
+            "url": "http://127.0.0.1:9/mcp",
+            "prefix": "",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    let snap: Value = ok_resp.json().await.unwrap();
+    let item = snap["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "no_pref")
+        .unwrap();
+    assert_eq!(item["prefix"].as_str(), Some(""));
+
+    // 5. media-limits 越界返回 400
+    let media_bad = client
+        .post(format!("{base}/api/upstreams/media-limits"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "maxImageMb": 30,
+            "maxTotalMb": 20,
+            "maxTextKb": 64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media_bad.status(), 400);
+
+    hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

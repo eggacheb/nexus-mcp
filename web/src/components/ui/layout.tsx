@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 
-/** Legacy compatibility wrapper (study 3.0 omits colored icon blocks in headers) */
+/** Legacy compatibility wrapper (Nexus UI omits colored icon blocks in headers) */
 export function AccentTile({
-  accent = "var(--vgo-accent)",
+  accent = "var(--nx-accent)",
   children,
 }: {
   accent?: string;
@@ -10,10 +10,10 @@ export function AccentTile({
 }) {
   return (
     <span
-      className="vgo-accent-tile"
+      className="nx-accent-tile"
       style={{
         color: accent,
-        background: `color-mix(in srgb, ${accent} 12%, var(--vgo-surface))`,
+        background: `color-mix(in srgb, ${accent} 12%, var(--nx-surface))`,
       }}
     >
       {children}
@@ -22,7 +22,7 @@ export function AccentTile({
 }
 
 /**
- * study feat/3.0 clean card header (.st-card-title):
+ * Nexus UI clean card header (.st-card-title):
  * Pure confident typography + optional subtle meta/badge + right-aligned actions.
  */
 export function CardHead({
@@ -39,17 +39,17 @@ export function CardHead({
   trailing?: React.ReactNode;
 }) {
   return (
-    <div className="st-card-title vgo-card-head">
-      <h2 className="st-card-title__text vgo-card-head__title">{title}</h2>
+    <div className="st-card-title nx-card-head">
+      <h2 className="st-card-title__text nx-card-head__title">{title}</h2>
       {meta && <span className="st-card-title__meta">{meta}</span>}
       {badge}
-      {trailing && <div className="st-card-title__tail vgo-card-head__trailing">{trailing}</div>}
+      {trailing && <div className="st-card-title__tail nx-card-head__trailing">{trailing}</div>}
     </div>
   );
 }
 
 /**
- * study feat/3.0 page toolbar card (.st-page-head):
+ * Nexus UI page toolbar card (.st-page-head):
  * Exact 64px single-row height so it locks horizontally to the 64px sidebar brand row.
  */
 export function PageHead({
@@ -78,7 +78,7 @@ export function PageHead({
 }
 
 /**
- * study feat/3.0 zero-padding data table / list card (.st-table-card)
+ * Nexus UI zero-padding data table / list card (.st-table-card)
  */
 export function TableCard({
   barLeft,
@@ -107,7 +107,7 @@ export function TableCard({
 }
 
 /**
- * study feat/3.0 unified metric strip (.st-stat-strip)
+ * Nexus UI unified metric strip (.st-stat-strip)
  */
 export function StatStrip({
   children,
@@ -165,7 +165,7 @@ export function StatItem({
 }
 
 /**
- * study feat/3.0 key-value list (.st-kv-list & .st-kv-row)
+ * Nexus UI key-value list (.st-kv-list & .st-kv-row)
  */
 export function KvList({
   children,
@@ -196,7 +196,7 @@ export function KvRow({
 }
 
 /**
- * study feat/3.0 setting row (.st-setting-row)
+ * Nexus UI setting row (.st-setting-row)
  */
 export function SettingRow({
   title,
@@ -219,7 +219,7 @@ export function SettingRow({
 }
 
 /**
- * study feat/3.0 inline machine identifier / path tag (.st-code-tag)
+ * Nexus UI inline machine identifier / path tag (.st-code-tag)
  */
 export function CodeTag({
   children,
@@ -274,24 +274,24 @@ export function StatusIndicator({
 }) {
   const dotColor =
     tone === "success"
-      ? "var(--vgo-status-success)"
+      ? "var(--nx-status-success)"
       : tone === "warning"
-        ? "var(--vgo-status-warning)"
+        ? "var(--nx-status-warning)"
         : tone === "error"
-          ? "var(--vgo-status-error)"
-          : "var(--vgo-status-neutral)";
+          ? "var(--nx-status-error)"
+          : "var(--nx-status-neutral)";
   const textColor =
     tone === "warning"
-      ? "var(--vgo-warning)"
+      ? "var(--nx-warning)"
       : tone === "error"
-        ? "var(--vgo-danger)"
+        ? "var(--nx-danger)"
         : tone === "neutral"
-          ? "var(--vgo-text3)"
-          : "var(--vgo-text2)";
+          ? "var(--nx-text3)"
+          : "var(--nx-text2)";
   return (
-    <span className="vgo-status" style={{ color: textColor }}>
+    <span className="nx-status" style={{ color: textColor }}>
       <span
-        className="vgo-status__dot"
+        className="nx-status__dot"
         style={{
           background: dotColor,
           boxShadow:
@@ -324,18 +324,18 @@ export function BrandBadge({ name }: { name?: string }) {
   const lower = name.toLowerCase();
   const style: React.CSSProperties = lower.includes("claude")
     ? {
-        color: "var(--vgo-brand-claude)",
-        background: "color-mix(in srgb, var(--vgo-brand-claude) 14%, transparent)",
+        color: "var(--nx-brand-claude)",
+        background: "color-mix(in srgb, var(--nx-brand-claude) 14%, transparent)",
       }
     : lower.includes("gemini")
       ? {
-          color: "var(--vgo-brand-gemini)",
-          background: "color-mix(in srgb, var(--vgo-brand-gemini) 14%, transparent)",
+          color: "var(--nx-brand-gemini)",
+          background: "color-mix(in srgb, var(--nx-brand-gemini) 14%, transparent)",
         }
       : lower.includes("chatgpt") || lower.includes("openai")
         ? {
-            color: "var(--vgo-brand-chatgpt)",
-            background: "color-mix(in srgb, var(--vgo-brand-chatgpt) 14%, transparent)",
+            color: "var(--nx-brand-chatgpt)",
+            background: "color-mix(in srgb, var(--nx-brand-chatgpt) 14%, transparent)",
           }
         : {};
   return (
@@ -377,11 +377,11 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="vgo-empty">
+    <div className="nx-empty">
       {icon && <div className="app-empty-orb">{icon}</div>}
-      <div className="vgo-empty__title">{title}</div>
-      {desc && <div className="vgo-empty__desc">{desc}</div>}
-      {action && <div className="vgo-empty__action">{action}</div>}
+      <div className="nx-empty__title">{title}</div>
+      {desc && <div className="nx-empty__desc">{desc}</div>}
+      {action && <div className="nx-empty__action">{action}</div>}
     </div>
   );
 }

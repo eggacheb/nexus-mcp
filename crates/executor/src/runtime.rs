@@ -23,7 +23,7 @@ struct LaneProbe<'a> {
     wait_ms: Option<Value>,
 }
 
-/// 判断请求是否归入 control 车道：ping、job_kill、省略 job_id 的 job_output 概览，
+/// 判断请求是否归入 control 车道：ping、job_kill、list_dir、省略 job_id 的 job_output 概览，
 /// 以及显式 `wait_ms: 0` 的 job_output；独立于 ordinary 车道，确保慢请求打满槽位时不会饿死控制与健康指令。
 /// 带 job_id 且缺省 wait_ms 或 wait_ms > 0 的 job_output 一律走 ordinary 车道（ADR-0011）。
 pub(crate) fn is_control_request(line: &str) -> bool {
@@ -31,7 +31,7 @@ pub(crate) fn is_control_request(line: &str) -> bool {
         return true;
     };
     match probe.op.as_deref() {
-        Some("ping") | Some("job_kill") => true,
+        Some("ping") | Some("job_kill") | Some("list_dir") => true,
         Some("job_output") => {
             let has_job_id = probe
                 .job_id

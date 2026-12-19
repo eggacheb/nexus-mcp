@@ -13,18 +13,18 @@
 }
 
 .nc-card {
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-glass-border);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-glass-border);
   border-radius: 16px;
-  box-shadow: var(--vgo-shadow);
+  box-shadow: var(--nx-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: border-color var(--vgo-fast) var(--vgo-ease);
+  transition: border-color var(--nx-fast) var(--nx-ease);
 }
 
 .nc-card:focus-within {
-  border-color: var(--vgo-accent-line);
+  border-color: var(--nx-accent-line);
 }
 
 .nc-card__top {
@@ -33,8 +33,8 @@
   justify-content: space-between;
   gap: 10px;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface-subtle);
   flex-wrap: wrap;
 }
 
@@ -52,24 +52,24 @@
   border: none;
   border-radius: 7px;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-size: 12.5px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .nc-preview-toggle:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .nc-preview-toggle svg {
-  transition: transform var(--vgo-fast) var(--vgo-ease);
+  transition: transform var(--nx-fast) var(--nx-ease);
 }
 
 .nc-preview-toggle.is-open svg {
@@ -85,14 +85,14 @@
   outline: none;
   resize: vertical;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-family: var(--font-sans);
   font-size: 14.5px;
   line-height: 1.65;
 }
 
 .nc-textarea::placeholder {
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .nc-presets-bar {
@@ -115,37 +115,37 @@
   height: 26px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface2);
-  color: var(--vgo-text2);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface2);
+  color: var(--nx-text2);
   font-size: 12px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .nc-preset-chip:hover {
-  background: var(--vgo-surface);
-  border-color: var(--vgo-accent-line);
-  color: var(--vgo-text);
+  background: var(--nx-surface);
+  border-color: var(--nx-accent-line);
+  color: var(--nx-text);
 }
 
 .nc-preset-chip.is-active {
-  background: var(--vgo-accent-soft);
-  border-color: var(--vgo-accent-line);
-  color: var(--vgo-accent-ink);
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-accent-line);
+  color: var(--nx-accent-ink);
   font-weight: 600;
 }
 
 .nc-clear-btn {
   border: none;
   background: transparent;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   font-size: 12px;
   padding: 3px 7px;
   border-radius: 6px;
@@ -153,8 +153,8 @@
 }
 
 .nc-clear-btn:hover {
-  background: var(--vgo-hover);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .nc-raw-preview {
@@ -162,12 +162,12 @@
   padding: 12px 18px;
   border-radius: 0;
   border: 0;
-  border-top: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface-subtle);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.6;
-  color: var(--vgo-text2);
+  color: var(--nx-text2);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -178,8 +178,8 @@
   justify-content: space-between;
   gap: 12px;
   padding: 11px 16px;
-  border-top: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface-subtle);
   flex-wrap: wrap;
 }
 
@@ -192,7 +192,7 @@
 
 .nc-plat-row__hint {
   font-size: 12px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   margin-right: 2px;
 }
 
@@ -200,9 +200,9 @@
   height: 30px;
   padding: 0 11px;
   border-radius: 8px;
-  border: 1px solid var(--vgo-border);
-  background: var(--vgo-surface);
-  color: var(--vgo-text2);
+  border: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+  color: var(--nx-text2);
   font-size: 12.5px;
   font-weight: 500;
   display: inline-flex;
@@ -210,15 +210,15 @@
   gap: 6px;
   cursor: pointer;
   transition:
-    background var(--vgo-fast) var(--vgo-ease),
-    border-color var(--vgo-fast) var(--vgo-ease),
-    color var(--vgo-fast) var(--vgo-ease);
+    background var(--nx-fast) var(--nx-ease),
+    border-color var(--nx-fast) var(--nx-ease),
+    color var(--nx-fast) var(--nx-ease);
 }
 
 .nc-plat-pill:hover {
-  background: var(--vgo-hover);
-  border-color: var(--vgo-accent-line);
-  color: var(--vgo-text);
+  background: var(--nx-hover);
+  border-color: var(--nx-accent-line);
+  color: var(--nx-text);
 }
 
 .nc-brand-dot {
@@ -233,9 +233,9 @@
   height: 30px;
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid var(--vgo-border-control);
-  background: var(--vgo-surface);
-  color: var(--vgo-text);
+  border: 1px solid var(--nx-border-control);
+  background: var(--nx-surface);
+  color: var(--nx-text);
   font-size: 13px;
   font-weight: 600;
   display: inline-flex;
@@ -243,17 +243,17 @@
   gap: 7px;
   cursor: pointer;
   transition:
-    border-color var(--vgo-fast) var(--vgo-ease),
-    background var(--vgo-fast) var(--vgo-ease);
+    border-color var(--nx-fast) var(--nx-ease),
+    background var(--nx-fast) var(--nx-ease);
 }
 
 .nc-picker-trigger:hover,
 .nc-picker-trigger.is-open {
-  border-color: var(--vgo-accent);
+  border-color: var(--nx-accent);
 }
 
 .nc-picker-trigger__icon {
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
   flex-shrink: 0;
 }
 
@@ -267,20 +267,20 @@
 .nc-picker-trigger__node {
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--vgo-surface3);
-  color: var(--vgo-text2);
+  background: var(--nx-surface3);
+  color: var(--nx-text2);
   font-size: 11px;
   font-weight: 500;
 }
 
 .nc-picker-trigger__node.is-offline {
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
 }
 
 .nc-picker-trigger__chev {
-  color: var(--vgo-text3);
-  transition: transform var(--vgo-fast) var(--vgo-ease);
+  color: var(--nx-text3);
+  transition: transform var(--nx-fast) var(--nx-ease);
 }
 
 .nc-picker-trigger__chev.is-open {
@@ -291,10 +291,10 @@
   position: fixed;
   z-index: 9100;
   max-height: 380px;
-  background: var(--vgo-surface);
-  border: 1px solid var(--vgo-glass-border);
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-glass-border);
   border-radius: 13px;
-  box-shadow: var(--vgo-shadow);
+  box-shadow: var(--nx-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -305,8 +305,8 @@
   align-items: center;
   gap: 8px;
   padding: 9px 12px;
-  border-bottom: 1px solid var(--vgo-border);
-  color: var(--vgo-text3);
+  border-bottom: 1px solid var(--nx-border);
+  color: var(--nx-text3);
 }
 
 .nc-picker-pop__search input {
@@ -315,7 +315,7 @@
   border: 0;
   outline: none;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   font-size: 13px;
 }
 
@@ -335,22 +335,22 @@
   border: none;
   border-radius: 9px;
   background: transparent;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   cursor: pointer;
   text-align: left;
-  transition: background var(--vgo-fast) var(--vgo-ease);
+  transition: background var(--nx-fast) var(--nx-ease);
 }
 
 .nc-picker-item:hover {
-  background: var(--vgo-hover);
+  background: var(--nx-hover);
 }
 
 .nc-picker-item.is-selected {
-  background: var(--vgo-accent-soft);
+  background: var(--nx-accent-soft);
 }
 
 .nc-picker-item__main {
@@ -370,7 +370,7 @@
 .nc-picker-item__title {
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--vgo-text);
+  color: var(--nx-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -379,7 +379,7 @@
 .nc-picker-item__path {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -391,29 +391,29 @@
   gap: 4px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--vgo-surface3);
-  color: var(--vgo-text2);
+  background: var(--nx-surface3);
+  color: var(--nx-text2);
   font-size: 11px;
 }
 
 .nc-picker-item__node.is-offline {
-  background: var(--vgo-warning-soft);
-  color: var(--vgo-warning);
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
 }
 
 .nc-picker-item__dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--vgo-status-success);
+  background: var(--nx-status-success);
 }
 
 .nc-picker-item__node.is-offline .nc-picker-item__dot {
-  background: var(--vgo-warning);
+  background: var(--nx-warning);
 }
 
 .nc-picker-item__check {
-  color: var(--vgo-accent);
+  color: var(--nx-accent);
   display: inline-flex;
   flex-shrink: 0;
 }
@@ -422,13 +422,13 @@
   padding: 16px 12px;
   text-align: center;
   font-size: 12.5px;
-  color: var(--vgo-text3);
+  color: var(--nx-text3);
 }
 
 .nc-picker-pop__foot {
   padding: 6px;
-  border-top: 1px solid var(--vgo-border);
-  background: var(--vgo-surface-subtle);
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface-subtle);
 }
 
 .nc-picker-pop__add {
@@ -438,16 +438,16 @@
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--vgo-accent-ink);
+  color: var(--nx-accent-ink);
   font-size: 13px;
   font-weight: 550;
   display: flex;
   align-items: center;
   gap: 7px;
   cursor: pointer;
-  transition: background var(--vgo-fast) var(--vgo-ease);
+  transition: background var(--nx-fast) var(--nx-ease);
 }
 
 .nc-picker-pop__add:hover {
-  background: var(--vgo-hover);
+  background: var(--nx-hover);
 }

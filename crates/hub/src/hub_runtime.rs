@@ -46,6 +46,7 @@ pub struct HubStartOptions {
     pub config_path: PathBuf,
     pub enable_panel: bool,
     pub open_panel: bool,
+    pub enable_lan_discovery: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -271,6 +272,16 @@ impl PanelServiceControl for ServiceController {
             self.http_state
                 .logs
                 .update_config(loaded.log_level, secrets);
+            if let Some(ref rat) = loaded.remote_admin_token
+                && !rat.trim().is_empty()
+            {
+                self.http_state.logs.add_pinned_secret(rat.clone());
+            }
+            if let Err(reason) = loaded.validated_remote_admin_token() {
+                self.http_state
+                    .logs
+                    .error("config.remote_admin_token_invalid", &[("reason", json!(reason))]);
+            }
             let hist_days = loaded.effective_history_retention_days();
             self.http_state.sessions.set_retention_days(hist_days);
             self.http_state.sessions.sync_retention_cutoff(hist_days);
@@ -320,6 +331,7 @@ pub struct HubServer {
     history_db: Arc<HistoryDb>,
     sweeper_task: tokio::task::JoinHandle<()>,
     discovery_stop_tx: watch::Sender<bool>,
+    lan_discovery_active: bool,
     shutdown_rx: watch::Receiver<Option<bool>>,
 }
 
@@ -347,7 +359,15 @@ impl HubServer {
             secrets,
         ));
         logs.add_pinned_secret(local_panel_token.clone());
+        if let Some(ref rat) = initial_cfg.remote_admin_token
+            && !rat.trim().is_empty()
+        {
+            logs.add_pinned_secret(rat.clone());
+        }
         logs.attach_history_db(Arc::clone(&history_db), &seed.recent_logs);
+        if let Err(reason) = initial_cfg.validated_remote_admin_token() {
+            logs.error("config.remote_admin_token_invalid", &[("reason", json!(reason))]);
+        }
 
         let cidr_cache = data_dir.join("google-cidr-cache.json");
         let google_cidr = GoogleCidrMatcher::new(cidr_cache, None);
@@ -355,6 +375,9 @@ impl HubServer {
         let ingress = Arc::new(IngressGuard::new(google_cidr));
 
         let oauth = Arc::new(OAuthProvider::new(data_dir.join("oauth-store.json")));
+        if let Some(warn) = oauth.recovery_warning() {
+            logs.error("oauth.store_corrupt_recovered", &[("warning", json!(warn))]);
+        }
         let sessions = Arc::new(SessionRegistry::with_history(
             Arc::clone(&history_db),
             &seed.sessions,
@@ -449,7 +472,9 @@ impl HubServer {
         }
 
         let (discovery_stop_tx, discovery_stop_rx) = watch::channel(false);
-        if has_token {
+        let lan_discovery_active =
+            has_token && options.enable_lan_discovery && cfg_snapshot.effective_lan_discovery();
+        if lan_discovery_active {
             spawn_lan_discovery_responder(Arc::clone(&mcp_port), discovery_stop_rx);
         }
 
@@ -538,8 +563,13 @@ impl HubServer {
             history_db,
             sweeper_task,
             discovery_stop_tx,
+            lan_discovery_active,
             shutdown_rx,
         })
+    }
+
+    pub fn lan_discovery_enabled(&self) -> bool {
+        self.lan_discovery_active
     }
 
     pub async fn run_lifecycle_sweep_now(&self) -> LifecycleSweepOutcome {
@@ -610,5 +640,83 @@ impl Drop for HubServer {
             let _ = run.stop_tx.send(());
             run.join_handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::save_config_to_path;
+
+    #[tokio::test]
+    async fn lan_discovery_defaults_to_true_and_can_be_disabled_via_config() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-hub-lan-disc-test-{}-{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // 1. 缺省配置：lanDiscovery 默认开启（true）
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "root": dir.to_string_lossy().replace('\\', "/"),
+                "port": free_port,
+                "panelPort": free_port.saturating_add(1),
+                "token": "lan-discovery-test-token-123456"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let default_cfg = load_config_from_path(&cfg_path).unwrap();
+        assert_eq!(default_cfg.lan_discovery, None);
+        assert!(default_cfg.effective_lan_discovery());
+
+        // 2. 非法类型应拒绝
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "root": dir.to_string_lossy().replace('\\', "/"),
+                "lanDiscovery": "false"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bad = load_config_from_path(&cfg_path);
+        assert!(bad.is_err());
+
+        // 3. 显式 lanDiscovery: false 保存后可往返加载，且即使 options.enable_lan_discovery=true 也会关闭 UDP 发现
+        let mut disabled_cfg = default_cfg;
+        disabled_cfg.lan_discovery = Some(false);
+        save_config_to_path(&cfg_path, &disabled_cfg).unwrap();
+        let reloaded = load_config_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded.lan_discovery, Some(false));
+        assert!(!reloaded.effective_lan_discovery());
+
+        let mut hub = HubServer::start(HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: true,
+        })
+        .await
+        .expect("hub should start with lanDiscovery=false");
+        assert!(
+            !hub.lan_discovery_enabled(),
+            "lanDiscovery=false must disable UDP discovery even when CLI/options allow it"
+        );
+        hub.shutdown(false).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

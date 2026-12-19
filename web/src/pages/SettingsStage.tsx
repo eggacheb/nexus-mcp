@@ -94,6 +94,7 @@ export function SettingsStage({
             <DesktopModeSection onConnectionChanged={onRefreshStatus} />
             <AdvancedPage
               active={settingsTab === "advanced"}
+              status={status}
               onRefresh={onRefreshStatus}
               headMetaSlot={settingsMetaSlot}
               headActionsSlot={settingsActionsSlot}

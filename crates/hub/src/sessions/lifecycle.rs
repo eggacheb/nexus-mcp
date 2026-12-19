@@ -242,8 +242,17 @@ impl SessionRegistry {
         self.rehydrate_or_create_http(sid)
     }
 
+    /// 仅当 `sid` 当前处于活跃表时单锁原子关闭并返回 `true`（杜绝 TOCTOU 竞态）。
+    pub fn close_active_session(&self, sid: &str) -> bool {
+        self.close_session_inner(sid, true)
+    }
+
     /// 终止活跃连接但保留历史记录（`status = "ended", resumable = false`，绝不调用 `delete_session` 删库）。
     pub fn close_session(&self, sid: &str) -> bool {
+        self.close_session_inner(sid, false)
+    }
+
+    fn close_session_inner(&self, sid: &str, active_only: bool) -> bool {
         let trimmed = sid.trim();
         if trimmed.is_empty() {
             return false;
@@ -252,6 +261,9 @@ impl SessionRegistry {
         let need_db_check = {
             let mut guard = self.lock_inner();
             let removed_active = guard.active.remove(trimmed);
+            if active_only && removed_active.is_none() {
+                return false;
+            }
             let existing_persisted = guard.persisted.get(trimmed).cloned();
 
             if removed_active.is_none() && existing_persisted.is_none() {

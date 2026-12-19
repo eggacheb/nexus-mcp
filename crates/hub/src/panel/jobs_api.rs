@@ -12,7 +12,8 @@ use crate::log_store::{redact_with_secrets, sanitize_single_line};
 use crate::oauth::now_ms;
 use crate::router::{qualify_job_id, split_namespaced_job_id};
 
-use super::{PanelDeps, collect_config_secrets};
+use crate::history_db::codec::{MAX_JOB_OUTPUT_STORAGE_BYTES, sanitize_and_cap_for_storage};
+use super::{PanelDeps, collect_effective_secrets};
 use super::guards::{
     decode_path_segment, get_query_param, panel_json, parse_query_params, parse_write_json,
 };
@@ -57,7 +58,7 @@ pub(super) async fn handle_jobs_route(
         );
         let (targets_map, secrets) = {
             let cfg = deps.config.read().await;
-            (cfg.targets.clone(), collect_config_secrets(&cfg))
+            (cfg.targets.clone(), collect_effective_secrets(&cfg, &deps.logs))
         };
         let (remote_nodes, _) = deps.node_hub.list_nodes_and_knocks().await;
         let mut nodes_to_query: Vec<(String, String)> =
@@ -273,7 +274,14 @@ pub(super) async fn handle_jobs_route(
                         && snap.get("ok").and_then(Value::as_bool) == Some(true)
                         && let Some(out) = snap.get("output").and_then(Value::as_str)
                     {
-                        row.output = Some(redact_with_secrets(out, &secrets_bg));
+                        row.output = Some(
+                            sanitize_and_cap_for_storage(
+                                out,
+                                MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                &secrets_bg,
+                            )
+                            .0,
+                        );
                         row.omitted_bytes = snap
                             .get("omitted_bytes")
                             .and_then(Value::as_u64)
@@ -392,7 +400,7 @@ pub(super) async fn handle_jobs_route(
 
         let secrets = {
             let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
+            collect_effective_secrets(&cfg, &deps.logs)
         };
 
         if let Some((hist_key, orig_qualified)) = parse_hist_job_token(&job_id) {
@@ -623,7 +631,7 @@ pub(super) async fn handle_jobs_route(
 
         let secrets = {
             let cfg = deps.config.read().await;
-            collect_config_secrets(&cfg)
+            collect_effective_secrets(&cfg, &deps.logs)
         };
 
         let resp = match deps

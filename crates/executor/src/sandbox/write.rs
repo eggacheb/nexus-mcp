@@ -69,10 +69,22 @@ pub(crate) fn resolve_write_target(
     match fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(target) {
             Ok(real) => {
-                if let Containment::Outside = classify(&root.canonical, &real) {
+                match classify(&root.canonical, &real) {
+                    Containment::Outside => {
+                        return Err(error_response(
+                            id,
+                            escape_error(path_str, &real, &root.canonical),
+                        ));
+                    }
+                    Containment::RootItself => {
+                        return Err(root_not_writable_error(id));
+                    }
+                    Containment::Inside => {}
+                }
+                if real.is_dir() {
                     return Err(error_response(
                         id,
-                        escape_error(path_str, &real, &root.canonical),
+                        format!("目标路径是指向目录的符号链接，不能作为文件写入: {rel}"),
                     ));
                 }
                 Ok(WriteTarget {
@@ -265,4 +277,77 @@ pub(crate) fn resolve_grep_target(
         GrepTarget::Dir(canonical)
     };
     Ok((root.canonical, target))
+}
+
+#[cfg(test)]
+mod ticket05_write_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn write_rejects_symlink_to_dir_and_sandbox_root() {
+        let base = std::env::temp_dir().join(format!(
+            "nexus-exec-t05-symlink-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sub = base.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+
+        let link_to_sub = base.join("link_sub");
+        let link_to_root = base.join("link_root");
+
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir(&sub, &link_to_sub).is_ok()
+            && std::os::windows::fs::symlink_dir(&base, &link_to_root).is_ok();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&sub, &link_to_sub).is_ok()
+            && std::os::unix::fs::symlink(&base, &link_to_root).is_ok();
+
+        if created {
+            let r_sub = resolve_write_target(
+                base.to_str().unwrap(),
+                link_to_sub.to_str().unwrap(),
+                Some(1),
+            );
+            assert!(r_sub.is_err(), "指向目录的符号链接必须拒绝写入");
+
+            let r_root = resolve_write_target(
+                base.to_str().unwrap(),
+                link_to_root.to_str().unwrap(),
+                Some(2),
+            );
+            assert!(r_root.is_err(), "指向沙箱根的符号链接必须拒绝写入");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_dir_is_routed_to_control_lane_and_output_dir_updates_after_registry_init() {
+        assert!(crate::runtime::is_control_request(
+            r#"{"id":1,"op":"list_dir","path":"."}"#
+        ));
+        assert!(crate::is_control_value(&serde_json::json!({
+            "id": 1,
+            "op": "list_dir",
+            "path": "."
+        })));
+
+        // 先触发 JOB_REGISTRY 初始化（模拟 seed_job_sequence 早于 init_output_dir）
+        crate::jobs::seed_job_sequence(1);
+        let prev = crate::output_store::configured_output_dir();
+        let tmp_out = std::env::temp_dir().join("nexus-exec-t05-outdir");
+        crate::output_store::init_output_dir(Some(tmp_out.clone()));
+        assert_eq!(
+            crate::output_store::configured_output_dir(),
+            Some(tmp_out.clone())
+        );
+        assert_eq!(
+            crate::jobs::JobRegistry::new().effective_output_dir(),
+            Some(tmp_out)
+        );
+        crate::output_store::init_output_dir(prev);
+    }
 }

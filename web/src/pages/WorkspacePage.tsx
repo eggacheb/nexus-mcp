@@ -61,6 +61,7 @@ export function WorkspacePage({
   }, []);
 
   const actions = useWorkspaceActions({
+    isRemoteMode: Boolean(status?.remoteAdminMode),
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate: bumpHistoryRefresh, toast,
   });

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::ws_loop::NodeRuntimeState;
+use crate::ws_loop::{BoundedOutTx, NodeRuntimeState};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -27,7 +27,7 @@ pub(super) fn is_valid_stream_ticket(ticket: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_stream_open(
     state: Arc<NodeRuntimeState>,
-    tx: mpsc::UnboundedSender<NodeToHubFrame>,
+    tx: BoundedOutTx,
     ticket: String,
     direction: StreamDirection,
     root: String,
@@ -39,7 +39,7 @@ pub(super) async fn handle_stream_open(
         let err =
             "流传输 ticket 格式无效（仅允许 1-128 位 ASCII 字母、数字、下划线或连字符）"
                 .to_string();
-        let _ = tx.send(NodeToHubFrame::StreamReady {
+        let _ = tx.try_send(NodeToHubFrame::StreamReady {
             ticket: ticket.clone(),
             ok: false,
             bytes: None,
@@ -47,7 +47,7 @@ pub(super) async fn handle_stream_open(
             error: Some(err.clone()),
         });
         if matches!(direction, StreamDirection::Download) {
-            let _ = tx.send(NodeToHubFrame::StreamDone {
+            let _ = tx.try_send(NodeToHubFrame::StreamDone {
                 ticket,
                 ok: false,
                 bytes: 0,
@@ -75,7 +75,7 @@ pub(super) async fn handle_stream_open(
             let opened = match verified {
                 Ok(Ok(v)) => v,
                 Ok(Err(err)) => {
-                    let _ = tx.send(NodeToHubFrame::StreamReady {
+                    let _ = tx.try_send(NodeToHubFrame::StreamReady {
                         ticket,
                         ok: false,
                         bytes: None,
@@ -85,7 +85,7 @@ pub(super) async fn handle_stream_open(
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(NodeToHubFrame::StreamReady {
+                    let _ = tx.try_send(NodeToHubFrame::StreamReady {
                         ticket,
                         ok: false,
                         bytes: None,
@@ -99,7 +99,7 @@ pub(super) async fn handle_stream_open(
             if let Some(cap) = max_bytes
                 && opened.bytes > cap
             {
-                let _ = tx.send(NodeToHubFrame::StreamReady {
+                let _ = tx.try_send(NodeToHubFrame::StreamReady {
                     ticket,
                     ok: false,
                     bytes: Some(opened.bytes),
@@ -113,7 +113,7 @@ pub(super) async fn handle_stream_open(
             }
 
             let expected_len = opened.bytes;
-            let _ = tx.send(NodeToHubFrame::StreamReady {
+            let _ = tx.try_send(NodeToHubFrame::StreamReady {
                 ticket: ticket.clone(),
                 ok: true,
                 bytes: Some(expected_len),
@@ -169,7 +169,7 @@ pub(super) async fn handle_stream_open(
                     if !resp.status().is_success() {
                         let status = resp.status();
                         let err_text = resp.text().await.unwrap_or_default();
-                        let _ = tx.send(NodeToHubFrame::StreamDone {
+                        let _ = tx.try_send(NodeToHubFrame::StreamDone {
                             ticket,
                             ok: false,
                             bytes: 0,
@@ -180,7 +180,7 @@ pub(super) async fn handle_stream_open(
                     } else {
                         match hash_res {
                             Ok(Ok((bytes, sha256))) => {
-                                let _ = tx.send(NodeToHubFrame::StreamDone {
+                                let _ = tx.try_send(NodeToHubFrame::StreamDone {
                                     ticket,
                                     ok: true,
                                     bytes,
@@ -190,7 +190,7 @@ pub(super) async fn handle_stream_open(
                                 });
                             }
                             Ok(Err(err)) => {
-                                let _ = tx.send(NodeToHubFrame::StreamDone {
+                                let _ = tx.try_send(NodeToHubFrame::StreamDone {
                                     ticket,
                                     ok: false,
                                     bytes: 0,
@@ -200,7 +200,7 @@ pub(super) async fn handle_stream_open(
                                 });
                             }
                             Err(e) => {
-                                let _ = tx.send(NodeToHubFrame::StreamDone {
+                                let _ = tx.try_send(NodeToHubFrame::StreamDone {
                                     ticket,
                                     ok: false,
                                     bytes: 0,
@@ -213,7 +213,7 @@ pub(super) async fn handle_stream_open(
                     }
                 }
                 (Err(e), _) => {
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -233,14 +233,14 @@ pub(super) async fn handle_stream_open(
             let target = match prepared {
                 Ok(Ok(t)) => t,
                 Ok(Err(err)) => {
-                    let _ = tx.send(NodeToHubFrame::StreamReady {
+                    let _ = tx.try_send(NodeToHubFrame::StreamReady {
                         ticket: ticket.clone(),
                         ok: false,
                         bytes: None,
                         mime_type: None,
                         error: Some(err.clone()),
                     });
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -252,14 +252,14 @@ pub(super) async fn handle_stream_open(
                 }
                 Err(e) => {
                     let err = format!("准备写入路径失败: {e}");
-                    let _ = tx.send(NodeToHubFrame::StreamReady {
+                    let _ = tx.try_send(NodeToHubFrame::StreamReady {
                         ticket: ticket.clone(),
                         ok: false,
                         bytes: None,
                         mime_type: None,
                         error: Some(err.clone()),
                     });
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -271,7 +271,7 @@ pub(super) async fn handle_stream_open(
                 }
             };
 
-            let _ = tx.send(NodeToHubFrame::StreamReady {
+            let _ = tx.try_send(NodeToHubFrame::StreamReady {
                 ticket: ticket.clone(),
                 ok: true,
                 bytes: None,
@@ -291,7 +291,7 @@ pub(super) async fn handle_stream_open(
                 Ok(r) => {
                     let status = r.status();
                     let body = r.text().await.unwrap_or_default();
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -302,7 +302,7 @@ pub(super) async fn handle_stream_open(
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -335,7 +335,7 @@ pub(super) async fn handle_stream_open(
             let mut part_file = match tokio::fs::File::create(&target.part_path).await {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: 0,
@@ -358,7 +358,7 @@ pub(super) async fn handle_stream_open(
                             && written.saturating_add(chunk.len() as u64) > cap
                         {
                             drop(part_file);
-                            let _ = tx.send(NodeToHubFrame::StreamDone {
+                            let _ = tx.try_send(NodeToHubFrame::StreamDone {
                                 ticket,
                                 ok: false,
                                 bytes: written,
@@ -370,7 +370,7 @@ pub(super) async fn handle_stream_open(
                         }
                         if let Err(e) = part_file.write_all(&chunk).await {
                             drop(part_file);
-                            let _ = tx.send(NodeToHubFrame::StreamDone {
+                            let _ = tx.try_send(NodeToHubFrame::StreamDone {
                                 ticket,
                                 ok: false,
                                 bytes: written,
@@ -385,7 +385,7 @@ pub(super) async fn handle_stream_open(
                     }
                     Err(e) => {
                         drop(part_file);
-                        let _ = tx.send(NodeToHubFrame::StreamDone {
+                        let _ = tx.try_send(NodeToHubFrame::StreamDone {
                             ticket,
                             ok: false,
                             bytes: written,
@@ -402,7 +402,7 @@ pub(super) async fn handle_stream_open(
                 && written != exp_len
             {
                 drop(part_file);
-                let _ = tx.send(NodeToHubFrame::StreamDone {
+                let _ = tx.try_send(NodeToHubFrame::StreamDone {
                     ticket,
                     ok: false,
                     bytes: written,
@@ -417,7 +417,7 @@ pub(super) async fn handle_stream_open(
 
             if let Err(e) = part_file.flush().await {
                 drop(part_file);
-                let _ = tx.send(NodeToHubFrame::StreamDone {
+                let _ = tx.try_send(NodeToHubFrame::StreamDone {
                     ticket,
                     ok: false,
                     bytes: written,
@@ -435,7 +435,7 @@ pub(super) async fn handle_stream_open(
             match commit_res {
                 Ok(Ok(created)) => {
                     part_guard.committed = true;
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: true,
                         bytes: written,
@@ -445,7 +445,7 @@ pub(super) async fn handle_stream_open(
                     });
                 }
                 Ok(Err(err)) => {
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: written,
@@ -455,7 +455,7 @@ pub(super) async fn handle_stream_open(
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(NodeToHubFrame::StreamDone {
+                    let _ = tx.try_send(NodeToHubFrame::StreamDone {
                         ticket,
                         ok: false,
                         bytes: written,

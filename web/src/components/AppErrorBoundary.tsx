@@ -86,18 +86,18 @@ export class AppErrorBoundary extends React.Component<
           alignItems: "center",
           justifyContent: "center",
           padding: "24px",
-          background: "var(--vgo-bg, #f6f7fb)",
-          color: "var(--vgo-text, #1c2030)",
+          background: "var(--nx-bg, #f6f7fb)",
+          color: "var(--nx-text, #1c2030)",
           fontFamily:
-            'var(--vgo-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif)',
+            'var(--nx-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif)',
         }}
       >
         <div
           style={{
             width: "100%",
             maxWidth: "540px",
-            background: "var(--vgo-surface, #ffffff)",
-            border: "1px solid var(--vgo-border, rgba(28, 32, 48, 0.12))",
+            background: "var(--nx-surface, #ffffff)",
+            border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.12))",
             borderRadius: "14px",
             padding: "24px",
             boxShadow: "0 10px 30px rgba(15, 23, 42, 0.08)",
@@ -124,7 +124,7 @@ export class AppErrorBoundary extends React.Component<
               margin: "0 0 14px",
               fontSize: "13px",
               lineHeight: 1.6,
-              color: "var(--vgo-text-muted, #5d6478)",
+              color: "var(--nx-text-muted, #5d6478)",
             }}
           >
             可能因热更新过渡期旧版浏览器缓存或本地视图状态（localStorage）不兼容触发渲染异常。点击下方按钮将仅重置前端界面视图缓存并刷新，不会清除任何认证凭据、项目配置或 SQLite 历史数据。
@@ -139,8 +139,8 @@ export class AppErrorBoundary extends React.Component<
               fontSize: "12px",
               lineHeight: 1.5,
               borderRadius: "8px",
-              background: "var(--vgo-bg-subtle, rgba(15, 23, 42, 0.04))",
-              border: "1px solid var(--vgo-border, rgba(28, 32, 48, 0.08))",
+              background: "var(--nx-bg-subtle, rgba(15, 23, 42, 0.04))",
+              border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.08))",
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
             }}
@@ -157,7 +157,7 @@ export class AppErrorBoundary extends React.Component<
                 fontSize: "13px",
                 fontWeight: 600,
                 color: "#ffffff",
-                background: "var(--vgo-brand, #5165c2)",
+                background: "var(--nx-brand, #5165c2)",
                 border: "none",
                 borderRadius: "8px",
                 cursor: "pointer",
@@ -172,9 +172,9 @@ export class AppErrorBoundary extends React.Component<
                 padding: "8px 14px",
                 fontSize: "13px",
                 fontWeight: 500,
-                color: "var(--vgo-text, #1c2030)",
+                color: "var(--nx-text, #1c2030)",
                 background: "transparent",
-                border: "1px solid var(--vgo-border, rgba(28, 32, 48, 0.16))",
+                border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.16))",
                 borderRadius: "8px",
                 cursor: "pointer",
               }}

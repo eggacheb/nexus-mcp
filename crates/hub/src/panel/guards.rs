@@ -13,8 +13,207 @@ tokio::task_local! {
     pub(super) static REMOTE_AUTHENTICATED: bool;
 }
 
-fn is_remote_authenticated() -> bool {
+pub(super) fn is_remote_authenticated() -> bool {
     REMOTE_AUTHENTICATED.try_with(|v| *v).unwrap_or(false)
+}
+
+pub(super) fn reject_if_remote(action_desc: &str) -> Result<(), Response> {
+    if is_remote_authenticated() {
+        return Err(panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": format!("远程管理模式禁止{action_desc}，请在本机面板操作") }),
+        ));
+    }
+    Ok(())
+}
+
+fn is_windows_device_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = norm.strip_prefix("//?/") {
+        return rest.to_string();
+    }
+    norm
+}
+
+/// 供 `POST /api/root`、`POST /api/allowed-paths`、本机 `POST /api/targets` 与节点 `grants`
+/// 共用的目录路径安全校验：拒绝设备路径、盘符/文件系统根目录与系统关键目录；
+/// `must_exist_locally == true` 时进一步要求目录真实存在并执行 `canonicalize`。
+pub(super) fn validate_safe_directory_path(
+    raw: &str,
+    must_exist_locally: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("目录路径不能为空".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("目录路径不能包含空字符".to_string());
+    }
+
+    let raw_norm = trimmed.replace('\\', "/");
+    if raw_norm.starts_with("//./") || raw_norm.starts_with("//?/") {
+        return Err(format!("禁止使用设备或特殊命名空间路径: {trimmed}"));
+    }
+
+    let mut candidate = raw_norm;
+    if candidate.len() == 2
+        && candidate.as_bytes()[0].is_ascii_alphabetic()
+        && candidate.ends_with(':')
+    {
+        candidate.push('/');
+    }
+
+    let b = candidate.as_bytes();
+    let is_win_abs = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    let is_unix_abs = candidate.starts_with('/');
+    if !is_win_abs && !is_unix_abs {
+        return Err(format!("目录必须是绝对路径，收到: {trimmed}"));
+    }
+
+    // 折叠连续斜杠（仅精确双斜杠 `//host/...` 视作 UNC，三斜杠 `///` 按 POSIX 折叠为 `/`），
+    // 并拒绝任何 `.` / `..` 遍历片段（防止 `C:/safe/../../Windows` 或 `C://Windows` 绕过）
+    let collapse_slashes = |s: &str| -> String {
+        let is_unc = s.starts_with("//") && !s.starts_with("///");
+        let mut out = String::with_capacity(s.len());
+        let mut prev_slash = false;
+        for ch in s.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    out.push('/');
+                }
+                prev_slash = true;
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        if is_unc && !out.starts_with("//") {
+            out.insert(0, '/');
+        }
+        out
+    };
+
+    let candidate_collapsed = collapse_slashes(&candidate);
+    for seg in candidate_collapsed.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return Err(format!("目录路径不能包含相对遍历片段（. / ..）: {trimmed}"));
+        }
+    }
+
+    let resolved = if must_exist_locally {
+        let p = std::path::Path::new(trimmed);
+        if !p.is_dir() {
+            return Err(format!("目录不存在或不是文件夹: {trimmed}"));
+        }
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| format!("无法规范化目录路径 ({trimmed}): {e}"))?;
+        collapse_slashes(&strip_windows_verbatim_prefix(&canon.to_string_lossy()))
+    } else {
+        candidate_collapsed
+    };
+
+    let clean = if resolved.len() > 1 {
+        resolved.trim_end_matches('/').to_string()
+    } else {
+        resolved.clone()
+    };
+
+    // 拦截空路径、盘符根目录、文件系统根目录与 UNC 共享根目录
+    let cb = clean.as_bytes();
+    if clean.is_empty()
+        || clean == "/"
+        || (cb.len() == 2 && cb[0].is_ascii_alphabetic() && cb[1] == b':')
+        || (clean.starts_with("//") && clean.trim_start_matches('/').split('/').count() <= 2)
+    {
+        return Err(format!("禁止将根目录或整块磁盘设为授权目录: {trimmed}"));
+    }
+
+    // 拦截 Windows 保留设备名片段
+    for seg in clean.split('/').filter(|s| !s.is_empty()) {
+        if is_windows_device_name(seg) {
+            return Err(format!("禁止包含系统设备名路径: {trimmed}"));
+        }
+    }
+
+    // 拦截系统关键目录（跨平台统一防护，兼顾远端节点 grants）
+    let lower = clean.to_ascii_lowercase();
+    if lower.len() >= 3 && lower.as_bytes()[0].is_ascii_alphabetic() && lower.as_bytes()[1] == b':' {
+        let after_drive = &lower[2..];
+        const WIN_FORBIDDEN: &[&str] = &[
+            "/windows",
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+            "/system volume information",
+            "/$recycle.bin",
+            "/recovery",
+            "/boot",
+        ];
+        if WIN_FORBIDDEN
+            .iter()
+            .any(|dir| after_drive == *dir || after_drive.starts_with(&format!("{dir}/")))
+        {
+            return Err(format!("禁止将系统关键目录设为授权目录: {trimmed}"));
+        }
+    } else {
+        const UNIX_FORBIDDEN: &[&str] = &[
+            "/etc",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/root",
+            "/var/run",
+            "/system",
+            "/library",
+            "/private/etc",
+            "/private/var/db",
+        ];
+        let unix_check = format!("/{}", lower.trim_start_matches('/'));
+        if UNIX_FORBIDDEN
+            .iter()
+            .any(|dir| unix_check == *dir || unix_check.starts_with(&format!("{dir}/")))
+        {
+            return Err(format!("禁止将系统关键目录设为授权目录: {trimmed}"));
+        }
+    }
+
+    Ok(clean)
 }
 
 pub(super) fn attach_anti_framing_headers(headers: &mut HeaderMap) {

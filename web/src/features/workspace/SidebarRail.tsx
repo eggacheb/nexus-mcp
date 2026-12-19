@@ -298,7 +298,7 @@ export function SidebarRail({
 
   return (
     <aside
-      className="vgo-rail uni-rail"
+      className="nx-rail uni-rail"
       aria-label="项目会话与主导航"
       onContextMenu={(e) => openContextMenu(e, { x: 0, y: 0, kind: "blank" })}
     >

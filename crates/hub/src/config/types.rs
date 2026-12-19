@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const VERSION: &str = "0.7.0";
+pub const REMOTE_ADMIN_TOKEN_MIN_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -258,6 +259,8 @@ pub struct AppConfig {
     pub port: u16,
     pub panel_port: u16,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_admin_token: Option<String>,
     pub shell: String,
     pub max_output_bytes: u64,
     pub default_timeout_ms: u64,
@@ -288,6 +291,8 @@ pub struct AppConfig {
     pub allowed_paths: Vec<PathGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_target_binding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_discovery: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
     #[serde(default)]
@@ -321,6 +326,32 @@ impl AppConfig {
 
     pub fn resolved_upstream_media(&self) -> UpstreamMediaConfig {
         self.upstream_media.clone().unwrap_or_default()
+    }
+
+    pub fn effective_lan_discovery(&self) -> bool {
+        self.lan_discovery.unwrap_or(true)
+    }
+
+    /// 校验独立的远程管理令牌（ADR-0020）：
+    /// - 缺省或为空：`Ok(None)`（关闭远程管理）；
+    /// - 与 MCP 令牌相同或不足 16 字符：`Err(reason)`（记错日志并强制按关闭处理）；
+    /// - 合法独立密钥：`Ok(Some(token))`。
+    pub fn validated_remote_admin_token(&self) -> Result<Option<&str>, &'static str> {
+        let Some(raw) = self.remote_admin_token.as_deref() else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mcp_tok = self.token.trim();
+        if !mcp_tok.is_empty() && crate::oauth::safe_equal(trimmed, mcp_tok) {
+            return Err("remoteAdminToken 与 MCP 令牌（token）相同，已强制关闭远程管理接口");
+        }
+        if trimmed.chars().count() < REMOTE_ADMIN_TOKEN_MIN_LEN {
+            return Err("remoteAdminToken 长度不足 16 个字符，已强制关闭远程管理接口");
+        }
+        Ok(Some(trimmed))
     }
 }
 

@@ -27,7 +27,7 @@ pub fn handle_start(request: &JobStartRequest) -> Value {
         {
             return response;
         }
-        reg.output_dir.clone()
+        reg.effective_output_dir()
     };
     let mut spawned =
         match spawn_job_process(command, resolved_cwd, request, output_dir.as_deref()) {

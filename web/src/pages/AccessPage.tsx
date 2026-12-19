@@ -299,11 +299,11 @@ export function AccessPage({
     >
       {active &&
         headMetaSlot &&
-        createPortal(<div className="nx-row vgo-fade-in">{headMetaContent}</div>, headMetaSlot)}
+        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
       {active &&
         headActionsSlot &&
         createPortal(
-          <div className="nx-row vgo-fade-in">{headActionsContent}</div>,
+          <div className="nx-row nx-fade-in">{headActionsContent}</div>,
           headActionsSlot
         )}
 
@@ -317,6 +317,13 @@ export function AccessPage({
           }
           actions={headActionsContent}
         />
+      )}
+
+      {status?.oauthRecoveryWarning && (
+        <div className="st-banner" role="alert">
+          <StatusIndicator tone="warning" label="OAuth 存储异常已降级保护" />
+          <span className="nx-muted">{status.oauthRecoveryWarning}</span>
+        </div>
       )}
 
       {/* 统一端点、隧道与令牌键值卡 */}
@@ -427,25 +434,31 @@ export function AccessPage({
           </KvRow>
 
           <KvRow
-            label="Bearer 令牌"
+            label="MCP 令牌"
             actions={
-              <>
-                <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
-                  {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
-                  {showToken ? "隐藏" : "显示"}
-                </Button>
-                <CopyButton size="xs" text={creds?.token ?? ""} label="复制" />
-              </>
+              creds?.tokenHidden || status?.remoteAdminMode ? undefined : (
+                <>
+                  <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
+                    {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
+                    {showToken ? "隐藏" : "显示"}
+                  </Button>
+                  <CopyButton size="xs" text={creds?.token ?? ""} label="复制" />
+                </>
+              )
             }
           >
-            <CodeTag>
-              {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
-            </CodeTag>
+            {creds?.tokenHidden || status?.remoteAdminMode ? (
+              <span className="nx-muted">远程管理模式已隐藏 MCP 令牌，请在服务端本机面板查看</span>
+            ) : (
+              <CodeTag>
+                {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
+              </CodeTag>
+            )}
           </KvRow>
         </KvList>
       </Card>
 
-      {/* study 3.0 标准数据表格展示 OAuth 授权客户端 */}
+      {/* Nexus UI 标准数据表格展示 OAuth 授权客户端 */}
       <TableCard
         barLeft={
           <>
@@ -458,7 +471,7 @@ export function AccessPage({
             <Button
               size="xs"
               variant="ghost"
-              className="vgo-btn--hover-danger"
+              className="nx-btn--hover-danger"
               onClick={() => setConfirmRevokeAll(true)}
             >
               全部吊销
@@ -504,7 +517,7 @@ export function AccessPage({
                         <Button
                           size="xs"
                           variant="ghost"
-                          className="vgo-btn--hover-danger"
+                          className="nx-btn--hover-danger"
                           onClick={() => {
                             if (item.state === "in_use") {
                               setConfirmActiveRevoke(item);

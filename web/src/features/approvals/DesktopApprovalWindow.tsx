@@ -234,7 +234,7 @@ export function DesktopApprovalWindow({
         height: "100%",
         display: "flex",
         flexDirection: "column",
-        background: "var(--vgo-surface)",
+        background: "var(--nx-surface)",
       }}
     >
       {/* 顶部 40px 拖拽栏 */}
@@ -334,7 +334,7 @@ export function DesktopApprovalWindow({
             <div
               style={{
                 padding: "10px 16px",
-                borderBottom: "1px solid var(--vgo-border)",
+                borderBottom: "1px solid var(--nx-border)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 7,
@@ -353,7 +353,7 @@ export function DesktopApprovalWindow({
                 <span
                   style={{
                     fontSize: 13,
-                    color: "var(--vgo-text2)",
+                    color: "var(--nx-text2)",
                     lineHeight: 1.45,
                   }}
                 >
@@ -427,7 +427,7 @@ export function DesktopApprovalWindow({
               className="dt-appr-note nx-flex-1"
               style={{
                 flex: "0 0 auto",
-                borderTop: "1px solid var(--vgo-border)",
+                borderTop: "1px solid var(--nx-border)",
               }}
             >
               <TextInput

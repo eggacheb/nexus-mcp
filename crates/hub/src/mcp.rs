@@ -31,6 +31,7 @@ use crate::tools::{
 use crate::upstreams::UpstreamManager;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
+pub const MCP_SERVER_INSTRUCTIONS: &str = "提供已授权沙箱根内的本机与多工作节点文件、命令、后台任务与跨机传输工具，高危命令会经审批小窗确认\n主会话若环境含 /working_dir/c_<hex>，首次调用 target_bind 时请传 web_chat_id 与简短 web_title 自动关联网页直达链接；后台子代理首次调用须传 is_subagent: true 与 agent_role（勿传 web_chat_id 或 web_url）";
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const RPC_PARSE_ERROR: i64 = -32700;
@@ -239,7 +240,7 @@ pub async fn handle_authenticated_mcp(
             );
         };
         let cfg = deps.config.read().await;
-        let secrets = crate::panel::collect_config_secrets(&cfg);
+        let secrets = crate::panel::collect_effective_secrets(&cfg, &deps.logs);
         drop(cfg);
 
         if deps.sessions.close_session(&sid) {
@@ -569,7 +570,7 @@ async fn process_single_rpc(
                         "version": VERSION,
                         "icons": server_icons(public_base_url),
                     },
-                    "instructions": "Provides authenticated, sandboxed access to the user's local computer and connected remote nodes (Windows, macOS, Linux) for software engineering and workspace tasks. Use this server whenever the request involves local repositories, filesystem paths (such as D:\\..., C:\\..., /Users/..., or ~), reading or editing source code, searching project files, transferring files across machines, or running terminal builds, tests, and git commands. On the first tool turn: (1) main conversations whose environment exposes a Gemini conversation ID like /working_dir/c_<hex> should pass web_chat_id: \"c_<hex>\" and a concise web_title to target_bind so Nexus automatically links the web conversation URL; (2) background subagents MUST call target_bind with is_subagent: true and a concise agent_role (never passing web_chat_id/web_url). Destructive shell commands (such as rm, del, Remove-Item, git reset --hard, git clean -f, git push --force) trigger an interactive approval popup on the user's client. 提供已授权沙箱内的本机与多节点远程工作区访问能力：主会话若环境含 /working_dir/c_<hex> 请在首次 target_bind 传 web_chat_id: \"c_<hex>\" 与简短 web_title 自动关联网页直达链接；后台子代理首次调用必须传 is_subagent: true 与简短 agent_role；破坏性命令（如 rm 等）会触发客户端弹窗授权确认。"
+                    "instructions": MCP_SERVER_INSTRUCTIONS
                 }
             }))
         }
@@ -596,7 +597,7 @@ async fn process_single_rpc(
                 }));
             };
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let secrets = crate::panel::collect_config_secrets(cfg);
+            let secrets = crate::panel::collect_effective_secrets(cfg, logs);
             if let (Some(reg), Some(sid)) = (registry_opt, session.session_id()) {
                 reg.increment_tool_calls(&sid);
             }

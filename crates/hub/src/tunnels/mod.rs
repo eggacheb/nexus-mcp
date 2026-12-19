@@ -170,12 +170,16 @@ impl TunnelCoordinator {
         logs: Arc<LogStore>,
         on_public_urls_change: Arc<dyn Fn(Vec<String>) + Send + Sync>,
     ) -> Arc<Self> {
+        let data_dir = config_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| log_dir.clone());
         Arc::new(Self {
-            config,
+            config: Arc::clone(&config),
             config_path,
             op_lock: tokio::sync::Mutex::new(()),
             quick: QuickManager::new(Arc::clone(&logs)),
-            named: NamedManager::new(log_dir),
+            named: NamedManager::new(data_dir, log_dir, config, Arc::clone(&logs)),
             tailscale: TailscaleManager::new(Arc::clone(&logs)),
             on_public_urls_change,
             logs,
@@ -538,6 +542,8 @@ impl TunnelCoordinator {
         self.quick.stop().await;
         if include_tunnel {
             self.named.stop_managed().await;
+        } else {
+            self.named.detach_for_hotswap();
         }
     }
 
@@ -546,6 +552,8 @@ impl TunnelCoordinator {
         self.quick.stop_fast().await;
         if include_tunnel {
             self.named.stop_managed_fast().await;
+        } else {
+            self.named.detach_for_hotswap();
         }
     }
 }

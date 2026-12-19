@@ -63,6 +63,7 @@ export function clearLegacyPinnedSids(sids: string[]): string[] {
 }
 
 export function useWorkspaceActions(opts: {
+  isRemoteMode?: boolean;
   targets: TargetItem[];
   rawSessions: SessionItem[];
   loading: boolean;
@@ -77,6 +78,7 @@ export function useWorkspaceActions(opts: {
   toast: (msg: string, tone?: "info" | "success" | "error") => void;
 }) {
   const {
+    isRemoteMode = false,
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate, toast,
   } = opts;
@@ -293,19 +295,31 @@ export function useWorkspaceActions(opts: {
   };
 
   const openCreateProject = useCallback(() => {
+    if (isRemoteMode) {
+      toast("远程管理模式禁止新增工作目标，请在本机面板操作", "info");
+      return;
+    }
     setProjectModal({
       open: true, editingId: null, nodeId: "local", path: "", label: "", saving: false,
     });
-  }, []);
+  }, [isRemoteMode, toast]);
 
   const openEditProject = useCallback((t: TargetItem) => {
+    if (isRemoteMode) {
+      toast("远程管理模式禁止修改工作目标，请在本机面板操作", "info");
+      return;
+    }
     setProjectModal({
       open: true, editingId: t.id, nodeId: t.nodeId || "local",
       path: formatPath(t.path), label: t.label ?? "", saving: false,
     });
-  }, []);
+  }, [isRemoteMode, toast]);
 
   const handleSaveProject = async () => {
+    if (isRemoteMode) {
+      toast("远程管理模式禁止修改工作目标，请在本机面板操作", "info");
+      return;
+    }
     const p = projectModal.path.trim();
     if (!p) {
       toast("请先选择或填写目录路径", "error");
@@ -337,6 +351,11 @@ export function useWorkspaceActions(opts: {
   };
 
   const handleDeleteProject = async () => {
+    if (isRemoteMode) {
+      setDeleteConfirm(null);
+      toast("远程管理模式禁止删除工作目标，请在本机面板操作", "info");
+      return;
+    }
     if (!deleteConfirm) return;
     const deleting = deleteConfirm;
     setDeleteConfirm(null);

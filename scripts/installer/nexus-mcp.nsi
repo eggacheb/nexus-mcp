@@ -63,6 +63,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
   System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", i 0)'
   nsExec::Exec 'taskkill /F /IM ${APP_EXE}'
   nsExec::Exec 'taskkill /F /IM ${APP_SERVER}'
+  nsExec::Exec 'taskkill /F /IM ${APP_NODE}'
   nsExec::Exec 'taskkill /F /IM ${APP_EXECUTOR}'
 !macroend
 

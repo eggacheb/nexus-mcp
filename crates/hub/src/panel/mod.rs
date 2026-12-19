@@ -2,7 +2,7 @@
 //!
 //! 纯 JSON 接口设计，不内嵌浏览器网页；提供全量 `/api/*`、高危命令授权 `/api/approvals*`、
 //! 历史存储 `/api/history/*` 及多节点 `/api/nodes*` 接口。本机回环入口实施 Host 强校验与 Origin/Referer/Sec-Fetch-Site 防跨站保护，
-//! 远程纯客户端入口经主 MCP 端口 Bearer Token 校验后复用同一分发逻辑。
+//! 远程纯客户端入口经主 MCP 端口独立远程管理令牌（`remoteAdminToken`）校验后复用同一分发逻辑（ADR-0020）。
 
 mod approvals_api;
 mod browse_api;
@@ -37,8 +37,7 @@ use tokio::sync::{RwLock, oneshot};
 
 use crate::approvals::ApprovalBroker;
 use crate::config::{
-    AppConfig, TargetConfig, get_runtime_identity, supported_shells_for_platform,
-    write_private_file_atomic,
+    AppConfig, get_runtime_identity, supported_shells_for_platform, write_private_file_atomic,
 };
 use crate::history_db::HistoryDb;
 use crate::ingress::IngressGuard;
@@ -206,6 +205,9 @@ fn push_secret_variants(out: &mut Vec<String>, raw: &str, min_len: usize) {
 pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
     let mut out = Vec::new();
     push_secret_variants(&mut out, &cfg.token, 1);
+    if let Some(ref rat) = cfg.remote_admin_token {
+        push_secret_variants(&mut out, rat, 1);
+    }
     for up in cfg.upstreams.values() {
         if let Ok(parsed) = url::Url::parse(up.url.trim()) {
             if let Some(pw) = parsed.password() {
@@ -245,6 +247,16 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
         }
     }
     out
+}
+
+pub fn collect_effective_secrets(cfg: &AppConfig, logs: &LogStore) -> Vec<String> {
+    let mut secrets = collect_config_secrets(cfg);
+    for s in logs.effective_secrets() {
+        if !secrets.iter().any(|existing| existing == &s) {
+            secrets.push(s);
+        }
+    }
+    secrets
 }
 
 impl PanelDeps {
@@ -308,7 +320,7 @@ impl PanelDeps {
         let tunnel = self.tunnels.status(mcp_port).await;
 
         let cfg = self.config.read().await;
-        let secrets = collect_config_secrets(&cfg);
+        let secrets = collect_effective_secrets(&cfg, &self.logs);
         let mut last_hotswap = read_last_hotswap(&self.log_dir, &cfg.token);
         if let Some(ref mut hs) = last_hotswap
             && let Some(ref d) = hs.detail
@@ -355,6 +367,8 @@ impl PanelDeps {
                 .as_deref()
                 .map(|s| crate::log_store::redact_with_secrets(s, &secrets)),
             "pendingApprovalRule": approval_digest.latest_rule,
+            "remoteAdminMode": guards::is_remote_authenticated(),
+            "oauthRecoveryWarning": self.oauth.recovery_warning(),
         })
     }
 
@@ -391,10 +405,12 @@ impl PanelDeps {
                 .to_string()
         };
 
+        let is_remote = guards::is_remote_authenticated();
         json!({
             "url": local_mcp_url,
             "publicUrl": public_mcp_url,
-            "token": cfg.token,
+            "token": if is_remote { "" } else { cfg.token.as_str() },
+            "tokenHidden": is_remote,
             "tunnelMode": mode.as_str(),
             "ephemeral": ephemeral,
             "oauth": {
@@ -420,11 +436,6 @@ impl PanelDeps {
             "logRetentionDays": cfg.effective_log_retention_days(),
             "autoArchiveIdleHours": cfg.effective_auto_archive_idle_hours(),
         })
-    }
-
-    pub(super) async fn targets_list_vec(&self) -> Vec<TargetConfig> {
-        let cfg = self.config.read().await;
-        cfg.targets.values().cloned().collect()
     }
 }
 
@@ -467,7 +478,7 @@ pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, Stri
 
 /// 可复用的管理 API 分发入口：
 /// - `remote_authenticated == false`：本机回环入口（127.0.0.1），执行 Host、`X-Nexus-Panel-Token` 与 Origin/Referer/Sec-Fetch-Site 校验。
-/// - `remote_authenticated == true`：主 MCP 端口经 Bearer Token 鉴权通过的远程桌面客户端入口，跳过仅限本机回环的 Host/PanelToken/Origin/Referer/Sec-Fetch-Site 校验，保留 JSON Content-Type 与体积上限校验。
+/// - `remote_authenticated == true`：主 MCP 端口经独立远程管理令牌（`remoteAdminToken`）鉴权通过的远程桌面客户端入口，跳过仅限本机回环的 Host/PanelToken/Origin/Referer/Sec-Fetch-Site 校验，保留 JSON Content-Type、体积上限及 ADR-0020 扩权接口拦截。
 pub async fn dispatch_panel_api_request(
     deps: &Arc<PanelDeps>,
     req: Request,

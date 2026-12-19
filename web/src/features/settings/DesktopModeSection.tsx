@@ -227,11 +227,11 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
               </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
-              <div className="vgo-input-wrap dm-input">
+              <div className="nx-input-wrap dm-input">
                 <input
                   id="dm-remote-url"
                   type="url"
-                  className="vgo-input-field is-mono"
+                  className="nx-input-field is-mono"
                   value={remoteUrl}
                   disabled={saving}
                   placeholder="https://mcp.example.com"
@@ -256,12 +256,12 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
               </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
-              <div className="vgo-input-wrap dm-input">
+              <div className="nx-input-wrap dm-input">
                 <input
                   id="dm-remote-token"
                   type={showToken ? "text" : "password"}
                   autoComplete="off"
-                  className="vgo-input-field is-mono"
+                  className="nx-input-field is-mono"
                   value={remoteToken}
                   disabled={saving}
                   placeholder={

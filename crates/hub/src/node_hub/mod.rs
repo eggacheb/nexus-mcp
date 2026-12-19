@@ -100,7 +100,7 @@ impl NodeHub {
             rw.retain(|_, w| w.expires_at > now);
         }
         if let Ok(mut dw) = self.stream_done_waiters.lock() {
-            dw.retain(|_, w| w.expires_at > now);
+            dw.retain(|_, w| !w.lease.is_expired(now));
         }
     }
 

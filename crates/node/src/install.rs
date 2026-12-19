@@ -160,6 +160,36 @@ pub fn stop_existing_daemon_by_pid_file(pid_path: &Path) {
     std::thread::sleep(Duration::from_millis(250));
 }
 
+/// 按 `systemd.syntax(7)` 规范转义双引号参数内的路径特殊字符（`\`、`"`、`%`、换行/控制字符），
+/// 防止 specifier 展开或配置注入。
+pub fn escape_systemd_quoted_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_systemd_user_unit(target_bin: &Path, target_cfg: &Path, home: &Path) -> String {
+    let bin_esc = escape_systemd_quoted_arg(&target_bin.to_string_lossy());
+    let cfg_esc = escape_systemd_quoted_arg(&target_cfg.to_string_lossy());
+    let home_esc = escape_systemd_quoted_arg(&home.to_string_lossy());
+    format!(
+        "[Unit]\nDescription=Nexus MCP Pure Rust Node Agent\nAfter=network-online.target\n\n[Service]\nExecStart=\"{bin_esc}\" --daemon --config \"{cfg_esc}\"\nWorkingDirectory=\"{home_esc}\"\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
@@ -381,12 +411,7 @@ pub fn install_and_start_daemon(creds: &NodeCredentials) -> Result<PathBuf, Stri
             .join("user");
         let _ = fs::create_dir_all(&systemd_dir);
         let unit_path = systemd_dir.join("nexus-node.service");
-        let unit = format!(
-            "[Unit]\nDescription=Nexus MCP Pure Rust Node Agent\nAfter=network-online.target\n\n[Service]\nExecStart=\"{}\" --daemon --config \"{}\"\nWorkingDirectory=\"{}\"\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-            target_bin.display(),
-            target_cfg.display(),
-            home.display()
-        );
+        let unit = render_systemd_user_unit(&target_bin, &target_cfg, &home);
         let _ = fs::write(&unit_path, unit);
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -481,4 +506,23 @@ pub fn uninstall_daemon() -> Result<(), String> {
 
     stop_existing_daemon_by_pid_file(&canonical_node_pid_path());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_unit_escaping_handles_backslashes_quotes_percent_and_control_chars() {
+        let escaped = escape_systemd_quoted_arg("/opt/a\\b \"100%\"\n\r\t\x07dir");
+        assert_eq!(escaped, r#"/opt/a\\b \"100%%\"\n\r\t\x07dir"#);
+
+        let unit = render_systemd_user_unit(
+            Path::new("/home/u%1/a\"b/nexus-node"),
+            Path::new("/home/u%1/a\\b/node.json"),
+            Path::new("/home/u%1/dir"),
+        );
+        assert!(unit.contains(r#"ExecStart="/home/u%%1/a\"b/nexus-node" --daemon --config "/home/u%%1/a\\b/node.json""#));
+        assert!(unit.contains(r#"WorkingDirectory="/home/u%%1/dir""#));
+    }
 }

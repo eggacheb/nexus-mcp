@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -141,10 +141,82 @@ pub(super) struct PendingRpc {
     pub(super) tx: oneshot::Sender<Value>,
 }
 
+pub(super) const STREAM_HANDSHAKE_TTL_MS: u64 = 120_000;
+pub(super) const STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
+pub(super) const STREAM_MAX_TOTAL_DURATION_MS: u64 = 1_800_000;
+pub(super) const STREAM_POST_EOF_DONE_WAIT_MS: u64 = 15_000;
+
+const LEASE_PHASE_HANDSHAKE: u8 = 0;
+const LEASE_PHASE_ACTIVE: u8 = 1;
+const LEASE_PHASE_POST_EOF: u8 = 2;
+
+/// 跨机流式传输两阶段超时租约：
+/// - 握手阶段（`Handshake`）：120s TTL；
+/// - 活跃传输阶段（`Active`）：脱离握手倒计时，改按 60s 无新数据块滑动空闲超时 + 1800s 总时长上限保护；
+/// - EOF 收尾阶段（`PostEof`）：保留 15s 等待远端回传 `StreamDone`（SHA-256 校验）。
+pub(crate) struct StreamTransferLease {
+    phase: AtomicU8,
+    handshake_expires_at: u64,
+    started_at_ms: AtomicU64,
+    last_activity_ms: AtomicU64,
+    eof_at_ms: AtomicU64,
+}
+
+impl StreamTransferLease {
+    pub(crate) fn new_handshake(now: u64) -> Self {
+        Self {
+            phase: AtomicU8::new(LEASE_PHASE_HANDSHAKE),
+            handshake_expires_at: now.saturating_add(STREAM_HANDSHAKE_TTL_MS),
+            started_at_ms: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(now),
+            eof_at_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn mark_active(&self, now: u64) {
+        self.started_at_ms.store(now, Ordering::Release);
+        self.last_activity_ms.store(now, Ordering::Release);
+        self.phase.store(LEASE_PHASE_ACTIVE, Ordering::Release);
+    }
+
+    pub(crate) fn touch_activity(&self, now: u64) {
+        self.last_activity_ms.store(now, Ordering::Release);
+    }
+
+    pub(crate) fn mark_eof(&self, now: u64) {
+        self.eof_at_ms.store(now, Ordering::Release);
+        self.phase.store(LEASE_PHASE_POST_EOF, Ordering::Release);
+    }
+
+    pub(crate) fn is_expired(&self, now: u64) -> bool {
+        match self.phase.load(Ordering::Acquire) {
+            LEASE_PHASE_HANDSHAKE => now >= self.handshake_expires_at,
+            LEASE_PHASE_ACTIVE => {
+                let started = self.started_at_ms.load(Ordering::Acquire);
+                let last = self.last_activity_ms.load(Ordering::Acquire);
+                now.saturating_sub(last) >= STREAM_IDLE_TIMEOUT_MS
+                    || now.saturating_sub(started) >= STREAM_MAX_TOTAL_DURATION_MS
+            }
+            LEASE_PHASE_POST_EOF => {
+                let eof_at = self.eof_at_ms.load(Ordering::Acquire);
+                now.saturating_sub(eof_at) >= STREAM_POST_EOF_DONE_WAIT_MS
+            }
+            _ => true,
+        }
+    }
+}
+
 pub(super) struct StreamWaiter {
     pub(super) node_id: String,
     pub(super) conn_seq: u64,
     pub(super) expires_at: u64,
+    pub(super) tx: oneshot::Sender<NodeToHubFrame>,
+}
+
+pub(super) struct StreamDoneWaiter {
+    pub(super) node_id: String,
+    pub(super) conn_seq: u64,
+    pub(super) lease: Arc<StreamTransferLease>,
     pub(super) tx: oneshot::Sender<NodeToHubFrame>,
 }
 
@@ -158,6 +230,7 @@ pub(super) struct UploadTicketSlot {
     pub(super) node_id: String,
     pub(super) conn_seq: u64,
     pub(super) expires_at: u64,
+    pub(super) lease: Arc<StreamTransferLease>,
     pub(super) handoff_tx: oneshot::Sender<IncomingUploadStream>,
 }
 
@@ -165,6 +238,7 @@ pub(super) struct DownloadTicketSlot {
     pub(super) node_id: String,
     pub(super) conn_seq: u64,
     pub(super) expires_at: u64,
+    pub(super) lease: Arc<StreamTransferLease>,
     pub(super) content_length: Option<u64>,
     pub(super) body: Body,
 }
@@ -185,5 +259,5 @@ pub struct NodeHub {
     pub(super) upload_tickets: Mutex<HashMap<String, UploadTicketSlot>>,
     pub(super) download_tickets: Mutex<HashMap<String, DownloadTicketSlot>>,
     pub(super) stream_ready_waiters: Mutex<HashMap<String, StreamWaiter>>,
-    pub(super) stream_done_waiters: Mutex<HashMap<String, StreamWaiter>>,
+    pub(super) stream_done_waiters: Mutex<HashMap<String, StreamDoneWaiter>>,
 }

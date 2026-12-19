@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
@@ -10,15 +11,15 @@ use nexus_executor::wire::{HubToNodeFrame, NodeToHubFrame, StreamDirection};
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::ingress::{IngressGuard, extract_client_ip};
+use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, stealth_404_response};
 
 use super::json_status;
 use super::types::{
-    DownloadTicketSlot, IncomingUploadStream, NodeHub, StreamWaiter, UploadTicketSlot,
+    DownloadTicketSlot, IncomingUploadStream, NodeHub, STREAM_HANDSHAKE_TTL_MS,
+    STREAM_IDLE_TIMEOUT_MS, STREAM_MAX_TOTAL_DURATION_MS, STREAM_POST_EOF_DONE_WAIT_MS,
+    StreamDoneWaiter, StreamTransferLease, StreamWaiter, UploadTicketSlot,
 };
-
-const STREAM_TICKET_TTL_MS: u64 = 120_000;
 
 struct TicketCleanupGuard<'a> {
     hub: &'a NodeHub,
@@ -73,7 +74,9 @@ impl NodeHub {
         };
 
         let ticket = random_token_b64url("nxs_");
-        let expires_at = now_ms() + STREAM_TICKET_TTL_MS;
+        let now = now_ms();
+        let expires_at = now + STREAM_HANDSHAKE_TTL_MS;
+        let lease = Arc::new(StreamTransferLease::new_handshake(now));
         let conn_seq = conn.conn_seq;
         let (handoff_tx, handoff_rx) = oneshot::channel::<IncomingUploadStream>();
         let (ready_tx, ready_rx) = oneshot::channel::<NodeToHubFrame>();
@@ -86,6 +89,7 @@ impl NodeHub {
                     node_id: node_id.to_string(),
                     conn_seq,
                     expires_at,
+                    lease: Arc::clone(&lease),
                     handoff_tx,
                 },
             );
@@ -104,10 +108,10 @@ impl NodeHub {
         if let Ok(mut dw) = self.stream_done_waiters.lock() {
             dw.insert(
                 ticket.clone(),
-                StreamWaiter {
+                StreamDoneWaiter {
                     node_id: node_id.to_string(),
                     conn_seq,
-                    expires_at,
+                    lease,
                     tx: done_tx,
                 },
             );
@@ -187,7 +191,9 @@ impl NodeHub {
         };
 
         let ticket = random_token_b64url("nxs_");
-        let expires_at = now_ms() + STREAM_TICKET_TTL_MS;
+        let now = now_ms();
+        let expires_at = now + STREAM_HANDSHAKE_TTL_MS;
+        let lease = Arc::new(StreamTransferLease::new_handshake(now));
         let conn_seq = conn.conn_seq;
         let (ready_tx, ready_rx) = oneshot::channel::<NodeToHubFrame>();
         let (done_tx, done_rx) = oneshot::channel::<NodeToHubFrame>();
@@ -199,6 +205,7 @@ impl NodeHub {
                     node_id: node_id.to_string(),
                     conn_seq,
                     expires_at,
+                    lease: Arc::clone(&lease),
                     content_length,
                     body,
                 },
@@ -218,10 +225,10 @@ impl NodeHub {
         if let Ok(mut dw) = self.stream_done_waiters.lock() {
             dw.insert(
                 ticket.clone(),
-                StreamWaiter {
+                StreamDoneWaiter {
                     node_id: node_id.to_string(),
                     conn_seq,
-                    expires_at,
+                    lease,
                     tx: done_tx,
                 },
             );
@@ -258,7 +265,12 @@ impl NodeHub {
             }
         }
 
-        match tokio::time::timeout(Duration::from_secs(600), done_rx).await {
+        match tokio::time::timeout(
+            Duration::from_millis(STREAM_MAX_TOTAL_DURATION_MS + STREAM_POST_EOF_DONE_WAIT_MS),
+            done_rx,
+        )
+        .await
+        {
             Ok(Ok(NodeToHubFrame::StreamDone {
                 ok: true,
                 bytes,
@@ -296,12 +308,16 @@ impl NodeHub {
         req: Request<Body>,
         ingress: &IngressGuard,
     ) -> Response {
+        let is_pub = is_public_request(remote_addr, req.headers());
         let client_ip =
             extract_client_ip(remote_addr, req.headers()).unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs
                 .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(
                 StatusCode::TOO_MANY_REQUESTS,
                 &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
@@ -311,6 +327,9 @@ impl NodeHub {
             if ingress.record_invalid_token(&client_ip, now) {
                 self.logs
                     .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
                     &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
@@ -347,7 +366,13 @@ impl NodeHub {
             .and_then(|s| s.parse::<u64>().ok());
 
         let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
-        let body = req.into_body();
+        slot.lease.mark_active(now_ms());
+        let body = wrap_active_stream_body(
+            req.into_body(),
+            slot.lease,
+            Duration::from_millis(STREAM_IDLE_TIMEOUT_MS),
+            Duration::from_millis(STREAM_MAX_TOTAL_DURATION_MS),
+        );
         if slot
             .handoff_tx
             .send(IncomingUploadStream {
@@ -357,17 +382,33 @@ impl NodeHub {
             })
             .is_err()
         {
+            self.logs.warn("node.stream.consumer_closed", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(StatusCode::GONE, &json!({ "error": "stream consumer closed" }));
         }
 
-        // 等待消费端排空整个字节流后再返回 200；若消费端中途断开或报错则返回 502，避免源节点误判成功
+        // 等待消费端排空整个字节流后再返回 200；若消费端中途断开或报错则返回 502（公网回隐身 404），避免源节点误判成功
         match ack_rx.await {
             Ok(Ok(())) => json_status(StatusCode::OK, &json!({ "ok": true })),
-            Ok(Err(err)) => json_status(StatusCode::BAD_GATEWAY, &json!({ "error": err })),
-            Err(_) => json_status(
-                StatusCode::BAD_GATEWAY,
-                &json!({ "error": "stream consumer aborted before EOF" }),
-            ),
+            Ok(Err(err)) => {
+                self.logs.warn("node.stream.upload_err", &[("ip", json!(client_ip)), ("err", json!(err))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
+                json_status(StatusCode::BAD_GATEWAY, &json!({ "error": err }))
+            }
+            Err(_) => {
+                self.logs.warn("node.stream.consumer_aborted", &[("ip", json!(client_ip))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
+                json_status(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({ "error": "stream consumer aborted before EOF" }),
+                )
+            }
         }
     }
 
@@ -379,12 +420,16 @@ impl NodeHub {
         headers: &HeaderMap,
         ingress: &IngressGuard,
     ) -> Response {
+        let is_pub = is_public_request(remote_addr, headers);
         let client_ip =
             extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs
                 .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_status(
                 StatusCode::TOO_MANY_REQUESTS,
                 &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
@@ -394,6 +439,9 @@ impl NodeHub {
             if ingress.record_invalid_token(&client_ip, now) {
                 self.logs
                     .warn("node.stream.brute_lock", &[("ip", json!(client_ip))]);
+                if is_pub {
+                    return stealth_404_response();
+                }
                 return json_status(
                     StatusCode::TOO_MANY_REQUESTS,
                     &json!({ "error": "节点鉴权失败次数过多，请稍后再试" }),
@@ -423,7 +471,14 @@ impl NodeHub {
             return stealth_404_response();
         };
 
-        let mut resp = Response::new(slot.body);
+        slot.lease.mark_active(now_ms());
+        let guarded_body = wrap_active_stream_body(
+            slot.body,
+            slot.lease,
+            Duration::from_millis(STREAM_IDLE_TIMEOUT_MS),
+            Duration::from_millis(STREAM_MAX_TOTAL_DURATION_MS),
+        );
+        let mut resp = Response::new(guarded_body);
         *resp.status_mut() = StatusCode::OK;
         let h = resp.headers_mut();
         h.insert(
@@ -438,6 +493,64 @@ impl NodeHub {
         }
         resp
     }
+}
+
+/// 包装活跃数据流：每收到数据块即刷新滑动空闲计时（60s）并校验总时长上限（1800s），
+/// EOF 后切入 `PostEof` 阶段保留 15s 等待远端回传 `StreamDone`。
+pub(crate) fn wrap_active_stream_body(
+    body: Body,
+    lease: Arc<StreamTransferLease>,
+    idle_timeout: Duration,
+    max_total_duration: Duration,
+) -> Body {
+    let started = Instant::now();
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), lease, started, false),
+        move |(mut s, lease, started, finished)| async move {
+            if finished {
+                return None;
+            }
+            let elapsed = started.elapsed();
+            let Some(remaining_total) = max_total_duration.checked_sub(elapsed) else {
+                lease.mark_eof(now_ms());
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "跨机流式传输超过最大总时长上限（30 分钟）",
+                    )),
+                    (s, lease, started, true),
+                ));
+            };
+            let step_timeout = idle_timeout.min(remaining_total);
+            match tokio::time::timeout(step_timeout, s.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    lease.touch_activity(now_ms());
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (s, lease, started, false)))
+                }
+                Ok(Some(Err(err))) => {
+                    lease.mark_eof(now_ms());
+                    Some((Err(std::io::Error::other(err.to_string())), (s, lease, started, true)))
+                }
+                Ok(None) => {
+                    lease.mark_eof(now_ms());
+                    None
+                }
+                Err(_) => {
+                    lease.mark_eof(now_ms());
+                    let msg = if remaining_total <= idle_timeout {
+                        "跨机流式传输超过最大总时长上限（30 分钟）"
+                    } else {
+                        "跨机流式传输 60 秒无新数据块（滑动空闲超时）"
+                    };
+                    Some((
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)),
+                        (s, lease, started, true),
+                    ))
+                }
+            }
+        },
+    );
+    Body::from_stream(stream)
 }
 
 pub fn wrap_upload_body_with_ack(incoming: IncomingUploadStream) -> Body {
@@ -491,4 +604,69 @@ pub fn wrap_upload_body_with_ack(incoming: IncomingUploadStream) -> Body {
         },
     );
     Body::from_stream(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn stream_transfer_lease_decouples_handshake_from_active_and_post_eof_windows() {
+        let t0 = 1_000_000u64;
+        let lease = StreamTransferLease::new_handshake(t0);
+
+        // 握手期维持 120s TTL
+        assert!(!lease.is_expired(t0 + 119_999));
+        assert!(lease.is_expired(t0 + 120_000));
+
+        // 切入活跃传输期后，超过 120s 只要 60s 内持续有数据块就绝不误杀
+        lease.mark_active(t0 + 10_000);
+        lease.touch_activity(t0 + 125_000);
+        assert!(
+            !lease.is_expired(t0 + 150_000),
+            "活跃大文件传输超 120s 不得被握手 TTL 误杀"
+        );
+
+        // 60s 无新数据块 → 滑动空闲超时
+        assert!(!lease.is_expired(t0 + 125_000 + 59_999));
+        assert!(lease.is_expired(t0 + 125_000 + 60_000));
+
+        // 持续活跃但超过 30 分钟（1800s）总时长上限 → 触发保护
+        lease.touch_activity(t0 + 10_000 + 1_799_000);
+        assert!(!lease.is_expired(t0 + 10_000 + 1_799_999));
+        assert!(lease.is_expired(t0 + 10_000 + 1_800_000));
+
+        // EOF 后保留 15s 等待 StreamDone（SHA-256 校验）
+        let eof_ts = t0 + 200_000;
+        lease.mark_eof(eof_ts);
+        assert!(!lease.is_expired(eof_ts + 14_999));
+        assert!(lease.is_expired(eof_ts + 15_000));
+    }
+
+    #[tokio::test]
+    async fn wrap_active_stream_body_triggers_idle_timeout_and_marks_eof() {
+        let lease = Arc::new(StreamTransferLease::new_handshake(now_ms()));
+        lease.mark_active(now_ms());
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        tx.send(Ok(Bytes::from_static(b"chunk-1"))).await.unwrap();
+        // 不发送后续块且保持 tx 存活，触发空闲超时
+        let raw_body = Body::from_stream(futures_util::stream::unfold(rx, |mut r| async move {
+            r.recv().await.map(|item| (item, r))
+        }));
+        let guarded = wrap_active_stream_body(
+            raw_body,
+            Arc::clone(&lease),
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+        );
+        let mut ds = guarded.into_data_stream();
+        let first = ds.next().await.unwrap().unwrap();
+        assert_eq!(first, Bytes::from_static(b"chunk-1"));
+
+        let second = ds.next().await.unwrap();
+        assert!(second.is_err(), "空闲超时应返回错误中断卡死流");
+        drop(tx);
+    }
 }

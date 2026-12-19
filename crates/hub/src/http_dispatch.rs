@@ -16,7 +16,9 @@ use tokio_util::io::ReaderStream;
 use crate::approvals::ApprovalBroker;
 use crate::config::{AppConfig, get_runtime_identity};
 use crate::history_db::HistoryDb;
-use crate::ingress::{IngressGuard, extract_client_ip, handle_icon_request, is_public_request};
+use crate::ingress::{
+    IngressGuard, extract_client_ip, handle_icon_request, is_lan_direct_request, is_public_request,
+};
 use crate::log_store::LogStore;
 use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp};
 use crate::media::{MediaLinkStore, MediaRecord, parse_media_token};
@@ -61,12 +63,24 @@ fn json_simple(status: StatusCode, val: &Value) -> Response {
     let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = status;
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
     resp
 }
 
@@ -122,6 +136,29 @@ pub(crate) async fn handle_main_port_request(
 ) -> Response {
     let pathname = req.uri().path().to_string();
     let method = req.method().clone();
+    let is_pub_req = is_public_request(Some(remote_addr), req.headers());
+
+    // 前置校验：拒绝包含多个 Origin 请求头的请求（覆盖 /node/*、/api/* 与 /mcp 全路径）
+    let origin_count = req.headers().get_all(header::ORIGIN).iter().count();
+    if origin_count > 1 {
+        let client_ip = extract_client_ip(Some(remote_addr), req.headers())
+            .unwrap_or_else(|| "unknown".to_string());
+        state.logs.warn(
+            "http.multi_origin_reject",
+            &[
+                ("ip", json!(client_ip)),
+                ("path", json!(pathname)),
+                ("count", json!(origin_count)),
+            ],
+        );
+        if is_pub_req {
+            return stealth_404_response();
+        }
+        return json_simple(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝包含多个 Origin 请求头的请求" }),
+        );
+    }
 
     // ========================================================================
     // A. 多节点控制面、零落盘流式数据面与客户端自托管分发（/node/*）
@@ -178,22 +215,36 @@ pub(crate) async fn handle_main_port_request(
                     .handle_ws_upgrade(ws, Some(remote_addr), parts.headers, &state.ingress)
                     .await
             }
-            Err(_) => json_simple(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": "需要合法的 WebSocket Upgrade 请求" }),
-            ),
+            Err(_) => {
+                if is_pub_req {
+                    state.logs.warn("node.ws.bad_upgrade", &[("path", json!(pathname))]);
+                    return stealth_404_response();
+                }
+                json_simple(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "需要合法的 WebSocket Upgrade 请求" }),
+                )
+            }
         };
     }
 
     if method == Method::POST && pathname == "/node/pair" {
         let (parts, body) = req.into_parts();
         let Ok(bytes) = to_bytes(body, MAX_OAUTH_BODY_BYTES).await else {
+            if is_pub_req {
+                state.logs.warn("node.pair.body_too_large", &[]);
+                return stealth_404_response();
+            }
             return json_simple(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &json!({ "error": "配对请求体过大" }),
             );
         };
         let Ok(pair_req) = serde_json::from_slice::<PairRedeemRequest>(&bytes) else {
+            if is_pub_req {
+                state.logs.warn("node.pair.invalid_json", &[]);
+                return stealth_404_response();
+            }
             return json_simple(
                 StatusCode::BAD_REQUEST,
                 &json!({ "error": "配对请求 JSON 格式无效" }),
@@ -206,6 +257,11 @@ pub(crate) async fn handle_main_port_request(
     }
 
     if method == Method::POST && pathname == "/node/knock" {
+        // 读体前先判定局域网直连，公网请求进门即回隐身 404
+        if !is_lan_direct_request(Some(remote_addr), req.headers()) {
+            state.logs.warn("node.knock.non_lan_reject", &[("path", json!(pathname))]);
+            return stealth_404_response();
+        }
         let (parts, body) = req.into_parts();
         let Ok(bytes) = to_bytes(body, MAX_OAUTH_BODY_BYTES).await else {
             return json_simple(
@@ -225,6 +281,11 @@ pub(crate) async fn handle_main_port_request(
     }
 
     if method == Method::POST && pathname == "/node/knock/poll" {
+        // 读体前先判定局域网直连，公网请求进门即回隐身 404
+        if !is_lan_direct_request(Some(remote_addr), req.headers()) {
+            state.logs.warn("node.knock_poll.non_lan_reject", &[("path", json!(pathname))]);
+            return stealth_404_response();
+        }
         let (parts, body) = req.into_parts();
         let Ok(bytes) = to_bytes(body, MAX_OAUTH_BODY_BYTES).await else {
             return json_simple(
@@ -244,58 +305,82 @@ pub(crate) async fn handle_main_port_request(
     }
 
     // ========================================================================
-    // A2. 远程桌面客户端管理 API（/api/* — 静态 Bearer Token 常量时间鉴权 + IP 防爆破锁）
+    // A2. 远程桌面客户端管理 API（/api/* — 独立 remoteAdminToken 常量时间鉴权 + IP 防爆破锁，ADR-0020）
     // ========================================================================
     if pathname == "/api" || pathname.starts_with("/api/") {
+        let is_pub = is_public_request(Some(remote_addr), req.headers());
         let client_ip = extract_client_ip(Some(remote_addr), req.headers())
             .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
+
+        let expected_token_opt = {
+            let cfg = state.config.read().await;
+            match cfg.validated_remote_admin_token() {
+                Ok(Some(t)) => Some(t.to_string()),
+                Ok(None) | Err(_) => None,
+            }
+        };
+
+        let Some(expected_token) = expected_token_opt else {
+            state
+                .logs
+                .warn("api.remote_disabled", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+            if is_pub {
+                return stealth_404_response();
+            }
+            return json_simple(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "远程管理未开启：请在服务端 config.json 配置独立的 remoteAdminToken（至少 16 位且与 MCP 令牌不同）" }),
+            );
+        };
+
         if state.ingress.is_ip_locked(&client_ip, now) {
             state
                 .logs
                 .warn("api.brute_lock", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+            if is_pub {
+                return stealth_404_response();
+            }
             return json_simple(
                 StatusCode::TOO_MANY_REQUESTS,
-                &json!({ "error": "管理令牌错误尝试过于频繁，请稍后再试" }),
+                &json!({ "error": "远程管理令牌错误尝试过于频繁，请稍后再试" }),
             );
         }
 
-        let expected_token = state.config.read().await.token.trim().to_string();
-        let auth_ok = if expected_token.is_empty() {
-            false
-        } else {
-            req.headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|raw| {
-                    let mut parts = raw.trim().splitn(2, char::is_whitespace);
-                    let scheme = parts.next()?;
-                    let creds = parts.next()?.trim();
-                    if scheme.eq_ignore_ascii_case("bearer") && !creds.is_empty() {
-                        Some(creds)
-                    } else {
-                        None
-                    }
-                })
-                .is_some_and(|provided| safe_equal(provided, &expected_token))
-        };
+        let auth_ok = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                let mut parts = raw.trim().splitn(2, char::is_whitespace);
+                let scheme = parts.next()?;
+                let creds = parts.next()?.trim();
+                if scheme.eq_ignore_ascii_case("bearer") && !creds.is_empty() {
+                    Some(creds)
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|provided| safe_equal(provided, &expected_token));
 
         if !auth_ok {
-            if state.ingress.record_invalid_token(&client_ip, now) {
-                state
-                    .logs
-                    .warn("api.brute_lock", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+            let locked = state.ingress.record_invalid_token(&client_ip, now);
+            state.logs.warn(
+                if locked { "api.brute_lock" } else { "api.auth_deny" },
+                &[("ip", json!(client_ip)), ("path", json!(pathname))],
+            );
+            if is_pub {
+                return stealth_404_response();
+            }
+            if locked {
                 return json_simple(
                     StatusCode::TOO_MANY_REQUESTS,
-                    &json!({ "error": "管理令牌错误尝试过于频繁，请稍后再试" }),
+                    &json!({ "error": "远程管理令牌错误尝试过于频繁，请稍后再试" }),
                 );
             }
-            state
-                .logs
-                .warn("api.auth_deny", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
             let mut resp = json_simple(
                 StatusCode::UNAUTHORIZED,
-                &json!({ "error": "未授权：缺少或无效的 Bearer Token" }),
+                &json!({ "error": "未授权：缺少或无效的远程管理令牌" }),
             );
             resp.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -305,6 +390,10 @@ pub(crate) async fn handle_main_port_request(
         }
 
         let Some(service_ctrl) = state.service_ctrl.get().and_then(Weak::upgrade) else {
+            if is_pub {
+                state.logs.warn("api.service_unavailable", &[("path", json!(pathname))]);
+                return stealth_404_response();
+            }
             return json_simple(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({ "error": "主控服务尚未就绪或正在关闭" }),
@@ -395,6 +484,10 @@ pub(crate) async fn handle_main_port_request(
             return lock_resp;
         }
         let Ok(body_bytes) = to_bytes(body, MAX_OAUTH_BODY_BYTES).await else {
+            if is_pub_req {
+                state.logs.warn("oauth.body_too_large", &[("path", json!(pathname))]);
+                return stealth_404_response();
+            }
             return json_simple(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &json!({ "error": "invalid_request", "error_description": "请求体超过上限" }),
@@ -402,7 +495,7 @@ pub(crate) async fn handle_main_port_request(
         };
         let client_ip = extract_client_ip(Some(remote_addr), &headers)
             .unwrap_or_else(|| "unknown".to_string());
-        return state.oauth.handle_request(
+        let resp = state.oauth.handle_request(
             &method,
             &pathname,
             query.as_deref(),
@@ -414,6 +507,11 @@ pub(crate) async fn handle_main_port_request(
             &state.ingress,
             &state.logs,
         );
+        if is_pub_req && resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            state.logs.warn("oauth.rate_limited_stealth", &[("ip", json!(client_ip)), ("path", json!(pathname))]);
+            return stealth_404_response();
+        }
+        return resp;
     }
 
     // ========================================================================
@@ -423,7 +521,7 @@ pub(crate) async fn handle_main_port_request(
         if method != Method::GET {
             return stealth_404_response();
         }
-        return serve_ephemeral_media(&state, media_tok).await;
+        return serve_ephemeral_media(&state, media_tok, is_pub_req).await;
     }
 
     // ========================================================================
@@ -456,6 +554,35 @@ pub(crate) async fn handle_main_port_request(
             approvals: Arc::clone(&state.approvals),
             history_db: Some(Arc::clone(&state.history_db)),
         };
+
+        // DELETE /mcp 无凭据已知活跃 sid 快速通道（兼容云端连接器断开时不带 Authorization 头；被防爆破锁定 IP 落回标准鉴权）
+        if method == Method::DELETE
+            && !cfg_snapshot.token.trim().is_empty()
+            && headers.get(header::AUTHORIZATION).is_none()
+            && let Some(sid) = crate::mcp::extract_session_id(&headers)
+        {
+            let client_ip = extract_client_ip(Some(remote_addr), &headers)
+                .unwrap_or_else(|| "unknown".to_string());
+            if !state.ingress.is_ip_locked(&client_ip, now_ms())
+                && state.sessions.close_active_session(&sid)
+            {
+                let secrets = crate::panel::collect_effective_secrets(&cfg_snapshot, &state.logs);
+                state.tool_calls.abort_session(&sid, "会话已结束", &secrets);
+                let short: String = sid.chars().take(8).collect();
+                state.logs.debug(
+                    "session.close_unauth_known_sid",
+                    &[
+                        ("sid", json!(short)),
+                        ("active", json!(state.sessions.active_count())),
+                    ],
+                );
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return resp;
+            }
+        }
 
         if let Some(auth_err) = state.ingress.enforce_mcp_auth(
             &method,
@@ -509,7 +636,7 @@ pub(crate) async fn handle_main_port_request(
     }
 }
 
-async fn serve_ephemeral_media(state: &MainHttpState, token: &str) -> Response {
+async fn serve_ephemeral_media(state: &MainHttpState, token: &str, is_pub: bool) -> Response {
     let Some(record) = state.media_store.consume(token) else {
         return stealth_404_response();
     };
@@ -587,6 +714,13 @@ async fn serve_ephemeral_media(state: &MainHttpState, token: &str) -> Response {
                     .request_node_upload_stream(&node_id, root, target_path, Some(max_b))
                     .await
                 else {
+                    state.logs.warn(
+                        "media.remote_stream_failed",
+                        &[("nodeId", json!(node_id))],
+                    );
+                    if is_pub {
+                        return stealth_404_response();
+                    }
                     return json_simple(
                         StatusCode::BAD_GATEWAY,
                         &json!({ "error": "远端节点离线或拒绝打开媒体流" }),

@@ -243,6 +243,15 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         }
     };
 
+    set_or_remove(
+        &mut map,
+        "remoteAdminToken",
+        config
+            .remote_admin_token
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!(s)),
+    );
     set_or_remove(&mut map, "tunnelUrl", config.tunnel_url.as_ref().map(|s| json!(s)));
     set_or_remove(
         &mut map,
@@ -301,6 +310,11 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         &mut map,
         "requireTargetBinding",
         config.require_target_binding.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
+        "lanDiscovery",
+        config.lan_discovery.map(|b| json!(b)),
     );
     set_or_remove(&mut map, "publicUrl", config.public_url.as_ref().map(|s| json!(s)));
     set_or_remove(

@@ -68,19 +68,19 @@ const AI_PLATFORMS = [
     id: "gemini",
     name: "Gemini",
     url: `${HTTPS_PROTO}gemini.google.com/app`,
-    dotColor: "var(--vgo-brand-gemini)",
+    dotColor: "var(--nx-brand-gemini)",
   },
   {
     id: "claude",
     name: "Claude",
     url: `${HTTPS_PROTO}claude.ai/new`,
-    dotColor: "var(--vgo-brand-claude)",
+    dotColor: "var(--nx-brand-claude)",
   },
   {
     id: "chatgpt",
     name: "ChatGPT",
     url: `${HTTPS_PROTO}chatgpt.com/`,
-    dotColor: "var(--vgo-brand-chatgpt)",
+    dotColor: "var(--nx-brand-chatgpt)",
   },
 ] as const;
 

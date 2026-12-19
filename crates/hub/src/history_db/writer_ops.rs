@@ -1,14 +1,34 @@
 //! `HistoryWriter` 单条写操作的 SQL 执行辅助（会话生命周期更新、置顶继承与簇级联、工具调用压缩落盘、任务快照合并与日志追加）。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Params, params};
+
+static WRITE_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn write_error_count() -> u64 {
+    WRITE_ERROR_COUNT.load(Ordering::Relaxed)
+}
+
+fn exec_logged<P: Params>(tx: &Connection, op: &str, sql: &str, params: P) -> usize {
+    match tx.execute(sql, params) {
+        Ok(changed) => changed,
+        Err(err) => {
+            WRITE_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+            eprintln!("[nexus-hub][history_db] {op} 写入失败: {err}");
+            0
+        }
+    }
+}
 
 use crate::tool_calls::{ToolCallSource, ToolCallStatus};
 
 use super::codec::{
     MAX_JOB_COMMAND_STORAGE_BYTES, MAX_JOB_OUTPUT_STORAGE_BYTES, MAX_LOG_LINE_STORAGE_BYTES,
-    MAX_TOOL_ARGS_STORAGE_BYTES, MAX_TOOL_RESULT_STORAGE_BYTES, cap_utf8_text, encode_text,
+    MAX_TOOL_ARGS_STORAGE_BYTES, MAX_TOOL_RESULT_STORAGE_BYTES, encode_text,
+    sanitize_and_cap_for_storage,
 };
 use super::queries::read_session_row_from_conn;
 use super::schema::{
@@ -102,7 +122,9 @@ fn resolve_inherited_pinned(tx: &Connection, r: &PersistedSessionRow) -> bool {
 pub(super) fn exec_upsert_session(tx: &Connection, r: &PersistedSessionRow) {
     let sub_i64 = r.meta.is_subagent.map(|b| if b { 1i64 } else { 0i64 });
     let effective_pinned = resolve_inherited_pinned(tx, r);
-    let _ = tx.execute(
+    let _ = exec_logged(
+        tx,
+        "upsert_session",
         "INSERT INTO sessions (
             session_id, created_at, last_seen, status, resumable, tool_call_count,
             target_id, client_name, web_provider, web_chat_id, web_url, web_title,
@@ -155,17 +177,16 @@ pub(super) fn exec_archive_sessions(
     let mut archived = Vec::with_capacity(session_ids.len());
     let ts = archived_at as i64;
     for sid in session_ids {
-        if tx
-            .execute(
-                "UPDATE sessions
+        if exec_logged(
+            tx,
+            "archive_session",
+            "UPDATE sessions
                  SET status = 'archived',
                      resumable = 0,
                      archived_at = COALESCE(archived_at, ?1)
                  WHERE session_id = ?2",
-                params![ts, sid],
-            )
-            .unwrap_or(0)
-            > 0
+            params![ts, sid],
+        ) > 0
         {
             archived.push(sid.clone());
         }
@@ -179,9 +200,10 @@ pub(super) fn exec_restore_sessions(
 ) -> Vec<PersistedSessionRow> {
     let mut restored = Vec::with_capacity(session_ids.len());
     for sid in session_ids {
-        let changed = tx
-            .execute(
-                "UPDATE sessions
+        let changed = exec_logged(
+            tx,
+            "restore_session",
+            "UPDATE sessions
                  SET status = CASE
                         WHEN COALESCE(is_subagent, 0) != 0
                           OR (agent_role IS NOT NULL AND agent_role != '')
@@ -198,9 +220,8 @@ pub(super) fn exec_restore_sessions(
                      END,
                      archived_at = NULL
                  WHERE session_id = ?1 AND status = 'archived'",
-                params![sid],
-            )
-            .unwrap_or(0);
+            params![sid],
+        );
         if changed > 0
             && let Some(row) = read_session_row_from_conn(tx, sid)
         {
@@ -313,12 +334,12 @@ pub(super) fn exec_set_sessions_pinned(
     let pin_val = if pinned { 1i64 } else { 0i64 };
     let mut updated = 0usize;
     for sid in expanded {
-        updated += tx
-            .execute(
-                "UPDATE sessions SET pinned = ?1 WHERE session_id = ?2",
-                params![pin_val, sid],
-            )
-            .unwrap_or(0);
+        updated += exec_logged(
+            tx,
+            "set_session_pinned",
+            "UPDATE sessions SET pinned = ?1 WHERE session_id = ?2",
+            params![pin_val, sid],
+        );
     }
     updated
 }
@@ -335,15 +356,27 @@ pub(super) fn exec_purge_sessions(
         if sid.is_empty() {
             continue;
         }
-        deleted += tx
-            .execute("DELETE FROM sessions WHERE session_id = ?1", params![sid])
-            .unwrap_or(0);
-        let _ = tx.execute("DELETE FROM tool_calls WHERE session_id = ?1", params![sid]);
-        let _ = tx.execute(
+        deleted += exec_logged(
+            tx,
+            "purge_session",
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![sid],
+        );
+        let _ = exec_logged(
+            tx,
+            "purge_session_tool_calls",
+            "DELETE FROM tool_calls WHERE session_id = ?1",
+            params![sid],
+        );
+        let _ = exec_logged(
+            tx,
+            "purge_session_jobs",
             "DELETE FROM jobs_history WHERE session_id = ?1 AND status != 'running'",
             params![sid],
         );
-        let _ = tx.execute(
+        let _ = exec_logged(
+            tx,
+            "unbind_running_jobs",
             "UPDATE jobs_history SET session_id = NULL WHERE session_id = ?1 AND status = 'running'",
             params![sid],
         );
@@ -361,17 +394,21 @@ pub(super) fn exec_upsert_tool_call(tx: &Connection, r: &PersistedToolCallRow) {
         ToolCallStatus::Ok => "ok",
         ToolCallStatus::Error => "error",
     };
-    let (capped_args, args_extra_trunc) = cap_utf8_text(&r.args, MAX_TOOL_ARGS_STORAGE_BYTES);
+    let (capped_args, args_extra_trunc) =
+        sanitize_and_cap_for_storage(&r.args, MAX_TOOL_ARGS_STORAGE_BYTES, &[]);
     let (args_enc, args_blob, args_raw_len) = encode_text(&capped_args);
     let (res_enc, res_blob, res_raw_len, res_trunc) = match r.result_preview {
         Some(ref p) => {
-            let (capped_res, extra_trunc) = cap_utf8_text(p, MAX_TOOL_RESULT_STORAGE_BYTES);
+            let (capped_res, extra_trunc) =
+                sanitize_and_cap_for_storage(p, MAX_TOOL_RESULT_STORAGE_BYTES, &[]);
             let (enc, blob, raw_len) = encode_text(&capped_res);
             (Some(enc), Some(blob), raw_len, r.result_truncated || extra_trunc)
         }
         None => (None, None, 0usize, r.result_truncated),
     };
-    let _ = tx.execute(
+    let _ = exec_logged(
+        tx,
+        "upsert_tool_call",
         "INSERT INTO tool_calls (
             id, seq, session_id, sid, tool, source, upstream_id, target_id, status,
             started_at, ended_at, duration_ms, args_raw_len, args_encoding, args_blob,
@@ -411,7 +448,9 @@ pub(super) fn exec_upsert_tool_call(tx: &Connection, r: &PersistedToolCallRow) {
             if r.is_error { 1i64 } else { 0i64 },
         ],
     );
-    let _ = tx.execute(
+    let _ = exec_logged(
+        tx,
+        "upsert_tool_call_seq",
         "INSERT INTO meta(key, val) VALUES ('tool_call_seq', ?1)
          ON CONFLICT(key) DO UPDATE SET val = CASE WHEN CAST(excluded.val AS INTEGER) > CAST(meta.val AS INTEGER) THEN excluded.val ELSE meta.val END",
         params![r.seq.to_string()],
@@ -419,17 +458,21 @@ pub(super) fn exec_upsert_tool_call(tx: &Connection, r: &PersistedToolCallRow) {
 }
 
 pub(super) fn exec_upsert_job(tx: &Connection, r: &PersistedJobRow) {
-    let (capped_cmd, _) = cap_utf8_text(&r.command, MAX_JOB_COMMAND_STORAGE_BYTES);
+    let (capped_cmd, _) =
+        sanitize_and_cap_for_storage(&r.command, MAX_JOB_COMMAND_STORAGE_BYTES, &[]);
     let (cmd_enc, cmd_blob, cmd_raw_len) = encode_text(&capped_cmd);
     let (out_enc, out_blob, out_raw_len) = match r.output {
         Some(ref out_txt) => {
-            let (capped_out, _) = cap_utf8_text(out_txt, MAX_JOB_OUTPUT_STORAGE_BYTES);
+            let (capped_out, _) =
+                sanitize_and_cap_for_storage(out_txt, MAX_JOB_OUTPUT_STORAGE_BYTES, &[]);
             encode_text(&capped_out)
         }
         None => (0i64, Vec::new(), 0usize),
     };
 
-    let _ = tx.execute(
+    let _ = exec_logged(
+        tx,
+        "upsert_job",
         "INSERT INTO jobs_history (
             job_key, job_id, node_id, node_label, pid, origin, status, exit_code,
             terminated_reason, started_at_ms, updated_at_ms, elapsed_ms, total_bytes,
@@ -497,7 +540,9 @@ pub(super) fn exec_upsert_job(tx: &Connection, r: &PersistedJobRow) {
     if r.node_id == "local"
         && let Some(seq) = r.job_id.strip_prefix("job-").and_then(|s| s.parse::<u64>().ok())
     {
-        let _ = tx.execute(
+        let _ = exec_logged(
+            tx,
+            "upsert_job_seq",
             "INSERT INTO meta(key, val) VALUES ('job_seq', ?1)
              ON CONFLICT(key) DO UPDATE SET val = CASE WHEN CAST(excluded.val AS INTEGER) > CAST(meta.val AS INTEGER) THEN excluded.val ELSE meta.val END",
             params![seq.to_string()],
@@ -506,9 +551,12 @@ pub(super) fn exec_upsert_job(tx: &Connection, r: &PersistedJobRow) {
 }
 
 pub(super) fn exec_append_log(tx: &Connection, r: &PersistedLogRow) {
-    let (capped_line, _) = cap_utf8_text(&r.line, MAX_LOG_LINE_STORAGE_BYTES);
+    let (capped_line, _) =
+        sanitize_and_cap_for_storage(&r.line, MAX_LOG_LINE_STORAGE_BYTES, &[]);
     let (enc, blob, raw_len) = encode_text(&capped_line);
-    let _ = tx.execute(
+    let _ = exec_logged(
+        tx,
+        "append_log",
         "INSERT INTO service_logs (ts_ms, level, sid, event, line_raw_len, line_encoding, line_blob)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
@@ -521,4 +569,26 @@ pub(super) fn exec_append_log(tx: &Connection, r: &PersistedLogRow) {
             blob
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_logged_records_sql_write_errors_instead_of_silently_ignoring() {
+        let conn = Connection::open_in_memory().unwrap();
+        let before = write_error_count();
+        let changed = exec_logged(
+            &conn,
+            "test_missing_table",
+            "INSERT INTO nonexistent_table (id) VALUES (?1)",
+            params!["x"],
+        );
+        assert_eq!(changed, 0);
+        assert!(
+            write_error_count() > before,
+            "SQL 写入报错必须记录错误计数与日志，不得静默丢弃"
+        );
+    }
 }

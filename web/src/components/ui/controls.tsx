@@ -18,14 +18,14 @@ export const Button = forwardRef<
   { children, variant = "standard", size = "md", className = "", type = "button", ...rest },
   ref
 ) {
-  const vCls = variant === "standard" ? "" : `vgo-btn--${variant}`;
-  const sCls = size === "sm" ? "vgo-btn--sm" : size === "xs" ? "vgo-btn--xs" : "";
+  const vCls = variant === "standard" ? "" : `nx-btn--${variant}`;
+  const sCls = size === "sm" ? "nx-btn--sm" : size === "xs" ? "nx-btn--xs" : "";
   return (
     <button
       ref={ref}
       type={type}
       {...rest}
-      className={`vgo-btn ${vCls} ${sCls} ${className}`.trim()}
+      className={`nx-btn ${vCls} ${sCls} ${className}`.trim()}
     >
       {children}
     </button>
@@ -53,7 +53,7 @@ export function Switch({
       aria-busy={busy || undefined}
       aria-label={label}
       disabled={disabled || busy}
-      className={`vgo-switch ${checked ? "is-on" : ""} ${busy ? "is-busy" : ""}`.trim()}
+      className={`nx-switch ${checked ? "is-on" : ""} ${busy ? "is-busy" : ""}`.trim()}
       onClick={() => onChange(!checked)}
     />
   );
@@ -136,11 +136,11 @@ export function Segmented<T extends string>({
       ref={rootRef}
       role="radiogroup"
       data-ready={ready && thumb.visible ? "true" : "false"}
-      className={`vgo-segmented ${fullWidth ? "vgo-segmented--full" : ""} ${size === "sm" ? "vgo-segmented--sm" : ""}`.trim()}
+      className={`nx-segmented ${fullWidth ? "nx-segmented--full" : ""} ${size === "sm" ? "nx-segmented--sm" : ""}`.trim()}
     >
       <span
         aria-hidden="true"
-        className="vgo-segmented__thumb"
+        className="nx-segmented__thumb"
         style={{
           width: `${thumb.w}px`,
           transform: `translate3d(${thumb.x}px, 0, 0)`,
@@ -162,7 +162,7 @@ export function Segmented<T extends string>({
             tabIndex={disabled ? -1 : tabIndex}
             aria-checked={isActive}
             disabled={disabled}
-            className={`vgo-segmented__item ${isActive ? "is-active" : ""}`.trim()}
+            className={`nx-segmented__item ${isActive ? "is-active" : ""}`.trim()}
             onClick={() => {
               if (!disabled && opt.value !== value) onChange(opt.value);
             }}
@@ -244,9 +244,9 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
 
   return (
     <div
-      className={`vgo-input-wrap ${size === "sm" ? "vgo-input-wrap--sm" : ""} ${disabled ? "is-disabled" : ""} ${className}`.trim()}
+      className={`nx-input-wrap ${size === "sm" ? "nx-input-wrap--sm" : ""} ${disabled ? "is-disabled" : ""} ${className}`.trim()}
     >
-      {prefix && <span className="vgo-input-affix">{prefix}</span>}
+      {prefix && <span className="nx-input-affix">{prefix}</span>}
       <input
         ref={(el) => {
           innerRef.current = el;
@@ -256,7 +256,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
         id={id}
         name={name}
         type="text"
-        className={`vgo-input-field ${mono ? "is-mono" : ""}`.trim()}
+        className={`nx-input-field ${mono ? "is-mono" : ""}`.trim()}
         value={value}
         disabled={disabled}
         placeholder={placeholder}
@@ -264,7 +264,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
         onKeyDown={onKeyDown}
         onBlur={onBlur}
       />
-      {suffix && <span className="vgo-input-affix">{suffix}</span>}
+      {suffix && <span className="nx-input-affix">{suffix}</span>}
     </div>
   );
 });
@@ -304,10 +304,10 @@ export function NumberStepper({
   };
 
   return (
-    <div className="vgo-stepper">
+    <div className="nx-stepper">
       <button
         type="button"
-        className="vgo-stepper__btn"
+        className="nx-stepper__btn"
         disabled={disabled || value <= min}
         aria-label="减少"
         onClick={() => onChange(clamp(value - step))}
@@ -317,7 +317,7 @@ export function NumberStepper({
       <input
         type="text"
         inputMode="numeric"
-        className="vgo-stepper__input"
+        className="nx-stepper__input"
         value={draft}
         disabled={disabled}
         onChange={(e) => {
@@ -344,10 +344,10 @@ export function NumberStepper({
           }
         }}
       />
-      {unit && <span className="vgo-stepper__unit">{unit}</span>}
+      {unit && <span className="nx-stepper__unit">{unit}</span>}
       <button
         type="button"
-        className="vgo-stepper__btn"
+        className="nx-stepper__btn"
         disabled={disabled || value >= max}
         aria-label="增加"
         onClick={() => onChange(clamp(value + step))}

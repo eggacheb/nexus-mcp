@@ -19,24 +19,28 @@ use crate::{
     run_node_agent, save_node_credentials,
 };
 
-fn private_default_node_config_path() -> PathBuf {
+fn legacy_node_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA")
             && !local.trim().is_empty()
         {
-            return PathBuf::from(local.trim())
-                .join("nexus-node")
-                .join("node.json");
+            return Some(
+                PathBuf::from(local.trim())
+                    .join("nexus-node")
+                    .join("node.json"),
+            );
         }
         if let Ok(up) = std::env::var("USERPROFILE")
             && !up.trim().is_empty()
         {
-            return PathBuf::from(up.trim())
-                .join("AppData")
-                .join("Local")
-                .join("nexus-node")
-                .join("node.json");
+            return Some(
+                PathBuf::from(up.trim())
+                    .join("AppData")
+                    .join("Local")
+                    .join("nexus-node")
+                    .join("node.json"),
+            );
         }
     }
     #[cfg(not(windows))]
@@ -44,38 +48,51 @@ fn private_default_node_config_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
         {
-            return PathBuf::from(xdg.trim())
-                .join("nexus-node")
-                .join("node.json");
+            return Some(
+                PathBuf::from(xdg.trim())
+                    .join("nexus-node")
+                    .join("node.json"),
+            );
         }
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()
         {
-            return PathBuf::from(home.trim())
-                .join(".config")
-                .join("nexus-node")
-                .join("node.json");
+            return Some(
+                PathBuf::from(home.trim())
+                    .join(".config")
+                    .join("nexus-node")
+                    .join("node.json"),
+            );
         }
     }
-    canonical_node_config_path()
+    None
 }
 
-fn default_node_config_path() -> (PathBuf, bool) {
+fn resolve_default_node_config_path(primary: PathBuf, legacy: Option<PathBuf>) -> (PathBuf, bool) {
+    if primary.is_file() {
+        return (primary, false);
+    }
+    if let Some(leg) = legacy
+        && leg.is_file()
+    {
+        // 只读兜底兼容旧目录 nexus-node/node.json
+        return (leg, true);
+    }
+    (primary, false)
+}
+
+fn default_node_config_path() -> (PathBuf, bool, PathBuf) {
     if let Ok(override_path) = std::env::var("NEXUS_NODE_CONFIG") {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
-            return (PathBuf::from(trimmed), true);
+            let p = PathBuf::from(trimmed);
+            return (p.clone(), true, p);
         }
     }
-    let private_cfg = private_default_node_config_path();
-    if private_cfg.is_file() {
-        return (private_cfg, false);
-    }
-    let canonical = canonical_node_config_path();
-    if canonical.is_file() {
-        return (canonical, false);
-    }
-    (private_cfg, false)
+    let primary = canonical_node_config_path();
+    let (read_path, _used_legacy) =
+        resolve_default_node_config_path(primary.clone(), legacy_node_config_path());
+    (read_path, false, primary)
 }
 
 async fn pair_or_knock_from_token_or_url(
@@ -109,7 +126,7 @@ async fn pair_or_knock_from_token_or_url(
 }
 
 pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
-    let (mut config_path, mut explicit_config) = default_node_config_path();
+    let (mut config_path, mut explicit_config, mut save_config_path) = default_node_config_path();
     let mut pair_code: Option<String> = None;
     let mut knock_url: Option<String> = None;
     let mut label: Option<String> = None;
@@ -130,6 +147,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             }
             "--config" if i + 1 < args.len() => {
                 config_path = PathBuf::from(&args[i + 1]);
+                save_config_path = config_path.clone();
                 explicit_config = true;
                 i += 2;
                 continue;
@@ -252,7 +270,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             redeemed.local_grants = Some(allow_dirs.clone());
         }
         if !install_service || explicit_config {
-            save_node_credentials(&config_path, &redeemed)?;
+            save_node_credentials(&save_config_path, &redeemed)?;
         }
         redeemed
     } else if let Some(ref url) = knock_url {
@@ -264,7 +282,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             approved.local_grants = Some(allow_dirs.clone());
         }
         if !install_service || explicit_config {
-            save_node_credentials(&config_path, &approved)?;
+            save_node_credentials(&save_config_path, &approved)?;
         }
         approved
     } else if auto_discover {
@@ -281,7 +299,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             approved.local_grants = Some(allow_dirs.clone());
         }
         if !install_service || explicit_config {
-            save_node_credentials(&config_path, &approved)?;
+            save_node_credentials(&save_config_path, &approved)?;
         }
         approved
     } else if is_zero_arg_launch {
@@ -396,20 +414,54 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::private_default_node_config_path;
+    use super::{canonical_node_config_path, resolve_default_node_config_path};
+    use std::fs;
 
     #[test]
-    fn private_default_node_config_path_uses_user_private_dir() {
-        let path = private_default_node_config_path();
-        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("node.json"));
-        let parent_name = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str());
-        assert!(
-            matches!(parent_name, Some("nexus-node" | "nexus-mcp-node")),
-            "unexpected default config parent: {}",
-            path.display()
+    fn default_node_config_path_unifies_to_nexus_mcp_node_with_legacy_fallback() {
+        let canonical = canonical_node_config_path();
+        assert_eq!(
+            canonical.file_name().and_then(|s| s.to_str()),
+            Some("node.json")
         );
+        assert_eq!(
+            canonical
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some("nexus-mcp-node")
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "nexus-node-cfg-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let primary = base.join("nexus-mcp-node").join("node.json");
+        let legacy = base.join("nexus-node").join("node.json");
+
+        // 1. 两者均不存在 -> 默认返回新目录 nexus-mcp-node/node.json
+        let (p1, used_legacy1) =
+            resolve_default_node_config_path(primary.clone(), Some(legacy.clone()));
+        assert_eq!(p1, primary);
+        assert!(!used_legacy1);
+
+        // 2. 仅旧目录存在 -> 只读兜底返回旧目录
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "{}").unwrap();
+        let (p2, used_legacy2) =
+            resolve_default_node_config_path(primary.clone(), Some(legacy.clone()));
+        assert_eq!(p2, legacy);
+        assert!(used_legacy2);
+
+        // 3. 新目录存在 -> 优先返回新目录
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, "{}").unwrap();
+        let (p3, used_legacy3) =
+            resolve_default_node_config_path(primary.clone(), Some(legacy.clone()));
+        assert_eq!(p3, primary);
+        assert!(!used_legacy3);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

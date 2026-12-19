@@ -180,22 +180,70 @@ fn expand_one_segment(
     Ok(())
 }
 
+fn is_known_posix_noarg_short_flag(ch: char) -> bool {
+    matches!(
+        ch,
+        'a' | 'b'
+            | 'c'
+            | 'e'
+            | 'f'
+            | 'h'
+            | 'i'
+            | 'k'
+            | 'l'
+            | 'm'
+            | 'n'
+            | 'p'
+            | 'r'
+            | 's'
+            | 't'
+            | 'u'
+            | 'v'
+            | 'x'
+            | 'B'
+            | 'C'
+            | 'H'
+            | 'P'
+            | 'T'
+    )
+}
+
 fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), String> {
     let mut i = 0usize;
+    let mut has_c = false;
+    let mut has_s = false;
     let mut has_rcfile = false;
+    let mut inline_command: Option<String> = None;
+
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
-            return Ok((None, has_rcfile));
+        if arg == "--" || arg == "-" {
+            if has_c {
+                let Some(script) = args.get(i + 1) else {
+                    return Err("shell -c 缺少脚本参数".to_string());
+                };
+                return Ok((Some(script.clone()), has_rcfile));
+            }
+            return Ok((inline_command, has_rcfile));
         }
-        if arg == "-c" || arg == "--command" {
+        if arg == "--command" {
+            if has_c || inline_command.is_some() {
+                return Err("shell 重复指定 -c/--command，无法可靠静态判定".to_string());
+            }
             let Some(script) = args.get(i + 1) else {
-                return Err("shell -c 缺少脚本参数".to_string());
+                return Err("shell --command 缺少脚本参数".to_string());
             };
-            return Ok((Some(script.clone()), has_rcfile));
+            inline_command = Some(script.clone());
+            i += 2;
+            continue;
         }
         if let Some(inline_cmd) = arg.strip_prefix("--command=") {
-            return Ok((Some(inline_cmd.to_string()), has_rcfile));
+            if has_c || inline_command.is_some() {
+                return Err("shell 重复指定 -c/--command，无法可靠静态判定".to_string());
+            }
+            inline_command = Some(inline_cmd.to_string());
+            i += 1;
+            continue;
         }
         if matches!(arg.as_str(), "--rcfile" | "--init-file") {
             if i + 1 >= args.len() {
@@ -231,46 +279,72 @@ fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), Str
         if let Some(plus_short) = arg.strip_prefix('+')
             && !plus_short.is_empty()
         {
-            if plus_short == "o" || plus_short == "O" {
-                i += 2;
-            } else {
-                i += 1;
+            let mut needs_opt_arg = false;
+            for (byte_idx, ch) in plus_short.char_indices() {
+                if ch == 'o' || ch == 'O' {
+                    if !plus_short[byte_idx + ch.len_utf8()..].is_empty() {
+                        return Err(format!("shell 参数 {arg} 含黏连选项值，无法静态判定"));
+                    }
+                    if i + 1 >= args.len() {
+                        return Err(format!("shell {arg} 缺少选项名参数"));
+                    }
+                    needs_opt_arg = true;
+                    break;
+                }
+                if !is_known_posix_noarg_short_flag(ch) || ch == 'c' {
+                    return Err(format!("shell 参数 {arg} 无法静态判定，拒绝执行"));
+                }
             }
+            i += if needs_opt_arg { 2 } else { 1 };
             continue;
         }
         if let Some(short) = arg.strip_prefix('-')
             && !short.starts_with('-')
             && !short.is_empty()
         {
-            let mut advance = 1usize;
+            let mut needs_opt_arg = false;
             for (byte_idx, ch) in short.char_indices() {
-                if ch == 'c' {
-                    let attached = &short[byte_idx + ch.len_utf8()..];
-                    if !attached.is_empty() {
-                        return Ok((Some(attached.to_string()), has_rcfile));
-                    }
-                    let Some(script) = args.get(i + 1) else {
-                        return Err(format!("shell {arg} 缺少脚本参数"));
-                    };
-                    return Ok((Some(script.clone()), has_rcfile));
-                }
                 if ch == 'o' || ch == 'O' {
-                    let attached = &short[byte_idx + ch.len_utf8()..];
-                    if attached.is_empty() {
-                        if i + 1 >= args.len() {
-                            return Err(format!("shell {arg} 缺少选项名参数"));
-                        }
-                        advance = 2;
+                    if !short[byte_idx + ch.len_utf8()..].is_empty() {
+                        return Err(format!("shell 参数 {arg} 含黏连选项值，无法静态判定"));
                     }
+                    if i + 1 >= args.len() {
+                        return Err(format!("shell {arg} 缺少选项名参数"));
+                    }
+                    needs_opt_arg = true;
                     break;
                 }
+                if !is_known_posix_noarg_short_flag(ch) {
+                    return Err(format!("shell 短参数 {arg} 含未知开关 -{ch}，无法静态判定"));
+                }
+                if ch == 'c' {
+                    if inline_command.is_some() {
+                        return Err("shell 同时指定 --command 与 -c，无法可靠静态判定".to_string());
+                    }
+                    has_c = true;
+                }
+                if ch == 's' {
+                    has_s = true;
+                }
             }
-            i += advance;
+            if has_c && has_s {
+                return Err("shell 同时指定 -c 与 -s，无法可靠静态判定".to_string());
+            }
+            i += if needs_opt_arg { 2 } else { 1 };
             continue;
+        }
+
+        // 遇到第一个非选项操作数：若此前出现过 -c，该操作数即为真实脚本文本
+        if has_c {
+            return Ok((Some(arg.clone()), has_rcfile));
         }
         break;
     }
-    Ok((None, has_rcfile))
+
+    if has_c {
+        return Err("shell -c 缺少脚本参数".to_string());
+    }
+    Ok((inline_command, has_rcfile))
 }
 
 fn is_pwsh_prefix_of(flag: &str, min_prefix: &str, full: &str) -> bool {
@@ -407,16 +481,23 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
     if rest_vec.iter().any(|s| s.contains('^')) {
         return Err("cmd 子命令包含 ^ 转义符，无法安全静态审计".to_string());
     }
+    if rest_vec.iter().any(|s| s.contains("\"\"") || s.contains("\\\"")) {
+        return Err("cmd 子命令包含复杂引号嵌套，无法安全静态解析".to_string());
+    }
 
     let raw_tokens: Vec<String> = match rest_vec.as_slice() {
         [only] => {
             let trimmed = only.trim();
-            let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let unquoted = if trimmed.len() >= 2
+                && trimmed.starts_with('"')
+                && trimmed.ends_with('"')
+                && !trimmed[1..trimmed.len() - 1].contains('"')
+            {
                 &trimmed[1..trimmed.len() - 1]
             } else {
                 trimmed
             };
-            shlex::split(unquoted).ok_or_else(|| "cmd 子命令引号未闭合".to_string())?
+            shlex::split(unquoted).ok_or_else(|| "cmd 子命令引号未闭合或嵌套过深".to_string())?
         }
         many => many.to_vec(),
     };
@@ -427,11 +508,20 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
     const SEPS: [&str; 4] = ["&", "&&", "|", "||"];
     let mut out = Vec::new();
     for piece in tokens.split(|t| SEPS.contains(&t.as_str())) {
-        let mut words: Vec<String> = piece
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut words: Vec<String> = Vec::new();
+        for tok in piece {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                let resplit = shlex::split(trimmed)
+                    .ok_or_else(|| "cmd 子命令拆分后含未闭合引号，无法安全静态解析".to_string())?;
+                words.extend(resplit.into_iter().filter(|w| !w.is_empty()));
+            } else {
+                words.push(trimmed.to_string());
+            }
+        }
         while let Some(first) = words.first_mut() {
             let cleaned = first.trim_start_matches(['@', '(']).to_string();
             if cleaned.is_empty() {

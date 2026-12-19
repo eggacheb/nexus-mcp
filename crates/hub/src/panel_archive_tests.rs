@@ -43,6 +43,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
         config_path: cfg_path.clone(),
         enable_panel: true,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("start HubServer");
@@ -411,6 +412,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     let mcp_p = alloc_port();
     let panel_p = alloc_port();
     let token = "sec_test_bearer_token_001";
+    let remote_admin_token = "sec_test_remote_admin_token_001";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
         &cfg_path,
@@ -419,6 +421,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
             "port": mcp_p,
             "panelPort": panel_p,
             "token": token,
+            "remoteAdminToken": remote_admin_token,
             "ingressMode": "any",
         }))
         .unwrap(),
@@ -429,6 +432,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
         config_path: cfg_path,
         enable_panel: true,
         open_panel: false,
+        enable_lan_discovery: false,
     })
     .await
     .expect("start HubServer");
@@ -533,10 +537,10 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     }
     assert!(saw_429, "远程 /api/* 连续错 Token 必须触发 429 防爆破锁");
 
-    // 4. 锁定状态下即使换正确 Token 访问 /api/status 也会被 429 拦截
+    // 4. 锁定状态下即使换正确远程管理令牌访问 /api/status 也会被 429 拦截
     let locked_resp = client
         .get(format!("{mcp_base}/api/status"))
-        .header("Authorization", format!("Bearer {token}"))
+        .header("Authorization", format!("Bearer {remote_admin_token}"))
         .send()
         .await
         .unwrap();

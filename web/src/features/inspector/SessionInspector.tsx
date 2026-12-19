@@ -300,7 +300,7 @@ export function SessionInspector(props: SessionInspectorProps) {
               />
 
               {inspectorTab === "jobs" && !replayMode && (
-                <div className="ws-lvl-pills vgo-fade-in">
+                <div className="ws-lvl-pills nx-fade-in">
                   <button
                     type="button"
                     className={`ws-lvl-pill ${jobsScope === "session" ? "is-active" : ""}`}
@@ -319,7 +319,7 @@ export function SessionInspector(props: SessionInspectorProps) {
               )}
 
               {inspectorTab === "logs" && (
-                <div className="ws-lvl-pills vgo-fade-in">
+                <div className="ws-lvl-pills nx-fade-in">
                   {(["ALL", "INFO", "WARN", "ERROR"] as LogLevelFilter[]).map((lvl) => (
                     <button
                       key={lvl}
@@ -336,7 +336,7 @@ export function SessionInspector(props: SessionInspectorProps) {
 
             <div className="nx-row">
               {!replayMode && inspectorTab !== "jobs" && (mouseEngaged || !pinnedToBottom) && (
-                <span className="ws-term-paused vgo-fade-in">
+                <span className="ws-term-paused nx-fade-in">
                   {mouseEngaged ? "鼠标悬停 · 已暂停滚动" : "已暂停自动跟随"}
                 </span>
               )}
@@ -439,7 +439,7 @@ export function SessionInspector(props: SessionInspectorProps) {
             </TabStage>
 
             {!replayMode && inspectorTab !== "jobs" && !pinnedToBottom && (
-              <button type="button" className="ws-jump-latest vgo-fade-in" onClick={scrollToLatest}>
+              <button type="button" className="ws-jump-latest nx-fade-in" onClick={scrollToLatest}>
                 <IconChevronDown size={14} />
                 <span>回到底部跟随</span>
               </button>
