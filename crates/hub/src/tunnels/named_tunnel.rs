@@ -302,12 +302,15 @@ fn spawn_named_process(cf_path: &Path, cfg_path: &Path, logfile: &Path) -> Resul
         .stderr(Stdio::null());
         #[cfg(windows)]
         {
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            // 注意：Windows 上 CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥；
+            // 混用 DETACHED_PROCESS 会导致子控制台进程（如批处理桩或子命令）弹出可见终端窗口。
+            // 使用 CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW 即可静默脱离控制台并在热切换时存活。
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
             let flags = if allow_breakaway {
-                CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW
+                CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
             } else {
-                DETACHED_PROCESS | CREATE_NO_WINDOW
+                CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
             };
             cmd.creation_flags(flags);
         }
@@ -1326,7 +1329,7 @@ mod tests {
             "精准停止不得误杀其他 config.yml 的无关进程 (pid={unrelated_pid})"
         );
 
-        let _ = unrelated_child.start_kill();
+        kill_pid_precise(unrelated_pid).await;
         let _ = unrelated_child.wait().await;
         let _ = fs::remove_dir_all(&tmp);
     }
