@@ -22,9 +22,7 @@ workflows:
           fi
           source "$HOME/.cargo/env"
           rustup show
-          if ! command -v pnpm >/dev/null 2>&1; then
-            corepack enable || npm install -g pnpm
-          fi
+          npm install -g pnpm@10 --force
           node -v
           pnpm -v
           rustc -V

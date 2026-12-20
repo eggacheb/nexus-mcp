@@ -266,6 +266,8 @@ async function packageWindows(opts, version) {
   execFileSync(
     makensis,
     [
+      "/INPUTCHARSET",
+      "UTF8",
       `/DAPP_VERSION=${version}`,
       `/DSTAGE_DIR=${stageDir}`,
       `/DOUT_FILE=${setupPath}`,
