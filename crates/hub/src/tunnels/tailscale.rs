@@ -1,20 +1,50 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::config::AppConfig;
-use crate::log_store::LogStore;
+use crate::log_store::{LogStore, sanitize_single_line};
 use crate::oauth::now_ms;
 
 use super::cloudflared_bin::configure_hidden_command;
 use super::{TailscaleInfo, TunnelOpError, TunnelStartResult, TunnelStatus};
 
 const TAILSCALE_CACHE_TTL_MS: u64 = 3_000;
+const TAILSCALE_APPROVAL_REFRESH_TTL_MS: u64 = 15_000;
+
+fn approval_url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)https://login\.tailscale\.com/[^\s\x22'<>]+")
+            .expect("tailscale 授权正则合法")
+    })
+}
+
+fn clean_approval_url(raw: &str) -> String {
+    raw.trim_end_matches(['.', ',', ')', ']', ';']).to_string()
+}
+
+async fn kill_child_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_hidden_command(&mut killer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), killer.status()).await;
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+}
 
 // ============================================================================
 // Tailscale Funnel State
@@ -71,7 +101,8 @@ async fn run_tailscale_cmd(bin: &Path, args: &[&str], timeout: Duration) -> (i32
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     configure_hidden_command(&mut cmd);
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(out)) => (
@@ -81,6 +112,147 @@ async fn run_tailscale_cmd(bin: &Path, args: &[&str], timeout: Duration) -> (i32
         ),
         Ok(Err(e)) => (-1, String::new(), e.to_string()),
         Err(_) => (-1, String::new(), "tailscale 命令超时".to_string()),
+    }
+}
+
+enum FunnelEnableOutcome {
+    Enabled,
+    ApprovalRequired(String),
+    Failed(String),
+}
+
+async fn run_tailscale_funnel_enable(
+    bin: &Path,
+    local_port: u16,
+    timeout: Duration,
+) -> FunnelEnableOutcome {
+    let port_str = local_port.to_string();
+    let mut cmd = Command::new(bin);
+    cmd.args(["funnel", "--bg", &port_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_hidden_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return FunnelEnableOutcome::Failed(e.to_string()),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, String)>();
+    fn spawn_stream_reader<R>(
+        stream_opt: Option<R>,
+        is_stderr: bool,
+        tx: tokio::sync::mpsc::UnboundedSender<(bool, String)>,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        stream_opt.map(|stream| {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send((is_stderr, line));
+                }
+            })
+        })
+    }
+
+    let mut out_handle = spawn_stream_reader(stdout, false, line_tx.clone());
+    let mut err_handle = spawn_stream_reader(stderr, true, line_tx);
+
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let approval_re = approval_url_regex();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut channel_closed = false;
+
+    loop {
+        tokio::select! {
+            maybe_line = line_rx.recv(), if !channel_closed => {
+                match maybe_line {
+                    Some((is_stderr, line)) => {
+                        if let Some(m) = approval_re.find(&line) {
+                            let approval = clean_approval_url(m.as_str());
+                            kill_child_tree(&mut child).await;
+                            if let Some(h) = out_handle.take() {
+                                h.abort();
+                            }
+                            if let Some(h) = err_handle.take() {
+                                h.abort();
+                            }
+                            return FunnelEnableOutcome::ApprovalRequired(approval);
+                        }
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if is_stderr {
+                                stderr_lines.push(trimmed.to_string());
+                            } else {
+                                stdout_lines.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    None => {
+                        channel_closed = true;
+                    }
+                }
+            }
+            status_res = child.wait() => {
+                if let Some(h) = out_handle.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), h).await;
+                }
+                if let Some(h) = err_handle.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), h).await;
+                }
+                while let Ok((is_stderr, line)) = line_rx.try_recv() {
+                    if let Some(m) = approval_re.find(&line) {
+                        return FunnelEnableOutcome::ApprovalRequired(clean_approval_url(m.as_str()));
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if is_stderr {
+                            stderr_lines.push(trimmed.to_string());
+                        } else {
+                            stdout_lines.push(trimmed.to_string());
+                        }
+                    }
+                }
+                match status_res {
+                    Ok(st) if st.success() => return FunnelEnableOutcome::Enabled,
+                    Ok(st) => {
+                        let detail = if !stderr_lines.is_empty() {
+                            stderr_lines.join(" | ")
+                        } else if !stdout_lines.is_empty() {
+                            stdout_lines.join(" | ")
+                        } else {
+                            format!("退出码 {}", st.code().unwrap_or(1))
+                        };
+                        return FunnelEnableOutcome::Failed(detail);
+                    }
+                    Err(e) => return FunnelEnableOutcome::Failed(e.to_string()),
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                kill_child_tree(&mut child).await;
+                if let Some(h) = out_handle.take() {
+                    h.abort();
+                }
+                if let Some(h) = err_handle.take() {
+                    h.abort();
+                }
+                let detail = if !stderr_lines.is_empty() {
+                    stderr_lines.join(" | ")
+                } else if !stdout_lines.is_empty() {
+                    stdout_lines.join(" | ")
+                } else {
+                    "tailscale 命令超时".to_string()
+                };
+                return FunnelEnableOutcome::Failed(detail);
+            }
+        }
     }
 }
 
@@ -141,7 +313,7 @@ async fn detect_tailscale_env(local_port: u16) -> TailscaleInfo {
             error: Some(if stderr.trim().is_empty() {
                 "无法读取 Tailscale 状态".to_string()
             } else {
-                stderr.trim().to_string()
+                sanitize_single_line(stderr.trim(), 240, &[])
             }),
             ..Default::default()
         };
@@ -214,8 +386,18 @@ impl TailscaleManager {
     }
 
     pub(super) async fn detect(&self, local_port: u16) -> TailscaleInfo {
-        let info = detect_tailscale_env(local_port).await;
+        let mut info = detect_tailscale_env(local_port).await;
         if let Ok(mut g) = self.cached.lock() {
+            if !info.funnel_active
+                && info.approval_url.is_none()
+                && let Some((ref prev, _)) = *g
+                && let Some(ref prev_url) = prev.approval_url
+            {
+                info.approval_url = Some(prev_url.clone());
+                if info.error.is_none() {
+                    info.error = prev.error.clone();
+                }
+            }
             *g = Some((info.clone(), now_ms()));
         }
         info
@@ -237,42 +419,38 @@ impl TailscaleManager {
             return Err(TunnelOpError::runtime("找不到 tailscale 可执行文件"));
         };
 
-        let port_str = local_port.to_string();
-        let (code, stdout, stderr) =
-            run_tailscale_cmd(&bin, &["funnel", "--bg", &port_str], Duration::from_secs(15)).await;
-        let combined = format!("{stdout}\n{stderr}");
-        let approval_re = Regex::new(r"(?i)https://login\.tailscale\.com/[^\s\x22'<>]+")
-            .expect("tailscale 授权正则合法");
-        if let Some(m) = approval_re.find(&combined) {
-            let approval = m.as_str().to_string();
-            self.logs
-                .info("tailscale.funnel_approval_required", &[("url", json!(approval))]);
-            let next = TailscaleInfo {
-                funnel_active: false,
-                approval_url: Some(approval),
-                error: Some("需先在 Tailscale 后台点一下启用 Funnel，完成后再点「启动隧道」".to_string()),
-                ..detected
-            };
-            if let Ok(mut g) = self.cached.lock() {
-                *g = Some((next, now_ms()));
+        match run_tailscale_funnel_enable(&bin, local_port, Duration::from_secs(15)).await {
+            FunnelEnableOutcome::ApprovalRequired(approval) => {
+                let redacted_url = approval.split('?').next().unwrap_or("https://login.tailscale.com/");
+                self.logs.info(
+                    "tailscale.funnel_approval_required",
+                    &[("url", json!(redacted_url))],
+                );
+                let next = TailscaleInfo {
+                    funnel_active: false,
+                    approval_url: Some(approval),
+                    error: Some(
+                        "需先在 Tailscale 后台点一下启用 Funnel，完成后再点「重新启用」".to_string(),
+                    ),
+                    ..detected
+                };
+                if let Ok(mut g) = self.cached.lock() {
+                    *g = Some((next, now_ms()));
+                }
+                return Ok(TunnelStartResult {
+                    started: Some(false),
+                    active: Some(false),
+                    ..Default::default()
+                });
             }
-            return Ok(TunnelStartResult {
-                started: Some(false),
-                active: Some(false),
-                ..Default::default()
-            });
-        }
-        if code != 0 {
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
-            } else {
-                format!("退出码 {code}")
-            };
-            return Err(TunnelOpError::runtime(format!(
-                "开启 Tailscale Funnel 失败：{detail}"
-            )));
+            FunnelEnableOutcome::Failed(detail) => {
+                let secrets = self.logs.effective_secrets();
+                let safe = sanitize_single_line(&detail, 240, &secrets);
+                return Err(TunnelOpError::runtime(format!(
+                    "开启 Tailscale Funnel 失败：{safe}"
+                )));
+            }
+            FunnelEnableOutcome::Enabled => {}
         }
 
         self.logs
@@ -323,7 +501,12 @@ impl TailscaleManager {
             match *g {
                 None => true,
                 Some((ref info, ts)) => {
-                    info.approval_url.is_none() && now_ms().saturating_sub(ts) > TAILSCALE_CACHE_TTL_MS
+                    let ttl = if info.approval_url.is_some() {
+                        TAILSCALE_APPROVAL_REFRESH_TTL_MS
+                    } else {
+                        TAILSCALE_CACHE_TTL_MS
+                    };
+                    now_ms().saturating_sub(ts) > ttl
                 }
             }
         };
@@ -342,7 +525,7 @@ impl TailscaleManager {
                 mode: "tailscale".to_string(),
                 state: "connecting".to_string(),
                 label: "待授权".to_string(),
-                detail: Some("请先在 Tailscale 后台点一下启用 Funnel，再点「启动隧道」".to_string()),
+                detail: Some("请先在 Tailscale 后台点一下启用 Funnel，再点「重新启用」".to_string()),
                 ephemeral: None,
                 url: ts_url.clone(),
                 public_url: ts_url,
@@ -415,6 +598,58 @@ impl TailscaleManager {
             process: None,
             quick: None,
             tailscale: Some(ts),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tailscale_funnel_detects_approval_url_promptly_without_waiting_for_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-tailscale-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        #[cfg(windows)]
+        let stub = {
+            let p = dir.join("fake-tailscale.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\necho Funnel is not enabled on your tailnet.\r\necho To enable, visit:\r\necho          https://login.tailscale.com/f/funnel?node=testnode123\r\nping -n 30 127.0.0.1 >nul\r\n",
+            )
+            .expect("write stub");
+            p
+        };
+        #[cfg(not(windows))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("fake-tailscale.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\necho 'Funnel is not enabled on your tailnet.'\necho 'To enable, visit:'\necho '         https://login.tailscale.com/f/funnel?node=testnode123'\nsleep 30\n",
+            )
+            .expect("write stub");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+            p
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_tailscale_funnel_enable(&stub, 18797, Duration::from_secs(10)),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        match outcome.expect("检测到授权链接后应立即返回，不等待阻塞子进程退出") {
+            FunnelEnableOutcome::ApprovalRequired(url) => {
+                assert_eq!(url, "https://login.tailscale.com/f/funnel?node=testnode123");
+            }
+            FunnelEnableOutcome::Enabled => panic!("应返回 ApprovalRequired 而非 Enabled"),
+            FunnelEnableOutcome::Failed(e) => panic!("应返回 ApprovalRequired，实际 Failed: {e}"),
         }
     }
 }

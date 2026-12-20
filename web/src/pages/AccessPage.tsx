@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiDelete, apiGet, apiPost } from "../lib/api";
+import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
   CredentialsPayload,
   OAuthClientItem,
@@ -133,15 +134,21 @@ export function AccessPage({
         else await load(true);
         toast(`已清理 ${res.pruned ?? cleanableClients.length} 条失效记录`, "success");
       } catch {
-        await Promise.all(
+        const results = await Promise.allSettled(
           cleanableClients.map((item) =>
-            apiDelete(`/api/oauth/clients/${encodeURIComponent(item.raw.clientId)}`).catch(
-              () => undefined
-            )
+            apiDelete(`/api/oauth/clients/${encodeURIComponent(item.raw.clientId)}`)
           )
         );
+        const succeeded = results.filter((r) => r.status === "fulfilled").length;
+        const failed = results.length - succeeded;
         await load(true);
-        toast(`已清理 ${cleanableClients.length} 条失效记录`, "success");
+        if (failed === 0) {
+          toast(`已清理 ${succeeded} 条失效记录`, "success");
+        } else if (succeeded > 0) {
+          toast(`已清理 ${succeeded} 条，另有 ${failed} 条失败`, "error");
+        } else {
+          toast("清理失效记录失败，请稍后重试", "error");
+        }
       }
       onRefresh();
     } catch (err) {
@@ -238,6 +245,10 @@ export function AccessPage({
 
   const tunnelState = status?.tunnel?.state ?? "";
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
+  const rawTailscaleApprovalUrl = status?.tunnel?.tailscale?.approvalUrl?.trim() || "";
+  const tailscaleApprovalUrl = rawTailscaleApprovalUrl.startsWith("https://login.tailscale.com/")
+    ? rawTailscaleApprovalUrl
+    : "";
   const tunnelReady = tunnelState === "up";
   const tunnelStarting = tunnelState === "connecting";
   const tunnelUnavailable = tunnelState === "unavailable";
@@ -264,10 +275,17 @@ export function AccessPage({
               ? "已停止"
               : "待就绪";
 
+  const pairingOpenUntil = status?.security?.openUntil ?? null;
   const headMetaContent = (
     <StatusIndicator
       tone={locked ? "success" : "warning"}
-      label={locked ? "配对门禁已锁定" : "配对窗口开放中（5 分钟）"}
+      label={
+        locked
+          ? "配对门禁已锁定"
+          : pairingOpenUntil
+            ? "配对窗口开放中（5 分钟）"
+            : "首次配对开放中（暂无已授权客户端）"
+      }
     />
   );
 
@@ -382,7 +400,31 @@ export function AccessPage({
             {currentTunnelMode !== "none" && (
               <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
             )}
-            {currentTunnelMode !== "none" && tunnelAssignedUrl && (
+            {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
+              <>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  onClick={() => {
+                    void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
+                      if (!ok) toast("无法打开系统浏览器，请手动访问授权链接", "error");
+                    });
+                  }}
+                >
+                  启用 Funnel 授权
+                </Button>
+                <Button
+                  size="xs"
+                  disabled={tunnelBusy}
+                  onClick={() =>
+                    void handleTunnelAction({ action: "start" }, "已重新检测并启用 Tailscale Funnel")
+                  }
+                >
+                  重新启用
+                </Button>
+              </>
+            )}
+            {currentTunnelMode !== "none" && tunnelAssignedUrl && !tailscaleApprovalUrl && (
               <CodeTag
                 title={`${tunnelAssignedUrl}（点击复制）`}
                 onClick={() => {

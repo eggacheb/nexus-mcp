@@ -41,6 +41,10 @@ pub struct StoredToken {
     pub exp: u64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OAuthStore {
@@ -50,6 +54,8 @@ pub(super) struct OAuthStore {
     pub(super) access_tokens: BTreeMap<String, StoredToken>,
     #[serde(default)]
     pub(super) refresh_tokens: BTreeMap<String, StoredToken>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) pairing_locked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -136,7 +142,12 @@ impl OAuthProvider {
                 .map_err(|e| format!("读取失败: {e}"))
                 .and_then(|s| serde_json::from_str::<OAuthStore>(&s).map_err(|e| format!("JSON 解析失败: {e}")))
             {
-                Ok(parsed) => parsed,
+                Ok(parsed) => {
+                    if parsed.pairing_locked {
+                        forced_pairing_lock = true;
+                    }
+                    parsed
+                }
                 Err(reason) => {
                     forced_pairing_lock = true;
                     let ts = super::now_ms();

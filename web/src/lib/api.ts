@@ -178,6 +178,15 @@ export interface StatusPayload {
     detail?: string;
     url?: string;
     publicUrl?: string;
+    tailscale?: {
+      installed?: boolean;
+      loggedIn?: boolean;
+      funnelActive?: boolean;
+      dnsName?: string;
+      url?: string;
+      approvalUrl?: string;
+      error?: string;
+    };
   };
   root: string;
   panelPort: number;

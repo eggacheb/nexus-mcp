@@ -160,3 +160,47 @@ fn oauth_client_usage_states_and_prune_classify_all_cases() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lock_pairing_locks_gate_even_with_zero_authorized_clients() {
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-oauth-lock-test-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let provider = OAuthProvider::new(dir.join("oauth-store.json"));
+
+    // 初始 0 客户端时为首次引导开放态
+    assert!(!provider.pairing_status().locked);
+    assert!(provider.is_pairing_open());
+
+    // 用户显式点击锁定后，即便当前为 0 客户端也必须立即锁定
+    let locked = provider.lock_pairing();
+    assert!(locked.locked, "显式调用 lock_pairing 后应立即进入 locked=true");
+    assert!(!provider.is_pairing_open(), "锁定后 is_pairing_open 应返回 false");
+
+    // 再次开启临时窗口后可重新开放，手动锁定再次生效
+    let opened = provider.open_pairing_window(Some(60_000));
+    assert!(!opened.locked);
+    assert!(opened.open_until.is_some());
+    assert!(provider.is_pairing_open());
+
+    let relocked = provider.lock_pairing();
+    assert!(relocked.locked);
+    assert!(relocked.open_until.is_none());
+    assert!(!provider.is_pairing_open());
+
+    // 重启重载后锁定态必须持久化保留，不静默回退为开放
+    let reloaded = OAuthProvider::new(dir.join("oauth-store.json"));
+    assert!(reloaded.pairing_status().locked, "重启后应保持锁定态");
+    assert!(!reloaded.is_pairing_open());
+
+    // 吊销全部后仍保持锁定态，不得反转为开放
+    let _ = reloaded.open_pairing_window(Some(60_000));
+    let _ = reloaded.revoke_all();
+    assert!(reloaded.pairing_status().locked, "revoke_all 后应保持锁定态");
+    assert!(!reloaded.is_pairing_open());
+
+    let _ = fs::remove_dir_all(&dir);
+}

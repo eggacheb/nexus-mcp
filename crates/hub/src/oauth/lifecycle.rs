@@ -110,8 +110,14 @@ impl OAuthProvider {
     }
 
     pub fn lock_pairing(&self) -> PairingStatus {
+        let now = now_ms();
         if let Ok(mut state) = self.inner.lock() {
             state.pairing_open_until = None;
+            state.forced_pairing_lock = true;
+            if !state.store.pairing_locked {
+                state.store.pairing_locked = true;
+                self.persist_locked(&mut state, now);
+            }
         }
         self.pairing_status()
     }
@@ -296,10 +302,12 @@ impl OAuthProvider {
         let revoked_codes = state.codes.len();
 
         state.store = OAuthStore::default();
+        state.store.pairing_locked = true;
         state.codes.clear();
         state.refresh_grace.clear();
         state.last_used_persisted_at.clear();
         state.pairing_open_until = None;
+        state.forced_pairing_lock = true;
         self.persist_locked(&mut state, now);
         RevokeAllResult {
             revoked_clients,
