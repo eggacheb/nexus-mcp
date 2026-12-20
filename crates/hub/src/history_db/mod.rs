@@ -55,6 +55,8 @@ pub struct HistoryDb {
     writer_closed: Arc<AtomicBool>,
     /// 仅后台写线程 `JoinHandle` 由 `Mutex` 保护，供优雅关停或 `Drop` 回收线程句柄。
     writer_join: Mutex<Option<JoinHandle<()>>>,
+    /// 已知敏感密钥快照，用于 `upsert_session` 写库前统一脱敏。
+    secrets: Mutex<Vec<String>>,
 }
 
 impl Drop for HistoryDb {
@@ -90,6 +92,7 @@ impl HistoryDb {
             writer_tx,
             writer_closed,
             writer_join: Mutex::new(Some(join)),
+            secrets: Mutex::new(Vec::new()),
         });
 
         db.migrate_legacy_sessions_json_once(data_dir, now);
@@ -109,7 +112,29 @@ impl HistoryDb {
         &self.db_path
     }
 
-    pub fn upsert_session(&self, row: PersistedSessionRow) {
+    pub fn set_secrets(&self, secrets: Vec<String>) {
+        if let Ok(mut guard) = self.secrets.lock() {
+            *guard = secrets;
+        }
+    }
+
+    pub fn upsert_session(&self, mut row: PersistedSessionRow) {
+        let secrets = self
+            .secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let sanitize_opt = |opt: &mut Option<String>| {
+            if let Some(raw) = opt.as_deref() {
+                let r1 = nexus_executor::redact_command_summary(raw);
+                let r2 = nexus_executor::redact_text_with_secrets(&r1, &secrets);
+                *opt = Some(r2);
+            }
+        };
+        sanitize_opt(&mut row.meta.web_title);
+        sanitize_opt(&mut row.meta.agent_role);
+        sanitize_opt(&mut row.meta.web_url);
+        sanitize_opt(&mut row.meta.web_chat_id);
         enqueue_op(&self.writer_tx, &self.writer_closed, WriteOp::UpsertSession(row));
     }
 
@@ -448,6 +473,7 @@ impl HistoryDb {
                         web_chat_id: opt_s("webChatId"),
                         web_url: opt_s("webUrl"),
                         web_title: opt_s("webTitle"),
+                        web_title_auto: obj.get("webTitleAuto").and_then(Value::as_bool),
                         agent_role: opt_s("agentRole"),
                         is_subagent: obj.get("isSubagent").and_then(Value::as_bool),
                         parent_session_id: opt_s("parentSessionId"),

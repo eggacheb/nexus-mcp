@@ -30,7 +30,6 @@ export interface SessionItem {
   sessionId: string;
   active: boolean;
   runningCalls?: number;
-  resumable?: boolean;
   status?: string;
   pinned?: boolean;
   archivedAt?: number | null;
@@ -41,14 +40,13 @@ export interface SessionItem {
   lastToolCallAt?: number | null;
   createdAt?: number;
   lastSeen?: number;
-  lastSeenAt?: string;
   targetId?: string | null;
   clientName?: string;
-  title?: string;
   webProvider?: WebSessionProvider;
   webChatId?: string;
   webUrl?: string;
   webTitle?: string;
+  webTitleAuto?: boolean;
   agentRole?: string;
   isSubagent?: boolean;
   parentSessionId?: string;
@@ -158,8 +156,6 @@ export interface OAuthClientItem {
   lastErrorAt?: number | string;
   usageState?: OAuthClientUsageState;
   stateDetail?: string;
-  activeTokens?: number;
-  tokenCount?: number;
 }
 
 export interface StatusPayload {
@@ -328,6 +324,11 @@ export interface UpstreamItem {
   state?: string;
   toolCount?: number;
   error?: string;
+  headerKeys?: string[];
+  timeoutMs?: number;
+  allow?: string[];
+  deny?: string[];
+  descriptionHint?: string;
 }
 
 export interface UpstreamsSnapshot {
@@ -347,12 +348,12 @@ export function parseTimestampMs(input?: string | number | null): number | null 
   return null;
 }
 
-export function sessionLastSeenMs(s: Pick<SessionItem, "lastSeen" | "lastSeenAt">): number {
-  return parseTimestampMs(s.lastSeen) ?? parseTimestampMs(s.lastSeenAt) ?? 0;
+export function sessionLastSeenMs(s: Pick<SessionItem, "lastSeen">): number {
+  return parseTimestampMs(s.lastSeen) ?? 0;
 }
 
 export function sessionCreatedAtMs(
-  s: Pick<SessionItem, "createdAt" | "lastSeen" | "lastSeenAt">
+  s: Pick<SessionItem, "createdAt" | "lastSeen">
 ): number {
   return parseTimestampMs(s.createdAt) ?? sessionLastSeenMs(s);
 }

@@ -52,7 +52,7 @@ fn format_web_meta_lines(meta: &SessionWebMeta) -> Vec<String> {
         parts.push(t.as_str());
     }
     if !parts.is_empty() {
-        lines.push(format!("网页对话：{}", parts.join(" · ")));
+        lines.push(format!("网页会话：{}", parts.join(" · ")));
     }
     if let Some(ref u) = meta.web_url {
         lines.push(format!("直达链接：{u}"));
@@ -128,6 +128,7 @@ pub(super) async fn exec_target_bind(
             web_chat_id: web_chat_id.map(|s| Some(s.to_string())),
             web_provider: None,
             web_title: web_title.map(|s| Some(s.to_string())),
+            web_title_auto: None,
             agent_role: agent_role.map(|s| Some(s.to_string())),
             is_subagent: is_subagent.map(Some),
             parent_session_id: parent_session_id.map(|s| Some(s.to_string())),

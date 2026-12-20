@@ -393,17 +393,17 @@ export function usePathnameDocumentSync(opts: {
         ? `历史回放 · #${shortSid(historyReplaySid)} · Nexus`
         : `${HISTORY_TAB_LABELS[historyTab]} · 历史归档 · Nexus`;
     } else if (mainView === "dashboard") {
-      document.title = "仪表盘 · Nexus";
+      document.title = "面板概览 · Nexus";
     } else if (mainView === "settings") {
       const tabLabel = SETTINGS_TABS.find((t) => t.value === settingsTab)?.label ?? "系统设置";
       document.title = `${tabLabel} · Nexus`;
     } else if (selection?.kind === "compose") {
       if (selectedWorkspaceProject) {
-        document.title = `新聊天 · ${projectDisplayName(selectedWorkspaceProject)} · Nexus`;
+        document.title = `新建会话 · ${projectDisplayName(selectedWorkspaceProject)} · Nexus`;
       } else if (selection.targetId === DEFAULT_WORKSPACE_ID) {
-        document.title = "新聊天 · 默认工作区 · Nexus";
+        document.title = "新建会话 · 默认工作区 · Nexus";
       } else {
-        document.title = "新聊天 · Nexus";
+        document.title = "新建会话 · Nexus";
       }
     } else if (selectedSession) {
       document.title = `${resolveSessionTitle(selectedSession)} · Nexus`;

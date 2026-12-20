@@ -15,15 +15,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let mcp_p = alloc_port();
-    let panel_p = alloc_port();
+    let (mcp_listener, mcp_p, panel_listener, panel_p) = HubServer::bind_test_port_pair(true).await;
     let token = "arc_e2e_secret_token_9876543210";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
@@ -39,12 +31,16 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path.clone(),
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("start HubServer");
 
@@ -55,7 +51,7 @@ async fn end_to_end_panel_history_archive_restore_pin_global_calls_and_lifecycle
     let panel_host = format!("127.0.0.1:{panel_port}");
     let mcp_url = format!("{HTTP_LOCAL}{mcp_port}/mcp");
     let mcp_host = format!("127.0.0.1:{mcp_port}");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 验证管理端口非 /api/* 路径统一返回 404 JSON，主 MCP 端口仍提供连接器图标 /favicon.svg 与 /icon.png
     for non_api in [
@@ -402,15 +398,7 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let mcp_p = alloc_port();
-    let panel_p = alloc_port();
+    let (mcp_listener, mcp_p, panel_listener, panel_p) = HubServer::bind_test_port_pair(true).await;
     let token = "sec_test_bearer_token_001";
     let remote_admin_token = "sec_test_remote_admin_token_001";
     let cfg_path = tmp.join("config.json");
@@ -428,12 +416,16 @@ async fn security_hardening_brute_lock_knock_cap_and_uniform_poll() {
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("start HubServer");
     let mcp_base = format!("{HTTP_LOCAL}{}", hub.mcp_port());

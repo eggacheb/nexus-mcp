@@ -295,7 +295,7 @@ export function SessionInspector(props: SessionInspectorProps) {
                         <span className="ws-term-tab__live-dot" />
                       ) : undefined,
                   },
-                  { value: "logs", label: `运行日志 (${structuredTerminalRows.length})` },
+                  { value: "logs", label: `服务日志 (${structuredTerminalRows.length})` },
                 ]}
               />
 

@@ -352,7 +352,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         json!({
             "name": "target_bind",
             "title": "查看或切换工作目标",
-            "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标，或传 clear: true 清除绑定；后台子代理首次调用须传 is_subagent: true 与 agent_role",
+            "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标或传 clear: true 清除绑定；主会话可传 web_title 与 web_chat_id 同步面板标题及直达链接，后台子代理首次调用须传 is_subagent: true 与 agent_role",
             "annotations": tool_annotations("查看或切换工作目标", false, false, true, false),
             "inputSchema": {
                 "type": "object",

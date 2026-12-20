@@ -10,6 +10,15 @@ import {
   type UpstreamItem,
   type UpstreamsSnapshot,
 } from "../lib/api";
+import {
+  applyLogCursorResponse,
+  buildLogsQueryUrl,
+  createLogCursorState,
+  isSameLogFilter,
+  resetLogCursorForFilter,
+  type LogCursorState,
+  type LogsApiPayload,
+} from "../lib/logCursor.mjs";
 import { IconPower, IconRefresh, IconSearch } from "../components/Icons";
 import {
   Badge,
@@ -31,7 +40,7 @@ import { UpstreamsSection } from "../features/advanced/UpstreamsSection";
 import { HistoryRetentionSection } from "../features/settings/HistoryRetentionSection";
 
 const LOG_LEVEL_OPTIONS = [
-  { value: "info", label: "标准 (info)", hint: "常规运行日志" },
+  { value: "info", label: "标准 (info)", hint: "常规服务日志" },
   { value: "warn", label: "警告 (warn)", hint: "仅警告与错误" },
   { value: "error", label: "错误 (error)", hint: "仅错误输出" },
   { value: "debug", label: "调试 (debug)", hint: "完整排查输出" },
@@ -72,7 +81,7 @@ export function AdvancedPage({
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
-  const isRemoteMode = Boolean(status?.remoteAdminMode);
+  const isRemoteMode = !status || Boolean(status.remoteAdminMode);
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
@@ -80,19 +89,52 @@ export function AdvancedPage({
   const [upstreams, setUpstreams] = useState<UpstreamItem[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
   const [logQuery, setLogQuery] = useState("");
+  const [logLevelFilter, setLogLevelFilter] = useState("");
+  const logCursorRef = useRef<LogCursorState>(createLogCursorState());
+  const loadAllSeqRef = useRef(0);
   const [savingSettings, setSavingSettings] = useState(false);
   const [refreshingLogs, setRefreshingLogs] = useState(false);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
 
+  const loadLogs = useCallback(
+    async (filter: { q: string; level: string }, manual = false) => {
+      if (manual) setRefreshingLogs(true);
+      const nextFilter = { sidsKey: "", q: filter.q.trim(), level: filter.level.trim() };
+      if (!isSameLogFilter(logCursorRef.current, nextFilter)) {
+        logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, nextFilter);
+        setLogs([]);
+      }
+      const gen = logCursorRef.current.generation;
+      const url = buildLogsQueryUrl(logCursorRef.current, 800);
+      try {
+        const lg = await apiGet<LogsApiPayload>(url);
+        const nextCursor = applyLogCursorResponse(logCursorRef.current, gen, lg, 2000);
+        if (nextCursor !== logCursorRef.current) {
+          logCursorRef.current = nextCursor;
+          setLogs(nextCursor.lines);
+        }
+      } catch (err) {
+        if (manual && gen === logCursorRef.current.generation) {
+          toast((err as Error).message, "error");
+        }
+      } finally {
+        if (manual && gen === logCursorRef.current.generation) {
+          setRefreshingLogs(false);
+        }
+      }
+    },
+    [toast]
+  );
+
   const loadAll = useCallback(
     async (manual = false) => {
-      if (manual) setRefreshingLogs(true);
+      const seq = ++loadAllSeqRef.current;
       try {
-        const [st, up, lg] = await Promise.all([
+        const [st, up] = await Promise.all([
           apiGet<SettingsPayload>("/api/settings"),
           apiGet<UpstreamsSnapshot>("/api/upstreams"),
-          apiGet<{ lines?: string[]; text?: string }>("/api/logs"),
         ]);
+        if (seq !== loadAllSeqRef.current) return;
         const curSnap = savedSnapshotRef.current;
         setSettings((prev) =>
           prev && curSnap && serializeEditableSettings(prev) !== curSnap ? prev : st
@@ -103,12 +145,9 @@ export function AdvancedPage({
           setSavedSnapshot(nextSnap);
         }
         setUpstreams(up.upstreams ?? up.servers ?? []);
-        if (Array.isArray(lg.lines)) setLogs(lg.lines);
-        else if (typeof lg.text === "string") setLogs(lg.text.split(/\r?\n/));
       } catch (err) {
-        toast((err as Error).message, "error");
-      } finally {
-        if (manual) setRefreshingLogs(false);
+        if (seq !== loadAllSeqRef.current) return;
+        if (manual) toast((err as Error).message, "error");
       }
     },
     [toast]
@@ -117,6 +156,10 @@ export function AdvancedPage({
   useEffect(() => {
     void loadAll(false);
   }, [loadAll]);
+
+  useEffect(() => {
+    void loadLogs({ q: logQuery, level: logLevelFilter }, false);
+  }, [loadLogs, logQuery, logLevelFilter]);
 
   const settingsDirty = useMemo(
     () => Boolean(settings) && serializeEditableSettings(settings) !== savedSnapshot,
@@ -177,9 +220,7 @@ export function AdvancedPage({
     }
   };
 
-  const filteredLogs = logQuery.trim()
-    ? logs.filter((l) => l.toLowerCase().includes(logQuery.trim().toLowerCase()))
-    : logs;
+  const visibleLogs = logs.filter(Boolean);
 
   const shellOptions = (settings?.supportedShells ?? ["git-bash", "pwsh"]).map((sh) => ({
     value: sh,
@@ -289,7 +330,7 @@ export function AdvancedPage({
               />
             </SettingRow>
 
-            <SettingRow title="日志输出级别" desc="控制服务端运行日志记录粒度">
+            <SettingRow title="日志输出级别" desc="控制服务端服务日志记录粒度">
               <Select
                 size="sm"
                 minWidth={168}
@@ -349,14 +390,27 @@ export function AdvancedPage({
       <TableCard
         barLeft={
           <>
-            <strong>服务运行日志</strong>
-            {filteredLogs.filter(Boolean).length > 0 && (
-              <span className="nx-muted">{filteredLogs.filter(Boolean).length} 行</span>
+            <strong>服务日志</strong>
+            {visibleLogs.length > 0 && (
+              <span className="nx-muted">{visibleLogs.length} 行</span>
             )}
           </>
         }
         barRight={
           <>
+            <Select
+              size="sm"
+              minWidth={112}
+              value={logLevelFilter}
+              options={[
+                { value: "", label: "全部级别" },
+                { value: "debug", label: "debug" },
+                { value: "info", label: "info" },
+                { value: "warn", label: "warn" },
+                { value: "error", label: "error" },
+              ]}
+              onChange={setLogLevelFilter}
+            />
             <TextInput
               size="sm"
               prefix={<IconSearch size={14} />}
@@ -368,7 +422,7 @@ export function AdvancedPage({
               size="sm"
               variant="ghost"
               disabled={refreshingLogs}
-              onClick={() => void loadAll(true)}
+              onClick={() => void loadLogs({ q: logQuery, level: logLevelFilter }, true)}
             >
               <IconRefresh size={14} className={refreshingLogs ? "is-spinning" : ""} />
               刷新
@@ -377,7 +431,7 @@ export function AdvancedPage({
         }
       >
         <pre className="st-flush-pre" style={{ padding: "14px 20px", maxHeight: 380 }}>
-          {filteredLogs.filter(Boolean).length > 0 ? filteredLogs.join("\n") : "暂无日志输出"}
+          {visibleLogs.length > 0 ? visibleLogs.join("\n") : "暂无日志输出"}
         </pre>
       </TableCard>
 

@@ -392,18 +392,6 @@ pub fn initial_mapped_status_for_profile(
     }
 }
 
-/// 若设置了测试探针环境变量（`NEXUS_TRAY_OPEN_URL_LOG` / `NEXUS_TRAY_NO_BROWSER`），按约拦截并返回 `true`。
-pub fn intercept_open_url_for_test(url: &str) -> bool {
-    if let Ok(record_file) = env::var("NEXUS_TRAY_OPEN_URL_LOG") {
-        let trimmed = record_file.trim();
-        if !trimmed.is_empty() {
-            let _ = std::fs::write(trimmed, format!("{url}\n"));
-            return true;
-        }
-    }
-    env::var("NEXUS_TRAY_NO_BROWSER").ok().as_deref() == Some("1")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

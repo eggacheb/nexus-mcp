@@ -108,7 +108,7 @@ pub(super) async fn enforce_hub_command_gate(
             // 纯 --stdio 无面板模式下无法弹出 WebUI 授权框，直接给出清晰拒绝提示
             let Some(broker) = env.approvals_opt() else {
                 return Err(format!(
-                    "命令命中高危授权规则（{matched_rule}），当前处于无面板 stdio 模式无法弹窗确认，已拒绝执行。\n原因: {reason}"
+                    "命令命中高危授权规则（{matched_rule}），当前处于无面板 stdio 模式无法呼出审批小窗确认，已拒绝执行。\n原因: {reason}"
                 ));
             };
 
@@ -180,7 +180,7 @@ pub(super) async fn enforce_hub_command_gate(
                         .map(|n| format!("\n用户备注: {n}"))
                         .unwrap_or_default();
                     Err(format!(
-                        "用户在客户端弹窗中拒绝执行该高危命令（命中规则：{matched_rule}）。{extra}\n请尊重用户决策，不要重复尝试同一破坏性命令，改用只读检查或向用户说明替代方案。"
+                        "用户在审批小窗中拒绝执行该高危命令（命中规则：{matched_rule}）。{extra}\n请尊重用户决策，不要重复尝试同一破坏性命令，改用只读检查或向用户说明替代方案。"
                     ))
                 }
                 ApprovalOutcome::TimedOut => {
@@ -193,7 +193,7 @@ pub(super) async fn enforce_hub_command_gate(
                         ],
                     );
                     Err(format!(
-                        "等待客户端授权弹窗确认超时（{timeout_sec} 秒未操作，命中规则：{matched_rule}），命令未执行。请提醒用户在 Nexus MCP 客户端窗口或浏览器面板确认后再试。"
+                        "等待审批小窗确认超时（{timeout_sec} 秒未操作，命中规则：{matched_rule}），命令未执行。请提醒用户在 Nexus MCP 桌面端审批小窗确认后再试。"
                     ))
                 }
                 ApprovalOutcome::Cancelled => {

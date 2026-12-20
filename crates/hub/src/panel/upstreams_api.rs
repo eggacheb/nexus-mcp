@@ -125,9 +125,7 @@ pub(super) async fn handle_upstreams_route(
                                     merged_headers.remove(k_trim);
                                 }
                                 Value::String(sv) => {
-                                    if sv.trim().is_empty() {
-                                        merged_headers.remove(k_trim);
-                                    } else {
+                                    if !sv.trim().is_empty() {
                                         merged_headers.insert(k_trim.to_string(), sv.clone());
                                     }
                                 }

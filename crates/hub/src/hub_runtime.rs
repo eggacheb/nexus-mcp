@@ -25,7 +25,7 @@ use crate::node_hub::NodeHub;
 use crate::oauth::{OAuthProvider, now_ms};
 use crate::panel::{
     BoxFuture, PanelDeps, PanelHandle, PanelServiceControl, collect_config_secrets,
-    generate_local_panel_token, start_panel_server, write_panel_token_file,
+    generate_local_panel_token, start_panel_server_with_listener, write_panel_token_file,
 };
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
@@ -77,6 +77,13 @@ struct ServiceController {
 
 impl ServiceController {
     async fn bind_and_spawn_mcp(&self) -> Result<u16, String> {
+        self.bind_and_spawn_mcp_with_listener(None).await
+    }
+
+    async fn bind_and_spawn_mcp_with_listener(
+        &self,
+        prebound: Option<TcpListener>,
+    ) -> Result<u16, String> {
         let mut guard = self.listener_slot.lock().await;
         if guard.is_some() {
             return Ok(self.mcp_port.load(Ordering::Relaxed));
@@ -87,17 +94,20 @@ impl ServiceController {
             (cfg.port, !cfg.token.trim().is_empty())
         };
 
-        let listener = if has_token {
-            match TcpListener::bind(format!("0.0.0.0:{desired_port}")).await {
+        let listener = match prebound {
+            Some(l) => l,
+            None if has_token => match TcpListener::bind(format!("0.0.0.0:{desired_port}")).await {
                 Ok(l) => l,
-                Err(_) => TcpListener::bind(format!("127.0.0.1:{desired_port}"))
-                    .await
-                    .map_err(|e| format!("MCP 端口 {desired_port} 绑定失败: {e}"))?,
-            }
-        } else {
-            TcpListener::bind(format!("127.0.0.1:{desired_port}"))
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    TcpListener::bind(format!("127.0.0.1:{desired_port}"))
+                        .await
+                        .map_err(|e2| format!("MCP 端口 {desired_port} 绑定失败: {e2}"))?
+                }
+                Err(e) => return Err(format!("MCP 端口 {desired_port} 绑定失败: {e}")),
+            },
+            None => TcpListener::bind(format!("127.0.0.1:{desired_port}"))
                 .await
-                .map_err(|e| format!("MCP 端口 {desired_port} 绑定失败: {e}"))?
+                .map_err(|e| format!("MCP 端口 {desired_port} 绑定失败: {e}"))?,
         };
 
         let actual_port = listener
@@ -339,6 +349,51 @@ pub type HubRuntime = HubServer;
 
 impl HubServer {
     pub async fn start(options: HubStartOptions) -> Result<Self, String> {
+        Self::start_inner(options, None, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn bind_test_port_pair(
+        has_token: bool,
+    ) -> (TcpListener, u16, TcpListener, u16) {
+        let mcp_addr = if has_token { "0.0.0.0:0" } else { "127.0.0.1:0" };
+        let mcp_listener = match TcpListener::bind(mcp_addr).await {
+            Ok(l) => l,
+            Err(e) if has_token && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("测试绑定 127.0.0.1:0 失败")
+            }
+            Err(e) => panic!("测试绑定 {mcp_addr} 失败: {e}"),
+        };
+        let mcp_port = mcp_listener.local_addr().unwrap().port();
+        let mut held = Vec::new();
+        loop {
+            let panel_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("测试绑定面板 127.0.0.1:0 失败");
+            let panel_port = panel_listener.local_addr().unwrap().port();
+            if panel_port != mcp_port {
+                return (mcp_listener, mcp_port, panel_listener, panel_port);
+            }
+            held.push(panel_listener);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_listeners(
+        options: HubStartOptions,
+        mcp_listener: TcpListener,
+        panel_listener: Option<TcpListener>,
+    ) -> Result<Self, String> {
+        Self::start_inner(options, Some(mcp_listener), panel_listener).await
+    }
+
+    async fn start_inner(
+        options: HubStartOptions,
+        prebound_mcp: Option<TcpListener>,
+        prebound_panel: Option<TcpListener>,
+    ) -> Result<Self, String> {
         let initial_cfg = load_config_from_path(&options.config_path)?;
         let data_dir = resolve_data_dir_from_config(&options.config_path);
         let log_dir = resolve_log_dir(&options.config_path);
@@ -352,7 +407,9 @@ impl HubServer {
         nexus_executor::seed_job_sequence(seed.max_local_job_seq);
 
         let local_panel_token = generate_local_panel_token();
-        let secrets = collect_config_secrets(&initial_cfg);
+        let mut secrets = collect_config_secrets(&initial_cfg);
+        secrets.push(local_panel_token.clone());
+        history_db.set_secrets(secrets.clone());
         let logs = Arc::new(LogStore::new(
             initial_cfg.log_level,
             Some(log_dir.clone()),
@@ -466,7 +523,9 @@ impl HubServer {
             Arc::downgrade(&(Arc::clone(&controller) as Arc<dyn PanelServiceControl>));
         let _ = service_ctrl_slot.set(weak_ctrl);
 
-        let bound_mcp_port = controller.bind_and_spawn_mcp().await?;
+        let bound_mcp_port = controller
+            .bind_and_spawn_mcp_with_listener(prebound_mcp)
+            .await?;
         if bound_mcp_port != initial_port {
             config.write().await.port = bound_mcp_port;
         }
@@ -479,27 +538,30 @@ impl HubServer {
         }
 
         let panel = if options.enable_panel {
-            let mut p_handle = start_panel_server(PanelDeps {
-                panel_port: initial_panel_port,
-                local_panel_token: local_panel_token.clone(),
-                config: Arc::clone(&config),
-                config_path: options.config_path.clone(),
-                config_write_lock: Arc::clone(&config_write_lock),
-                log_dir: log_dir.clone(),
-                logs: Arc::clone(&logs),
-                history_db: Arc::clone(&history_db),
-                approvals: Arc::clone(&approvals),
-                sessions: Arc::clone(&sessions),
-                tool_calls: Arc::clone(&tool_calls),
-                oauth: Arc::clone(&oauth),
-                ingress: Arc::clone(&ingress),
-                upstreams: Arc::clone(&upstreams),
-                media_store: Arc::clone(&media_store),
-                node_hub: Arc::clone(&node_hub),
-                router: Arc::clone(&router),
-                tunnels: Arc::clone(&tunnels),
-                service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
-            })
+            let mut p_handle = start_panel_server_with_listener(
+                PanelDeps {
+                    panel_port: initial_panel_port,
+                    local_panel_token: local_panel_token.clone(),
+                    config: Arc::clone(&config),
+                    config_path: options.config_path.clone(),
+                    config_write_lock: Arc::clone(&config_write_lock),
+                    log_dir: log_dir.clone(),
+                    logs: Arc::clone(&logs),
+                    history_db: Arc::clone(&history_db),
+                    approvals: Arc::clone(&approvals),
+                    sessions: Arc::clone(&sessions),
+                    tool_calls: Arc::clone(&tool_calls),
+                    oauth: Arc::clone(&oauth),
+                    ingress: Arc::clone(&ingress),
+                    upstreams: Arc::clone(&upstreams),
+                    media_store: Arc::clone(&media_store),
+                    node_hub: Arc::clone(&node_hub),
+                    router: Arc::clone(&router),
+                    tunnels: Arc::clone(&tunnels),
+                    service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
+                },
+                prebound_panel,
+            )
             .await?;
             let token_path = write_panel_token_file(&data_dir, &local_panel_token)?;
             p_handle.set_token_file(token_path, local_panel_token.clone());
@@ -662,10 +724,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
 
-        let free_port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let (mcp_listener, free_port, _panel_listener, panel_port) =
+            HubServer::bind_test_port_pair(true).await;
 
         // 1. 缺省配置：lanDiscovery 默认开启（true）
         std::fs::write(
@@ -673,7 +733,7 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "root": dir.to_string_lossy().replace('\\', "/"),
                 "port": free_port,
-                "panelPort": free_port.saturating_add(1),
+                "panelPort": panel_port,
                 "token": "lan-discovery-test-token-123456"
             }))
             .unwrap(),
@@ -704,12 +764,16 @@ mod tests {
         assert_eq!(reloaded.lan_discovery, Some(false));
         assert!(!reloaded.effective_lan_discovery());
 
-        let mut hub = HubServer::start(HubStartOptions {
-            config_path: cfg_path.clone(),
-            enable_panel: false,
-            open_panel: false,
-            enable_lan_discovery: true,
-        })
+        let mut hub = HubServer::start_with_listeners(
+            HubStartOptions {
+                config_path: cfg_path.clone(),
+                enable_panel: false,
+                open_panel: false,
+                enable_lan_discovery: true,
+            },
+            mcp_listener,
+            None,
+        )
         .await
         .expect("hub should start with lanDiscovery=false");
         assert!(
@@ -717,6 +781,69 @@ mod tests {
             "lanDiscovery=false must disable UDP discovery even when CLI/options allow it"
         );
         hub.shutdown(false).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_bind_addr_in_use_does_not_fallback_to_loopback() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-hub-addr-in-use-{}-{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 占用 0.0.0.0 的随机端口并保持存活，模拟同端口已被另一主控实例占用
+        let _occupied = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let occupied_port = _occupied.local_addr().unwrap().port();
+        let (_panel_hold, panel_port) = loop {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = l.local_addr().unwrap().port();
+            if p != occupied_port {
+                break (l, p);
+            }
+        };
+
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "root": dir.to_string_lossy().replace('\\', "/"),
+                "port": occupied_port,
+                "panelPort": panel_port,
+                "token": "addr-in-use-regression-token-123456"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = HubServer::start(HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: false,
+        })
+        .await;
+
+        match res {
+            Ok(mut hub) => {
+                hub.shutdown(false).await;
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!(
+                    "端口 {occupied_port} 已被 0.0.0.0 占用，带 MCP 令牌的主控不得静默回退到 127.0.0.1 共存"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("绑定失败"),
+                    "应返回明确的端口绑定失败错误，实际: {err}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

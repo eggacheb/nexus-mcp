@@ -145,11 +145,11 @@ export function CommandPolicySection({
   return (
     <Card>
       <CardHead
-        title="高危命令弹窗授权与策略闸门"
+        title="高危命令审批小窗授权与策略闸门"
         meta={
           policy.builtinAskEnabled
-            ? "内置删除/破坏性命令弹窗保护已开启"
-            : "内置弹窗拦截已关闭"
+            ? "内置删除/破坏性命令审批小窗保护已开启"
+            : "内置审批小窗拦截已关闭"
         }
         trailing={
           <div className="nx-row" style={{ gap: 8 }}>
@@ -171,8 +171,8 @@ export function CommandPolicySection({
 
       <div className="st-setting-list">
         <SettingRow
-          title="内置破坏性命令弹窗授权 (rm / del / git reset --hard 等)"
-          desc="执行 rm、rmdir、del、Remove-Item、find -delete、git reset --hard、git clean -f、git push --force、taskkill 等命令前，强制弹出客户端授权窗口并推送托盘提醒（自动穿透 bash -c / pwsh / cmd / xargs / find -exec）"
+          title="内置破坏性命令审批小窗授权 (rm / del / git reset --hard 等)"
+          desc="执行 rm、rmdir、del、Remove-Item、find -delete、git reset --hard、git clean -f、git push --force、taskkill 等命令前，强制弹出审批小窗并推送托盘提醒（自动穿透 bash -c / pwsh / cmd / xargs / find -exec）"
         >
           <Switch
             checked={policy.builtinAskEnabled}
@@ -199,8 +199,8 @@ export function CommandPolicySection({
         </SettingRow>
 
         <RulePatternListEditor
-          title="自定义弹窗询问规则 (ask)"
-          desc="支持 * 与 ? 通配符，命中后在控制台弹出确认框（例如 docker rm *、kubectl delete *、npm publish *）"
+          title="自定义审批小窗询问规则 (ask)"
+          desc="支持 * 与 ? 通配符，命中后弹出审批小窗确认（例如 docker rm *、kubectl delete *、npm publish *）"
           placeholder="例如 docker rm *"
           patterns={policy.ask}
           onChange={(ask) => onChange({ ...policy, ask })}
@@ -208,7 +208,7 @@ export function CommandPolicySection({
 
         <RulePatternListEditor
           title="硬性禁止黑名单 (deny)"
-          desc="优先级最高（Deny > Ask > Allow），任一子命令段命中即直接拦截拒绝，不可弹窗放行（内置已永久禁止 format / diskpart / mkfs / bcdedit / dd / reg delete）"
+          desc="优先级最高（Deny > Ask > Allow），任一子命令段命中即直接拦截拒绝，不可通过审批小窗放行（内置已永久禁止 format / diskpart / mkfs / bcdedit / dd / reg delete）"
           placeholder="例如 shutdown *"
           patterns={policy.deny}
           onChange={(deny) => onChange({ ...policy, deny })}

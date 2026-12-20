@@ -1,36 +1,10 @@
 import { invokePanelApi, isTauriDesktop } from "./tauriDesktop";
+import { HttpStatusError, parseStatusAndTextCore } from "./httpErrors.mjs";
+
+export { HttpStatusError };
 
 export function parseStatusAndText<T>(status: number, ok: boolean, text: string): T {
-  let data: unknown = null;
-  let parsedOk = false;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-      parsedOk = true;
-    } catch {
-      data = { error: text };
-    }
-  } else if (status === 204) {
-    data = {};
-    parsedOk = true;
-  }
-
-  if (!ok) {
-    const errMsg =
-      typeof data === "object" &&
-      data !== null &&
-      "error" in data &&
-      typeof (data as { error?: unknown }).error === "string"
-        ? (data as { error: string }).error
-        : "请求失败 (HTTP " + String(status) + ")";
-    throw new Error(errMsg);
-  }
-
-  if (!parsedOk || typeof data !== "object" || data === null || Array.isArray(data)) {
-    throw new Error("服务返回了非预期的响应格式 (HTTP " + String(status) + ")");
-  }
-
-  return data as T;
+  return parseStatusAndTextCore<T>(status, ok, text);
 }
 
 export async function parseResp<T>(res: Response): Promise<T> {

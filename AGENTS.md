@@ -37,7 +37,7 @@
 - 独立隔离试跑：`npm run dev:isolated`（随机临时端口与独立临时目录拉起服务，不碰本机在线实例与仓库根 `config.json`）
 - 编译：`npm run build`（依次执行 `build:server` 编译 `nexus-server`/`nexus-node`/`nexus-executor` 与 `build:desktop` 构建前端和 Tauri 桌面端）；纯客户端编译：`npm run build:client`
 - Rust 测试与静态检查：`npm run test:rs`（`crates` + `src-tauri` 全部单元与集成测试，含 `crates/server/tests/smoke.rs`）、`npm run lint:rs`（workspace + `src-tauri` 双特性 clippy `-D warnings`）、`npm run lint:rs:macos`（`aarch64-apple-darwin` 交叉 clippy）
-- 脚本单元测试：`node --test scripts/dev-isolated.test.mjs scripts/release-pipeline.test.mjs scripts/web-external-links.test.mjs`
+- 脚本单元测试：`node --test scripts/dev-isolated.test.mjs scripts/release-pipeline.test.mjs scripts/web-external-links.test.mjs scripts/desktop-contracts.test.mjs scripts/approval-and-http-errors.test.mjs scripts/connector-mention.test.mjs scripts/log-cursor.test.mjs`
 - 打包与成品冒烟：`npm run package`（产出 Windows 安装包、绿色 zip 与无头精简包）、`npm run package:stage`（仅产出 `build/package/` 四件套跳过 NSIS）、`npm run package:smoke`（隔离临时端口实测 `/health`、`initialize`、`tools/list`、`tools/call read`）、`npm run package:linux:headless`（经 WSL 构建 Linux 无头精简包）
 - 本地一键发布：`npm run release`（默认创建 Draft，支持 `--update-draft` / `--publish` / `--subtitle` / `--highlights-file`，同步 5 类版本号，详见 `docs/guides/development-and-release.md`）
 - macOS 远端打包：`npm run package:macos:remote [-- --branch <branch> | --tag vX.Y.Z]`（走 GitLab 镜像仓 + Codemagic 免费版 `mac_mini_m2` 手动触发 `macos-arm64` 并拉回 `release/`）

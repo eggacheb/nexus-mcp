@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiGet } from "../../lib/api";
+import {
+  applyLogCursorResponse,
+  buildLogsQueryUrl,
+  createLogCursorState,
+  isSameLogFilter,
+  resetLogCursorForFilter,
+  type LogCursorState,
+  type LogsApiPayload,
+} from "../../lib/logCursor.mjs";
 import type {
   BackgroundJobItem,
   JobsListResponse,
@@ -31,6 +40,7 @@ export function useWorkspacePolling(opts: {
   const mouseEngagedRef = useRef(false);
   const reqSeqRef = useRef(0);
   const inspectorSeqRef = useRef(0);
+  const logCursorRef = useRef<LogCursorState>(createLogCursorState());
 
   const loadAll = useCallback(
     async (silent = false) => {
@@ -74,17 +84,28 @@ export function useWorkspacePolling(opts: {
 
   const loadInspectorData = useCallback(async (sids: string[], silent = false) => {
     const seq = ++inspectorSeqRef.current;
+    const sidsKey = sids.join(",");
+    if (!isSameLogFilter(logCursorRef.current, { sidsKey })) {
+      logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, { sidsKey });
+      setLogsText("");
+    }
+    const logGen = logCursorRef.current.generation;
+    const logsUrl = buildLogsQueryUrl(logCursorRef.current, 800);
     if (!silent) setLogBusy(true);
     try {
-      const sidsParam = sids.length > 0 ? `&sids=${encodeURIComponent(sids.join(","))}` : "";
+      const sidsParam = sids.length > 0 ? `&sids=${encodeURIComponent(sidsKey)}` : "";
       const [logsRes, callsRes] = await Promise.all([
-        apiGet<{ lines?: string[]; text?: string }>(`/api/logs?limit=800${sidsParam}`),
+        apiGet<LogsApiPayload>(logsUrl),
         apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=1200${sidsParam}`).catch(
           () => ({ calls: [] })
         ),
       ]);
       if (seq !== inspectorSeqRef.current) return;
-      setLogsText(logsRes.lines ? logsRes.lines.join("\n") : (logsRes.text ?? ""));
+      const nextCursor = applyLogCursorResponse(logCursorRef.current, logGen, logsRes, 2000);
+      if (nextCursor !== logCursorRef.current) {
+        logCursorRef.current = nextCursor;
+        setLogsText(nextCursor.lines.join("\n"));
+      }
       setToolCalls(callsRes.calls ?? []);
     } catch {
       // ignore transient polling failure

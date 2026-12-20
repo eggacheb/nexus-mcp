@@ -19,15 +19,8 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     std::fs::create_dir_all(&local_root).unwrap();
     std::fs::create_dir_all(&remote_root).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let test_mcp_port = alloc_free_port();
-    let test_panel_port = alloc_free_port();
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
 
     let cfg_path = tmp.join("config.json");
     let token = "e2e_secret_master_token_1234567890";
@@ -44,19 +37,23 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path.clone(),
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("启动纯 Rust HubServer 成功");
 
     let mcp_port = hub.mcp_port();
     let panel_port = hub.panel_port().expect("面板端口已绑定");
     let panel_token = hub.panel_token().to_string();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 验证面板 /api/status 与托盘状态灯契约
     let st_resp: Value = client
@@ -560,15 +557,8 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let test_mcp_port = alloc_free_port();
-    let test_panel_port = alloc_free_port();
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let token = "remote_client_bearer_secret_token_2026";
     let remote_admin_token = "remote_admin_bearer_secret_token_2026";
     let cfg_path = tmp.join("config.json");
@@ -586,18 +576,22 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path.clone(),
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("启动 HubServer 成功");
 
     let mcp_port = hub.mcp_port();
     let panel_port = hub.panel_port().expect("本地管理端口已绑定");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 访问本地管理端口根路径应返回 404 JSON 而非 HTML
     let root_resp = client
@@ -683,14 +677,15 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     hub.shutdown(false).await;
 
     // 6. 未配置 remoteAdminToken 时，纯服务端主端口 /api/status 局域网返回 403
-    let empty_tok_mcp_port = alloc_free_port();
+    let (empty_mcp_listener, empty_tok_mcp_port, _empty_panel_listener, empty_tok_panel_port) =
+        HubServer::bind_test_port_pair(false).await;
     let empty_cfg_path = tmp.join("config-empty-token.json");
     std::fs::write(
         &empty_cfg_path,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
             "port": empty_tok_mcp_port,
-            "panelPort": alloc_free_port(),
+            "panelPort": empty_tok_panel_port,
             "token": "",
             "ingressMode": "any",
         }))
@@ -698,12 +693,16 @@ async fn web_free_panel_404_and_main_port_bearer_management_api() {
     )
     .unwrap();
 
-    let mut empty_hub = HubServer::start(HubStartOptions {
-        config_path: empty_cfg_path,
-        enable_panel: false,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut empty_hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: empty_cfg_path,
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        empty_mcp_listener,
+        None,
+    )
     .await
     .expect("启动空 token 纯服务端 HubServer 成功");
 
@@ -730,15 +729,8 @@ async fn local_panel_requires_token_and_rejects_unauthenticated_requests() {
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let test_mcp_port = alloc_free_port();
-    let test_panel_port = alloc_free_port();
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let master_token = "panel_auth_master_token_secret_2026";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
@@ -754,12 +746,16 @@ async fn local_panel_requires_token_and_rejects_unauthenticated_requests() {
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("启动 HubServer 成功");
 
@@ -860,37 +856,36 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&extra_dir).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let mcp_token = "mcp_master_token_secret_1234567890";
     let remote_admin_token = "remote_admin_only_secret_9876543210";
 
     // 1. 默认未配置 remoteAdminToken：携带 MCP 令牌访问 /api/* 一律拒绝（公网隐身 404，局域网/回环明确 403）
+    let (def_mcp_listener, def_mcp_port, _def_panel_listener, def_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let cfg_default = tmp.join("config-default.json");
     std::fs::write(
         &cfg_default,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
-            "port": alloc_free_port(),
-            "panelPort": alloc_free_port(),
+            "port": def_mcp_port,
+            "panelPort": def_panel_port,
             "token": mcp_token,
             "ingressMode": "google",
         }))
         .unwrap(),
     )
     .unwrap();
-    let mut hub_default = HubServer::start(HubStartOptions {
-        config_path: cfg_default,
-        enable_panel: false,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub_default = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_default,
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        def_mcp_listener,
+        None,
+    )
     .await
     .expect("默认配置启动成功");
     let p_def = hub_default.mcp_port();
@@ -918,11 +913,8 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         ("short", "short_tok_12345"),
     ] {
         let cfg_bad = tmp.join(format!("config-bad-{name}.json"));
-        let bad_port_mcp = alloc_free_port();
-        let mut bad_port_panel = alloc_free_port();
-        while bad_port_panel == bad_port_mcp {
-            bad_port_panel = alloc_free_port();
-        }
+        let (bad_mcp_listener, bad_port_mcp, bad_panel_listener, bad_port_panel) =
+            HubServer::bind_test_port_pair(true).await;
         std::fs::write(
             &cfg_bad,
             serde_json::to_string_pretty(&json!({
@@ -936,12 +928,16 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
             .unwrap(),
         )
         .unwrap();
-        let mut hub_bad = HubServer::start(HubStartOptions {
-            config_path: cfg_bad,
-            enable_panel: true,
-            open_panel: false,
-            enable_lan_discovery: false,
-        })
+        let mut hub_bad = HubServer::start_with_listeners(
+            HubStartOptions {
+                config_path: cfg_bad,
+                enable_panel: true,
+                open_panel: false,
+                enable_lan_discovery: false,
+            },
+            bad_mcp_listener,
+            Some(bad_panel_listener),
+        )
         .await
         .expect("误配 remoteAdminToken 时仍应安全降级启动");
         let bad_mcp_port = hub_bad.mcp_port();
@@ -985,13 +981,15 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
     }
 
     // 3. 合法独立 remoteAdminToken：运维放行、扩权/凭据/安全策略拦截、本机回环共享路径校验
+    let (ok_mcp_listener, ok_mcp_port, ok_panel_listener, ok_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let cfg_ok = tmp.join("config-ok.json");
     std::fs::write(
         &cfg_ok,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
-            "port": alloc_free_port(),
-            "panelPort": alloc_free_port(),
+            "port": ok_mcp_port,
+            "panelPort": ok_panel_port,
             "token": mcp_token,
             "remoteAdminToken": remote_admin_token,
             "ingressMode": "google",
@@ -999,12 +997,16 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         .unwrap(),
     )
     .unwrap();
-    let mut hub_ok = HubServer::start(HubStartOptions {
-        config_path: cfg_ok.clone(),
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub_ok = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_ok.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        ok_mcp_listener,
+        Some(ok_panel_listener),
+    )
     .await
     .expect("合法 remoteAdminToken 启动成功");
     let mcp_port = hub_ok.mcp_port();
@@ -1052,8 +1054,6 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         ("POST", "/api/targets", json!({ "id": "t1", "nodeId": "local", "path": extra_norm })),
         ("POST", "/api/targets/policy", json!({ "requireTargetBinding": false })),
         ("DELETE", "/api/targets/t1", json!({})),
-        ("POST", "/api/allowed-paths", json!({ "path": extra_norm, "readonly": true })),
-        ("POST", "/api/allowed-paths/remove", json!({ "path": extra_norm })),
         ("POST", "/api/nodes/knocks/fake-id/approve", json!({})),
         ("POST", "/api/nodes/fake-node/update", json!({ "grants": [{ "path": extra_norm, "readonly": false }] })),
         ("POST", "/api/nodes/fake-node/update", json!({ "restricted": false })),
@@ -1110,17 +1110,6 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
             .unwrap();
         assert_eq!(r_root.status(), 400, "POST /api/root 应拦截危险路径 {bad_path}");
 
-        let r_allow = client
-            .post(format!("{panel_origin}/api/allowed-paths"))
-            .header("Host", &panel_host)
-            .header("Origin", &panel_origin)
-            .header("X-Nexus-Panel-Token", &panel_token)
-            .json(&json!({ "path": bad_path, "readonly": true }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_allow.status(), 400, "POST /api/allowed-paths 应拦截危险路径 {bad_path}");
-
         let r_target = client
             .post(format!("{panel_origin}/api/targets"))
             .header("Host", &panel_host)
@@ -1133,7 +1122,29 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         assert_eq!(r_target.status(), 400, "本机 POST /api/targets 应拦截危险路径 {bad_path}");
     }
 
-    // 合法本机目录可正常写入 POST /api/root 与 POST /api/allowed-paths
+    // 孤儿路由 /api/allowed-paths* 已移除，应稳定返回 404
+    for (method_name, path) in [
+        ("GET", "/api/allowed-paths"),
+        ("POST", "/api/allowed-paths"),
+        ("POST", "/api/allowed-paths/remove"),
+    ] {
+        let req = match method_name {
+            "GET" => client.get(format!("{panel_origin}{path}")),
+            _ => client
+                .post(format!("{panel_origin}{path}"))
+                .json(&json!({ "path": extra_norm })),
+        };
+        let resp = req
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{method_name} {path} 已移除应返回 404");
+    }
+
+    // 合法本机目录可正常写入 POST /api/root
     let r_root_ok = client
         .post(format!("{panel_origin}/api/root"))
         .header("Host", &panel_host)
@@ -1344,13 +1355,8 @@ async fn ingress_stealth_404_multi_origin_and_oauth_corrupt_recovery() {
     let oauth_store_path = tmp.join("oauth-store.json");
     std::fs::write(&oauth_store_path, "{broken-json-corrupt!!!").unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let mcp_token = "ticket03_mcp_token_secret_1234567890";
     let remote_admin_token = "ticket03_remote_admin_token_9876543210";
     let cfg_path = tmp.join("config.json");
@@ -1358,8 +1364,8 @@ async fn ingress_stealth_404_multi_origin_and_oauth_corrupt_recovery() {
         &cfg_path,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
-            "port": alloc_free_port(),
-            "panelPort": alloc_free_port(),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
             "token": mcp_token,
             "remoteAdminToken": remote_admin_token,
             "ingressMode": "google",
@@ -1368,12 +1374,16 @@ async fn ingress_stealth_404_multi_origin_and_oauth_corrupt_recovery() {
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("损坏 oauth-store.json 时应降级启动成功");
 
@@ -1382,7 +1392,7 @@ async fn ingress_stealth_404_multi_origin_and_oauth_corrupt_recovery() {
     let panel_token = hub.panel_token().to_string();
     let panel_host = format!("127.0.0.1:{panel_port}");
     let panel_origin = format!("http://{panel_host}");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 验证损坏文件已被重命名备份为 oauth-store.json.corrupt.<ts>，且 /api/status 暴露告警并保持配对锁上锁
     let has_corrupt_backup = std::fs::read_dir(&tmp)
@@ -1579,21 +1589,16 @@ async fn delete_mcp_unauthenticated_known_sid_closes_session_while_unknown_retur
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let (mcp_listener, test_mcp_port, _panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let token = "ticket04_mcp_token_secret_1234567890";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
         &cfg_path,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
-            "port": alloc_free_port(),
-            "panelPort": alloc_free_port(),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
             "token": token,
             "ingressMode": "any",
         }))
@@ -1601,16 +1606,20 @@ async fn delete_mcp_unauthenticated_known_sid_closes_session_while_unknown_retur
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: false,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        None,
+    )
     .await
     .expect("HubServer 启动成功");
     let mcp_port = hub.mcp_port();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 正常 initialize 建立会话获取 Mcp-Session-Id
     let init_resp = client
@@ -1693,21 +1702,16 @@ async fn ticket05_pinned_local_and_remote_tokens_redacted_across_logs_status_app
     let workspace = tmp.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let remote_admin_tok = "rat_ticket05_super_secret_token_999";
     let cfg_path = tmp.join("config.json");
     std::fs::write(
         &cfg_path,
         serde_json::to_string_pretty(&json!({
             "root": workspace.to_string_lossy().replace('\\', "/"),
-            "port": alloc_free_port(),
-            "panelPort": alloc_free_port(),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
             "token": "mcp_ticket05_secret_123456",
             "remoteAdminToken": remote_admin_tok,
             "ingressMode": "any",
@@ -1716,12 +1720,16 @@ async fn ticket05_pinned_local_and_remote_tokens_redacted_across_logs_status_app
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("HubServer 启动成功");
     let mcp_port = hub.mcp_port();
@@ -1729,7 +1737,7 @@ async fn ticket05_pinned_local_and_remote_tokens_redacted_across_logs_status_app
     let local_panel_tok = hub.panel_token().to_string();
     let mcp_token = "mcp_ticket05_secret_123456";
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. 通过真实 MCP 会话调用 bash 工具，在参数与输出中夹带 local_panel_token、remoteAdminToken、第三方密钥与带空格引号凭据
     let init_resp = client
@@ -1875,19 +1883,9 @@ async fn upstreams_panel_api_enforces_adr0017_validation_and_empty_prefix() {
         crate::oauth::now_ms()
     ));
     std::fs::create_dir_all(&tmp).unwrap();
-    let alloc_free_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let (mcp_listener, mcp_port, panel_listener, panel_port) =
+        HubServer::bind_test_port_pair(true).await;
     let cfg_path = tmp.join("config.json");
-    let mcp_port = alloc_free_port();
-    let mut panel_port = alloc_free_port();
-    while panel_port == mcp_port {
-        panel_port = alloc_free_port();
-    }
     std::fs::write(
         &cfg_path,
         serde_json::to_string_pretty(&json!({
@@ -1902,12 +1900,16 @@ async fn upstreams_panel_api_enforces_adr0017_validation_and_empty_prefix() {
     )
     .unwrap();
 
-    let mut hub = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: true,
-        open_panel: false,
-        enable_lan_discovery: false,
-    })
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
     .await
     .expect("start hub");
     let panel_port = hub.panel_port().expect("panel started");
@@ -2004,6 +2006,76 @@ async fn upstreams_panel_api_enforces_adr0017_validation_and_empty_prefix() {
         .await
         .unwrap();
     assert_eq!(media_bad.status(), 400);
+
+    // 6. ADR-0017 密文语义：headers 仅回显键名不回显密文，留空/省略保留原值，显式 null 删除
+    let set_hdr = client
+        .post(format!("{base}/api/upstreams/update"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "no_pref",
+            "headers": { "X-Api-Key": "super-secret-value-123" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_hdr.status(), 200);
+    let set_hdr_text = set_hdr.text().await.unwrap();
+    assert!(
+        !set_hdr_text.contains("super-secret-value-123"),
+        "GET/POST /api/upstreams 不得回显 header 密文"
+    );
+    let set_hdr_json: Value = serde_json::from_str(&set_hdr_text).unwrap();
+    let item = set_hdr_json["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "no_pref")
+        .unwrap();
+    assert_eq!(item["headerKeys"], json!(["X-Api-Key"]));
+
+    // 更新其他字段或传空字符串时必须保留既有密文头
+    let keep_hdr = client
+        .post(format!("{base}/api/upstreams/update"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "no_pref",
+            "timeoutMs": 12000,
+            "headers": { "X-Api-Key": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep_hdr.status(), 200);
+    let keep_json: Value = keep_hdr.json().await.unwrap();
+    let kept_item = keep_json["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "no_pref")
+        .unwrap();
+    assert_eq!(kept_item["headerKeys"], json!(["X-Api-Key"]));
+    assert_eq!(kept_item["timeoutMs"], json!(12000));
+
+    // 显式传 null 才删除对应 header
+    let del_hdr = client
+        .post(format!("{base}/api/upstreams/update"))
+        .header("X-Nexus-Panel-Token", &local_panel_tok)
+        .json(&json!({
+            "id": "no_pref",
+            "headers": { "X-Api-Key": null }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_hdr.status(), 200);
+    let del_json: Value = del_hdr.json().await.unwrap();
+    let del_item = del_json["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "no_pref")
+        .unwrap();
+    assert_eq!(del_item["headerKeys"], json!([]));
 
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);

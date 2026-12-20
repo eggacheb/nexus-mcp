@@ -17,8 +17,6 @@
     "core:window:allow-show",
     "core:window:allow-set-focus",
     "core:window:allow-start-dragging",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-is-always-on-top",
     "core:window:allow-set-background-color",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

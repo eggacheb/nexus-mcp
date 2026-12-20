@@ -210,20 +210,22 @@ export function WorkspaceFolderPage({
               </button>
             )}
             {selectedProject ? (
-              <>
-                <Button onClick={() => onEditProject(selectedProject)}>
-                  <IconEdit size={15} />
-                  编辑
-                </Button>
-                <Button
-                  variant="ghost"
-                  className="nx-btn--hover-danger"
-                  onClick={() => onDeleteProject(selectedProject)}
-                >
-                  <IconTrash size={15} />
-                  删除
-                </Button>
-              </>
+              !remoteAdminMode && (
+                <>
+                  <Button onClick={() => onEditProject(selectedProject)}>
+                    <IconEdit size={15} />
+                    编辑
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="nx-btn--hover-danger"
+                    onClick={() => onDeleteProject(selectedProject)}
+                  >
+                    <IconTrash size={15} />
+                    删除
+                  </Button>
+                </>
+              )
             ) : (
               !remoteAdminMode && (
                 <Button onClick={openDefaultRootModal}>

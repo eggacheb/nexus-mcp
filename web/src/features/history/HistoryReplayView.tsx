@@ -324,8 +324,11 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
 
   const replaySidsKey = replaySession ? replaySession.allSids.join(",") : "";
 
+  const replaySeqRef = useRef(0);
+
   const loadReplayData = useCallback(async (sidsCsv: string) => {
     if (!sidsCsv) return;
+    const seq = ++replaySeqRef.current;
     setReplayBusy(true);
     try {
       const encoded = encodeURIComponent(sidsCsv);
@@ -333,15 +336,18 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
         apiGet<{ calls?: ToolCallRecord[] }>(`/api/tool-calls?limit=2000&sids=${encoded}`).catch(
           () => ({ calls: [] })
         ),
-        apiGet<{ lines?: string[]; text?: string }>(`/api/logs?limit=1000&sids=${encoded}`).catch(
-          (): { lines?: string[]; text?: string } => ({ lines: [] })
+        apiGet<{ lines?: string[] }>(`/api/logs?limit=1000&sids=${encoded}`).catch(
+          (): { lines?: string[] } => ({ lines: [] })
         ),
       ]);
+      if (seq !== replaySeqRef.current) return;
       setReplayCalls(callsRes.calls ?? []);
-      setReplayLogs(Array.isArray(logsRes.lines) ? logsRes.lines.join("\n") : (logsRes.text ?? ""));
+      setReplayLogs(Array.isArray(logsRes.lines) ? logsRes.lines.join("\n") : "");
       setLoadedClusterKey(sidsCsv);
     } finally {
-      setReplayBusy(false);
+      if (seq === replaySeqRef.current) {
+        setReplayBusy(false);
+      }
     }
   }, []);
 

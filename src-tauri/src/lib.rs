@@ -31,8 +31,8 @@ use crate::profile::{
     DesktopMode, ManagedLocalNode, build_remote_http_client, load_profile, poll_remote_status,
 };
 use crate::state::{
-    DesktopSharedState, initial_mapped_status_for_profile, intercept_open_url_for_test,
-    resolve_launch_spec, resolve_log_dir, resolve_runtime_dirs, resolve_shutdown_timeout,
+    DesktopSharedState, initial_mapped_status_for_profile, resolve_launch_spec, resolve_log_dir,
+    resolve_runtime_dirs, resolve_shutdown_timeout,
 };
 
 struct ManagedControlGuard(#[allow(dead_code)] Option<ControlServerHandle>);
@@ -66,11 +66,11 @@ fn format_approval_notification_body(mapped: &MappedStatus) -> String {
         .unwrap_or_default();
     if mapped.pending_approvals_count > 1 {
         format!(
-            "{cmd}{rule_tag} 等共 {} 项待确认，请在授权弹窗中处理。",
+            "{cmd}{rule_tag} 等共 {} 项待确认，请在审批小窗中处理。",
             mapped.pending_approvals_count
         )
     } else {
-        format!("{cmd}{rule_tag}，请在授权弹窗中允许或拒绝。")
+        format!("{cmd}{rule_tag}，请在审批小窗中允许或拒绝。")
     }
 }
 
@@ -93,6 +93,16 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
             && hotswap_state.current_profile().mode == DesktopMode::Local
     });
 
+    let on_show: Option<Arc<dyn Fn() + Send + Sync>> = env::var("NEXUS_TRAY_SHOW_SIGNAL_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|path| -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(move || {
+                let _ = std::fs::write(&path, "show\n");
+            })
+        });
+
     let _control_guard = hotswap::start_control_server_with_hooks(
         shared.data_dir.clone(),
         shared.bin_dir.clone(),
@@ -102,38 +112,42 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
         shared.shutdown_timeout,
         ControlHooks {
             on_quit,
-            on_show: None,
+            on_show,
             on_hotswapped: None,
             allow_hotswap: Some(allow_hotswap),
         },
     )
     .ok();
 
-    if !shared.start_minimized && shared.current_profile().mode == DesktopMode::Local {
-        let panel_port = shared.spec.panel_port;
-        let token_dir = shared.panel_token_dir();
-        let scheme = concat!("ht", "tp://");
-        let probe_url = format!("{scheme}127.0.0.1:{panel_port}");
-        let stop_probe = Arc::clone(&quit_flag);
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline && !stop_probe.load(Ordering::Relaxed) {
-                let panel_token = http_client::read_panel_token(&token_dir);
-                if matches!(
-                    http_client::get_with_token(
-                        panel_port,
-                        "/api/status",
-                        panel_token.as_deref(),
-                        Duration::from_secs(2),
-                    ),
-                    Ok(resp) if resp.status == 200
-                ) {
-                    let _ = intercept_open_url_for_test(&probe_url);
-                    return;
+    if !shared.start_minimized
+        && shared.current_profile().mode == DesktopMode::Local
+        && let Ok(ready_signal_file) = env::var("NEXUS_TRAY_READY_SIGNAL_FILE")
+    {
+        let trimmed = ready_signal_file.trim().to_string();
+        if !trimmed.is_empty() {
+            let panel_port = shared.spec.panel_port;
+            let token_dir = shared.panel_token_dir();
+            let stop_probe = Arc::clone(&quit_flag);
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline && !stop_probe.load(Ordering::Relaxed) {
+                    let panel_token = http_client::read_panel_token(&token_dir);
+                    if matches!(
+                        http_client::get_with_token(
+                            panel_port,
+                            "/api/status",
+                            panel_token.as_deref(),
+                            Duration::from_secs(2),
+                        ),
+                        Ok(resp) if resp.status == 200
+                    ) {
+                        let _ = std::fs::write(&trimmed, "ready\n");
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(150));
                 }
-                thread::sleep(Duration::from_millis(150));
-            }
-        });
+            });
+        }
     }
 
     if watch_stdin {
@@ -201,11 +215,7 @@ pub fn run() {
         Ok(AcquireResult::Acquired(guard)) => guard,
         Ok(AcquireResult::AlreadyRunning) => {
             if !start_minimized {
-                let scheme = concat!("ht", "tp://");
-                let probe_url = format!("{scheme}127.0.0.1:{}", spec.panel_port);
-                if !intercept_open_url_for_test(&probe_url) {
-                    let _ = hotswap::notify_existing_instance_show(&data_dir);
-                }
+                let _ = hotswap::notify_existing_instance_show(&data_dir);
             }
             return;
         }

@@ -242,7 +242,7 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
             desc={
               p.loading
                 ? "正在同步工作区目录、活跃会话与后台节点状态…"
-                : "该会话可能已移入历史归档中心，可返回默认工作区、发起新聊天或前往历史归档查看回放。"
+                : "该会话可能已移入历史归档中心，可返回默认工作区、发起新建会话或前往历史归档查看回放。"
             }
             action={
               p.loading ? undefined : (

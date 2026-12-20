@@ -23,6 +23,8 @@ pub struct SessionWebMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_title_auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_subagent: Option<bool>,
@@ -36,6 +38,7 @@ pub struct WebSessionPatch {
     pub web_chat_id: Option<Option<String>>,
     pub web_provider: Option<Option<String>>,
     pub web_title: Option<Option<String>>,
+    pub web_title_auto: Option<Option<bool>>,
     pub agent_role: Option<Option<String>>,
     pub is_subagent: Option<Option<bool>>,
     pub parent_session_id: Option<Option<String>>,
@@ -236,7 +239,7 @@ pub fn merge_web_session_meta(
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.chars().count() > MAX_WEB_CHAT_ID_CHARS {
-                    return Err(format!("网页对话 ID 长度不能超过 {MAX_WEB_CHAT_ID_CHARS} 个字符"));
+                    return Err(format!("网页会话 ID 长度不能超过 {MAX_WEB_CHAT_ID_CHARS} 个字符"));
                 }
                 let allow_gemini_auto = next
                     .web_provider
@@ -269,7 +272,7 @@ pub fn merge_web_session_meta(
                         .chars()
                         .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\'))
                     {
-                        return Err("网页对话 ID 不能包含空白字符、斜杠或 URL 分隔符".to_string());
+                        return Err("网页会话 ID 不能包含空白字符、斜杠或 URL 分隔符".to_string());
                     }
                     next.web_chat_id = Some(trimmed.to_string());
                     if next.web_provider.is_none() {
@@ -282,7 +285,10 @@ pub fn merge_web_session_meta(
 
     if let Some(ref title_opt) = p.web_title {
         match title_opt {
-            None => next.web_title = None,
+            None => {
+                next.web_title = None;
+                next.web_title_auto = None;
+            }
             Some(raw) => {
                 let cleaned: String = raw
                     .chars()
@@ -292,12 +298,138 @@ pub fn merge_web_session_meta(
                     .chars()
                     .take(MAX_WEB_TITLE_CHARS)
                     .collect();
-                next.web_title = (!cleaned.is_empty()).then_some(cleaned);
+                if !cleaned.is_empty() {
+                    let is_auto_patch = p.web_title_auto == Some(Some(true));
+                    if is_auto_patch {
+                        if next.web_title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                            next.web_title = Some(cleaned);
+                            next.web_title_auto = Some(true);
+                        }
+                    } else {
+                        next.web_title = Some(cleaned);
+                        next.web_title_auto = None;
+                    }
+                }
             }
         }
     }
 
     Ok(next)
+}
+
+const MAX_AUTO_WEB_TITLE_CHARS: usize = 24;
+
+fn truncate_chars_with_ellipsis(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn last_path_segment(raw: &str) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return "沙箱根".to_string();
+    }
+    trimmed
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// 活通道 A：按首条真实工具调用自动生成简短可读的默认会话标题。
+/// 严格执行「先脱敏、后截断」，绝不向 SQLite 写入任何明文凭据。
+pub fn synthesize_auto_web_title(
+    tool_name: &str,
+    arguments: &Value,
+    secrets: &[String],
+) -> Option<String> {
+    if tool_name == "target_bind" {
+        return None;
+    }
+    let redact_plain = |s: &str| -> String {
+        let r1 = nexus_executor::redact_command_summary(s);
+        let r2 = nexus_executor::redact_text_with_secrets(&r1, secrets);
+        r2.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    let raw_title = match tool_name {
+        "read" | "write" | "edit" => {
+            let verb = match tool_name {
+                "read" => "查看",
+                "write" => "写入",
+                _ => "编辑",
+            };
+            let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+            let seg = redact_plain(&last_path_segment(path));
+            format!("{verb} {seg}")
+        }
+        "grep" | "glob" => {
+            let verb = if tool_name == "grep" { "搜索" } else { "查找" };
+            let target = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(last_path_segment)
+                .or_else(|| {
+                    arguments
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "沙箱根".to_string());
+            let clean = redact_plain(&target);
+            format!("{verb} {clean}")
+        }
+        "bash" | "job_start" => {
+            let cmd = arguments.get("command").and_then(Value::as_str).unwrap_or("");
+            let redacted = redact_plain(cmd);
+            let head = redacted
+                .split("&&")
+                .next()
+                .unwrap_or(&redacted)
+                .split("||")
+                .next()
+                .unwrap_or(&redacted)
+                .split([';', '|', '\n'])
+                .next()
+                .unwrap_or(&redacted)
+                .trim();
+            if head.is_empty() {
+                "运行命令".to_string()
+            } else {
+                format!("运行 {head}")
+            }
+        }
+        "file_transfer" => {
+            let p = arguments
+                .get("dst_path")
+                .and_then(Value::as_str)
+                .or_else(|| arguments.get("src_path").and_then(Value::as_str))
+                .unwrap_or("文件");
+            let seg = redact_plain(&last_path_segment(p));
+            format!("传输 {seg}")
+        }
+        "job_output" => {
+            let jid = arguments.get("job_id").and_then(Value::as_str).unwrap_or("后台任务");
+            format!("查看 {}", redact_plain(jid))
+        }
+        "job_kill" => {
+            let jid = arguments.get("job_id").and_then(Value::as_str).unwrap_or("后台任务");
+            format!("终止 {}", redact_plain(jid))
+        }
+        other => format!("调用 {}", redact_plain(other)),
+    };
+
+    let final_title = truncate_chars_with_ellipsis(&raw_title, MAX_AUTO_WEB_TITLE_CHARS);
+    (!final_title.is_empty()).then_some(final_title)
 }
 
 /// 从 JSON-RPC `params._meta`（协议扩展元数据）无感嗅探网页会话 ID、工作沙箱路径与子代理标记。

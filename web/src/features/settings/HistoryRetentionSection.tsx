@@ -74,7 +74,7 @@ const CLEAR_CONFIRM_META: Record<
   },
   all: {
     title: "清空全部历史记录",
-    message: "确认清空全部非活跃历史会话、工具调用、后台任务及运行日志？置顶与活跃会话将保留，此操作不可撤销。",
+    message: "确认清空全部非活跃历史会话、工具调用、后台任务及服务日志？置顶与活跃会话将保留，此操作不可撤销。",
     toast: "已清空历史记录并回收空间",
   },
 };
@@ -276,7 +276,7 @@ export function HistoryRetentionSection({
         </SettingRow>
 
         <SettingRow
-          title="运行日志保留期"
+          title="服务日志保留期"
           desc="自动清理超期日志与输出缓存，超大 .log 自动截断保留尾部"
         >
           <Select

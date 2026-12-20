@@ -15,6 +15,53 @@ import {
 
 const UPSTREAM_PLACEHOLDER = ["ht", "tps://mcp.example.com/mcp"].join("");
 
+interface ExistingHeaderDraft {
+  key: string;
+  value: string;
+  deleted: boolean;
+}
+
+interface NewHeaderDraft {
+  key: string;
+  value: string;
+}
+
+function parsePatternList(raw: string): string[] {
+  return raw
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function resolveUpstreamStateBadge(u: UpstreamItem): {
+  tone: "success" | "warning" | "error" | "neutral";
+  label: string;
+} {
+  const st = (u.state ?? "").trim().toLowerCase();
+  if (!u.enabled || st === "disabled") {
+    return { tone: "neutral", label: "已停用" };
+  }
+  if (st === "open") {
+    return { tone: "error", label: u.error ? `熔断中：${u.error}` : "熔断中" };
+  }
+  if (st === "half-open") {
+    return { tone: "warning", label: u.error ? `半开探测：${u.error}` : "半开探测" };
+  }
+  if (st === "ready") {
+    return { tone: "success", label: "健康" };
+  }
+  if (st === "idle") {
+    return {
+      tone: u.error ? "error" : "neutral",
+      label: u.error ? `待命：${u.error}` : "待命",
+    };
+  }
+  return {
+    tone: u.error ? "error" : "success",
+    label: u.error || st || "健康",
+  };
+}
+
 export function UpstreamsSection({
   upstreams,
   setUpstreams,
@@ -25,12 +72,109 @@ export function UpstreamsSection({
   const toast = useToast();
   const [refreshingUpstreams, setRefreshingUpstreams] = useState(false);
   const [togglingUpstreamIds, setTogglingUpstreamIds] = useState<Record<string, boolean>>({});
+  const [deletingUpstreamIds, setDeletingUpstreamIds] = useState<Record<string, boolean>>({});
   const [upModal, setUpModal] = useState(false);
   const [upId, setUpId] = useState("");
   const [upUrl, setUpUrl] = useState("");
   const [upPrefix, setUpPrefix] = useState("");
   const [upNoPrefix, setUpNoPrefix] = useState(false);
   const [creatingUpstream, setCreatingUpstream] = useState(false);
+
+  const [editTarget, setEditTarget] = useState<UpstreamItem | null>(null);
+  const [editUrl, setEditUrl] = useState("");
+  const [editUrlOriginal, setEditUrlOriginal] = useState("");
+  const [editPrefix, setEditPrefix] = useState("");
+  const [editNoPrefix, setEditNoPrefix] = useState(false);
+  const [editTimeoutMs, setEditTimeoutMs] = useState("");
+  const [editAllow, setEditAllow] = useState("");
+  const [editDeny, setEditDeny] = useState("");
+  const [editDescriptionHint, setEditDescriptionHint] = useState("");
+  const [editExistingHeaders, setEditExistingHeaders] = useState<ExistingHeaderDraft[]>([]);
+  const [editNewHeaders, setEditNewHeaders] = useState<NewHeaderDraft[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const openEditModal = (u: UpstreamItem) => {
+    setEditTarget(u);
+    setEditUrl(u.url);
+    setEditUrlOriginal(u.url);
+    const isNoPrefix = u.prefix === "";
+    setEditNoPrefix(isNoPrefix);
+    setEditPrefix(!isNoPrefix && u.prefix && u.prefix !== u.id ? u.prefix : "");
+    setEditTimeoutMs(typeof u.timeoutMs === "number" ? String(u.timeoutMs) : "");
+    setEditAllow((u.allow ?? []).join(", "));
+    setEditDeny((u.deny ?? []).join(", "));
+    setEditDescriptionHint(u.descriptionHint ?? "");
+    setEditExistingHeaders(
+      (u.headerKeys ?? []).map((key) => ({ key, value: "", deleted: false }))
+    );
+    setEditNewHeaders([]);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editTarget || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const payload: Record<string, unknown> = { id: editTarget.id };
+      const trimmedUrl = editUrl.trim();
+      if (trimmedUrl && trimmedUrl !== editUrlOriginal) {
+        payload.url = trimmedUrl;
+      }
+      payload.prefix = editNoPrefix ? "" : editPrefix.trim() || null;
+
+      const timeoutTrim = editTimeoutMs.trim();
+      if (!timeoutTrim) {
+        payload.timeoutMs = null;
+      } else {
+        const parsed = Number(timeoutTrim);
+        if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 500) {
+          toast("超时时间必须为不小于 500 的整数毫秒", "error");
+          setSavingEdit(false);
+          return;
+        }
+        payload.timeoutMs = parsed;
+      }
+
+      const allowList = parsePatternList(editAllow);
+      payload.allow = allowList.length > 0 ? allowList : null;
+
+      const denyList = parsePatternList(editDeny);
+      payload.deny = denyList.length > 0 ? denyList : null;
+
+      payload.descriptionHint = editDescriptionHint.trim() || null;
+
+      const headersPatch: Record<string, string | null> = {};
+      for (const h of editExistingHeaders) {
+        if (h.deleted) {
+          headersPatch[h.key] = null;
+        } else if (h.value.trim()) {
+          headersPatch[h.key] = h.value.trim();
+        }
+      }
+      for (const h of editNewHeaders) {
+        const k = h.key.trim();
+        const v = h.value.trim();
+        if (!k) continue;
+        if (!v) {
+          toast(`新增请求头 ${k} 的值不能为空`, "error");
+          setSavingEdit(false);
+          return;
+        }
+        headersPatch[k] = v;
+      }
+      if (Object.keys(headersPatch).length > 0) {
+        payload.headers = headersPatch;
+      }
+
+      const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/update", payload);
+      setUpstreams(res.upstreams ?? res.servers ?? []);
+      setEditTarget(null);
+      toast(`已更新上游 ${editTarget.id}`, "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const handleCreateUpstream = async () => {
     if (creatingUpstream) return;
@@ -83,12 +227,20 @@ export function UpstreamsSection({
   };
 
   const handleDeleteUpstream = async (id: string) => {
+    if (deletingUpstreamIds[id]) return;
+    setDeletingUpstreamIds((prev) => ({ ...prev, [id]: true }));
     try {
       const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/delete", { id });
       setUpstreams(res.upstreams ?? res.servers ?? []);
       toast(`已删除上游 ${id}`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setDeletingUpstreamIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -153,44 +305,52 @@ export function UpstreamsSection({
                 </tr>
               </thead>
               <tbody>
-                {upstreams.map((u) => (
-                  <tr key={u.id} className={u.enabled ? "" : "is-muted"}>
-                    <td>
-                      <span className="nx-strong">{u.id}</span>
-                    </td>
-                    <td>
-                      <StatusIndicator
-                        tone={u.enabled ? (u.error ? "error" : "success") : "neutral"}
-                        label={u.enabled ? (u.error ? u.error : "已连接") : "已停用"}
-                      />
-                    </td>
-                    <td>
-                      <Badge>{u.toolCount ?? 0} 个</Badge>
-                    </td>
-                    <td>
-                      <CodeTag title={u.url}>{u.url}</CodeTag>
-                    </td>
-                    <td className="is-right">
-                      <div className="st-table-actions" style={{ gap: 10 }}>
-                        <Switch
-                          checked={u.enabled}
-                          busy={Boolean(togglingUpstreamIds[u.id])}
-                          onChange={(v) => void handleToggleUpstream(u.id, v)}
-                          label={`切换 ${u.id}`}
-                        />
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="nx-btn--hover-danger"
-                          title={`删除上游 ${u.id}`}
-                          onClick={() => void handleDeleteUpstream(u.id)}
-                        >
-                          <IconTrash size={14} />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {upstreams.map((u) => {
+                  const stateMeta = resolveUpstreamStateBadge(u);
+                  return (
+                    <tr key={u.id} className={u.enabled ? "" : "is-muted"}>
+                      <td>
+                        <span className="nx-strong">{u.id}</span>
+                      </td>
+                      <td>
+                        <StatusIndicator tone={stateMeta.tone} label={stateMeta.label} />
+                      </td>
+                      <td>
+                        <Badge>{u.toolCount ?? 0} 个</Badge>
+                      </td>
+                      <td>
+                        <CodeTag title={u.url}>{u.url}</CodeTag>
+                      </td>
+                      <td className="is-right">
+                        <div className="st-table-actions" style={{ gap: 10 }}>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => openEditModal(u)}
+                          >
+                            编辑
+                          </Button>
+                          <Switch
+                            checked={u.enabled}
+                            busy={Boolean(togglingUpstreamIds[u.id])}
+                            onChange={(v) => void handleToggleUpstream(u.id, v)}
+                            label={`切换 ${u.id}`}
+                          />
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="nx-btn--hover-danger"
+                            title={`删除上游 ${u.id}`}
+                            disabled={Boolean(deletingUpstreamIds[u.id])}
+                            onClick={() => void handleDeleteUpstream(u.id)}
+                          >
+                            <IconTrash size={14} />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -275,6 +435,228 @@ export function UpstreamsSection({
               </span>
             </div>
           </div>
+          <button type="submit" hidden aria-hidden="true" />
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(editTarget)}
+        width={540}
+        title={editTarget ? `编辑上游 MCP · ${editTarget.id}` : "编辑上游 MCP"}
+        onClose={() => setEditTarget(null)}
+        footer={
+          <>
+            <Button size="sm" onClick={() => setEditTarget(null)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={savingEdit}
+              onClick={() => void handleSaveEdit()}
+            >
+              {savingEdit ? "保存中…" : "保存"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSaveEdit();
+          }}
+        >
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-url">
+              端点 URL（未修改时保留原配置）
+            </label>
+            <TextInput
+              id="up-edit-url"
+              size="sm"
+              mono
+              value={editUrl}
+              onChange={setEditUrl}
+              placeholder={UPSTREAM_PLACEHOLDER}
+            />
+          </div>
+
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-prefix">
+              工具名前缀（留空恢复默认使用上游 ID）
+            </label>
+            <TextInput
+              id="up-edit-prefix"
+              size="sm"
+              mono
+              disabled={editNoPrefix}
+              value={editNoPrefix ? "" : editPrefix}
+              onChange={setEditPrefix}
+              placeholder={editNoPrefix ? "已启用显式免前缀（不加前缀）" : "留空则默认使用上游 ID"}
+            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
+              <Switch
+                checked={editNoPrefix}
+                onChange={setEditNoPrefix}
+                label="显式免前缀"
+              />
+              <span className="nx-muted" style={{ fontSize: 12 }}>
+                显式免前缀（直接暴露上游原始工具名，仍自动避让内置工具）
+              </span>
+            </div>
+          </div>
+
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-timeout">
+              调用超时（毫秒，不小于 500，留空使用默认值）
+            </label>
+            <TextInput
+              id="up-edit-timeout"
+              size="sm"
+              mono
+              value={editTimeoutMs}
+              onChange={setEditTimeoutMs}
+              placeholder="例如 30000"
+            />
+          </div>
+
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-allow">
+              工具白名单 allow（逗号分隔，支持通配符，留空不限制）
+            </label>
+            <TextInput
+              id="up-edit-allow"
+              size="sm"
+              mono
+              value={editAllow}
+              onChange={setEditAllow}
+              placeholder="例如 search_*, get_issue"
+            />
+          </div>
+
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-deny">
+              工具黑名单 deny（逗号分隔，支持通配符，留空不屏蔽）
+            </label>
+            <TextInput
+              id="up-edit-deny"
+              size="sm"
+              mono
+              value={editDeny}
+              onChange={setEditDeny}
+              placeholder="例如 delete_*, force_*"
+            />
+          </div>
+
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="up-edit-desc">
+              描述提示 descriptionHint（可选，附加到该上游工具说明）
+            </label>
+            <TextInput
+              id="up-edit-desc"
+              size="sm"
+              value={editDescriptionHint}
+              onChange={setEditDescriptionHint}
+              placeholder="例如 GitHub 生产仓库只读查询"
+            />
+          </div>
+
+          <div className="nx-field">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+              <label className="nx-field-label" style={{ marginBottom: 0 }}>
+                自定义请求头 headers（仅显示键名，不回显密文；留空保留原值）
+              </label>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setEditNewHeaders((prev) => [...prev, { key: "", value: "" }])}
+              >
+                <IconPlus size={12} />
+                添加请求头
+              </Button>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {editExistingHeaders.map((h, idx) => (
+                <div
+                  key={h.key}
+                  style={{ display: "flex", alignItems: "center", gap: 8, opacity: h.deleted ? 0.55 : 1 }}
+                >
+                  <CodeTag>{h.key}</CodeTag>
+                  <div style={{ flex: 1 }}>
+                    <TextInput
+                      size="sm"
+                      mono
+                      disabled={h.deleted}
+                      value={h.value}
+                      onChange={(val) =>
+                        setEditExistingHeaders((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                        )
+                      }
+                      placeholder={h.deleted ? "保存后将删除此请求头" : "留空保留原值，输入新值覆盖"}
+                    />
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className={h.deleted ? "" : "nx-btn--hover-danger"}
+                    onClick={() =>
+                      setEditExistingHeaders((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, deleted: !item.deleted } : item))
+                      )
+                    }
+                  >
+                    {h.deleted ? "撤销删除" : "删除"}
+                  </Button>
+                </div>
+              ))}
+              {editNewHeaders.map((h, idx) => (
+                <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ width: 150 }}>
+                    <TextInput
+                      size="sm"
+                      mono
+                      value={h.key}
+                      onChange={(val) =>
+                        setEditNewHeaders((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, key: val } : item))
+                        )
+                      }
+                      placeholder="Header 键名"
+                    />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <TextInput
+                      size="sm"
+                      mono
+                      value={h.value}
+                      onChange={(val) =>
+                        setEditNewHeaders((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                        )
+                      }
+                      placeholder="Header 值"
+                    />
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="nx-btn--hover-danger"
+                    onClick={() =>
+                      setEditNewHeaders((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    移除
+                  </Button>
+                </div>
+              ))}
+              {editExistingHeaders.length === 0 && editNewHeaders.length === 0 && (
+                <span className="nx-muted" style={{ fontSize: 12 }}>
+                  当前未配置自定义请求头
+                </span>
+              )}
+            </div>
+          </div>
+
           <button type="submit" hidden aria-hidden="true" />
         </form>
       </Modal>

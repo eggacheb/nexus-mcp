@@ -10,6 +10,8 @@ import {
 export interface ApprovalAttentionController {
   pending: PendingApprovalItem[];
   activeGrants: number;
+  approvalsOk: boolean;
+  approvalsError: string | null;
   minimized: boolean;
   setMinimized: (v: boolean) => void;
   decidingId: string | null;
@@ -33,6 +35,8 @@ export function useApprovalAttention({
 }): ApprovalAttentionController {
   const [pending, setPending] = useState<PendingApprovalItem[]>([]);
   const [activeGrants, setActiveGrants] = useState(0);
+  const [approvalsOk, setApprovalsOk] = useState(false);
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
   const [minimized, setMinimized] = useState(false);
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -60,6 +64,8 @@ export function useApprovalAttention({
       const nextPending = snap.pending ?? [];
       setPending(nextPending);
       setActiveGrants(snap.activeGrants ?? 0);
+      setApprovalsOk(true);
+      setApprovalsError(null);
       setNowMs(Date.now());
 
       if (nextPending.length === 0) {
@@ -95,8 +101,9 @@ export function useApprovalAttention({
           }
         }
       }
-    } catch {
-      // ignore transient network glitches
+    } catch (err) {
+      setApprovalsOk(false);
+      setApprovalsError(err instanceof Error ? err.message : String(err || "连接失败"));
     }
   }, []);
 
@@ -142,7 +149,7 @@ export function useApprovalAttention({
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
       tick += 1;
-      const base = savedTitleRef.current || "Nexus MCP 控制台";
+      const base = savedTitleRef.current || "Nexus MCP 面板";
       document.title =
         tick % 8 < 4
           ? `【待授权 · ${pending.length}】${base}`
@@ -189,6 +196,8 @@ export function useApprovalAttention({
   return {
     pending,
     activeGrants,
+    approvalsOk,
+    approvalsError,
     minimized,
     setMinimized,
     decidingId,

@@ -19,8 +19,14 @@ import {
   Collapse,
   PageHead,
   StatusIndicator,
+  TextInput,
   useToast,
 } from "../components/ui";
+import {
+  DEFAULT_CONNECTOR_MENTION,
+  loadConnectorMention,
+  saveConnectorMention,
+} from "../lib/connectorMention.mjs";
 import { WorkspaceTargetPicker } from "../features/workspace/WorkspaceTargetPicker";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -114,6 +120,10 @@ export function NewChatPage({
 }: NewChatPageProps) {
   const [activePreset, setActivePreset] = useState<string | null>(null);
   const [taskText, setTaskText] = useState("");
+  const [connectorMentionInput, setConnectorMentionInput] = useState<string>(() => {
+    const saved = loadConnectorMention();
+    return saved === DEFAULT_CONNECTOR_MENTION ? "" : saved;
+  });
   const [showRawPrompt, setShowRawPrompt] = useState(false);
   const [copied, setCopied] = useState(false);
   const [creds, setCreds] = useState<CredentialsPayload | null>(null);
@@ -139,8 +149,8 @@ export function NewChatPage({
   }, [selectedProject?.id, composeTargetId]);
 
   const basePrompt = selectedProject
-    ? buildNewProjectChatPrompt(selectedProject)
-    : buildNewDefaultChatPrompt();
+    ? buildNewProjectChatPrompt(selectedProject, connectorMentionInput)
+    : buildNewDefaultChatPrompt(connectorMentionInput);
   const fullPrompt = taskText.trim() ? `${basePrompt}${taskText.trim()}` : basePrompt;
 
   const currentDir = formatPath(selectedProject ? selectedProject.path : defaultRoot);
@@ -158,7 +168,7 @@ export function NewChatPage({
     ? `新建会话 · ${projectDisplayName(selectedProject)}`
     : composeTargetId === DEFAULT_WORKSPACE_ID
       ? "新建会话 · 默认工作区"
-      : "新聊天";
+      : "新建会话";
 
   const triggerCopy = async (toastMsg = "已复制对话启动指令") => {
     const res = await onCopyText(fullPrompt, toastMsg);
@@ -277,6 +287,32 @@ export function NewChatPage({
                 <span>{showRawPrompt ? "收起指令" : "预览指令"}</span>
                 <IconChevronDown size={13} />
               </button>
+            </div>
+
+            <div
+              className="nx-row"
+              style={{
+                padding: "8px 14px",
+                borderBottom: "1px solid var(--nx-border)",
+                gap: 8,
+                alignItems: "center",
+              }}
+            >
+              <span className="nx-muted" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
+                连接器名称
+              </span>
+              <div style={{ flex: 1, maxWidth: 280 }}>
+                <TextInput
+                  size="sm"
+                  value={connectorMentionInput}
+                  onChange={(val) => {
+                    setConnectorMentionInput(val);
+                    saveConnectorMention(undefined, val);
+                    if (copied) setCopied(false);
+                  }}
+                  placeholder={`默认 ${DEFAULT_CONNECTOR_MENTION}（清空回退默认）`}
+                />
+              </div>
             </div>
 
             <textarea

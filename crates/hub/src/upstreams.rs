@@ -113,6 +113,15 @@ pub struct UpstreamItemView {
     pub tool_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub header_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,6 +354,12 @@ impl UpstreamManager {
                 )
             };
 
+            let header_keys = ucfg
+                .headers
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+
             items.push(UpstreamItemView {
                 id: id.clone(),
                 url: mask_upstream_url(&ucfg.url),
@@ -354,6 +369,11 @@ impl UpstreamManager {
                 state: state_lbl,
                 tool_count: count,
                 error: err,
+                header_keys,
+                timeout_ms: ucfg.timeout_ms,
+                allow: ucfg.allow.clone(),
+                deny: ucfg.deny.clone(),
+                description_hint: ucfg.description_hint.clone(),
             });
         }
 

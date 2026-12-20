@@ -439,14 +439,26 @@ impl PanelDeps {
     }
 }
 
-pub async fn start_panel_server(mut deps: PanelDeps) -> Result<PanelHandle, String> {
-    let bind_addr = format!("{PANEL_LISTEN_HOST}:{}", deps.panel_port);
-    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
-        format!(
-            "面板端口 {} 绑定失败: {e}。改 config.json 的 panelPort 或关掉占用它的程序。",
-            deps.panel_port
-        )
-    })?;
+pub async fn start_panel_server(deps: PanelDeps) -> Result<PanelHandle, String> {
+    start_panel_server_with_listener(deps, None).await
+}
+
+pub(crate) async fn start_panel_server_with_listener(
+    mut deps: PanelDeps,
+    prebound: Option<TcpListener>,
+) -> Result<PanelHandle, String> {
+    let listener = match prebound {
+        Some(l) => l,
+        None => {
+            let bind_addr = format!("{PANEL_LISTEN_HOST}:{}", deps.panel_port);
+            TcpListener::bind(&bind_addr).await.map_err(|e| {
+                format!(
+                    "面板端口 {} 绑定失败: {e}。改 config.json 的 panelPort 或关掉占用它的程序。",
+                    deps.panel_port
+                )
+            })?
+        }
+    };
     let actual_port = listener
         .local_addr()
         .map(|a: SocketAddr| a.port())
@@ -573,11 +585,7 @@ pub async fn dispatch_panel_api_request(
                 return oauth_api::handle_oauth_route(deps, method, &pathname, &headers).await;
             }
 
-            if pathname == "/api/targets"
-                || pathname.starts_with("/api/targets/")
-                || pathname == "/api/allowed-paths"
-                || pathname.starts_with("/api/allowed-paths/")
-            {
+            if pathname == "/api/targets" || pathname.starts_with("/api/targets/") {
                 return targets_api::handle_targets_route(deps, method, &pathname, &headers, body)
                     .await;
             }

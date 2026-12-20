@@ -1,5 +1,6 @@
 import type React from "react";
 import type { ThemeMode } from "../../design/theme";
+import { DEFAULT_CONNECTOR_MENTION } from "../../lib/connectorMention.mjs";
 import type {
   StatusPayload,
   TargetItem,
@@ -7,7 +8,7 @@ import type {
 } from "../../lib/api";
 
 export const DEFAULT_WORKSPACE_ID = "__default__";
-export const DEFAULT_MENTION = "@Nexus Mcp";
+export const DEFAULT_MENTION = DEFAULT_CONNECTOR_MENTION;
 export const MAX_VISIBLE_CHILDREN = 5;
 export const SESSION_MERGE_GAP_MS = 30 * 60 * 1000;
 export const SUBAGENT_BURST_WINDOW_MS = 20 * 1000;

@@ -56,7 +56,7 @@ if [ -f "$git_dir/private-patterns" ]; then
 fi
 
 # GLOSSARY.md 禁用词静态检查（仅扫描本次暂存新增行，避免误伤历史注释）
-glossary_hits=$(git diff --cached -U0 -- crates src-tauri web/src README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|内置黑名单|桥接层|控制面板|网页版面板|托盘客户端|无界面版|纯后端|热重载|重启部署|原地覆盖|子 MCP|下游 MCP|公网直链|图床|内网穿透|固定隧道|试用隧道|万能令牌' || true)
+glossary_hits=$(git diff --cached -U0 -- crates src-tauri web/src README.md docs/guides docs/adr | grep -E '^\+[^+]' | grep -En '强杀|默认黑名单|内置黑名单|桥接层|控制面板|网页版面板|托盘客户端|无界面版|纯后端|热重载|重启部署|原地覆盖|子 MCP|下游 MCP|公网直链|图床|内网穿透|固定隧道|试用隧道|万能令牌|运行日志|授权弹窗|浏览器面板|默认工作目录' || true)
 if [ -n "$glossary_hits" ]; then
   echo "pre-commit: 暂存内容命中 GLOSSARY.md 禁用术语（请对照 GLOSSARY.md 改用标准术语）：" >&2
   printf '%s\n' "$glossary_hits" | sed 's/^/  /' >&2

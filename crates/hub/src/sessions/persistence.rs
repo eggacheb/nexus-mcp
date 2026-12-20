@@ -266,6 +266,7 @@ pub(super) fn load_persisted_json(
                 web_chat_id: opt_str("webChatId", MAX_WEB_CHAT_ID_CHARS),
                 web_url,
                 web_title: opt_str("webTitle", MAX_WEB_TITLE_CHARS),
+                web_title_auto: obj.get("webTitleAuto").and_then(Value::as_bool),
                 agent_role: opt_str("agentRole", MAX_AGENT_ROLE_CHARS),
                 is_subagent: obj.get("isSubagent").and_then(Value::as_bool),
                 parent_session_id: opt_str("parentSessionId", MAX_PARENT_SID_CHARS)

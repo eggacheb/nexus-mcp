@@ -3,15 +3,14 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use nexus_executor::PathGrant;
 use serde_json::{Value, json};
 
 use crate::config::{TargetConfig, save_config_to_path, validate_target_id};
 
 use super::PanelDeps;
 use super::guards::{
-    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json, path_cmp_key,
-    reject_if_remote, validate_safe_directory_path,
+    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json, reject_if_remote,
+    validate_safe_directory_path,
 };
 
 pub(super) async fn handle_targets_route(
@@ -21,7 +20,7 @@ pub(super) async fn handle_targets_route(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    // 10. 工作目标（Targets）与临时外部授权目录（Allowed Paths）
+    // 10. 工作目标（Targets）
     if method == Method::GET && pathname == "/api/targets" {
         let cfg = deps.config.read().await;
         let targets: Vec<TargetConfig> = cfg.targets.values().cloned().collect();
@@ -244,114 +243,6 @@ pub(super) async fn handle_targets_route(
                 "defaultRoot": default_root,
                 "requireTargetBinding": req_bind,
             }),
-        );
-    }
-
-    if method == Method::GET && pathname == "/api/allowed-paths" {
-        let cfg = deps.config.read().await;
-        return panel_json(StatusCode::OK, &json!({ "allowedPaths": cfg.allowed_paths }));
-    }
-
-    if method == Method::POST && pathname == "/api/allowed-paths" {
-        if let Err(r) = reject_if_remote("新增外部授权目录") {
-            return r;
-        }
-        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
-            Ok(m) => m,
-            Err(r) => return r,
-        };
-        let raw_path = body_map
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let norm_path = match validate_safe_directory_path(raw_path, true) {
-            Ok(c) => c,
-            Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
-        };
-        let readonly = body_map
-            .get("readonly")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let label = body_map
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let target_key = path_cmp_key(&norm_path);
-
-        let allowed_paths = {
-            let _lock = deps.config_write_lock.lock().await;
-            let mut cfg = deps.config.write().await;
-            cfg.allowed_paths
-                .retain(|item| path_cmp_key(&item.path) != target_key);
-            cfg.allowed_paths.push(PathGrant {
-                path: norm_path,
-                readonly,
-                label,
-            });
-            if let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
-                return panel_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": format!("保存配置失败: {e}") }),
-                );
-            }
-            cfg.allowed_paths.clone()
-        };
-        deps.logs
-            .info("panel.allowed_path_add", &[("readonly", json!(readonly))]);
-        return panel_json(
-            StatusCode::OK,
-            &json!({ "ok": true, "allowedPaths": allowed_paths }),
-        );
-    }
-
-    if method == Method::POST && pathname == "/api/allowed-paths/remove" {
-        if let Err(r) = reject_if_remote("移除外部授权目录") {
-            return r;
-        }
-        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
-            Ok(m) => m,
-            Err(r) => return r,
-        };
-        let raw_path = body_map
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if raw_path.is_empty() {
-            return panel_json(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": "请提供要移除的目录 path" }),
-            );
-        }
-        let target_key = path_cmp_key(raw_path);
-        let (removed, allowed_paths) = {
-            let _lock = deps.config_write_lock.lock().await;
-            let mut cfg = deps.config.write().await;
-            let before = cfg.allowed_paths.len();
-            cfg.allowed_paths
-                .retain(|item| path_cmp_key(&item.path) != target_key);
-            let changed = cfg.allowed_paths.len() != before;
-            if changed && let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
-                return panel_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": format!("保存配置失败: {e}") }),
-                );
-            }
-            (changed, cfg.allowed_paths.clone())
-        };
-        if !removed {
-            return panel_json(
-                StatusCode::NOT_FOUND,
-                &json!({ "error": format!("未找到授权目录: {raw_path}") }),
-            );
-        }
-        deps.logs.info("panel.allowed_path_remove", &[]);
-        return panel_json(
-            StatusCode::OK,
-            &json!({ "ok": true, "allowedPaths": allowed_paths }),
         );
     }
 

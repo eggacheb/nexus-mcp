@@ -127,7 +127,7 @@ export function WorkspaceModals({
         }
         return;
       }
-      const res = await apiPost<{ path?: string; cancelled?: boolean }>("/api/browse", {
+      const res = await apiPost<{ path?: string }>("/api/browse", {
         path: initialPath,
         title: "选择工作区目录",
       });
@@ -194,7 +194,7 @@ export function WorkspaceModals({
         >
           <div className="nx-field">
             <label className="nx-field-label" htmlFor="web-link-url-input">
-              网页对话地址（支持 Gemini / ChatGPT / Claude 或任意网页会话链接）
+              网页会话地址（支持 Gemini / ChatGPT / Claude 或任意网页会话链接）
             </label>
             <TextInput
               id="web-link-url-input"

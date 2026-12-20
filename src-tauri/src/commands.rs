@@ -1,4 +1,4 @@
-//! Tauri 2 命令层：提供双模 API 转发（本地回环 / 远程 HTTP(S)）、连接模式切换与测试、窗口置顶显隐及待授权弹窗收起能力。
+//! Tauri 2 命令层：提供双模 API 转发（本地回环 / 远程 HTTP(S)）、连接模式切换与测试、窗口置顶显隐及审批小窗收起能力。
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,7 @@ pub async fn panel_api_request(
         MAIN_LABEL => {}
         APPROVAL_LABEL => {
             if !is_approval_window_allowed_path(&normalized_path) {
-                return Err("授权弹窗仅允许访问 /api/approvals 与 /api/status".to_string());
+                return Err("审批小窗仅允许访问 /api/approvals 与 /api/status".to_string());
             }
         }
         _ => return Err("未授权的窗口来源".to_string()),

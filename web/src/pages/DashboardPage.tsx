@@ -224,7 +224,7 @@ export function DashboardPage({
               </KvRow>
 
               <KvRow
-                label="默认工作目录"
+                label="沙箱根"
                 actions={
                   effectiveRoot ? (
                     <CopyButton size="xs" text={effectiveRoot} label="复制" />

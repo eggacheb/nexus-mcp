@@ -1,6 +1,6 @@
 #!/bin/sh
-# 推送前跑全量检查（build + vitest + cargo test + smoke，约 50-60 秒）。
-# 环境坏了（比如 Node 升级弄坏 vitest 默认池）最早在这里暴露，别用 --no-verify 绕过。
+# 推送前跑全量检查（build:web + lint:rs + lint:rs:macos + test:rs + node --test，约 1-2 分钟）。
+# 任何构建、静态检查或测试回归最早在这里暴露，别用 --no-verify 绕过。
 # 若当前工作区干净且 HEAD 与刚通过的 npm run check 印记一致，跳过重复执行。
 
 unset MSYS_NO_PATHCONV

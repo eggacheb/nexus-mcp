@@ -61,7 +61,7 @@ export function WorkspacePage({
   }, []);
 
   const actions = useWorkspaceActions({
-    isRemoteMode: Boolean(status?.remoteAdminMode),
+    isRemoteMode: !status || Boolean(status.remoteAdminMode),
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate: bumpHistoryRefresh, toast,
   });
@@ -241,6 +241,7 @@ export function WorkspacePage({
       <WorkspaceContextMenu
         ctxMenu={ctxMenu} onClose={() => setCtxMenu(null)} defaultRoot={defaultRoot}
         targetMap={derived.targetMap} focusActive={focusActive} setFocusActive={setFocusActive}
+        remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
         isSessionPinned={actions.isSessionPinned}
         resolveSessionWorkspacePath={derived.resolveSessionWorkspacePath}
         onCopyText={(txt, msg) => void actions.copyText(txt, msg)} openNewChatView={openNewChatView}

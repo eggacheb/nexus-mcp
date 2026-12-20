@@ -81,7 +81,7 @@ pub struct CommandPolicySpec {
     /// 是否启用内置删除/破坏性命令（rm / del / Remove-Item / git reset --hard 等）弹窗授权拦截（默认 true）
     #[serde(default = "default_true")]
     pub builtin_ask_enabled: bool,
-    /// 客户端授权弹窗等待超时秒数（默认 120 秒，范围 15..=600）
+    /// 审批小窗等待超时秒数（默认 120 秒，范围 15..=600）
     #[serde(default = "default_approval_timeout_sec")]
     pub approval_timeout_sec: u64,
 }
@@ -472,7 +472,7 @@ fn ask_unapproved_message(command: &str, rule: &str, reason: &str) -> String {
         "命令需客户端授权确认但未获批准: {safe_cmd}\n\
          命中规则: {rule}\n\
          原因: {safe_reason}\n\
-         提示: 请通过 Nexus MCP 客户端授权弹窗确认放行，或改用非破坏性替代方案。"
+         提示: 请通过 Nexus MCP 桌面端审批小窗确认放行，或改用非破坏性替代方案。"
     )
 }
 

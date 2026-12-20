@@ -27,12 +27,8 @@
     "core:window:allow-is-always-on-top",
     "core:window:allow-is-maximized",
     "core:window:allow-set-background-color",
-    "core:window:allow-request-user-attention",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "core:event:allow-emit",
-    "dialog:default",
-    "opener:allow-reveal-item-in-dir",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

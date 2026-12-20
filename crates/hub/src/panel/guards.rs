@@ -67,7 +67,7 @@ fn strip_windows_verbatim_prefix(raw: &str) -> String {
     norm
 }
 
-/// 供 `POST /api/root`、`POST /api/allowed-paths`、本机 `POST /api/targets` 与节点 `grants`
+/// 供 `POST /api/root`、本机 `POST /api/targets` 与节点 `grants`
 /// 共用的目录路径安全校验：拒绝设备路径、盘符/文件系统根目录与系统关键目录；
 /// `must_exist_locally == true` 时进一步要求目录真实存在并执行 `canonicalize`。
 pub(super) fn validate_safe_directory_path(
@@ -451,18 +451,4 @@ pub(super) fn get_query_param<'a>(params: &'a [(String, String)], key: &str) -> 
         .iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
-}
-
-pub(super) fn path_cmp_key(p: &str) -> String {
-    let norm = p.replace('\\', "/");
-    let trimmed = if norm.len() > 1 {
-        norm.trim_end_matches('/')
-    } else {
-        norm.as_str()
-    };
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
 }

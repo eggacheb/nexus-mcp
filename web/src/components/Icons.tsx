@@ -297,7 +297,7 @@ export const IconStop = ({ size = 15, className }: IconProps) => (
   </svg>
 );
 
-/* ---------------- Rounded Sidebar Quick-Nav Icons (新聊天 / 仪表盘 / 系统设置齿轮) ---------------- */
+/* ---------------- Rounded Sidebar Quick-Nav Icons (新建会话 / 面板概览 / 系统设置齿轮) ---------------- */
 
 export const IconNavNewChat = ({ size = 17, className }: IconProps) => (
   <svg {...base(size, className)}>

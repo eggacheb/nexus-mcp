@@ -62,6 +62,7 @@ export interface SidebarSessionTreeProps {
   openCreateProject: () => void;
   openContextMenu: (e: React.MouseEvent, menu: NonNullable<ContextMenuState>) => void;
   openAnchorMenu: (e: React.MouseEvent<HTMLButtonElement>, menu: NonNullable<ContextMenuState>) => void;
+  remoteAdminMode?: boolean;
   busySid: string | null;
   onArchiveSession: (s: LogicalSession) => Promise<void>;
   pruning?: boolean;
@@ -74,7 +75,7 @@ export function SidebarSessionTree({
   defaultRoot, activeLogicalCount, focusActive, onToggleFocusActive,
   showSearch, onToggleSearch, search, setSearch, bgJobs, toolCalls, nowTick, ctxMenu,
   resolveSessionTitle, isSessionPinned, openNewChatView, openCreateProject,
-  openContextMenu, openAnchorMenu, busySid, onArchiveSession, pruning = false,
+  openContextMenu, openAnchorMenu, remoteAdminMode = false, busySid, onArchiveSession, pruning = false,
 }: SidebarSessionTreeProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [expandedAllFolders, setExpandedAllFolders] = useState<Record<string, boolean>>({});
@@ -508,14 +509,16 @@ export function SidebarSessionTree({
             >
               <IconSearch size={13} />
             </button>
-            <button
-              type="button"
-              className="ws-section__add"
-              title="新建工作项目"
-              onClick={openCreateProject}
-            >
-              <IconPlus size={14} />
-            </button>
+            {!remoteAdminMode && (
+              <button
+                type="button"
+                className="ws-section__add"
+                title="新建工作项目"
+                onClick={openCreateProject}
+              >
+                <IconPlus size={14} />
+              </button>
+            )}
           </div>
         </div>
 

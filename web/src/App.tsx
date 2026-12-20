@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { resolveTheme, useTheme } from "./design/theme";
 import type { ThemeMode, ThemeTransitionOrigin } from "./design/theme";
 import { apiGet, apiPost } from "./lib/api";
@@ -6,6 +6,7 @@ import type { StatusPayload } from "./lib/api";
 import {
   isApprovalWindowMode,
   listenDesktopConnectionChanged,
+  listenServerHotswapped,
   useTauriWindowChrome,
 } from "./lib/tauriDesktop";
 import { DesktopResizeHandles } from "./components/desktop/DesktopResizeHandles";
@@ -20,6 +21,7 @@ function Shell() {
   const desktopChrome = useTauriWindowChrome();
   const approvalMode = isApprovalWindowMode();
   const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [statusOk, setStatusOk] = useState(false);
   const [svcBusy, setSvcBusy] = useState(false);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
 
@@ -31,11 +33,17 @@ function Shell() {
   }, [syncBackgroundTheme, resolved]);
 
   const isRemoteDesktop = desktopChrome?.mode === "remote";
+  const statusSeqRef = useRef(0);
   const loadStatus = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
     try {
       const data = await apiGet<StatusPayload>("/api/status");
+      if (seq !== statusSeqRef.current) return;
       setStatus(data);
+      setStatusOk(true);
     } catch {
+      if (seq !== statusSeqRef.current) return;
+      setStatusOk(false);
       if (isRemoteDesktop) {
         setStatus(null);
       }
@@ -44,21 +52,34 @@ function Shell() {
 
   useEffect(() => {
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
+    let unlistenConn: (() => void) | undefined;
+    let unlistenSwap: (() => void) | undefined;
     void listenDesktopConnectionChanged(() => {
       if (cancelled) return;
       setStatus(null);
+      setStatusOk(false);
       setConnectionEpoch((n) => n + 1);
       void loadStatus();
     })
       .then((un) => {
         if (cancelled) un();
-        else unlisten = un;
+        else unlistenConn = un;
+      })
+      .catch(() => {});
+    void listenServerHotswapped(() => {
+      if (cancelled) return;
+      setConnectionEpoch((n) => n + 1);
+      void loadStatus();
+    })
+      .then((un) => {
+        if (cancelled) un();
+        else unlistenSwap = un;
       })
       .catch(() => {});
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenConn?.();
+      unlistenSwap?.();
     };
   }, [loadStatus]);
 
@@ -121,6 +142,7 @@ function Shell() {
       <DesktopApprovalWindow
         chrome={desktopChrome}
         status={status}
+        statusOk={statusOk}
         resolvedTheme={resolved}
         onRefreshStatus={() => void loadStatus()}
       />

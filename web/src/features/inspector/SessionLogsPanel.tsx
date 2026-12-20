@@ -16,7 +16,7 @@ export function SessionLogsPanel({
   onWheel,
 }: SessionLogsPanelProps) {
   if (rows.length === 0) {
-    return <div className="ws-term-empty">暂无匹配的运行日志记录。</div>;
+    return <div className="ws-term-empty">暂无匹配的服务日志记录。</div>;
   }
 
   return (

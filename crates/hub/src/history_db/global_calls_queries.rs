@@ -374,6 +374,7 @@ fn resolve_attributions_on_conn(
                     web_chat_id: srow.meta.web_chat_id.clone().or(bmeta.web_chat_id),
                     web_url: srow.meta.web_url.clone().or(bmeta.web_url),
                     web_title: srow.meta.web_title.clone().or(bmeta.web_title),
+                    web_title_auto: srow.meta.web_title_auto.or(bmeta.web_title_auto),
                     agent_role: srow.meta.agent_role.clone().or(bmeta.agent_role),
                     is_subagent: srow.meta.is_subagent.or(bmeta.is_subagent),
                     parent_session_id: srow.meta.parent_session_id.clone().or(bmeta.parent_session_id),

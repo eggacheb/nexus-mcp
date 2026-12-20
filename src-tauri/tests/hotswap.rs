@@ -20,12 +20,18 @@ fn tray_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nexus-mcp"))
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("绑定临时端口")
-        .local_addr()
-        .unwrap()
-        .port()
+fn reserve_distinct_port_pair() -> ((TcpListener, u16), (TcpListener, u16)) {
+    let mcp_hold = TcpListener::bind("127.0.0.1:0").expect("绑定临时 MCP 占位端口");
+    let mcp_port = mcp_hold.local_addr().unwrap().port();
+    let mut held = Vec::new();
+    loop {
+        let panel_hold = TcpListener::bind("127.0.0.1:0").expect("绑定临时面板占位端口");
+        let panel_port = panel_hold.local_addr().unwrap().port();
+        if panel_port != mcp_port {
+            return ((mcp_hold, mcp_port), (panel_hold, panel_port));
+        }
+        held.push(panel_hold);
+    }
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -167,8 +173,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
     let stage = dir.join("stage");
     fs::create_dir_all(&stage).unwrap();
 
-    let mcp_port = free_port();
-    let panel_port = free_port();
+    let ((mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let shutdown_log = dir.join("shutdown.log");
 
     // 预置用户敏感配置，换核与回滚全程必须字节级不变
@@ -203,7 +208,10 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
     let args_json =
         serde_json::to_string(&vec![runtime_server.to_string_lossy().to_string()]).unwrap();
 
+    drop((mcp_hold, panel_hold));
+
     let mut tray = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_NO_BROWSER", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
@@ -322,8 +330,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
 fn control_server_show_endpoint_returns_ok_with_valid_token() {
     let _lock = SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_temp_dir("nexus-tray-show");
-    let mcp_port = free_port();
-    let panel_port = free_port();
+    let ((mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let shutdown_log = dir.join("shutdown.log");
 
     let config_content =
@@ -346,7 +353,10 @@ fn control_server_show_endpoint_returns_ok_with_valid_token() {
     let args_json =
         serde_json::to_string(&vec![runtime_server.to_string_lossy().to_string()]).unwrap();
 
+    drop((mcp_hold, panel_hold));
+
     let mut tray = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_NO_BROWSER", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)

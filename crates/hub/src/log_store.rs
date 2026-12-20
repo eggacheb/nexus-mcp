@@ -121,7 +121,7 @@ impl LogStore {
 
     /// 绑定 SQLite `history.db` 并预热最近日志缓存；启用 SQLite 后停用冗余明文 `nexus-mcp.log` 双写并清理遗留明文日志。
     pub fn attach_history_db(&self, db: Arc<HistoryDb>, seed_logs: &[(LogLevel, String)]) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let sync_secrets = if let Ok(mut guard) = self.inner.lock() {
             if let Some(ref dir) = guard.log_dir {
                 let _ = fs::remove_file(dir.join("nexus-mcp.log"));
                 let _ = fs::remove_file(dir.join("nexus-mcp.1.log"));
@@ -143,7 +143,13 @@ impl LogStore {
                 }
                 guard.ring.push_back(e);
             }
-            guard.history_db = Some(db);
+            guard.history_db = Some(Arc::clone(&db));
+            Some(guard.effective_secrets())
+        } else {
+            None
+        };
+        if let Some(eff) = sync_secrets {
+            db.set_secrets(eff);
         }
     }
 
@@ -154,12 +160,21 @@ impl LogStore {
     }
 
     pub fn update_config(&self, threshold: LogLevel, secrets: Vec<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let sync_target = if let Ok(mut guard) = self.inner.lock() {
             guard.threshold = threshold;
             guard.secrets = secrets
                 .into_iter()
                 .filter(|s| !s.trim().is_empty())
                 .collect();
+            guard
+                .history_db
+                .clone()
+                .map(|db| (db, guard.effective_secrets()))
+        } else {
+            None
+        };
+        if let Some((db, eff)) = sync_target {
+            db.set_secrets(eff);
         }
     }
 
@@ -168,10 +183,19 @@ impl LogStore {
         if secret.trim().is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.inner.lock()
+        let sync_target = if let Ok(mut guard) = self.inner.lock()
             && !guard.pinned_secrets.iter().any(|s| s == &secret)
         {
             guard.pinned_secrets.push(secret);
+            guard
+                .history_db
+                .clone()
+                .map(|db| (db, guard.effective_secrets()))
+        } else {
+            None
+        };
+        if let Some((db, eff)) = sync_target {
+            db.set_secrets(eff);
         }
     }
 

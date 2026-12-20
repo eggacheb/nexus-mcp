@@ -18,7 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const SHORTCUT_NAME: &str = "nexus-mcp.lnk";
 pub const LAUNCH_AGENT_LABEL: &str = "com.nexus-mcp.tray";
 pub const LAUNCH_AGENT_PLIST: &str = "com.nexus-mcp.tray.plist";
-/// 开机自启附带静默参数，避免开机自动弹出浏览器面板
+/// 开机自启附带静默参数，避免开机自动弹出桌面端面板
 pub const AUTOSTART_ARGS: &str = "--minimized";
 
 fn xml_escape(input: &str) -> String {

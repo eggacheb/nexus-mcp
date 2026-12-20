@@ -340,7 +340,7 @@ export function SidebarRail({
             onClick={() => openNewChatView(null)}
           >
             <IconNavNewChat size={17} className="ws-row__icon" />
-            <span className="ws-row__text">新聊天</span>
+            <span className="ws-row__text">新建会话</span>
           </button>
 
           <button
@@ -383,7 +383,7 @@ export function SidebarRail({
             onClick={() => setMainView("dashboard")}
           >
             <IconNavDashboard size={17} className="ws-row__icon" />
-            <span className="ws-row__text">仪表盘</span>
+            <span className="ws-row__text">面板概览</span>
           </button>
 
           <button
@@ -429,6 +429,7 @@ export function SidebarRail({
             resolveSessionTitle={resolveSessionTitle} isSessionPinned={isSessionPinned}
             openNewChatView={openNewChatView} openCreateProject={openCreateProject}
             openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
+            remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
             busySid={busySid} onArchiveSession={onArchiveSession} pruning={pruning}
           />
         </div>
@@ -437,7 +438,7 @@ export function SidebarRail({
           <button
             type="button"
             className="uni-rail__status-btn"
-            title={isRemoteMode ? "点击前往系统设置调整远程连接" : "点击查看服务仪表盘"}
+            title={isRemoteMode ? "点击前往系统设置调整远程连接" : "点击查看面板概览"}
             onClick={() => {
               if (isRemoteMode) {
                 setSettingsTab("advanced");

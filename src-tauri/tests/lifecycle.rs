@@ -16,12 +16,18 @@ fn tray_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nexus-mcp"))
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("绑定临时端口")
-        .local_addr()
-        .unwrap()
-        .port()
+fn reserve_distinct_port_pair() -> ((TcpListener, u16), (TcpListener, u16)) {
+    let mcp_hold = TcpListener::bind("127.0.0.1:0").expect("绑定临时 MCP 占位端口");
+    let mcp_port = mcp_hold.local_addr().unwrap().port();
+    let mut held = Vec::new();
+    loop {
+        let panel_hold = TcpListener::bind("127.0.0.1:0").expect("绑定临时面板占位端口");
+        let panel_port = panel_hold.local_addr().unwrap().port();
+        if panel_port != mcp_port {
+            return ((mcp_hold, mcp_port), (panel_hold, panel_port));
+        }
+        held.push(panel_hold);
+    }
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -91,7 +97,7 @@ fn wait_until_dead(pid: u32, timeout: Duration) -> bool {
 fn single_instance_intercepts_second_launch_and_opens_panel() {
     let _lock = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_temp_dir("nexus-tray-mutex");
-    let panel_port = free_port();
+    let ((_mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let stub_script = dir.join("stub-server.cjs");
     fs::write(
         &stub_script,
@@ -126,18 +132,22 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
 
     let mutex_name = format!("Local\\nexus-tray-test-{}", std::process::id());
     let pid_file = dir.join("child.pid");
-    let open_url_log = dir.join("open-url.txt");
+    let show_signal_file = dir.join("show-signal.txt");
     let args_json = serde_json::to_string(&vec![stub_script.to_string_lossy().to_string()]).unwrap();
 
+    drop((_mcp_hold, panel_hold));
+
     let mut first = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
+        .env("NEXUS_TRAY_MCP_PORT", mcp_port.to_string())
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
         .env("NEXUS_TRAY_SERVER_BIN", "node")
         .env("NEXUS_TRAY_SERVER_ARGS", &args_json)
         .env("NEXUS_TRAY_WORKDIR", &dir)
         .env("NEXUS_TRAY_CHILD_PID_FILE", &pid_file)
-        .env("NEXUS_TRAY_NO_BROWSER", "1")
+        .env("NEXUS_TRAY_SHOW_SIGNAL_FILE", &show_signal_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -145,24 +155,28 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
         .expect("启动首个托盘实例");
 
     let _ = wait_for_file(&dir.join("ready.txt"), Duration::from_secs(6));
+    let _ = wait_for_file(
+        &dir.join(nexus_tray::hotswap::CONTROL_FILE_NAME),
+        Duration::from_secs(6),
+    );
     let child_pid: u32 = wait_for_file(&pid_file, Duration::from_secs(3))
         .trim()
         .parse()
         .unwrap();
     assert!(is_pid_alive(child_pid), "子进程应正在运行");
 
-    // 第二个实例应撞单实例锁，记录打开面板 URL 后立即退出
+    // 第二个实例应撞单实例锁，通过本地控制接口唤醒首个实例后立即退出
     let status = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
         .env("NEXUS_TRAY_WORKDIR", &dir)
-        .env("NEXUS_TRAY_OPEN_URL_LOG", &open_url_log)
         .status()
         .expect("启动第二个托盘实例");
     assert!(status.success());
-    let recorded = fs::read_to_string(&open_url_log).expect("应记录打开面板 URL");
-    assert_eq!(recorded.trim(), format!("http://127.0.0.1:{panel_port}"));
+    let recorded = wait_for_file(&show_signal_file, Duration::from_secs(3));
+    assert_eq!(recorded.trim(), "show");
 
     // 通知首个实例退出，验证走 /api/shutdown(includeTunnel: true) 优雅退出
     writeln!(first.stdin.as_mut().unwrap(), "quit").unwrap();
@@ -180,7 +194,7 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
 fn unresponsive_server_is_tree_killed_after_timeout_without_orphans() {
     let _lock = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_temp_dir("nexus-tray-kill");
-    let panel_port = free_port();
+    let ((_mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let grandchild_pid_file = dir.join("grandchild.pid");
     let stub_script = dir.join("hang-server.cjs");
     // 故意不监听 panel_port，并再派生一个孙进程，验证 Job Object 树杀兜底零孤儿
@@ -203,9 +217,13 @@ setInterval(() => {{}}, 1000);
     let pid_file = dir.join("child.pid");
     let args_json = serde_json::to_string(&vec![stub_script.to_string_lossy().to_string()]).unwrap();
 
+    drop((_mcp_hold, panel_hold));
+
     let mut tray = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
+        .env("NEXUS_TRAY_MCP_PORT", mcp_port.to_string())
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
         .env("NEXUS_TRAY_SHUTDOWN_TIMEOUT_MS", "400")
         .env("NEXUS_TRAY_SERVER_BIN", "node")
@@ -249,7 +267,7 @@ setInterval(() => {{}}, 1000);
 fn cold_start_opens_panel_when_ready_unless_minimized() {
     let _lock = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_temp_dir("nexus-tray-autoopen");
-    let panel_port = free_port();
+    let ((_mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let stub_script = dir.join("stub-panel.cjs");
     fs::write(
         &stub_script,
@@ -283,41 +301,82 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
 
     let args_json = serde_json::to_string(&vec![stub_script.to_string_lossy().to_string()]).unwrap();
 
-    // 1. 普通冷启动（不带 --minimized）：面板就绪后自动记录打开面板 URL
-    let open_cold = dir.join("open-cold.txt");
+    // 1. 普通冷启动（不带 --minimized）：管理接口就绪后发出就绪唤醒信号
+    let ready_signal_cold = dir.join("ready-signal-cold.txt");
     let mutex_cold = format!("Local\\nexus-tray-cold-{}", std::process::id());
+    drop((_mcp_hold, panel_hold));
+
     let mut cold = Command::new(tray_bin())
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_cold)
+        .env("NEXUS_TRAY_MCP_PORT", mcp_port.to_string())
         .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
         .env("NEXUS_TRAY_SERVER_BIN", "node")
         .env("NEXUS_TRAY_SERVER_ARGS", &args_json)
         .env("NEXUS_TRAY_WORKDIR", &dir)
-        .env("NEXUS_TRAY_OPEN_URL_LOG", &open_cold)
+        .env("NEXUS_TRAY_READY_SIGNAL_FILE", &ready_signal_cold)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("启动普通冷启动托盘");
 
-    let recorded = wait_for_file(&open_cold, Duration::from_secs(6));
-    assert_eq!(recorded.trim(), format!("http://127.0.0.1:{panel_port}"));
+    let recorded = wait_for_file(&ready_signal_cold, Duration::from_secs(6));
+    assert_eq!(recorded.trim(), "ready");
     writeln!(cold.stdin.as_mut().unwrap(), "quit").unwrap();
     assert!(cold.wait().expect("等待普通冷启动退出").success());
 
-    // 2. 带 --minimized 启动：面板就绪后也不触发打开浏览器
+    // 2. 带 --minimized 启动：管理接口就绪后不触发自动唤起主窗
     let _ = fs::remove_file(dir.join("ready.txt"));
-    let open_min = dir.join("open-min.txt");
+    let ((_mcp_hold2, mcp_port2), (panel_hold2, panel_port2)) = reserve_distinct_port_pair();
+    let stub_script2 = dir.join("stub-panel-min.cjs");
+    fs::write(
+        &stub_script2,
+        format!(
+            r#"
+const http = require("http");
+const fs = require("fs");
+const srv = http.createServer((req, res) => {{
+  if (req.method === "POST" && req.url === "/api/shutdown") {{
+    res.writeHead(200, {{ "Content-Type": "application/json" }});
+    res.end('{{"ok":true}}');
+    setTimeout(() => process.exit(0), 20);
+    return;
+  }}
+  if (req.url === "/api/status") {{
+    res.writeHead(200, {{ "Content-Type": "application/json" }});
+    res.end('{{"service":{{"state":"running"}}}}');
+    return;
+  }}
+  res.writeHead(200);
+  res.end("ok");
+}});
+srv.listen({panel_port2}, "127.0.0.1", () => {{
+  fs.writeFileSync({ready_file:?}, "ready");
+}});
+"#,
+            ready_file = dir.join("ready.txt").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let args_json2 =
+        serde_json::to_string(&vec![stub_script2.to_string_lossy().to_string()]).unwrap();
+    let ready_signal_min = dir.join("ready-signal-min.txt");
     let mutex_min = format!("Local\\nexus-tray-min-{}", std::process::id());
+    drop((_mcp_hold2, panel_hold2));
+
     let mut min_proc = Command::new(tray_bin())
         .arg("--minimized")
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_min)
-        .env("NEXUS_TRAY_PANEL_PORT", panel_port.to_string())
+        .env("NEXUS_TRAY_MCP_PORT", mcp_port2.to_string())
+        .env("NEXUS_TRAY_PANEL_PORT", panel_port2.to_string())
         .env("NEXUS_TRAY_SERVER_BIN", "node")
-        .env("NEXUS_TRAY_SERVER_ARGS", &args_json)
+        .env("NEXUS_TRAY_SERVER_ARGS", &args_json2)
         .env("NEXUS_TRAY_WORKDIR", &dir)
-        .env("NEXUS_TRAY_OPEN_URL_LOG", &open_min)
+        .env("NEXUS_TRAY_READY_SIGNAL_FILE", &ready_signal_min)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -326,7 +385,7 @@ srv.listen({panel_port}, "127.0.0.1", () => {{
 
     let _ = wait_for_file(&dir.join("ready.txt"), Duration::from_secs(6));
     thread::sleep(Duration::from_millis(500));
-    assert!(!open_min.exists(), "--minimized 启动不应自动打开浏览器面板");
+    assert!(!ready_signal_min.exists(), "--minimized 启动不应自动唤起主窗");
 
     writeln!(min_proc.stdin.as_mut().unwrap(), "quit").unwrap();
     assert!(min_proc.wait().expect("等待 --minimized 退出").success());

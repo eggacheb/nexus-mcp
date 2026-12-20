@@ -293,7 +293,7 @@ export function HistorySessionsPanel({
                           <button
                             type="button"
                             className="hist-icon-action"
-                            title="打开关联网页对话"
+                            title="打开关联网页会话"
                             onClick={() => {
                               void openExternalUrl(s.webUrl!).then((ok) => {
                                 if (!ok) toast("无法打开外部网页链接，请检查链接或系统默认浏览器", "error");

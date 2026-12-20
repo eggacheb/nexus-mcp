@@ -121,15 +121,36 @@ fn resolve_inherited_pinned(tx: &Connection, r: &PersistedSessionRow) -> bool {
 
 pub(super) fn exec_upsert_session(tx: &Connection, r: &PersistedSessionRow) {
     let sub_i64 = r.meta.is_subagent.map(|b| if b { 1i64 } else { 0i64 });
+    let title_auto_i64 = r.meta.web_title_auto.map(|b| if b { 1i64 } else { 0i64 });
+    let safe_web_chat_id = r
+        .meta
+        .web_chat_id
+        .as_deref()
+        .map(nexus_executor::redact_command_summary);
+    let safe_web_url = r
+        .meta
+        .web_url
+        .as_deref()
+        .map(nexus_executor::redact_command_summary);
+    let safe_web_title = r
+        .meta
+        .web_title
+        .as_deref()
+        .map(nexus_executor::redact_command_summary);
+    let safe_agent_role = r
+        .meta
+        .agent_role
+        .as_deref()
+        .map(nexus_executor::redact_command_summary);
     let effective_pinned = resolve_inherited_pinned(tx, r);
     let _ = exec_logged(
         tx,
         "upsert_session",
         "INSERT INTO sessions (
             session_id, created_at, last_seen, status, resumable, tool_call_count,
-            target_id, client_name, web_provider, web_chat_id, web_url, web_title,
+            target_id, client_name, web_provider, web_chat_id, web_url, web_title, web_title_auto,
             agent_role, is_subagent, parent_session_id, archived_at, pinned
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(session_id) DO UPDATE SET
             created_at = MIN(sessions.created_at, excluded.created_at),
             last_seen = MAX(sessions.last_seen, excluded.last_seen),
@@ -142,6 +163,10 @@ pub(super) fn exec_upsert_session(tx: &Connection, r: &PersistedSessionRow) {
             web_chat_id = COALESCE(NULLIF(excluded.web_chat_id, ''), sessions.web_chat_id),
             web_url = COALESCE(NULLIF(excluded.web_url, ''), sessions.web_url),
             web_title = COALESCE(NULLIF(excluded.web_title, ''), sessions.web_title),
+            web_title_auto = CASE
+                WHEN NULLIF(excluded.web_title, '') IS NOT NULL THEN excluded.web_title_auto
+                ELSE sessions.web_title_auto
+            END,
             agent_role = COALESCE(NULLIF(excluded.agent_role, ''), sessions.agent_role),
             is_subagent = COALESCE(excluded.is_subagent, sessions.is_subagent),
             parent_session_id = COALESCE(NULLIF(excluded.parent_session_id, ''), sessions.parent_session_id),
@@ -157,10 +182,11 @@ pub(super) fn exec_upsert_session(tx: &Connection, r: &PersistedSessionRow) {
             r.target_id,
             r.client_name,
             r.meta.web_provider,
-            r.meta.web_chat_id,
-            r.meta.web_url,
-            r.meta.web_title,
-            r.meta.agent_role,
+            safe_web_chat_id,
+            safe_web_url,
+            safe_web_title,
+            title_auto_i64,
+            safe_agent_role,
             sub_i64,
             r.meta.parent_session_id,
             r.archived_at.map(|v| v as i64),

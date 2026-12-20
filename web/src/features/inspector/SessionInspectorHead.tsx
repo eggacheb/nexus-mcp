@@ -167,7 +167,7 @@ export function SessionInspectorHead({
                 size="sm"
                 onClick={() => openWebUrlWithFeedback(selectedSession.webUrl!)}
               >
-                <span>网页对话</span>
+                <span>网页会话</span>
                 <IconExternalLink size={13} />
               </Button>
             )}

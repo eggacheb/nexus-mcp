@@ -227,13 +227,13 @@ export function useWorkspaceActions(opts: {
     const targetSession = renameModal.session;
     if (!targetSession) return;
     const trimmed = renameModal.value.trim();
-    setCustomTitles((prev) => {
-      const next = { ...prev };
-      for (const sid of targetSession.sids) delete next[sid];
-      if (trimmed) next[targetSession.id] = trimmed;
-      saveJsonStorage(TITLES_STORAGE_KEY, next);
-      return next;
-    });
+    const prevSnapshot = { ...customTitles };
+    const nextTitles = { ...customTitles };
+    for (const sid of targetSession.sids) delete nextTitles[sid];
+    if (trimmed) nextTitles[targetSession.id] = trimmed;
+    setCustomTitles(nextTitles);
+    saveJsonStorage(TITLES_STORAGE_KEY, nextTitles);
+
     const targetSids =
       targetSession.mainSids.length > 0 ? targetSession.mainSids : [targetSession.id];
     try {
@@ -241,16 +241,21 @@ export function useWorkspaceActions(opts: {
         targetSids.map((sid) =>
           apiPost(`/api/sessions/${encodeURIComponent(sid)}/meta`, {
             webTitle: trimmed || null,
-          }).catch(() => undefined)
+          })
         )
       );
       onAfterSessionLifecycleMutate?.();
       await loadAll(true);
-    } catch {
-      // local title already applied
+      setRenameModal({ open: false, session: null, value: "" });
+      toast(trimmed ? "已更新会话名称" : "已恢复默认名称", "success");
+    } catch (err) {
+      setCustomTitles(prevSnapshot);
+      saveJsonStorage(TITLES_STORAGE_KEY, prevSnapshot);
+      toast(
+        (err as Error).message || "更新会话名称失败，已恢复原名称",
+        "error"
+      );
     }
-    setRenameModal({ open: false, session: null, value: "" });
-    toast(trimmed ? "已更新会话名称" : "已恢复默认名称", "success");
   };
 
   const openWebLinkModal = useCallback(async (s: LogicalSession) => {

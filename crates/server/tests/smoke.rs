@@ -11,12 +11,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("应能绑定随机本地回环端口")
-        .local_addr()
-        .unwrap()
-        .port()
+fn reserve_distinct_port_pair() -> ((TcpListener, u16), (TcpListener, u16)) {
+    let mcp_hold = match TcpListener::bind("0.0.0.0:0") {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            TcpListener::bind("127.0.0.1:0").expect("应能绑定随机本地回环 MCP 占位端口")
+        }
+        Err(e) => panic!("应能绑定随机 MCP 占位端口: {e}"),
+    };
+    let mcp_port = mcp_hold.local_addr().unwrap().port();
+    let mut held = Vec::new();
+    loop {
+        let panel_hold =
+            TcpListener::bind("127.0.0.1:0").expect("应能绑定随机本地回环面板占位端口");
+        let panel_port = panel_hold.local_addr().unwrap().port();
+        if panel_port != mcp_port {
+            return ((mcp_hold, mcp_port), (panel_hold, panel_port));
+        }
+        held.push(panel_hold);
+    }
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -77,11 +90,7 @@ async fn dev_server_real_startup_smoke_and_legacy_config_compat() {
     let workspace = tmp.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
 
-    let mcp_port = free_port();
-    let mut panel_port = free_port();
-    while panel_port == mcp_port {
-        panel_port = free_port();
-    }
+    let ((mcp_hold, mcp_port), (panel_hold, panel_port)) = reserve_distinct_port_pair();
     let token = "smoke_mcp_bearer_token_1234567890";
 
     // 写入旧版精简 config.json（不含新字段 remoteAdminToken / tunnelMode / historyRetentionDays）
@@ -113,8 +122,12 @@ async fn dev_server_real_startup_smoke_and_legacy_config_compat() {
     )
     .unwrap();
 
+    // 启动子进程前夕再成对释放占位端口，最小化 TOCTOU 窗口
+    drop((mcp_hold, panel_hold));
+
     let bin = env!("CARGO_BIN_EXE_nexus-server");
     let child = Command::new(bin)
+        .env_remove("NEXUS_MCP_LOG_DIR")
         .args(["--config", &cfg_path.to_string_lossy(), "--no-panel"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -124,6 +137,7 @@ async fn dev_server_real_startup_smoke_and_legacy_config_compat() {
     let _guard = ChildTreeGuard::new(child);
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

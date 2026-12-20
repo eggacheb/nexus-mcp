@@ -130,6 +130,9 @@ fn enrich_history_item(
     if let Some(sub) = meta.is_subagent {
         obj.insert("isSubagent".into(), json!(sub));
     }
+    if let Some(auto_title) = meta.web_title_auto {
+        obj.insert("webTitleAuto".into(), json!(auto_title));
+    }
 
     let mut hay = redact_with_secrets(&row.session_id, secrets).to_lowercase();
     for (key, val) in [

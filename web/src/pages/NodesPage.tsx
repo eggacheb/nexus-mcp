@@ -41,7 +41,7 @@ export function NodesPage({
   onFusedChange?: (fused: boolean) => void;
 }) {
   const toast = useToast();
-  const isRemoteMode = Boolean(status?.remoteAdminMode);
+  const isRemoteMode = !status || Boolean(status.remoteAdminMode);
   const [snapshot, setSnapshot] = useState<NodesSnapshot>({
     nodes: [],
     knocks: [],

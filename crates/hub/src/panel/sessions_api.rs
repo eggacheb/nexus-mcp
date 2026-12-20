@@ -415,6 +415,7 @@ pub(super) async fn handle_sessions_route(
             web_chat_id,
             web_provider,
             web_title,
+            web_title_auto: None,
             agent_role,
             is_subagent,
             parent_session_id,

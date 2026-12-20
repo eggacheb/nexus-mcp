@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiDelete, apiGet, apiPost } from "../lib/api";
 import { openExternalUrl } from "../lib/tauriDesktop";
@@ -71,19 +71,23 @@ export function AccessPage({
     null
   );
 
+  const loadSeqRef = useRef(0);
   const load = useCallback(
     async (silent = false): Promise<OAuthClientItem[] | null> => {
+      const seq = ++loadSeqRef.current;
       try {
         const [cRes, clRes] = await Promise.all([
           apiGet<CredentialsPayload>("/api/credentials"),
           apiGet<{ clients: OAuthClientItem[] }>("/api/oauth/clients"),
         ]);
+        if (seq !== loadSeqRef.current) return null;
         const list = clRes.clients ?? [];
         setCreds(cRes);
         setClients(list);
         setNowMs(Date.now());
         return list;
       } catch (err) {
+        if (seq !== loadSeqRef.current) return null;
         if (!silent) toast((err as Error).message, "error");
         return null;
       }
@@ -131,8 +135,10 @@ export function AccessPage({
           "/api/oauth/prune",
           {}
         );
-        if (res.clients) setClients(res.clients);
-        else await load(true);
+        if (res.clients) {
+          loadSeqRef.current += 1;
+          setClients(res.clients);
+        } else await load(true);
         toast(`已清理 ${res.pruned ?? cleanableClients.length} 条失效记录`, "success");
       } catch {
         const results = await Promise.allSettled(
@@ -204,6 +210,7 @@ export function AccessPage({
       const res = await apiDelete<{ clients: OAuthClientItem[] }>(
         `/api/oauth/clients/${encodeURIComponent(clientId)}`
       );
+      loadSeqRef.current += 1;
       setClients(res.clients ?? []);
       setNowMs(Date.now());
       setConfirmActiveRevoke(null);
@@ -220,12 +227,39 @@ export function AccessPage({
       const res = await apiPost<{
         probe?: { ok?: boolean; ms?: number; error?: string };
         route?: { hostname?: string; dnsRouted?: boolean; dnsNote?: string };
+        tailscale?: {
+          installed?: boolean;
+          loggedIn?: boolean;
+          funnelActive?: boolean;
+          dnsName?: string;
+          url?: string;
+          error?: string;
+        };
       }>("/api/tunnel", body);
       if (body.action === "probe" && res?.probe) {
         if (res.probe.ok) {
           toast(`隧道可达（${res.probe.ms ?? 0}ms）`, "success");
         } else {
           toast(`隧道不可达：${res.probe.error || "探测未通过"}`, "error");
+        }
+      } else if (body.action === "detect-tailscale" && res?.tailscale) {
+        const ts = res.tailscale;
+        if (ts.error) {
+          toast(`Tailscale 探测失败：${ts.error}`, "error");
+        } else if (!ts.installed) {
+          toast("未检测到 Tailscale 客户端", "info");
+        } else if (!ts.loggedIn) {
+          toast("已安装 Tailscale，但尚未登录", "info");
+        } else if (ts.funnelActive) {
+          toast(
+            `Tailscale Funnel 已就绪${ts.url ? `：${ts.url}` : ts.dnsName ? `（${ts.dnsName}）` : ""}`,
+            "success"
+          );
+        } else {
+          toast(
+            `Tailscale 已登录${ts.dnsName ? `（${ts.dnsName}）` : ""}，Funnel 尚未启用`,
+            "info"
+          );
         }
       } else if (body.action === "configure-named-route" && res?.route) {
         toast(
@@ -380,16 +414,28 @@ export function AccessPage({
           <KvRow
             label="内置公网隧道"
             actions={
-              currentTunnelMode !== "none" ? (
+              <div className="nx-row" style={{ gap: 6 }}>
                 <Button
                   size="xs"
+                  variant="ghost"
                   disabled={tunnelBusy}
-                  onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
+                  onClick={() =>
+                    void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
+                  }
                 >
-                  <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
-                  探测
+                  探测 Tailscale
                 </Button>
-              ) : undefined
+                {currentTunnelMode !== "none" && (
+                  <Button
+                    size="xs"
+                    disabled={tunnelBusy}
+                    onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
+                  >
+                    <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
+                    探测
+                  </Button>
+                )}
+              </div>
             }
           >
             <Segmented
@@ -453,7 +499,7 @@ export function AccessPage({
               savedPublicUrl && (
                 <>
                   <span className="nx-muted">{status.tunnel.ingressHint}</span>
-                  {!status?.remoteAdminMode && (
+                  {Boolean(status && !status.remoteAdminMode) && (
                     <Button
                       size="xs"
                       variant="primary"
@@ -511,7 +557,7 @@ export function AccessPage({
           <KvRow
             label="MCP 令牌"
             actions={
-              creds?.tokenHidden || status?.remoteAdminMode ? undefined : (
+              creds?.tokenHidden || !status || Boolean(status.remoteAdminMode) ? undefined : (
                 <>
                   <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
                     {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
@@ -522,7 +568,7 @@ export function AccessPage({
               )
             }
           >
-            {creds?.tokenHidden || status?.remoteAdminMode ? (
+            {creds?.tokenHidden || !status || Boolean(status.remoteAdminMode) ? (
               <span className="nx-muted">远程管理模式已隐藏 MCP 令牌，请在服务端本机面板查看</span>
             ) : (
               <CodeTag>

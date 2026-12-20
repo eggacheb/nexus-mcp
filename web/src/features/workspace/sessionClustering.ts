@@ -28,7 +28,7 @@ const itemExactCalls = (s: SessionItem): number =>
 
 function isEmptyTransportProbe(s: SessionItem): boolean {
   if (isExplicitSubagentItem(s) || isItemArchived(s) || s.pinned) return false;
-  if (s.webUrl || s.webChatId || s.webTitle?.trim() || s.title?.trim() || s.targetId) {
+  if (s.webUrl || s.webChatId || s.webTitle?.trim() || s.targetId) {
     return false;
   }
   return (s.clientName ?? "").trim().toLowerCase() === "mcp" && itemExactCalls(s) === 0;
@@ -164,7 +164,6 @@ export function buildLogicalSessions(
         c.webUrl ||
           c.webChatId ||
           c.webTitle?.trim() ||
-          c.title?.trim() ||
           customTitles[c.sessionId]?.trim() ||
           isPinnedItem(c)
       );
@@ -415,7 +414,7 @@ export function buildLogicalSessions(
       const rawTitle =
         uniqueMainSids.length === 0
           ? `蜂巢子代理组 · ${firstRole}`
-          : titleSource?.webTitle?.trim() || nonExplicit.find((c) => c.title?.trim())?.title?.trim();
+          : titleSource?.webTitle?.trim();
       const clientName =
         nonExplicit.find((c) => c.clientName?.trim() && c.clientName !== "未知")?.clientName?.trim() ??
         cluster.find((c) => c.clientName?.trim() && c.clientName !== "未知")?.clientName?.trim();

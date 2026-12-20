@@ -48,6 +48,7 @@ export interface WorkspaceContextMenuProps {
   onConfirmPermanentDeleteSession: (s: LogicalSession) => void;
   busySid?: string | null;
   pruning?: boolean;
+  remoteAdminMode?: boolean;
 }
 
 export function WorkspaceContextMenu({
@@ -71,6 +72,7 @@ export function WorkspaceContextMenu({
   onConfirmPermanentDeleteSession,
   busySid,
   pruning = false,
+  remoteAdminMode = false,
 }: WorkspaceContextMenuProps) {
   const lastCtxMenuRef = useRef<NonNullable<ContextMenuState> | null>(null);
   if (ctxMenu) {
@@ -258,31 +260,35 @@ export function WorkspaceContextMenu({
             <IconLink size={15} />
             <span>复制项目 ID</span>
           </button>
-          <div className="ws-ctx-sep" role="separator" />
-          <button
-            type="button"
-            role="menuitem"
-            className="ws-ctx-item"
-            onClick={() => {
-              openEditProject(activeMenu.project);
-              onClose();
-            }}
-          >
-            <IconEdit size={15} />
-            <span>编辑项目</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="ws-ctx-item is-danger"
-            onClick={() => {
-              onConfirmDeleteProject(activeMenu.project);
-              onClose();
-            }}
-          >
-            <IconTrash size={15} />
-            <span>删除项目</span>
-          </button>
+          {!remoteAdminMode && (
+            <>
+              <div className="ws-ctx-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="ws-ctx-item"
+                onClick={() => {
+                  openEditProject(activeMenu.project);
+                  onClose();
+                }}
+              >
+                <IconEdit size={15} />
+                <span>编辑项目</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="ws-ctx-item is-danger"
+                onClick={() => {
+                  onConfirmDeleteProject(activeMenu.project);
+                  onClose();
+                }}
+              >
+                <IconTrash size={15} />
+                <span>删除项目</span>
+              </button>
+            </>
+          )}
         </>
       )}
 
@@ -409,20 +415,22 @@ export function WorkspaceContextMenu({
             }}
           >
             <IconCompose size={15} />
-            <span>新聊天</span>
+            <span>新建会话</span>
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="ws-ctx-item"
-            onClick={() => {
-              openCreateProject();
-              onClose();
-            }}
-          >
-            <IconFolderPlus size={15} />
-            <span>新建项目</span>
-          </button>
+          {!remoteAdminMode && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ws-ctx-item"
+              onClick={() => {
+                openCreateProject();
+                onClose();
+              }}
+            >
+              <IconFolderPlus size={15} />
+              <span>新建项目</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

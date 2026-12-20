@@ -4,7 +4,10 @@ import type {
   WebSessionProvider,
 } from "../../lib/api";
 import {
-  DEFAULT_MENTION,
+  loadConnectorMention,
+  normalizeConnectorMention,
+} from "../../lib/connectorMention.mjs";
+import {
   type LogicalSession,
   type SubagentMember,
 } from "./workspaceTypes";
@@ -206,22 +209,38 @@ export function computeSubagentElapsed(sa: SubagentMember, nowTick: number): num
   return Math.max(0, (sa.lastSeen || start) - start);
 }
 
-export function buildNewDefaultChatPrompt(): string {
-  return `${DEFAULT_MENTION} 在默认工作区开启新会话。请先调用 target_bind 传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
+export function buildNewDefaultChatPrompt(mentionOverride?: string): string {
+  const mention =
+    mentionOverride !== undefined
+      ? normalizeConnectorMention(mentionOverride)
+      : loadConnectorMention();
+  return `${mention} 在默认工作区开启新会话。请先调用 target_bind 传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
 }
 
-export function buildNewProjectChatPrompt(project: TargetItem): string {
+export function buildNewProjectChatPrompt(
+  project: TargetItem,
+  mentionOverride?: string
+): string {
+  const mention =
+    mentionOverride !== undefined
+      ? normalizeConnectorMention(mentionOverride)
+      : loadConnectorMention();
   const name = projectDisplayName(project);
-  return `${DEFAULT_MENTION} 请调用 target_bind(target_id="${project.id}") 绑定项目「${name}」，传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
+  return `${mention} 请调用 target_bind(target_id="${project.id}") 绑定项目「${name}」，传入 web_title 同步简短会话标题（若环境上下文含 /working_dir/c_<id> 请一并传入 web_chat_id）。我的需求：`;
 }
 
 export function buildBindSessionPrompt(
   session: LogicalSession,
-  project: TargetItem | null
+  project: TargetItem | null,
+  mentionOverride?: string
 ): string {
+  const mention =
+    mentionOverride !== undefined
+      ? normalizeConnectorMention(mentionOverride)
+      : loadConnectorMention();
   if (project) {
     const name = projectDisplayName(project);
-    return `${DEFAULT_MENTION} 绑定项目「${name}」(target_id: ${project.id}) 下的会话 ${shortSid(session.id)}，继续处理：`;
+    return `${mention} 绑定项目「${name}」(target_id: ${project.id}) 下的会话 ${shortSid(session.id)}，继续处理：`;
   }
-  return `${DEFAULT_MENTION} 绑定默认工作区会话 ${shortSid(session.id)}，继续处理：`;
+  return `${mention} 绑定默认工作区会话 ${shortSid(session.id)}，继续处理：`;
 }

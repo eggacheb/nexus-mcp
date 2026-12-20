@@ -30,7 +30,7 @@ export function classifyOAuthClient(
   const hasActiveToken =
     typeof c.hasActiveToken === "boolean"
       ? c.hasActiveToken
-      : (c.activeAccessTokens ?? c.activeTokens ?? 0) > 0 || (c.activeRefreshTokens ?? 0) > 0;
+      : (c.activeAccessTokens ?? 0) > 0 || (c.activeRefreshTokens ?? 0) > 0;
 
   let state: OAuthClientUsageState;
   let reason = c.stateDetail?.trim() || "";

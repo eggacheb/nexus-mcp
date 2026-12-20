@@ -202,6 +202,7 @@ pub fn init_schema(conn: &Connection, now_ms: u64) -> Result<(), String> {
              status TEXT NOT NULL DEFAULT 'active', resumable INTEGER NOT NULL DEFAULT 1,
              tool_call_count INTEGER NOT NULL DEFAULT 0, target_id TEXT, client_name TEXT,
              web_provider TEXT, web_chat_id TEXT, web_url TEXT, web_title TEXT,
+             web_title_auto INTEGER,
              agent_role TEXT, is_subagent INTEGER, parent_session_id TEXT,
              archived_at INTEGER, pinned INTEGER NOT NULL DEFAULT 0
          );
@@ -328,6 +329,10 @@ fn migrate_sessions_v2_columns(conn: &Connection) -> Result<(), String> {
     if !existing.contains("pinned") {
         conn.execute("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;", [])
             .map_err(|e| format!("迁移 sessions.pinned 列失败: {e}"))?;
+    }
+    if !existing.contains("web_title_auto") {
+        conn.execute("ALTER TABLE sessions ADD COLUMN web_title_auto INTEGER;", [])
+            .map_err(|e| format!("迁移 sessions.web_title_auto 列失败: {e}"))?;
     }
     Ok(())
 }

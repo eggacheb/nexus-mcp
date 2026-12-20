@@ -344,7 +344,7 @@ export function HistoryAgentsPanel({
                           });
                         }}
                       >
-                        <span>网页对话</span>
+                        <span>网页会话</span>
                         <IconExternalLink size={12} />
                       </Button>
                     )}

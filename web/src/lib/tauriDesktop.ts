@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useState } from "react";
+import {
+  FOLDER_PICKER_BUSY_PREFIX,
+  isFolderPickerBusyErrorCore,
+} from "./httpErrors.mjs";
 
 export type TauriPlatform = "windows" | "macos" | "linux";
 export type DesktopMode = "local" | "remote";
@@ -114,8 +118,6 @@ export async function invokePanelApi(
   });
 }
 
-const FOLDER_PICKER_BUSY_PREFIX = "DESKTOP_FOLDER_PICKER_BUSY:";
-
 export class DesktopFolderPickerBusyError extends Error {
   constructor(message: string) {
     super(message);
@@ -125,8 +127,7 @@ export class DesktopFolderPickerBusyError extends Error {
 
 export function isFolderPickerBusyError(err: unknown): boolean {
   if (err instanceof DesktopFolderPickerBusyError) return true;
-  const msg = err instanceof Error ? err.message : String(err || "");
-  return msg.includes(FOLDER_PICKER_BUSY_PREFIX);
+  return isFolderPickerBusyErrorCore(err);
 }
 
 /**
@@ -227,6 +228,13 @@ export async function listenDesktopConnectionChanged(
 ): Promise<() => void> {
   if (!isTauriDesktop()) return () => {};
   return listen("desktop://connection-changed", () => {
+    cb();
+  });
+}
+
+export async function listenServerHotswapped(cb: () => void): Promise<() => void> {
+  if (!isTauriDesktop()) return () => {};
+  return listen("nexus://server-hotswapped", () => {
     cb();
   });
 }

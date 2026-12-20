@@ -23,10 +23,12 @@ export function DesktopTitleBar({
   const handleDragMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target instanceof Element ? e.target : null;
-    if (target && target.closest("[data-no-drag], button, a, input")) {
+    if (target && target.closest("[data-no-drag], button, a, input, select, textarea")) {
       return;
     }
     if (e.detail === 2) {
+      e.preventDefault();
+      e.stopPropagation();
       chrome.toggleMaximize();
       return;
     }
@@ -50,20 +52,18 @@ export function DesktopTitleBar({
   return (
     <header
       className="dt-bar"
-      data-tauri-drag-region
       data-theme-resolved={resolvedTheme}
       onMouseDown={handleDragMouseDown}
     >
-      <div className="dt-bar__lead" data-tauri-drag-region>
+      <div className="dt-bar__lead">
         {chrome.platform === "macos" ? (
           <div
             className="dt-bar__mac-spacer"
-            data-tauri-drag-region
             aria-hidden="true"
           />
         ) : null}
 
-        <div className="dt-bar__brand" data-tauri-drag-region>
+        <div className="dt-bar__brand">
           <IconNexusLogo
             size={18}
             theme={resolvedTheme}
@@ -89,7 +89,7 @@ export function DesktopTitleBar({
         ) : null}
       </div>
 
-      <div className="dt-bar__spacer" data-tauri-drag-region />
+      <div className="dt-bar__spacer" />
 
       <div className="dt-bar__controls" data-no-drag>
         <button

@@ -17,12 +17,18 @@ import {
   useToast,
 } from "../../components/ui";
 import type { TauriWindowChromeController } from "../../lib/tauriDesktop";
+import {
+  APPROVAL_HIDE_GRACE_MS,
+  deriveApprovalWindowState,
+  shouldAutoHideApprovalWindow,
+} from "../../lib/approvalWindowState.mjs";
 import { formatPath } from "../workspace/workspaceUtils";
 import { useApprovalAttention } from "./useApprovalAttention";
 
 export interface DesktopApprovalWindowProps {
   chrome: TauriWindowChromeController | null;
   status: StatusPayload | null;
+  statusOk: boolean;
   resolvedTheme: "light" | "dark";
   onRefreshStatus: () => void;
 }
@@ -30,6 +36,7 @@ export interface DesktopApprovalWindowProps {
 export function DesktopApprovalWindow({
   chrome,
   status,
+  statusOk,
   resolvedTheme,
   onRefreshStatus,
 }: DesktopApprovalWindowProps) {
@@ -43,6 +50,8 @@ export function DesktopApprovalWindow({
 
   const {
     pending,
+    approvalsOk,
+    approvalsError,
     decidingId,
     nowMs,
     handleDecide,
@@ -56,7 +65,7 @@ export function DesktopApprovalWindow({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
   const [notesById, setNotesById] = useState<Record<string, string>>({});
-  const [graceDone, setGraceDone] = useState(false);
+  const [wakeEpoch, setWakeEpoch] = useState(0);
 
   const denyBtnRef = useRef<HTMLButtonElement>(null);
   const prevShownIdRef = useRef<string | null>(null);
@@ -124,21 +133,13 @@ export function DesktopApprovalWindow({
     prevPendingLenRef.current = pending.length;
   }, [pending.length]);
 
-  // 首次拉取及每次窗口从隐藏态重新唤起时，留出 700ms 初始拉取宽限期
+  // 每次窗口从隐藏态重新唤起时，立即拉取状态并递增 wakeEpoch 重置 700ms 宽限期
   useEffect(() => {
-    let timer = window.setTimeout(() => {
-      setGraceDone(true);
-    }, 700);
-
     const resetGraceOnWake = () => {
       dismissSentRef.current = false;
-      setGraceDone(false);
-      window.clearTimeout(timer);
+      setWakeEpoch((n) => n + 1);
       void refreshApprovals();
       onRefreshStatusRef.current();
-      timer = window.setTimeout(() => {
-        setGraceDone(true);
-      }, 700);
     };
 
     const onVisibilityChange = () => {
@@ -159,7 +160,6 @@ export function DesktopApprovalWindow({
     window.addEventListener("focus", onWindowFocus);
 
     return () => {
-      window.clearTimeout(timer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
@@ -167,18 +167,29 @@ export function DesktopApprovalWindow({
     };
   }, [refreshApprovals]);
 
-  // 宽限期结束后，一旦队列与状态计数双归零，自动通知 Tauri 隐藏小窗，不打扰当前窗口焦点
+  // 联合 statusOk / approvalsOk / 队列长度推导三态：
+  // 仅当持续停留在 connected_empty 满 700ms 宽限期后才自动隐藏，断连或恢复切入均重新计时，消除双 effect 竞态
   const statusPendingCount = status?.pendingApprovalsCount ?? 0;
+  const windowState = deriveApprovalWindowState({
+    statusOk,
+    approvalsOk,
+    pendingCount: pending.length,
+    statusPendingCount,
+  });
+
   useEffect(() => {
-    if (pending.length > 0 || statusPendingCount > 0) {
+    if (windowState !== "connected_empty") {
       dismissSentRef.current = false;
       return;
     }
-    if (!graceDone) return;
-    if (dismissSentRef.current) return;
-    dismissSentRef.current = true;
-    notifyQueueEmpty?.();
-  }, [graceDone, pending.length, statusPendingCount, notifyQueueEmpty]);
+    const timer = window.setTimeout(() => {
+      if (shouldAutoHideApprovalWindow(windowState, true, dismissSentRef.current)) {
+        dismissSentRef.current = true;
+        notifyQueueEmpty?.();
+      }
+    }, APPROVAL_HIDE_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [windowState, wakeEpoch, notifyQueueEmpty]);
 
   const handleDragMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -484,10 +495,33 @@ export function DesktopApprovalWindow({
           </footer>
         </>
       ) : (
-        <div className="dt-appr-empty">
+        <div className="dt-appr-empty" style={{ flexDirection: "column", gap: 10 }}>
           <span>
-            {graceDone ? "当前无待授权高危命令" : "正在同步待授权命令队列…"}
+            {windowState === "disconnected"
+              ? "与服务端连接暂时中断，正在重试同步待授权队列…"
+              : windowState === "connected_empty"
+                ? "当前无待授权高危命令"
+                : "正在同步待授权命令队列…"}
           </span>
+          {windowState === "disconnected" ? (
+            <>
+              {approvalsError ? (
+                <span className="nx-muted" style={{ fontSize: 12 }}>
+                  {approvalsError}
+                </span>
+              ) : null}
+              <Button
+                size="xs"
+                variant="tonal"
+                onClick={() => {
+                  void refreshApprovals();
+                  onRefreshStatusRef.current();
+                }}
+              >
+                立即重试
+              </Button>
+            </>
+          ) : null}
         </div>
       )}
     </div>

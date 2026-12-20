@@ -21,7 +21,7 @@ use super::codec::{
 use super::schema::{HistoryStats, PersistedJobRow, PersistedSessionRow, open_read_connection};
 
 pub(super) const SELECT_SESSION_COLS: &str = "session_id, created_at, last_seen, status, resumable, tool_call_count, \
-    target_id, client_name, web_provider, web_chat_id, web_url, web_title, \
+    target_id, client_name, web_provider, web_chat_id, web_url, web_title, web_title_auto, \
     agent_role, is_subagent, parent_session_id, archived_at, pinned";
 
 pub struct StartupSeed {
@@ -61,12 +61,13 @@ pub(super) fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Persist
             web_chat_id: opt_trimmed_col(r, 9)?,
             web_url: opt_trimmed_col(r, 10)?,
             web_title: opt_trimmed_col(r, 11)?,
-            agent_role: opt_trimmed_col(r, 12)?,
-            is_subagent: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
-            parent_session_id: opt_trimmed_col(r, 14)?,
+            web_title_auto: r.get::<_, Option<i64>>(12)?.map(|v| v != 0),
+            agent_role: opt_trimmed_col(r, 13)?,
+            is_subagent: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+            parent_session_id: opt_trimmed_col(r, 15)?,
         },
-        archived_at: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
-        pinned: r.get::<_, i64>(16).unwrap_or(0) != 0,
+        archived_at: r.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+        pinned: r.get::<_, i64>(17).unwrap_or(0) != 0,
     })
 }
 
