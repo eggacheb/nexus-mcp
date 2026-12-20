@@ -222,8 +222,12 @@ fn is_tool_allowed(cfg: &UpstreamConfig, raw_name: &str) -> bool {
 
 pub fn mask_upstream_url(raw_url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw_url) else {
-        return raw_url.to_string();
+        return nexus_executor::redact_command_summary(raw_url);
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("***");
+        let _ = parsed.set_password(None);
+    }
     if parsed.query().is_some() {
         parsed.set_query(Some("***"));
     }

@@ -58,9 +58,12 @@ export function useApprovalAttention({
     lastInstanceKeyRef.current = serverInstanceKey;
   }, [serverInstanceKey]);
 
+  const refreshSeqRef = useRef(0);
   const refreshApprovals = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const snap = await fetchApprovals();
+      if (seq !== refreshSeqRef.current) return;
       const nextPending = snap.pending ?? [];
       setPending(nextPending);
       setActiveGrants(snap.activeGrants ?? 0);
@@ -102,6 +105,7 @@ export function useApprovalAttention({
         }
       }
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setApprovalsOk(false);
       setApprovalsError(err instanceof Error ? err.message : String(err || "连接失败"));
     }

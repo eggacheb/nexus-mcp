@@ -1,5 +1,6 @@
 //! 嵌套 Shell 与命令执行器包装穿透：`bash -c`、`pwsh -Command`、`cmd /c`、`xargs`、`find -exec`。
 
+use std::io::Read;
 use std::path::Path;
 
 use super::parser::{SegmentCollector, ShellKind};
@@ -13,7 +14,7 @@ const MAX_INSPECTABLE_SCRIPT_BYTES: u64 = 64 * 1024;
 
 enum PosixShellTarget {
     InlineCommand(String),
-    ScriptFile(String),
+    ScriptFile { path: String, has_extra_args: bool },
     StdinOrInteractive,
 }
 
@@ -131,7 +132,10 @@ fn inspect_sandbox_script_file(
             "脚本文件 {script_arg} 位于沙箱之外，拒绝静默放行，需审批小窗确认后执行。"
         ));
     }
-    let meta = std::fs::metadata(&canon_script).map_err(|_| {
+    let file = std::fs::File::open(&canon_script).map_err(|_| {
+        format!("无法打开脚本文件 {script_arg}，无法静态审计，需审批小窗确认后执行。")
+    })?;
+    let meta = file.metadata().map_err(|_| {
         format!("无法读取脚本文件 {script_arg} 元数据，无法静态审计，需审批小窗确认后执行。")
     })?;
     if !meta.is_file() {
@@ -145,9 +149,18 @@ fn inspect_sandbox_script_file(
             MAX_INSPECTABLE_SCRIPT_BYTES / 1024
         ));
     }
-    let raw_bytes = std::fs::read(&canon_script).map_err(|_| {
-        format!("无法读取脚本文件 {script_arg} 内容，无法静态审计，需审批小窗确认后执行。")
-    })?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_INSPECTABLE_SCRIPT_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| {
+            format!("无法读取脚本文件 {script_arg} 内容，无法静态审计，需审批小窗确认后执行。")
+        })?;
+    if raw_bytes.len() as u64 > MAX_INSPECTABLE_SCRIPT_BYTES {
+        return Err(format!(
+            "脚本文件 {script_arg} 体积超过 {} KiB 静态审计上限，需审批小窗确认后执行。",
+            MAX_INSPECTABLE_SCRIPT_BYTES / 1024
+        ));
+    }
     if raw_bytes.contains(&0) {
         return Err(format!(
             "脚本文件 {script_arg} 含二进制空字节，无法静态审计，需审批小窗确认后执行。"
@@ -161,7 +174,69 @@ fn inspect_sandbox_script_file(
             "文件 {script_arg} 无 .sh 扩展名且无 POSIX Shell shebang，无法自动静态审计，需审批小窗确认后执行。"
         ));
     }
+    if script_contains_unquoted_heredoc(&content) {
+        return Err(format!(
+            "脚本文件 {script_arg} 包含 heredoc (<<) 重定向，无法安全静态展开，需审批小窗确认后执行。"
+        ));
+    }
     Ok(content)
+}
+
+fn script_contains_unquoted_heredoc(content: &str) -> bool {
+    let chars: Vec<char> = content.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if ch == '#'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '&' | '|' | '('))
+        {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if ch == '<' && chars.get(i + 1) == Some(&'<') {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[allow(clippy::only_used_in_recursion)]
@@ -213,8 +288,15 @@ fn expand_one_segment(
                     }
                     return Ok(());
                 }
-                PosixShellTarget::ScriptFile(script_path) => {
-                    if !has_rcfile
+                PosixShellTarget::ScriptFile {
+                    path: script_path,
+                    has_extra_args,
+                } => {
+                    if has_extra_args {
+                        seg.uninspectable_reason = Some(format!(
+                            "{exec_lower} 执行脚本文件 {script_path} 且携带额外位置参数，无法静态审计参数注入风险，需审批小窗确认后执行。"
+                        ));
+                    } else if !has_rcfile
                         && let Some(ctx) = script_ctx
                     {
                         match inspect_sandbox_script_file(&script_path, ctx) {
@@ -408,7 +490,13 @@ fn extract_posix_shell_target(args: &[String]) -> Result<(PosixShellTarget, bool
             if !has_s
                 && let Some(file_arg) = args.get(i + 1)
             {
-                return Ok((PosixShellTarget::ScriptFile(file_arg.clone()), has_rcfile));
+                return Ok((
+                    PosixShellTarget::ScriptFile {
+                        path: file_arg.clone(),
+                        has_extra_args: i + 2 < args.len(),
+                    },
+                    has_rcfile,
+                ));
             }
             return Ok((PosixShellTarget::StdinOrInteractive, has_rcfile));
         }
@@ -528,7 +616,13 @@ fn extract_posix_shell_target(args: &[String]) -> Result<(PosixShellTarget, bool
             return Ok((PosixShellTarget::InlineCommand(cmd), has_rcfile));
         }
         if !has_s {
-            return Ok((PosixShellTarget::ScriptFile(arg.clone()), has_rcfile));
+            return Ok((
+                PosixShellTarget::ScriptFile {
+                    path: arg.clone(),
+                    has_extra_args: i + 1 < args.len(),
+                },
+                has_rcfile,
+            ));
         }
         break;
     }

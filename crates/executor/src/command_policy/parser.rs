@@ -34,6 +34,7 @@ impl<'a> SegmentCollector<'a> {
         let mut current = String::new();
         let mut i = 0usize;
         let mut case_depth = 0usize;
+        let mut in_case_pattern = false;
         let is_pwsh = self.shell == ShellKind::Pwsh;
         while i < chars.len() {
             if !is_pwsh
@@ -63,7 +64,12 @@ impl<'a> SegmentCollector<'a> {
                             .rsplit_once(char::is_whitespace)
                             .map(|(head, _)| head)
                             .unwrap_or("");
-                        self.flush_segment_tracking_case(before_last, depth, &mut case_depth)?;
+                        self.flush_segment_tracking_case(
+                            before_last,
+                            depth,
+                            &mut case_depth,
+                            &mut in_case_pattern,
+                        )?;
                         current.clear();
                         self.collect_substitutions(&body, depth + 1)?;
                     } else if is_pwsh && is_pwsh_condition_header(&current) {
@@ -85,15 +91,21 @@ impl<'a> SegmentCollector<'a> {
                         self.collect_segments(&body, depth + 1)?;
                     } else {
                         // git-bash 任意未引号 '('（子 shell / 函数头）与 pwsh 段首 '(...)'
-                        self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
+                        self.flush_segment_tracking_case(
+                            &current,
+                            depth,
+                            &mut case_depth,
+                            &mut in_case_pattern,
+                        )?;
                         current.clear();
                         self.collect_segments(&body, depth + 1)?;
                     }
                     i = end;
                 }
-                ')' if !is_pwsh && case_depth > 0 => {
+                ')' if !is_pwsh && case_depth > 0 && in_case_pattern => {
                     self.collect_substitutions(&current, depth + 1)?;
                     current.clear();
+                    in_case_pattern = false;
                     i += 1;
                 }
                 ')' => return Err("括号未闭合".to_string()),
@@ -110,10 +122,40 @@ impl<'a> SegmentCollector<'a> {
                 '}' if is_pwsh => {
                     return Err("花括号未闭合".to_string());
                 }
-                '&' | '|' | ';' | '\n' if is_separator(&chars, i) => {
-                    self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
+                ';' if !is_pwsh
+                    && case_depth > 0
+                    && matches!(chars.get(i + 1), Some(&';') | Some(&'&')) =>
+                {
+                    let step = if chars.get(i + 1) == Some(&';') && chars.get(i + 2) == Some(&'&') {
+                        3
+                    } else {
+                        2
+                    };
+                    self.flush_segment_tracking_case(
+                        &current,
+                        depth,
+                        &mut case_depth,
+                        &mut in_case_pattern,
+                    )?;
                     current.clear();
-                    i = separator_end(&chars, i);
+                    in_case_pattern = true;
+                    i += step;
+                }
+                '&' | '|' | ';' | '\n' if is_separator(&chars, i) => {
+                    if !is_pwsh && case_depth > 0 && in_case_pattern && chars[i] == '|' {
+                        // case 多分支模式 `a|b)` 中的 `|` 是模式分隔符，留在模式扫描态
+                        current.push('|');
+                        i += 1;
+                    } else {
+                        self.flush_segment_tracking_case(
+                            &current,
+                            depth,
+                            &mut case_depth,
+                            &mut in_case_pattern,
+                        )?;
+                        current.clear();
+                        i = separator_end(&chars, i);
+                    }
                 }
                 ch => {
                     current.push(ch);
@@ -121,7 +163,7 @@ impl<'a> SegmentCollector<'a> {
                 }
             }
         }
-        self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
+        self.flush_segment_tracking_case(&current, depth, &mut case_depth, &mut in_case_pattern)?;
         Ok(())
     }
 
@@ -130,27 +172,28 @@ impl<'a> SegmentCollector<'a> {
         piece: &str,
         depth: usize,
         case_depth: &mut usize,
+        in_case_pattern: &mut bool,
     ) -> Result<(), String> {
         if self.shell != ShellKind::Pwsh {
             let trimmed = piece.trim();
             if !trimmed.is_empty() {
                 let first_tok = trimmed.split_whitespace().next().unwrap_or("");
                 let last_tok = trimmed.split_whitespace().last().unwrap_or("");
-                if first_tok == "case" && last_tok == "in" {
+                if first_tok == "case" && last_tok == "in" && trimmed.split_whitespace().count() >= 3
+                {
                     *case_depth += 1;
+                    *in_case_pattern = true;
                     self.collect_substitutions(trimmed, depth + 1)?;
                     return Ok(());
                 }
                 if first_tok == "esac" && *case_depth > 0 {
                     *case_depth -= 1;
+                    *in_case_pattern = false;
                     let rest = trimmed.strip_prefix("esac").unwrap_or("").trim();
                     if rest.is_empty() {
                         return Ok(());
                     }
                     return self.flush_segment(rest, depth);
-                }
-                if *case_depth > 0 && matches!(first_tok, "in") && trimmed == "in" {
-                    return Ok(());
                 }
             }
         }

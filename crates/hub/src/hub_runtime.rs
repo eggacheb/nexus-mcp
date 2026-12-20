@@ -538,7 +538,7 @@ impl HubServer {
         }
 
         let panel = if options.enable_panel {
-            let mut p_handle = start_panel_server_with_listener(
+            let panel_res = start_panel_server_with_listener(
                 PanelDeps {
                     panel_port: initial_panel_port,
                     local_panel_token: local_panel_token.clone(),
@@ -562,8 +562,24 @@ impl HubServer {
                 },
                 prebound_panel,
             )
-            .await?;
-            let token_path = write_panel_token_file(&data_dir, &local_panel_token)?;
+            .await;
+            let mut p_handle = match panel_res {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = discovery_stop_tx.send(true);
+                    let _ = controller.stop_mcp().await;
+                    return Err(e);
+                }
+            };
+            let token_path = match write_panel_token_file(&data_dir, &local_panel_token) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = discovery_stop_tx.send(true);
+                    let _ = controller.stop_mcp().await;
+                    p_handle.close().await;
+                    return Err(e);
+                }
+            };
             p_handle.set_token_file(token_path, local_panel_token.clone());
             panel_port.store(p_handle.port, Ordering::Relaxed);
             if options.open_panel {

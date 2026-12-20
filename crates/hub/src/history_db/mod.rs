@@ -306,7 +306,32 @@ impl HistoryDb {
         )
     }
 
-    pub fn upsert_tool_call(&self, row: PersistedToolCallRow) {
+    fn redact_with_current_secrets(&self, raw: &str) -> String {
+        let secrets = self
+            .secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let r1 = nexus_executor::redact_command_summary(raw);
+        if secrets.is_empty() {
+            r1
+        } else {
+            nexus_executor::redact_text_with_secrets(&r1, &secrets)
+        }
+    }
+
+    pub fn upsert_tool_call(&self, mut row: PersistedToolCallRow) {
+        let secrets = self
+            .secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !secrets.is_empty() {
+            row.args = nexus_executor::redact_text_with_secrets(&row.args, &secrets);
+            if let Some(prev) = row.result_preview.as_deref() {
+                row.result_preview = Some(nexus_executor::redact_text_with_secrets(prev, &secrets));
+            }
+        }
         enqueue_op(&self.writer_tx, &self.writer_closed, WriteOp::UpsertToolCall(row));
     }
 
@@ -333,11 +358,31 @@ impl HistoryDb {
         );
     }
 
-    pub fn upsert_job(&self, row: PersistedJobRow) {
+    pub fn upsert_job(&self, mut row: PersistedJobRow) {
+        row.command_summary = self.redact_with_current_secrets(&row.command_summary);
+        let secrets = self
+            .secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !secrets.is_empty() {
+            row.command = nexus_executor::redact_text_with_secrets(&row.command, &secrets);
+            if let Some(out) = row.output.as_deref() {
+                row.output = Some(nexus_executor::redact_text_with_secrets(out, &secrets));
+            }
+        }
         enqueue_op(&self.writer_tx, &self.writer_closed, WriteOp::UpsertJob(row));
     }
 
-    pub fn append_log(&self, row: PersistedLogRow) {
+    pub fn append_log(&self, mut row: PersistedLogRow) {
+        let secrets = self
+            .secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !secrets.is_empty() {
+            row.line = nexus_executor::redact_text_with_secrets(&row.line, &secrets);
+        }
         enqueue_op(&self.writer_tx, &self.writer_closed, WriteOp::AppendLog(row));
     }
 

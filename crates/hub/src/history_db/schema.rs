@@ -570,9 +570,9 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
         .prepare(
             "INSERT OR IGNORE INTO sessions (
                 session_id, created_at, last_seen, status, resumable, tool_call_count,
-                target_id, client_name, web_provider, web_chat_id, web_url, web_title,
+                target_id, client_name, web_provider, web_chat_id, web_url, web_title, web_title_auto,
                 agent_role, is_subagent, parent_session_id, archived_at, pinned
-             ) VALUES (?1, ?2, ?3, 'archived', 0, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?3, 0)",
+             ) VALUES (?1, ?2, ?3, 'archived', 0, ?4, ?5, NULL, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?3, 0)",
         )
         .map_err(|e| format!("准备孤儿会话 INSERT 失败: {e}"))?;
 
@@ -585,11 +585,27 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
             fallback_targets.remove(&sid).map(|(_, tid)| tid)
         };
         let sub_i64 = meta.is_subagent.map(|b| if b { 1i64 } else { 0i64 });
+        let safe_chat_id = meta
+            .web_chat_id
+            .as_deref()
+            .map(nexus_executor::redact_command_summary);
+        let safe_url = meta
+            .web_url
+            .as_deref()
+            .map(nexus_executor::redact_command_summary);
+        let safe_title = meta
+            .web_title
+            .as_deref()
+            .map(nexus_executor::redact_command_summary);
+        let safe_role = meta
+            .agent_role
+            .as_deref()
+            .map(nexus_executor::redact_command_summary);
         rescued += ins
             .execute(params![
                 sid, created_at.max(0), last_seen.max(created_at).max(0), tool_call_count.max(0),
-                effective_target, meta.web_provider, meta.web_chat_id, meta.web_url,
-                meta.web_title, meta.agent_role, sub_i64, meta.parent_session_id,
+                effective_target, meta.web_provider, safe_chat_id, safe_url,
+                safe_title, safe_role, sub_i64, meta.parent_session_id,
             ])
             .map_err(|e| format!("写入回填孤儿会话失败 ({sid}): {e}"))?;
     }

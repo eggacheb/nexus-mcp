@@ -22,8 +22,9 @@ import type {
 
 export function useWorkspacePolling(opts: {
   toast: (msg: string, tone?: "info" | "success" | "error") => void;
+  serverInstanceKey?: string;
 }) {
-  const { toast } = opts;
+  const { toast, serverInstanceKey = "" } = opts;
 
   const [targets, setTargets] = useState<TargetItem[]>([]);
   const [defaultRoot, setDefaultRoot] = useState("");
@@ -41,6 +42,24 @@ export function useWorkspacePolling(opts: {
   const reqSeqRef = useRef(0);
   const inspectorSeqRef = useRef(0);
   const logCursorRef = useRef<LogCursorState>(createLogCursorState());
+  const lastInstanceKeyRef = useRef(serverInstanceKey);
+
+  useEffect(() => {
+    if (
+      serverInstanceKey &&
+      lastInstanceKeyRef.current &&
+      serverInstanceKey !== lastInstanceKeyRef.current
+    ) {
+      inspectorSeqRef.current += 1;
+      logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, {
+        sidsKey: logCursorRef.current.sidsKey,
+      });
+      setLogsText("");
+    }
+    if (serverInstanceKey) {
+      lastInstanceKeyRef.current = serverInstanceKey;
+    }
+  }, [serverInstanceKey]);
 
   const loadAll = useCallback(
     async (silent = false) => {

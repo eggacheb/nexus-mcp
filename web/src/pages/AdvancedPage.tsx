@@ -103,6 +103,7 @@ export function AdvancedPage({
       if (!isSameLogFilter(logCursorRef.current, nextFilter)) {
         logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, nextFilter);
         setLogs([]);
+        if (!manual) setRefreshingLogs(false);
       }
       const gen = logCursorRef.current.generation;
       const url = buildLogsQueryUrl(logCursorRef.current, 800);
@@ -118,7 +119,7 @@ export function AdvancedPage({
           toast((err as Error).message, "error");
         }
       } finally {
-        if (manual && gen === logCursorRef.current.generation) {
+        if (manual) {
           setRefreshingLogs(false);
         }
       }
@@ -152,6 +153,28 @@ export function AdvancedPage({
     },
     [toast]
   );
+
+  const serverInstanceKey = status ? `${status.pid}:${status.startedAt}` : "";
+  const lastInstanceKeyRef = useRef(serverInstanceKey);
+
+  useEffect(() => {
+    if (
+      serverInstanceKey &&
+      lastInstanceKeyRef.current &&
+      serverInstanceKey !== lastInstanceKeyRef.current
+    ) {
+      logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, {
+        sidsKey: "",
+        q: logQuery.trim(),
+        level: logLevelFilter.trim(),
+      });
+      setLogs([]);
+      void loadLogs({ q: logQuery, level: logLevelFilter }, false);
+    }
+    if (serverInstanceKey) {
+      lastInstanceKeyRef.current = serverInstanceKey;
+    }
+  }, [serverInstanceKey, loadLogs, logQuery, logLevelFilter]);
 
   useEffect(() => {
     void loadAll(false);
@@ -199,6 +222,7 @@ export function AdvancedPage({
         logRetentionDays,
         autoArchiveIdleHours,
       };
+      loadAllSeqRef.current += 1;
       setSettings(updated);
       setSavedSnapshot(serializeEditableSettings(updated));
       toast("运行参数、命令策略与自动治理周期已保存", "success");

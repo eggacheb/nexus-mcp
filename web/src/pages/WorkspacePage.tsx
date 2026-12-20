@@ -49,7 +49,8 @@ export function WorkspacePage({
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState>(null);
   const [historyRefreshEpoch, setHistoryRefreshEpoch] = useState(0);
 
-  const polling = useWorkspacePolling({ toast });
+  const serverInstanceKey = status ? `${status.pid}:${status.startedAt}` : "";
+  const polling = useWorkspacePolling({ toast, serverInstanceKey });
   const {
     targets, defaultRoot, rawSessions, logsText, toolCalls, loading,
     bgJobs, jobsFetchedAt, nowTick, setNowTick, logBusy, remoteNodes,

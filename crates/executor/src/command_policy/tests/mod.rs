@@ -536,5 +536,48 @@ fn sandbox_short_shell_script_inspection_allows_safe_and_catches_dangerous() {
         );
     }
 
+    // 8. 携带额外位置参数、heredoc (<<) 与畸形 case 绕过均必须 fail-closed
+    let (reason_args, _, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/safe.sh 'rm -rf /'",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(
+        reason_args.contains("位置参数"),
+        "携带位置参数的短脚本应 fail-closed，实际: {reason_args}"
+    );
+
+    let heredoc_sh = root.join("scripts/heredoc.sh");
+    std::fs::write(&heredoc_sh, "#!/bin/sh\ncat <<EOF\nhello\nEOF\n").unwrap();
+    let (reason_heredoc, _, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/heredoc.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(
+        reason_heredoc.contains("heredoc"),
+        "含 heredoc 的脚本应 fail-closed，实际: {reason_heredoc}"
+    );
+
+    // 9. case 体内含 rm -rf（含 ;& 与 ;;& 分支终止符）仍必须被捕获，绝不被 ) 吞掉
+    let case_rm_sh = root.join("scripts/case_rm.sh");
+    std::fs::write(
+        &case_rm_sh,
+        "#!/bin/sh\ncase \"$1\" in\n  a) echo ok ;&\n  b) rm -rf ./tmp ;;&\n  c) echo done ;;\nesac\n",
+    )
+    .unwrap();
+    let (_, rule_case_rm, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/case_rm.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(rule_case_rm.contains("删除"), "case 体内 rm -rf 应触发删除 Ask，实际: {rule_case_rm}");
+
     let _ = std::fs::remove_dir_all(&tmp_base);
 }

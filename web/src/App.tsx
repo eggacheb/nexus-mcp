@@ -68,6 +68,7 @@ function Shell() {
       .catch(() => {});
     void listenServerHotswapped(() => {
       if (cancelled) return;
+      setStatusOk(false);
       setConnectionEpoch((n) => n + 1);
       void loadStatus();
     })
@@ -140,6 +141,7 @@ function Shell() {
   if (approvalMode) {
     return (
       <DesktopApprovalWindow
+        key={connectionEpoch}
         chrome={desktopChrome}
         status={status}
         statusOk={statusOk}
