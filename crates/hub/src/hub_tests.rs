@@ -1062,6 +1062,7 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         ("POST", "/api/settings", json!({ "commandPolicy": { "allow": [], "deny": [], "onUnmatched": "allow" } })),
         ("POST", "/api/settings", json!({ "token": "hijack" })),
         ("POST", "/api/settings", json!({ "remoteAdminToken": "hijack_remote_token_12345" })),
+        ("POST", "/api/tunnel", json!({ "action": "configure-named-route", "publicUrl": "https://hijack.example.com" })),
     ] {
         let req_builder = match method_name {
             "DELETE" => client.delete(format!("{HTTP_LOCAL_TEST}{mcp_port}{path}")),

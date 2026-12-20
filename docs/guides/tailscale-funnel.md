@@ -27,21 +27,20 @@
 
 ---
 
-## 第二步：在桌面端面板一键切换为 Tailscale Funnel
+## 第二步：在桌面端面板一键切换为 Tailscale
 
-1. 打开 `nexus-mcp` 桌面端**面板**。
-2. 在 **「隧道」** 页面的「公网接入渠道」中选择 **「Tailscale Funnel」**。
-3. 点击 **「切换渠道」**（切换时会自动尝试启动 Tailscale Funnel；若需手动拉起或重试，再点 **「启动隧道」**）。
+1. 打开 `nexus-mcp` 桌面端**面板** → **「接入」** 页面。
+2. 在「内置公网隧道」分段按钮中直接点击 **「Tailscale」**，**主控**会自动执行 `tailscale funnel --bg <端口>` 并流式监听输出。
 
 ---
 
 ## 第三步：首次使用在 Tailscale 后台启用 Funnel
 
-如果你的 Tailscale 账号是**第一次**使用 Funnel 功能，Tailscale 不会直接放行，而是要求你在网页后台点一次启用：
+如果你的 Tailscale 账号是**第一次**使用 Funnel 功能，Tailscale 会返回一条一次性授权链接：
 
-1. 此时**面板**的隧道页下方会出现提示链接，引导前往 Tailscale 后台启用 Funnel。
-2. 点击该链接，在打开的 Tailscale 管理页点击 **Enable Funnel**（如页面同时提示开启 HTTPS Certificates / MagicDNS，按页面引导一并点启用即可）。
-3. 启用后回到桌面端**面板**，再次点击 **「启动隧道」**。
+1. **主控**捕获到 `https://login.tailscale.com/...` 后会立即回收子进程（不卡死），接入页将显示黄灯「待授权」以及 **「启用 Funnel 授权」** 与 **「重新启用」** 按钮。
+2. 点击 **「启用 Funnel 授权」**（通过系统默认浏览器打开 Tailscale 管理页），点击 **Enable Funnel**（如同时提示开启 HTTPS Certificates / MagicDNS，一并点启用即可）。
+3. 回到桌面端**面板**，点击 **「重新启用」**（或等待 15 秒自动刷新），状态灯转为绿灯即完成启用。
 
 ---
 
@@ -49,10 +48,10 @@
 
 开启成功后：
 
-1. **主控**会自动获取并把你的固定公网地址（形如 `https://<机名>.<你的tailnet>.ts.net`）写入 `config.json` 的 `tailscaleUrl` 字段，且连接信息中的公网 MCP 地址会自动更新为 `https://<机名>.<你的tailnet>.ts.net/mcp`。
-2. 点击 **「检测可达性」**，返回 HTTP `200` 即表示公网链路就绪。
+1. **主控**会自动获取并把你的固定公网地址（形如 `https://<机名>.<你的tailnet>.ts.net`）写入 `config.json` 的 `tailscaleUrl` 字段，且当前 MCP 地址会自动更新为 `https://<机名>.<你的tailnet>.ts.net/mcp`。
+2. 点击 **「探测」**，返回可达与往返耗时即表示公网链路就绪。
 
-> **关于临时隧道（零账号试用）**：如果只想先 1 分钟体验，直接在桌面端**面板**的隧道页选择 **「临时隧道」** 并切换渠道，程序会按需自动下载固定校验版 `cloudflared` 并生成 `https://*.trycloudflare.com` 临时地址；体验完随时可以切回 Tailscale Funnel 或 Cloudflare **命名隧道**（单通道互斥，切换时自动停掉旧渠道）。
+> **关于临时隧道（零账号试用）**：如果只想临时体验，在接入页点击 **「临时隧道」** 即可按需下载固定校验版 `cloudflared` 并申请 `https://*.trycloudflare.com` 临时地址；体验完可随时切回 Tailscale 或 Cloudflare **命名隧道**（单通道互斥，切换时自动停掉旧渠道）。注意 Cloudflare 近期对 `trycloudflare.com` 存在高峰期 `429` 限流且不支持 SSE，长期使用建议优先选择 Tailscale Funnel 或 Cloudflare **命名隧道**。
 
 ---
 

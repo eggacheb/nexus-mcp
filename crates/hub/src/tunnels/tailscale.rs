@@ -496,6 +496,7 @@ impl TailscaleManager {
                     process: None,
                     quick: None,
                     tailscale: None,
+                    ingress_hint: None,
                 };
             };
             match *g {
@@ -532,6 +533,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            ingress_hint: None,
             };
         }
         if !ts.installed {
@@ -546,6 +548,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            ingress_hint: None,
             };
         }
         if !ts.logged_in {
@@ -564,6 +567,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            ingress_hint: None,
             };
         }
         if ts.funnel_active
@@ -580,6 +584,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            ingress_hint: None,
             };
         }
 
@@ -598,6 +603,7 @@ impl TailscaleManager {
             process: None,
             quick: None,
             tailscale: Some(ts),
+            ingress_hint: None,
         }
     }
 }

@@ -1,3 +1,4 @@
+use std::error::Error as _;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -8,6 +9,391 @@ use tokio::net::TcpStream;
 use crate::ingress::PROBE_HEADER_NAME;
 
 pub const DEFAULT_METRICS_PORT: u16 = 20241;
+
+fn format_probe_http_error(code: u16) -> String {
+    match code {
+        404 => "HTTP 404（隧道已连通但域名未匹配到本机 MCP 服务，请检查 config.yml 的 hostname 与端口）".to_string(),
+        502 | 503 => format!(
+            "HTTP {code}（隧道边缘已连通但本机后端未响应，请检查 config.yml 转发端口是否与当前 MCP 端口一致）"
+        ),
+        530 => "HTTP 530（Cloudflare 隧道连接未就绪或 DNS 指向了离线隧道）".to_string(),
+        _ => format!("HTTP {code}"),
+    }
+}
+
+fn format_probe_transport_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "探测超时（请检查公网域名是否可达或本地代理设置）".to_string();
+    }
+    let mut chain = err.to_string().to_ascii_lowercase();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        chain.push(' ');
+        chain.push_str(&src.to_string().to_ascii_lowercase());
+        cur = src.source();
+    }
+    if chain.contains("dns")
+        || chain.contains("no such host")
+        || chain.contains("name or service not known")
+        || chain.contains("failed to lookup")
+    {
+        return "域名 DNS 未解析（请确认已在 DNS 添加该子域的 CNAME 记录并等待生效）".to_string();
+    }
+    if chain.contains("tls")
+        || chain.contains("ssl")
+        || chain.contains("handshake")
+        || chain.contains("certificate")
+        || chain.contains("schannel")
+        || chain.contains("rustls")
+    {
+        return "TLS 握手失败（常见原因：域名 DNS 未配置或未生效、证书未就绪，或本地代理拦截）".to_string();
+    }
+    if err.is_connect() || chain.contains("refused") || chain.contains("reset") {
+        return "无法连接到公网入口（请检查域名 DNS、隧道进程及网络代理）".to_string();
+    }
+    format!("公网探测请求失败（{}）", err)
+}
+
+/// 去掉 YAML 行内非引号包裹的 `#` 注释。
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+#[derive(Debug, Clone)]
+struct IngressItem {
+    start_idx: usize,
+    hostname: Option<(usize, String)>,
+    service: Option<(usize, String, bool)>,
+    prop_indent: String,
+}
+
+fn find_ingress_section(lines: &[String]) -> Result<Option<(usize, usize)>, String> {
+    let mut ing_start = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let no_comment = strip_yaml_comment(raw);
+        if no_comment.starts_with(' ') || no_comment.starts_with('\t') {
+            continue;
+        }
+        let trimmed = no_comment.trim();
+        if let Some(rest) = trimmed.strip_prefix("ingress:") {
+            if !rest.trim().is_empty() {
+                return Err(
+                    "当前 config.yml 使用了行内 ingress 语法，请先改为标准多行 YAML 后再一键写入"
+                        .to_string(),
+                );
+            }
+            ing_start = Some(idx);
+            break;
+        }
+    }
+    let Some(start) = ing_start else {
+        return Ok(None);
+    };
+    let mut end = lines.len();
+    for (idx, raw) in lines.iter().enumerate().skip(start + 1) {
+        let no_comment = strip_yaml_comment(raw);
+        if !no_comment.trim().is_empty()
+            && !no_comment.starts_with(' ')
+            && !no_comment.starts_with('\t')
+        {
+            end = idx;
+            break;
+        }
+    }
+    Ok(Some((start, end)))
+}
+
+fn is_dash_item_at(no_comment: &str, expected_col: Option<usize>) -> Option<(&str, &str)> {
+    let lead_len = no_comment
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if let Some(col) = expected_col
+        && lead_len != col
+    {
+        return None;
+    }
+    let rest = &no_comment[lead_len..];
+    let after = rest.strip_prefix('-')?;
+    if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+        Some((&no_comment[..lead_len], after))
+    } else {
+        None
+    }
+}
+
+fn parse_ingress_items(
+    lines: &[String],
+    ing_start: usize,
+    ing_end: usize,
+) -> (String, Vec<IngressItem>) {
+    let mut item_indent: Option<String> = None;
+    let mut item_starts: Vec<usize> = Vec::new();
+    for (idx, raw) in lines.iter().enumerate().take(ing_end).skip(ing_start + 1) {
+        let no_comment = strip_yaml_comment(raw);
+        if no_comment.trim().is_empty() {
+            continue;
+        }
+        let expected_col = item_indent.as_ref().map(|s| s.len());
+        if let Some((lead, _)) = is_dash_item_at(no_comment, expected_col) {
+            if item_indent.is_none() {
+                item_indent = Some(lead.to_string());
+            }
+            item_starts.push(idx);
+        }
+    }
+
+    let indent_str = item_indent.unwrap_or_else(|| "  ".to_string());
+    let item_col = indent_str.len();
+    let mut items = Vec::with_capacity(item_starts.len());
+
+    for (pos, &start_idx) in item_starts.iter().enumerate() {
+        let end_idx = item_starts.get(pos + 1).copied().unwrap_or(ing_end);
+        let mut hostname: Option<(usize, String)> = None;
+        let mut service: Option<(usize, String, bool)> = None;
+        let mut prop_col: Option<usize> = None;
+        let mut prop_indent = format!("{indent_str}  ");
+
+        let first_nc = strip_yaml_comment(&lines[start_idx]);
+        if let Some((_, after_dash)) = is_dash_item_at(first_nc, Some(item_col)) {
+            let ws_after = after_dash
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            let inline = after_dash[ws_after..].trim();
+            if !inline.is_empty() {
+                let col = item_col + 1 + ws_after;
+                prop_col = Some(col);
+                prop_indent = " ".repeat(col);
+                if let Some(rest) = inline.strip_prefix("hostname:") {
+                    let h = rest.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if !h.is_empty() {
+                        hostname = Some((start_idx, h));
+                    }
+                } else if let Some(rest) = inline.strip_prefix("service:") {
+                    let s = rest.trim().trim_matches(['"', '\'']).to_string();
+                    if !s.is_empty() {
+                        service = Some((start_idx, s, true));
+                    }
+                }
+            }
+        }
+
+        for (idx, raw) in lines.iter().enumerate().take(end_idx).skip(start_idx + 1) {
+            let no_comment = strip_yaml_comment(raw);
+            let trimmed = no_comment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lead_len = no_comment
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            if lead_len <= item_col {
+                continue;
+            }
+            let expected_prop = match prop_col {
+                Some(c) => c,
+                None => {
+                    prop_col = Some(lead_len);
+                    prop_indent = no_comment[..lead_len].to_string();
+                    lead_len
+                }
+            };
+            if lead_len != expected_prop {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("hostname:") {
+                let h = rest.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                if !h.is_empty() && hostname.is_none() {
+                    hostname = Some((idx, h));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("service:") {
+                let s = rest.trim().trim_matches(['"', '\'']).to_string();
+                if !s.is_empty() && service.is_none() {
+                    service = Some((idx, s, false));
+                }
+            }
+        }
+
+        items.push(IngressItem {
+            start_idx,
+            hostname,
+            service,
+            prop_indent,
+        });
+    }
+
+    (indent_str, items)
+}
+
+/// 解析 `cloudflared` 的 `config.yml` 中的 `ingress:` 段 `hostname`/`service` 映射，若目标域名缺失或转发端口不匹配则给出清晰中文提示。
+pub fn check_named_ingress_hint(
+    config_yml: &str,
+    target_url: &str,
+    local_port: u16,
+) -> Option<String> {
+    let parsed = url::Url::parse(target_url.trim()).ok()?;
+    let target_host = parsed.host_str()?.to_ascii_lowercase();
+    let lines: Vec<String> = config_yml.lines().map(String::from).collect();
+    let missing_msg = || {
+        Some(format!(
+            "config.yml 未配置 {target_host} 的转发规则（请添加 hostname 与 service: http://127.0.0.1:{local_port} 并重启隧道）"
+        ))
+    };
+    let Ok(Some((ing_start, ing_end))) = find_ingress_section(&lines) else {
+        return missing_msg();
+    };
+    let (_, items) = parse_ingress_items(&lines, ing_start, ing_end);
+    let Some(matched) = items
+        .iter()
+        .find(|it| it.hostname.as_ref().is_some_and(|(_, h)| h == &target_host))
+    else {
+        return missing_msg();
+    };
+    if let Some((_, svc, _)) = matched.service.as_ref()
+        && let Ok(svc_url) = url::Url::parse(svc)
+        && svc_url.port_or_known_default() != Some(local_port)
+    {
+        return Some(format!(
+            "config.yml 中 {target_host} 当前指向 {svc}，与本实例 MCP 端口 {local_port} 不一致"
+        ));
+    }
+    None
+}
+
+/// 提取 `config.yml` 顶层的 `tunnel:` 标识（UUID 或合法名称，拒绝 `-` 开头以防参数注入）。
+pub fn parse_tunnel_id(config_yml: &str) -> Option<String> {
+    for raw_line in config_yml.lines() {
+        let line = strip_yaml_comment(raw_line);
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some(rest) = line.trim().strip_prefix("tunnel:") {
+            let val = rest.trim().trim_matches(['"', '\'']).trim();
+            if !val.is_empty()
+                && !val.starts_with('-')
+                && val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn validate_ingress_hostname(hostname: &str) -> Result<String, String> {
+    let h = hostname.trim().to_ascii_lowercase();
+    if h.is_empty() || h.len() > 253 || !h.contains('.') {
+        return Err("命名隧道仅支持完整公网域名（不支持 localhost 或 IP）".to_string());
+    }
+    if !h
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    {
+        return Err("域名包含非法字符".to_string());
+    }
+    if h.split('.')
+        .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+    {
+        return Err("域名格式非法".to_string());
+    }
+    Ok(h)
+}
+
+/// 在 `cloudflared` 的 `config.yml` 中新增或更新指定 `hostname` 的 `ingress` 转发规则，保留原换行符、注释与其他规则。
+pub fn upsert_named_ingress_rule(
+    config_yml: &str,
+    hostname: &str,
+    local_port: u16,
+) -> Result<String, String> {
+    let host = validate_ingress_hostname(hostname)?;
+    let eol = if config_yml.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = config_yml.lines().map(String::from).collect();
+    let target_service = format!("http://127.0.0.1:{local_port}");
+
+    // 1. 定位 ingress: 段落范围（拒绝行内流式 ingress: [...]）
+    let Some((ing_start, ing_end)) = find_ingress_section(&lines)? else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("ingress:".to_string());
+        lines.push(format!("  - hostname: {host}"));
+        lines.push(format!("    service: {target_service}"));
+        lines.push("  - service: http_status:404".to_string());
+        return Ok(format!("{}{eol}", lines.join(eol)));
+    };
+
+    let (item_indent, items) = parse_ingress_items(&lines, ing_start, ing_end);
+
+    // 2. 若已存在该 hostname，则就地更新其对应的 service 行（兼容 service 在 hostname 前或裸 `-` 换行）
+    if let Some(matched) = items
+        .iter()
+        .find(|it| it.hostname.as_ref().is_some_and(|(_, h)| h == &host))
+    {
+        if let Some((svc_idx, _, inline_on_dash)) = matched.service.as_ref() {
+            if *inline_on_dash {
+                lines[*svc_idx] = format!("{item_indent}- service: {target_service}");
+            } else {
+                let leading: String = lines[*svc_idx]
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                lines[*svc_idx] = format!("{leading}service: {target_service}");
+            }
+        } else if let Some((h_idx, _)) = matched.hostname.as_ref() {
+            lines.insert(
+                h_idx + 1,
+                format!("{}service: {target_service}", matched.prop_indent),
+            );
+        }
+        return Ok(format!("{}{eol}", lines.join(eol)));
+    }
+
+    // 3. 尚未存在该 hostname，在兜底规则（无 hostname 仅有 service 的条目，如 http_status:404）之前插入
+    let fallback_idx = items
+        .iter()
+        .find(|it| it.hostname.is_none() && it.service.is_some())
+        .map(|it| it.start_idx);
+    let insert_at = fallback_idx.unwrap_or(ing_end);
+    let prop_indent = format!("{item_indent}  ");
+    lines.insert(insert_at, format!("{prop_indent}service: {target_service}"));
+    lines.insert(insert_at, format!("{item_indent}- hostname: {host}"));
+    Ok(format!("{}{eol}", lines.join(eol)))
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,16 +437,34 @@ pub async fn probe_cloudflared_metrics(port: u16) -> MetricsProbe {
         };
     }
 
-    let mut raw = vec![0u8; 4096];
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(800), stream.read(&mut raw)).await
-    else {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remain = 16384usize.saturating_sub(raw.len());
+            if remain == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n.min(remain)]);
+            if raw.len() >= 16384 {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if !matches!(read_res, Ok(Ok(()))) || raw.is_empty() {
         return MetricsProbe {
             ok: false,
             ready_connections: 0,
             error: Some("读取 metrics 响应超时".to_string()),
         };
-    };
-    let text = String::from_utf8_lossy(&raw[..n]);
+    }
+    let text = String::from_utf8_lossy(&raw);
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
         return MetricsProbe {
             ok: false,
@@ -151,7 +555,7 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
                 ProbeResult {
                     ok: false,
                     status: Some(code),
-                    error: Some(format!("HTTP {code}")),
+                    error: Some(format_probe_http_error(code)),
                     ms,
                 }
             }
@@ -159,8 +563,112 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
         Err(e) => ProbeResult {
             ok: false,
             status: None,
-            error: Some(e.to_string()),
+            error: Some(format_probe_transport_error(&e)),
             ms: started.elapsed().as_millis() as u64,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_named_ingress_hint_detects_missing_host_and_port_mismatch() {
+        let yml = r#"
+tunnel: demo-id
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404
+"#;
+        // 完全匹配时不提示
+        assert_eq!(
+            check_named_ingress_hint(yml, "https://mcp.example.com", 8787),
+            None
+        );
+        // 域名缺失时明确提示添加转发规则
+        let missing = check_named_ingress_hint(yml, "https://v2.example.com", 18797).unwrap();
+        assert!(missing.contains("v2.example.com"));
+        assert!(missing.contains("18797"));
+        // 域名存在但端口不一致时提示端口差异
+        let mismatch = check_named_ingress_hint(yml, "https://mcp.example.com", 18797).unwrap();
+        assert!(mismatch.contains("8787"));
+        assert!(mismatch.contains("18797"));
+    }
+
+    #[test]
+    fn parse_tunnel_id_and_upsert_named_ingress_rule_preserve_existing_rules() {
+        let yml = "tunnel: 11111111-2222-3333-4444-555555555555\ningress:\n  - hostname: mcp.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n";
+        assert_eq!(
+            parse_tunnel_id(yml).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // 插入新域名到 404 兜底规则之前，保留已有规则
+        let added = upsert_named_ingress_rule(yml, "v2.example.com", 18797).unwrap();
+        assert_eq!(
+            check_named_ingress_hint(&added, "https://v2.example.com", 18797),
+            None
+        );
+        assert_eq!(
+            check_named_ingress_hint(&added, "https://mcp.example.com", 8787),
+            None
+        );
+        assert!(
+            added.find("v2.example.com").unwrap() < added.find("http_status:404").unwrap(),
+            "新规则必须插在 404 兜底之前"
+        );
+
+        // 更新已有域名端口
+        let updated = upsert_named_ingress_rule(&added, "v2.example.com", 19000).unwrap();
+        assert_eq!(
+            check_named_ingress_hint(&updated, "https://v2.example.com", 19000),
+            None
+        );
+        assert_eq!(updated.matches("hostname: v2.example.com").count(), 1);
+
+        // 非法域名 / 参数注入 / YAML 注入必须拒绝
+        assert!(upsert_named_ingress_rule(yml, "localhost", 18797).is_err());
+        assert!(upsert_named_ingress_rule(yml, "-flag.example.com", 18797).is_err());
+        assert!(upsert_named_ingress_rule(yml, "evil.example.com\n  - service: x", 18797).is_err());
+        assert_eq!(parse_tunnel_id("tunnel: --overwrite-dns\n"), None);
+    }
+
+    #[test]
+    fn ingress_parser_handles_service_before_hostname_bare_dash_flow_and_crlf() {
+        // 1. service 在 hostname 之前 + 裸 `-` 换行 + CRLF
+        let yml = "tunnel: demo-id\r\ningress:\r\n  - service: http://127.0.0.1:8787\r\n    hostname: a.example.com\r\n  -\r\n    hostname: b.example.com\r\n    service: http://127.0.0.1:9000\r\n  - service: http_status:404\r\n";
+        assert_eq!(
+            check_named_ingress_hint(yml, "https://a.example.com", 8787),
+            None
+        );
+        assert_eq!(
+            check_named_ingress_hint(yml, "https://b.example.com", 9000),
+            None
+        );
+        assert!(check_named_ingress_hint(yml, "https://a.example.com", 18797).is_some());
+
+        // 就地更新 service 在前的条目，不重复产生第二个 service:，且保留 CRLF
+        let updated_a = upsert_named_ingress_rule(yml, "a.example.com", 18797).unwrap();
+        assert!(updated_a.contains("\r\n"));
+        assert_eq!(
+            check_named_ingress_hint(&updated_a, "https://a.example.com", 18797),
+            None
+        );
+        assert_eq!(
+            updated_a.matches("http://127.0.0.1:18797").count(),
+            1
+        );
+        assert_eq!(updated_a.matches("http://127.0.0.1:8787").count(), 0);
+
+        // 插入新域名应插在 http_status:404 之前，而不是误插在 a.example.com（以 - service: 开头）之前
+        let added_c = upsert_named_ingress_rule(&updated_a, "c.example.com", 18797).unwrap();
+        assert!(added_c.find("a.example.com").unwrap() < added_c.find("c.example.com").unwrap());
+        assert!(added_c.find("c.example.com").unwrap() < added_c.find("http_status:404").unwrap());
+
+        // 2. 行内流式 ingress: [...] 必须拒绝
+        let flow_yml = "tunnel: demo-id\ningress: [{ service: http_status:404 }]\n";
+        assert!(upsert_named_ingress_rule(flow_yml, "a.example.com", 18797).is_err());
     }
 }

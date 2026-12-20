@@ -15,23 +15,28 @@
 
 | 状态灯 | 含义 | 排查动作 |
 |---|---|---|
-| 绿「在线」 | `cloudflared` 正常运行且 `readyConnections > 0`（`/ready` 返回 `200`） | 隧道已连上 Cloudflare 边缘；若云端仍连不上，点「检测可达性」排查 DNS 或门禁 |
+| 绿「在线」 | `cloudflared` 正常运行且 `readyConnections > 0`（`/ready` 返回 `200`） | 隧道已连上 Cloudflare 边缘；若云端仍连不上，点「探测」排查 DNS 或门禁 |
 | 黄「连接中」 | 进程在跑，但 `readyConnections` 为 `0`（`/ready` 返回 `503`） | 正在建连，或本机网络/防火墙阻断了 Cloudflare 边缘连接（优先检查 UDP `7844` / QUIC 是否受限） |
-| 黄「运行中」 | 进程在跑，但本地 `20241` metrics 端口探不到 | 多为外部手动拉起或修改了 `metricsPort`；探不到不等于不通，可点「检测可达性」实测 |
+| 黄「运行中」 | 进程在跑，但本地 `20241` metrics 端口探不到 | 多为外部手动拉起或修改了 `metricsPort`；探不到不等于不通，可点「探测」实测 |
 | 黄「不可用」 | `cloudflaredPath` 或 `configPath` 文件不存在 | 核对 `config.json` 中 `tunnel` 段的路径配置 |
 | 黄「未启用管理」 | `config.json` 没有 `tunnel` 段（只填了 `tunnelUrl`） | 在 `config.json` 补上 `"tunnel": {}` 后点「重载配置」 |
 | 红「离线」 | `cloudflared` 进程未运行（附退出码与日志尾行） | 查看 `tunnel.log` 尾行报错 |
 
-> 手动点击 **「检测可达性」** 会向 `https://<你的公网域名>/health` 发起一次真实 HTTP 请求（8 秒超时），只显示结果与耗时，**不改变状态灯颜色**。
+> 手动点击 **「探测」** 会向 `https://<你的公网域名>/health` 发起一次真实 HTTP 请求（8 秒超时），只显示结果与耗时，**不改变状态灯颜色**。
 
 ---
 
 ## 二、按症状快速排查
 
-### 1. 命名隧道报错「未启用隧道管理（config.json 里没有 tunnel 段）」
+### 1. 命名隧道提示未找到 `config.yml` 或探测提示域名/端口未配置
 
-- **原因**：默认生成的 `config.json` 不包含 `tunnel` 字段，仅填 `tunnelUrl` 不会自动创建该段。
-- **解决**：打开 `config.json`，补上 `"tunnel": {}`（或填写自定义路径），保存后在桌面端**面板**点 **「重载配置」**。详见 [Cloudflare 命名隧道配置教程](./cloudflare-named-tunnel.md)。
+- **原因**：点击 **「命名隧道」** 时若本机已存在 `~/.cloudflared/config.yml`，程序会自动初始化 `tunnel` 配置；若提示找不到 `config.yml`，说明尚未创建 Cloudflare 命名隧道。若隧道已绿灯在线但点击 **「探测」** 报 DNS 未解析、TLS 握手失败或 `config.yml` 未配置对应域名/端口，说明当前公网域名尚未写入 `config.yml` 或 DNS CNAME 尚未创建。
+- **解决**：在接入页填好 **「自定义公网 URL」**（支持裸域名自动补 `https://`）后，直接点击页面提示旁的 **「一键写入配置并配 DNS」**，确认后会自动备份修改 `config.yml`、尝试执行 `cloudflared tunnel route dns` 并重启隧道。详见 [Cloudflare 命名隧道配置教程](./cloudflare-named-tunnel.md)。
+
+### 1.5 临时隧道报错 `quick tunnel provisioning failed with status 429`
+
+- **原因**：Cloudflare 对免账号的 `api.trycloudflare.com` 签发接口按出口 IP 与全局高峰期做严格限流（使用公共代理节点或短时间反复重启更容易触发 `429`），且临时隧道不支持 SSE、单条上限 200 并发在途请求。
+- **解决**：可稍后重试或切换干净出口 IP；长期稳定使用建议直接切换至 **Tailscale** 或 **命名隧道**。
 
 ### 2. 访问公网地址报 Cloudflare `HTTP 530` / `error code: 1033`
 
@@ -41,7 +46,7 @@
   2. 检查 `~/.cloudflared/config.yml` 中的 `tunnel:` UUID 和 `credentials-file:` 路径是否完全正确。
   3. 检查本机防火墙或代理规则是否拦截了 `cloudflared` 出网。
 
-### 3. 本机开了系统代理，点「检测可达性」超时但云端其实能连
+### 3. 本机开了系统代理，点「探测」超时但云端其实能连
 
 - **原因**：**主控**出网遵循系统代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`），回环地址自动免代理。如果系统代理软件异常或断连，本机侧公网探测会失败，但 `cloudflared` 隧道本身可能仍然在线。
 - **解决**：先看**面板**隧道状态灯（绿灯代表隧道连着 Cloudflare 边缘），再检查系统代理状态，或直接用已配对的云端**连接器**实测工具调用；注意默认 `ingressMode: "google"` 下，手机浏览器直访公网 `/health` 会被**入口门禁**拦截并返回 `404`（属正常隐身防护）。
@@ -50,7 +55,7 @@
 
 v2 统一通过 `stealth_404_response()` 返回极简 `text/plain` `"Not Found"` 并附带安全响应头，常见触发原因：
 
-- **配对锁已上锁**：首个**连接器**授权完成后，**配对锁**会自动开启。需要添加新**连接器**或重新授权时，先在桌面端**面板**点击 **「开放配对 5 分钟」**。
+- **配对锁已上锁**：首个**连接器**授权完成后，或用户显式点击 **「锁定配对」** / **「吊销全部」** 时（即使当前为 0 个连接器，也会持久化 `pairingLocked: true` 并在重启后保持锁定），**配对锁**会拦截新注册。需要添加新**连接器**或重新授权时，先在桌面端**面板**点击 **「开启配对」**（开放 5 分钟窗口）。
 - **入口门禁拦住了非 Google 连接器**：默认 `ingressMode` 为 `google`，只放行 Google 官方来源与本机回环。接入 **ChatGPT 连接器**或其他非 Google 云端连接器前，先将 `ingressMode` 切到 **`any`** 并保存。
 - **公网访问局域网免码敲门接口**：`/node/knock` 与 `/node/knock/poll` 仅允许局域网直连，公网来源直接隐身 404 拒绝；跨公网接入**工作节点**请使用一次性 `nxp1_` 配对码。
 - **损坏的 `oauth-store.json` 自动降级保锁**：若启动时发现 `oauth-store.json` 损坏，**主控**会自动将其备份为 `oauth-store.json.corrupt.<时间戳>`、保持**配对锁**开启并在**面板**给出恢复告警，避免静默清空或覆盖原始凭据文件。

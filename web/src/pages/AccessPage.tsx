@@ -65,6 +65,7 @@ export function AccessPage({
   const [showToken, setShowToken] = useState(false);
   const [savingUrl, setSavingUrl] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [confirmNamedRoute, setConfirmNamedRoute] = useState(false);
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
     null
@@ -216,16 +217,21 @@ export function AccessPage({
   const handleTunnelAction = async (body: Record<string, unknown>, msg: string) => {
     setTunnelBusy(true);
     try {
-      const res = await apiPost<{ probe?: { ok?: boolean; ms?: number; error?: string } }>(
-        "/api/tunnel",
-        body
-      );
+      const res = await apiPost<{
+        probe?: { ok?: boolean; ms?: number; error?: string };
+        route?: { hostname?: string; dnsRouted?: boolean; dnsNote?: string };
+      }>("/api/tunnel", body);
       if (body.action === "probe" && res?.probe) {
         if (res.probe.ok) {
           toast(`隧道可达（${res.probe.ms ?? 0}ms）`, "success");
         } else {
           toast(`隧道不可达：${res.probe.error || "探测未通过"}`, "error");
         }
+      } else if (body.action === "configure-named-route" && res?.route) {
+        toast(
+          res.route.dnsNote || `已写入 ${res.route.hostname || "域名"} 转发规则并重启隧道`,
+          res.route.dnsRouted ? "success" : "info"
+        );
       } else {
         toast(msg, "success");
       }
@@ -442,6 +448,23 @@ export function AccessPage({
             {status?.tunnel?.detail && (
               <span className="nx-muted">{status.tunnel.detail}</span>
             )}
+            {currentTunnelMode === "named" &&
+              status?.tunnel?.ingressHint &&
+              savedPublicUrl && (
+                <>
+                  <span className="nx-muted">{status.tunnel.ingressHint}</span>
+                  {!status?.remoteAdminMode && (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={tunnelBusy}
+                      onClick={() => setConfirmNamedRoute(true)}
+                    >
+                      一键写入配置并配 DNS
+                    </Button>
+                  )}
+                </>
+              )}
           </KvRow>
 
           <KvRow
@@ -589,6 +612,21 @@ export function AccessPage({
           </div>
         )}
       </TableCard>
+
+      <ConfirmDialog
+        open={confirmNamedRoute}
+        title="一键配置命名隧道域名"
+        message={`将自动备份并更新 ${status?.tunnel?.process?.configPath || "~/.cloudflared/config.yml"}（把 ${savedPublicUrl} 转发到本机端口 ${status?.service?.port ?? ""}），尝试运行 cloudflared tunnel route dns 添加 DNS CNAME，并重启命名隧道（同隧道下其他在线域名会短时重连）。是否继续？`}
+        confirmLabel="确认写入并重启"
+        onConfirm={() => {
+          setConfirmNamedRoute(false);
+          void handleTunnelAction(
+            { action: "configure-named-route", publicUrl: savedPublicUrl },
+            "已配置命名隧道域名"
+          );
+        }}
+        onCancel={() => setConfirmNamedRoute(false)}
+      />
 
       <ConfirmDialog
         open={confirmRevokeAll}

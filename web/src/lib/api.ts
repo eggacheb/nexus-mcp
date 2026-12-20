@@ -178,6 +178,10 @@ export interface StatusPayload {
     detail?: string;
     url?: string;
     publicUrl?: string;
+    ingressHint?: string;
+    process?: {
+      configPath?: string;
+    };
     tailscale?: {
       installed?: boolean;
       loggedIn?: boolean;

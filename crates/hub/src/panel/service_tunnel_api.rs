@@ -10,7 +10,7 @@ use crate::log_store::sanitize_single_line;
 use crate::tunnels::{TunnelOpError, probe_public_tunnel};
 
 use super::{PanelDeps, collect_effective_secrets};
-use super::guards::{panel_json, parse_write_json};
+use super::guards::{panel_json, parse_write_json, reject_if_remote};
 
 async fn tunnel_error_response(
     deps: &Arc<PanelDeps>,
@@ -211,6 +211,57 @@ pub(super) async fn handle_service_tunnel_route(
                     return tunnel_error_response(deps, "stop", None, e).await;
                 }
             },
+            "configure-named-route" => {
+                if let Err(r) = reject_if_remote("修改命名隧道配置与 DNS 路由") {
+                    return r;
+                }
+                let _lock = deps.config_write_lock.lock().await;
+                let req_url = body_map
+                    .get("publicUrl")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let target_url = match req_url {
+                    Some(u) => u,
+                    None => {
+                        let cfg = deps.config.read().await;
+                        cfg.public_url
+                            .clone()
+                            .or_else(|| cfg.tunnel_url.clone())
+                            .unwrap_or_default()
+                    }
+                };
+                match deps
+                    .tunnels
+                    .configure_named_route(&target_url, mcp_port)
+                    .await
+                {
+                    Ok(route) => {
+                        deps.logs.info(
+                            "panel.tunnel",
+                            &[
+                                ("action", json!("configure-named-route")),
+                                ("host", json!(route.hostname)),
+                                ("port", json!(route.local_port)),
+                                ("dnsRouted", json!(route.dns_routed)),
+                                ("restarted", json!(route.restarted)),
+                            ],
+                        );
+                        return panel_json(
+                            StatusCode::OK,
+                            &json!({
+                                "ok": true,
+                                "route": route,
+                                "status": deps.status_payload().await,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        return tunnel_error_response(deps, "configure-named-route", None, e).await;
+                    }
+                }
+            }
             "probe" => {
                 let tun_pub = deps.tunnels.active_public_url().await;
                 let cfg_pub = {
@@ -236,6 +287,16 @@ pub(super) async fn handle_service_tunnel_route(
                         ],
                     );
                 } else {
+                    if let Some(ref target_url) = target
+                        && let Some(hint) = deps.tunnels.named_ingress_hint(target_url, mcp_port).await
+                    {
+                        let base = probe.error.take().unwrap_or_default();
+                        probe.error = Some(if base.is_empty() {
+                            hint
+                        } else {
+                            format!("{base}；{hint}")
+                        });
+                    }
                     if let Some(ref raw_err) = probe.error {
                         let secrets = {
                             let cfg = deps.config.read().await;

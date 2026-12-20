@@ -127,6 +127,17 @@ pub struct TailscaleInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NamedRouteConfigResult {
+    pub hostname: String,
+    pub local_port: u16,
+    pub config_path: String,
+    pub dns_routed: bool,
+    pub dns_note: String,
+    pub restarted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
     pub mode: String,
     pub state: String,
@@ -145,6 +156,8 @@ pub struct TunnelStatus {
     pub quick: Option<QuickTunnelInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingress_hint: Option<String>,
 }
 
 // ============================================================================
@@ -188,6 +201,165 @@ impl TunnelCoordinator {
 
     pub async fn active_mode(&self) -> TunnelMode {
         self.config.read().await.effective_tunnel_mode()
+    }
+
+    pub async fn named_ingress_hint(&self, target_url: &str, local_port: u16) -> Option<String> {
+        let cfg = self.config.read().await;
+        if cfg.effective_tunnel_mode() != TunnelMode::Named && cfg.tunnel.is_none() {
+            return None;
+        }
+        let cfg_path = cfg
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.config_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cloudflared_bin::home_dir().join(".cloudflared").join("config.yml"));
+        let yml = std::fs::read_to_string(&cfg_path).ok()?;
+        probe::check_named_ingress_hint(&yml, target_url, local_port)
+    }
+
+    /// 经用户显式确认后：备份并更新 `config.yml` 的 `ingress` 规则、调用 `cloudflared tunnel route dns` 自动配 DNS，并重启命名隧道。
+    pub async fn configure_named_route(
+        &self,
+        target_url: &str,
+        local_port: u16,
+    ) -> Result<NamedRouteConfigResult, TunnelOpError> {
+        let _guard = self.op_lock.lock().await;
+        let normalized = crate::config::normalize_public_url(Some(target_url))
+            .map_err(TunnelOpError::bad_request)?
+            .ok_or_else(|| TunnelOpError::bad_request("请先填写合法的自定义公网 URL"))?;
+        let parsed = url::Url::parse(&normalized)
+            .map_err(|_| TunnelOpError::bad_request("公网 URL 格式非法"))?;
+        let hostname = parsed
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .ok_or_else(|| TunnelOpError::bad_request("公网 URL 缺少主机名"))?;
+
+        let cfg_snapshot = self.config.read().await.clone();
+        let cf_bin = cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot)
+            .ok_or_else(|| TunnelOpError::bad_request("未检测到 cloudflared 可执行文件"))?;
+        let cfg_path = cfg_snapshot
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.config_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cloudflared_bin::home_dir().join(".cloudflared").join("config.yml"));
+        let meta = std::fs::symlink_metadata(&cfg_path).map_err(|_| {
+            TunnelOpError::bad_request(format!(
+                "找不到命名隧道配置文件（{}），请先完成 cloudflared tunnel create 初始化",
+                cfg_path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(TunnelOpError::bad_request(
+                "命名隧道配置文件必须是常规文件（不支持符号链接或目录）",
+            ));
+        }
+
+        let original_yml = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| TunnelOpError::runtime(format!("读取 config.yml 失败：{e}")))?;
+        let updated_yml = probe::upsert_named_ingress_rule(&original_yml, &hostname, local_port)
+            .map_err(TunnelOpError::bad_request)?;
+
+        if updated_yml != original_yml {
+            let base_name = cfg_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "config.yml".to_string());
+            let backup_path =
+                cfg_path.with_file_name(format!("{base_name}.bak.{}", crate::oauth::now_ms()));
+            std::fs::copy(&cfg_path, &backup_path)
+                .map_err(|e| TunnelOpError::runtime(format!("备份 config.yml 失败：{e}")))?;
+            let tmp_path =
+                cfg_path.with_file_name(format!("{base_name}.tmp.{}", std::process::id()));
+            std::fs::write(&tmp_path, &updated_yml)
+                .map_err(|e| TunnelOpError::runtime(format!("写入临时 config.yml 失败：{e}")))?;
+            if let Err(e) = std::fs::rename(&tmp_path, &cfg_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(TunnelOpError::runtime(format!("替换 config.yml 失败：{e}")));
+            }
+        }
+
+        // 自动执行 cloudflared tunnel route dns（失败不回滚 config.yml，返回清晰说明）
+        let (dns_routed, mut dns_note) = if let Some(tunnel_id) = probe::parse_tunnel_id(&updated_yml) {
+            let mut cmd = tokio::process::Command::new(&cf_bin);
+            cmd.args(["tunnel", "route", "dns", &tunnel_id, &hostname])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            cloudflared_bin::configure_hidden_command(&mut cmd);
+            match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => (true, "DNS CNAME 已自动配置".to_string()),
+                Ok(Ok(out)) => {
+                    let combined = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let lower = combined.to_ascii_lowercase();
+                    if lower.contains("already exists") || lower.contains("cname") && lower.contains("exist") {
+                        (true, "DNS 记录已存在，无需重复创建".to_string())
+                    } else {
+                        let secrets = self.logs.effective_secrets();
+                        let safe = crate::log_store::sanitize_single_line(&combined, 180, &secrets);
+                        (
+                            false,
+                            format!(
+                                "config.yml 已更新，但自动配置 DNS 失败（{}；请确认已执行 cloudflared tunnel login 或手动添加 CNAME）",
+                                safe
+                            ),
+                        )
+                    }
+                }
+                Ok(Err(e)) => {
+                    let secrets = self.logs.effective_secrets();
+                    let safe = crate::log_store::sanitize_single_line(&e.to_string(), 180, &secrets);
+                    (
+                        false,
+                        format!("config.yml 已更新，但调用 cloudflared 失败（{safe}）"),
+                    )
+                }
+                Err(_) => (
+                    false,
+                    "config.yml 已更新，但自动配置 DNS 超时（请检查网络代理或手动添加 CNAME）"
+                        .to_string(),
+                ),
+            }
+        } else {
+            (
+                false,
+                "config.yml 已更新，但未解析到合法的 tunnel ID，请手动添加 DNS CNAME 记录"
+                    .to_string(),
+            )
+        };
+
+        // 重启命名隧道让新 ingress 规则生效；仅当本进程实际拉起托管进程时记为 restarted=true
+        let mut restarted = false;
+        if cfg_snapshot.effective_tunnel_mode() == TunnelMode::Named
+            && cfg_snapshot.tunnel.is_some()
+        {
+            self.named.stop_managed().await;
+            let start_res = self.named.start(&cfg_snapshot).await?;
+            restarted = start_res.started == Some(true);
+            if !restarted {
+                dns_note.push_str("；检测到外部 cloudflared 进程仍在运行，请手动重启该进程使新规则生效");
+            }
+        }
+        self.sync_dynamic_urls();
+
+        Ok(NamedRouteConfigResult {
+            hostname,
+            local_port,
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            dns_routed,
+            dns_note,
+            restarted,
+        })
     }
 
     pub async fn is_ephemeral(&self) -> bool {
@@ -476,6 +648,7 @@ impl TunnelCoordinator {
                     process: None,
                     quick: Some(self.quick.info()),
                     tailscale: None,
+                    ingress_hint: None,
                 }
             }
             TunnelMode::Quick => {
@@ -492,6 +665,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
+                    ingress_hint: None,
                     }
                 } else if q.running
                     && let Some(ref u) = q.url
@@ -507,6 +681,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
+                    ingress_hint: None,
                     }
                 } else if q.running {
                     TunnelStatus {
@@ -520,6 +695,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
+                    ingress_hint: None,
                     }
                 } else {
                     let detail = q
@@ -537,6 +713,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
+                    ingress_hint: None,
                     }
                 }
             }
@@ -544,6 +721,29 @@ impl TunnelCoordinator {
             TunnelMode::Named => {
                 let mut s = self.named.status(&cfg).await;
                 s.quick = Some(self.quick.info());
+                if let Some(target_u) = cfg
+                    .public_url
+                    .as_deref()
+                    .or(cfg.tunnel_url.as_deref())
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    let cfg_path = cfg
+                        .tunnel
+                        .as_ref()
+                        .and_then(|t| t.config_path.as_deref())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            cloudflared_bin::home_dir()
+                                .join(".cloudflared")
+                                .join("config.yml")
+                        });
+                    if let Ok(yml) = std::fs::read_to_string(&cfg_path) {
+                        s.ingress_hint = probe::check_named_ingress_hint(&yml, target_u, local_port);
+                    }
+                }
                 s
             }
         };

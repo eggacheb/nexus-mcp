@@ -950,6 +950,7 @@ impl NamedManager {
                 process: None,
                 quick: None,
                 tailscale: None,
+                ingress_hint: None,
             };
         };
 
@@ -1007,6 +1008,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                ingress_hint: None,
             };
         }
         if config_missing {
@@ -1021,6 +1023,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                ingress_hint: None,
             };
         }
 
@@ -1043,6 +1046,7 @@ impl NamedManager {
                     process: Some(proc_info),
                     quick: None,
                     tailscale: None,
+                ingress_hint: None,
                 };
             }
             return TunnelStatus {
@@ -1058,6 +1062,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                ingress_hint: None,
             };
         }
 
@@ -1089,6 +1094,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                ingress_hint: None,
             };
         }
 
@@ -1105,6 +1111,7 @@ impl NamedManager {
             process: Some(proc_info),
             quick: None,
             tailscale: None,
+            ingress_hint: None,
         }
     }
 }

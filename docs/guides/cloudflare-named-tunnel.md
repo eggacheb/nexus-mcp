@@ -146,7 +146,18 @@ cloudflared --config ~/.cloudflared/config.yml tunnel run
 
 ## 第五步：在 `nexus-mcp` 中启用命名隧道
 
-### 1. 找到 `config.json`
+### 方式一：桌面端面板一键启用（推荐）
+
+只要本机已安装 `cloudflared` 且默认位置存在 `~/.cloudflared/config.yml`，**无需手改 `config.json`**：
+
+1. 打开 `nexus-mcp` 桌面端**面板** → **「接入」** 页面。
+2. 在 **「自定义公网 URL」** 输入你的公网域名并点击 **「保存」**（支持裸域名如 `nexus.example.com`，保存时自动补齐 `https://` 并校验为合法原点地址）。
+3. 在 **「内置公网隧道」** 直接点击 **「命名隧道」**——程序会自动探测 `~/.cloudflared/config.yml`、自动写入默认 `tunnel` 配置并拉起（或接管已运行的）`cloudflared` 进程。
+4. 已保存公网域名后，如果 `config.yml` 尚未包含该域名的 `ingress` 规则或转发端口与当前 MCP 端口不一致，页面会自动提示并提供 **「一键写入配置并配 DNS」** 按钮（仅本机面板可用，远程管理模式下不显示）：确认后会自动备份原 `config.yml`（`.bak.<时间戳>`）、原子写入转发规则、尝试执行 `cloudflared tunnel route dns` 添加 CNAME，并重启命名隧道使其生效。
+
+### 方式二：无头模式或自定义路径手动配置 `config.json`
+
+`config.json` 位置：
 
 - **Windows 安装版**：`%LOCALAPPDATA%\Programs\nexus-mcp\config.json`
 - **Windows 绿色便携版**：解压目录下的 `config.json`
@@ -154,22 +165,7 @@ cloudflared --config ~/.cloudflared/config.yml tunnel run
 - **Linux 无头包**：`~/.config/nexus-mcp/config.json`（或通过 `NEXUS_MCP_CONFIG` 指定）
 - 若设置了环境变量 `NEXUS_MCP_CONFIG`，以该路径为准
 
-### 2. 添加 `tunnel`、`tunnelUrl` 与 `tunnelMode`
-
-用文本编辑器打开 `config.json`，在保留原有 `root`、`token` 等字段的前提下，补上以下字段：
-
-```json
-{
-  "tunnelMode": "named",
-  "tunnelUrl": "https://nexus.example.com",
-  "tunnel": {}
-}
-```
-
-> **为什么必须显式写 `"tunnel": {}`？**
-> 新生成的默认 `config.json` 不含 `tunnel` 段；如果只填了 `tunnelUrl` 而没有 `"tunnel": {}`，启动时会提示「未启用隧道管理（config.json 里没有 tunnel 段）」。写上空对象 `{}` 就会启用默认路径与自动守护。
-
-如果 `cloudflared` 或 `config.yml` 不在默认位置，可以展开填写完整路径（Windows 路径中的反斜杠需双写 `\\`）：
+在保留原有 `root`、`token` 等字段的前提下，补上以下字段（Windows 路径中的反斜杠需双写 `\\`）：
 
 ```json
 {
@@ -189,17 +185,12 @@ cloudflared --config ~/.cloudflared/config.yml tunnel run
 
 ---
 
-## 第六步：在桌面端面板启动并验证
+## 第六步：验证连通性
 
-1. 打开 `nexus-mcp` 桌面端**面板**。
-2. 在 **「隧道」** 页面确认公网接入渠道已选中 **「Cloudflare 命名隧道」**，首次重载配置后点击一次 **「启动隧道」**（之后每次冷启动程序时，若 `autoStart` 为默认 `true`，会自动拉起隧道）。
-3. 观察**状态灯**：
-   - **执行层**：绿灯
-   - **MCP 服务**：绿灯
-   - **隧道**：几秒内由黄转绿（代表 `127.0.0.1:20241/ready` 已有就绪边缘连接）
-4. 点击 **「检测可达性」**，看到返回 HTTP `200` 及往返耗时即表示公网链路完全打通。
+1. 观察**面板**隧道**状态灯**：几秒内由黄转绿并显示就绪边缘连接数（读取 `127.0.0.1:20241/ready`）。
+2. 点击 **「探测」**，返回可达及往返耗时即表示公网链路完全打通；若不可达，会自动返回中文诊断（区分 DNS 未解析、TLS 握手失败、超时、HTTP 404/502/503/530 及 `config.yml` 转发规则不匹配）。
 
-> **关于开机自启与隧道守护**：不需要额外执行 `cloudflared service install` 或写 Windows 计划任务。只要在**托盘宿主**右键菜单勾选 **「开机自启」**，并保持 `tunnel.autoStart` 和 `tunnel.autoRestart` 为默认开启，开机后 `nexus-mcp` 会静默拉起**命名隧道**，异常退出后按 10 秒起步、上限 60 秒的递增退避自动拉回（稳定运行后重置）；在**面板**点击「停止隧道」或**托盘宿主**点击「退出」时可精准停止。
+> **关于开机自启与隧道守护**：不需要额外执行 `cloudflared service install` 或写 Windows 计划任务。只要在**托盘宿主**右键菜单勾选 **「开机自启」**，并保持 `tunnel.autoStart` 和 `tunnel.autoRestart` 为默认开启，开机后 `nexus-mcp` 会静默拉起**命名隧道**，异常退出后按 10 秒起步、上限 60 秒的递增退避自动拉回（稳定运行后重置）；在**面板**点击 **「关闭」** 或**托盘宿主**点击「退出」时可精准停止。
 
 ---
 
