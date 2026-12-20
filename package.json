@@ -24,7 +24,7 @@
     "deploy:fast": "node scripts/deploy-local.mjs --skip-smoke",
     "package:macos:remote": "node scripts/build-macos-codemagic.mjs",
     "release": "node scripts/release.mjs",
-    "check": "npm run build:web && npm run lint:rs && npm run lint:rs:macos && npm run test:rs && node scripts/record-check-ok.mjs"
+    "check": "npm run build:web && npm run lint:rs && npm run lint:rs:macos && npm run test:rs && node --test scripts/web-external-links.test.mjs && node scripts/record-check-ok.mjs"
   },
   "engines": {
     "node": ">=22.6"

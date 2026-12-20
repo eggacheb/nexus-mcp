@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { TargetItem } from "../../lib/api";
+import { openExternalUrl } from "../../lib/tauriDesktop";
 import {
   IconExternalLink,
   IconFolder,
@@ -10,6 +11,7 @@ import {
 import {
   Button,
   Card,
+  useToast,
   Collapse,
   EmptyState,
   Segmented,
@@ -50,6 +52,7 @@ export function HistoryAgentsPanel({
   resolveSessionTitle,
   onOpenReplay,
 }: HistoryAgentsPanelProps) {
+  const toast = useToast();
   const [search, setSearch] = useState("");
   const [viewMode, setViewMode] = useState<AgentsViewMode>("all");
   const [archiveFilter, setArchiveFilter] = useState<AgentsArchiveFilter>("all");
@@ -332,7 +335,15 @@ export function HistoryAgentsPanel({
 
                   <div className="hist-tree-card__actions">
                     {hasWebUrl && (
-                      <Button size="xs" variant="ghost" onClick={() => window.open(g.session.webUrl!, "_blank", "noopener,noreferrer")}>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          void openExternalUrl(g.session.webUrl!).then((ok) => {
+                            if (!ok) toast("无法打开外部网页链接，请检查链接或系统默认浏览器", "error");
+                          });
+                        }}
+                      >
                         <span>网页对话</span>
                         <IconExternalLink size={12} />
                       </Button>

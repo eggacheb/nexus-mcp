@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { TargetItem } from "../../lib/api";
+import { openExternalUrl } from "../../lib/tauriDesktop";
 import {
   IconArchive,
   IconExternalLink,
@@ -16,6 +17,7 @@ import {
   Segmented,
   Select,
   TextInput,
+  useToast,
 } from "../../components/ui";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -62,6 +64,7 @@ export function HistorySessionsPanel({
   onRestoreSession,
   onRequestPermanentDelete,
 }: HistorySessionsPanelProps) {
+  const toast = useToast();
   const [search, setSearch] = useState("");
   const [stateFilter, setStateFilter] = useState<HistorySessionFilterMode>("all");
   const [targetFilter, setTargetFilter] = useState<string>("all");
@@ -291,9 +294,11 @@ export function HistorySessionsPanel({
                             type="button"
                             className="hist-icon-action"
                             title="打开关联网页对话"
-                            onClick={() =>
-                              window.open(s.webUrl!, "_blank", "noopener,noreferrer")
-                            }
+                            onClick={() => {
+                              void openExternalUrl(s.webUrl!).then((ok) => {
+                                if (!ok) toast("无法打开外部网页链接，请检查链接或系统默认浏览器", "error");
+                              });
+                            }}
                           >
                             <IconExternalLink size={14} />
                           </button>

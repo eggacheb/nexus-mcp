@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiPost } from "../../lib/api";
 import type { PairCodePayload } from "../../lib/api";
+import { openExternalUrl } from "../../lib/tauriDesktop";
 import { isExternalWebUrl } from "../workspace/workspaceUtils";
 import { IconRefresh } from "../../components/Icons";
 import {
@@ -288,20 +289,31 @@ export function AddNodeModal({
                       size="sm"
                       variant="primary"
                       onClick={() => {
-                        if (!isExternalWebUrl(pairData.downloadUrl)) {
-                          toast("客户端下载地址无效", "error");
-                          return;
-                        }
-                        if (pairData.code && navigator.clipboard) {
-                          void navigator.clipboard.writeText(pairData.code);
-                        }
-                        const sep = pairData.downloadUrl.includes("?") ? "&" : "?";
-                        window.open(
-                          `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`,
-                          "_blank",
-                          "noopener,noreferrer"
-                        );
-                        toast("已复制配对码并开始下载客户端", "success");
+                        void (async () => {
+                          if (!isExternalWebUrl(pairData.downloadUrl)) {
+                            toast("客户端下载地址无效", "error");
+                            return;
+                          }
+                          let copiedCode = true;
+                          if (pairData.code && navigator.clipboard) {
+                            try {
+                              await navigator.clipboard.writeText(pairData.code);
+                            } catch {
+                              copiedCode = false;
+                            }
+                          }
+                          const sep = pairData.downloadUrl.includes("?") ? "&" : "?";
+                          const opened = await openExternalUrl(
+                            `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`
+                          );
+                          if (opened && copiedCode) {
+                            toast("已复制配对码并开始下载客户端", "success");
+                          } else if (opened) {
+                            toast("已打开下载链接，但自动复制配对码失败，请手动复制", "error");
+                          } else {
+                            toast("未能拉起系统浏览器下载客户端，请检查默认浏览器设置", "error");
+                          }
+                        })();
                       }}
                     >
                       复制并下载
@@ -370,15 +382,18 @@ export function AddNodeModal({
                     size="sm"
                     variant="primary"
                     onClick={() => {
-                      if (!isExternalWebUrl(lanDownloadBaseUrl)) {
-                        toast("局域网下载地址无效", "error");
-                        return;
-                      }
-                      window.open(
-                        `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`,
-                        "_blank",
-                        "noopener,noreferrer"
-                      );
+                      void (async () => {
+                        if (!isExternalWebUrl(lanDownloadBaseUrl)) {
+                          toast("局域网下载地址无效", "error");
+                          return;
+                        }
+                        const opened = await openExternalUrl(
+                          `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`
+                        );
+                        if (!opened) {
+                          toast("未能拉起系统浏览器下载客户端，请检查默认浏览器设置", "error");
+                        }
+                      })();
                     }}
                   >
                     下载客户端

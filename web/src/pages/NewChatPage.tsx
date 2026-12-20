@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiGet } from "../lib/api";
+import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
   CredentialsPayload,
   NodeItem,
@@ -18,6 +19,7 @@ import {
   Collapse,
   PageHead,
   StatusIndicator,
+  useToast,
 } from "../components/ui";
 import { WorkspaceTargetPicker } from "../features/workspace/WorkspaceTargetPicker";
 import {
@@ -29,6 +31,7 @@ import {
   buildNewProjectChatPrompt,
   formatPath,
   projectDisplayName,
+  writeClipboardText,
 } from "../features/workspace/workspaceUtils";
 
 interface TaskPreset {
@@ -114,6 +117,7 @@ export function NewChatPage({
   const [showRawPrompt, setShowRawPrompt] = useState(false);
   const [copied, setCopied] = useState(false);
   const [creds, setCreds] = useState<CredentialsPayload | null>(null);
+  const toast = useToast();
   const copyTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -336,8 +340,24 @@ export function NewChatPage({
                     type="button"
                     className="nc-plat-pill"
                     onClick={() => {
-                      void triggerCopy(`已复制启动指令，正在打开 ${plat.name}…`);
-                      window.open(plat.url, "_blank", "noopener,noreferrer");
+                      void (async () => {
+                        const copyOk = await writeClipboardText(fullPrompt);
+                        if (copyOk) {
+                          setCopied(true);
+                          if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+                          copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+                        }
+                        const opened = await openExternalUrl(plat.url);
+                        if (opened && copyOk) {
+                          toast(`已复制启动指令，正在打开 ${plat.name}…`, "success");
+                        } else if (opened) {
+                          toast(`已打开 ${plat.name}，但复制指令失败，请点击右侧按钮手动复制`, "error");
+                        } else if (copyOk) {
+                          toast(`已复制启动指令，但未能拉起系统浏览器，请手动打开 ${plat.name}`, "error");
+                        } else {
+                          toast(`未能复制指令且未能打开 ${plat.name}`, "error");
+                        }
+                      })();
                     }}
                   >
                     <span

@@ -109,6 +109,39 @@ export async function invokePanelApi(
   });
 }
 
+const MAX_EXTERNAL_URL_LEN = 4096;
+
+/**
+ * 使用系统默认浏览器打开外部 http(s) 链接。
+ * Tauri 2 WebView 会静默拦截 window.open(..., "noopener,noreferrer")，
+ * 因此桌面端必须经由 tauri-plugin-opener 的 plugin:opener|open_url 命令唤起系统浏览器。
+ */
+export async function openExternalUrl(rawUrl: string): Promise<boolean> {
+  const url = rawUrl.trim();
+  if (!url || url.length > MAX_EXTERNAL_URL_LEN || /[\u0000-\u001f\u007f]/.test(url)) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return false;
+  }
+  if (isTauriDesktop()) {
+    try {
+      await invoke("plugin:opener|open_url", { url: parsed.href });
+      return true;
+    } catch (err) {
+      console.error("[desktop] openExternalUrl failed:", err);
+      return false;
+    }
+  }
+  return window.open(parsed.href, "_blank", "noopener,noreferrer") !== null;
+}
+
 export async function getDesktopInfo(): Promise<DesktopInfo | null> {
   if (!isTauriDesktop()) return null;
   return invoke<DesktopInfo>("desktop_get_info");

@@ -1,6 +1,7 @@
 import React from "react";
 import { formatLiveElapsed, formatRelativeTime } from "../../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../../lib/api";
+import { openExternalUrl } from "../../lib/tauriDesktop";
 import {
   IconActivity,
   IconArrowLeft,
@@ -19,6 +20,7 @@ import {
   CodeTag,
   PageHead,
   StatusIndicator,
+  useToast,
 } from "../../components/ui";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -79,6 +81,12 @@ export function SessionInspectorHead({
   onRestoreSession,
   onDeletePermanent,
 }: SessionInspectorHeadProps) {
+  const toast = useToast();
+  const openWebUrlWithFeedback = (url: string) => {
+    void openExternalUrl(url).then((ok) => {
+      if (!ok) toast("无法打开外部网页链接，请检查链接或系统默认浏览器", "error");
+    });
+  };
   const sessionProviderMeta = providerDisplayLabel(
     selectedSession.webProvider,
     selectedSession.clientName
@@ -157,9 +165,7 @@ export function SessionInspectorHead({
             {hasWebUrl && (
               <Button
                 size="sm"
-                onClick={() =>
-                  window.open(selectedSession.webUrl!, "_blank", "noopener,noreferrer")
-                }
+                onClick={() => openWebUrlWithFeedback(selectedSession.webUrl!)}
               >
                 <span>网页对话</span>
                 <IconExternalLink size={13} />
@@ -327,7 +333,7 @@ export function SessionInspectorHead({
               }
               onClick={() => {
                 if (hasWebUrl) {
-                  window.open(selectedSession.webUrl!, "_blank", "noopener,noreferrer");
+                  openWebUrlWithFeedback(selectedSession.webUrl!);
                 } else {
                   void openWebLinkModal(selectedSession);
                 }
