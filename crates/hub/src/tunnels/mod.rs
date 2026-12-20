@@ -300,21 +300,26 @@ impl TunnelCoordinator {
             if active_mode != TunnelMode::Quick && self.quick.is_running() {
                 self.quick.stop().await;
             }
+            self.sync_dynamic_urls();
         }
 
         let mut new_ts_url: Option<String> = None;
-        match next_mode {
-            TunnelMode::None => {}
-            TunnelMode::Quick => {
-                let _ = self.quick.start(local_port, &cfg_snapshot).await?;
-            }
-            TunnelMode::Tailscale => {
-                let res = self.tailscale.start(local_port).await?;
+        let start_res: Result<(), TunnelOpError> = match next_mode {
+            TunnelMode::None => Ok(()),
+            TunnelMode::Quick => self.quick.start(local_port, &cfg_snapshot).await.map(|_| ()),
+            TunnelMode::Tailscale => self.tailscale.start(local_port).await.map(|res| {
                 new_ts_url = res.tailscale_url;
+            }),
+            TunnelMode::Named => self.named.start(&cfg_snapshot).await.map(|_| ()),
+        };
+        if let Err(err) = start_res {
+            if active_mode != next_mode && active_mode != TunnelMode::None {
+                let mut cfg = self.config.write().await;
+                cfg.tunnel_mode = Some(TunnelMode::None);
+                let _ = save_config_to_path(&self.config_path, &cfg);
             }
-            TunnelMode::Named => {
-                let _ = self.named.start(&cfg_snapshot).await?;
-            }
+            self.sync_dynamic_urls();
+            return Err(err);
         }
 
         {

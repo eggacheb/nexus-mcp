@@ -7,10 +7,44 @@ use serde_json::{Value, json};
 
 use crate::config::TunnelMode;
 use crate::log_store::sanitize_single_line;
-use crate::tunnels::probe_public_tunnel;
+use crate::tunnels::{TunnelOpError, probe_public_tunnel};
 
-use super::{PanelDeps, collect_config_secrets};
+use super::{PanelDeps, collect_effective_secrets};
 use super::guards::{panel_json, parse_write_json};
+
+async fn tunnel_error_response(
+    deps: &Arc<PanelDeps>,
+    action: &str,
+    target_mode: Option<&str>,
+    err: TunnelOpError,
+) -> Response {
+    let secrets = {
+        let cfg = deps.config.read().await;
+        collect_effective_secrets(&cfg, &deps.logs)
+    };
+    let safe = sanitize_single_line(&err.message, 240, &secrets);
+    if let Some(to) = target_mode {
+        deps.logs.warn(
+            "panel.tunnel_error",
+            &[
+                ("action", json!(action)),
+                ("to", json!(to)),
+                ("err", json!(safe)),
+            ],
+        );
+    } else {
+        deps.logs.warn(
+            "panel.tunnel_error",
+            &[("action", json!(action)), ("err", json!(safe))],
+        );
+    }
+    let code = if err.bad_request {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    panel_json(code, &json!({ "error": safe }))
+}
 
 pub(super) async fn handle_service_tunnel_route(
     deps: &Arc<PanelDeps>,
@@ -82,7 +116,7 @@ pub(super) async fn handle_service_tunnel_route(
         if let Err(err) = op_res {
             let secrets = {
                 let cfg = deps.config.read().await;
-                collect_config_secrets(&cfg)
+                collect_effective_secrets(&cfg, &deps.logs)
             };
             let safe = sanitize_single_line(&err, 240, &secrets);
             deps.logs
@@ -129,12 +163,8 @@ pub(super) async fn handle_service_tunnel_route(
                         );
                     }
                     Err(e) => {
-                        let code = if e.bad_request {
-                            StatusCode::BAD_REQUEST
-                        } else {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        };
-                        return panel_json(code, &json!({ "error": e.message }));
+                        return tunnel_error_response(deps, "mode", Some(next_mode.as_str()), e)
+                            .await;
                     }
                 }
             }
@@ -165,12 +195,7 @@ pub(super) async fn handle_service_tunnel_route(
                         );
                     }
                     Err(e) => {
-                        let code = if e.bad_request {
-                            StatusCode::BAD_REQUEST
-                        } else {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        };
-                        return panel_json(code, &json!({ "error": e.message }));
+                        return tunnel_error_response(deps, "start", None, e).await;
                     }
                 }
             }
@@ -183,12 +208,7 @@ pub(super) async fn handle_service_tunnel_route(
                     );
                 }
                 Err(e) => {
-                    let code = if e.bad_request {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    };
-                    return panel_json(code, &json!({ "error": e.message }));
+                    return tunnel_error_response(deps, "stop", None, e).await;
                 }
             },
             "probe" => {
@@ -204,7 +224,7 @@ pub(super) async fn handle_service_tunnel_route(
                 } else {
                     cfg_pub
                 };
-                let probe =
+                let mut probe =
                     probe_public_tunnel(target.as_deref(), deps.ingress.probe_token()).await;
                 if probe.ok {
                     deps.logs.info(
@@ -216,6 +236,13 @@ pub(super) async fn handle_service_tunnel_route(
                         ],
                     );
                 } else {
+                    if let Some(ref raw_err) = probe.error {
+                        let secrets = {
+                            let cfg = deps.config.read().await;
+                            collect_effective_secrets(&cfg, &deps.logs)
+                        };
+                        probe.error = Some(sanitize_single_line(raw_err, 240, &secrets));
+                    }
                     deps.logs.warn(
                         "tunnel.probe",
                         &[

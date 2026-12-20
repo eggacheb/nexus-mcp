@@ -33,10 +33,11 @@ import {
 
 type TunnelMode = "none" | "quick" | "tailscale" | "named";
 
-const BASE_TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
+const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "none", label: "关闭" },
-  { value: "quick", label: "Cloudflare Quick" },
+  { value: "quick", label: "临时隧道" },
   { value: "tailscale", label: "Tailscale" },
+  { value: "named", label: "命名隧道" },
 ];
 
 export function AccessPage({
@@ -217,11 +218,11 @@ export function AccessPage({
       } else {
         toast(msg, "success");
       }
-      await load(true);
-      onRefresh();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      await load(true);
+      onRefresh();
       setTunnelBusy(false);
     }
   };
@@ -234,32 +235,34 @@ export function AccessPage({
   const rawMode = status?.tunnel?.mode ?? "none";
   const currentTunnelMode: TunnelMode =
     rawMode === "quick" || rawMode === "tailscale" || rawMode === "named" ? rawMode : "none";
-  const tunnelOptions =
-    currentTunnelMode === "named"
-      ? [...BASE_TUNNEL_OPTIONS, { value: "named" as const, label: "命名隧道" }]
-      : BASE_TUNNEL_OPTIONS;
 
   const tunnelState = status?.tunnel?.state ?? "";
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
-  const tunnelReady =
-    tunnelState === "running" ||
-    tunnelState === "connected" ||
-    tunnelState === "online" ||
-    Boolean(tunnelAssignedUrl);
-  const tunnelTone: "success" | "warning" | "neutral" = tunnelReady
+  const tunnelReady = tunnelState === "up";
+  const tunnelStarting = tunnelState === "connecting";
+  const tunnelUnavailable = tunnelState === "unavailable";
+  const tunnelUnconfigured = tunnelState === "unconfigured";
+  const tunnelDown = tunnelState === "down";
+  const tunnelTone: "success" | "warning" | "error" | "neutral" = tunnelReady
     ? "success"
-    : tunnelState === "starting"
+    : tunnelStarting || tunnelUnavailable || tunnelUnconfigured
       ? "warning"
-      : "neutral";
+      : tunnelDown
+        ? "error"
+        : "neutral";
   const rawTunnelLabel = status?.tunnel?.label?.trim() || "";
   const tunnelShortLabel =
     rawTunnelLabel && rawTunnelLabel.length <= 14
       ? rawTunnelLabel
       : tunnelReady
         ? "已连通"
-        : tunnelState === "starting"
-          ? "启动中"
-          : "待就绪";
+        : tunnelStarting
+          ? "连接中"
+          : tunnelUnavailable
+            ? "不可用"
+            : tunnelDown
+              ? "已停止"
+              : "待就绪";
 
   const headMetaContent = (
     <StatusIndicator
@@ -365,11 +368,11 @@ export function AccessPage({
               size="sm"
               disabled={tunnelBusy}
               value={currentTunnelMode}
-              options={tunnelOptions}
+              options={TUNNEL_OPTIONS}
               onChange={(mode) => {
                 const labels: Record<TunnelMode, string> = {
                   none: "已关闭内置隧道",
-                  quick: "已切换 Cloudflare Quick",
+                  quick: "已切换临时隧道",
                   tailscale: "已切换 Tailscale",
                   named: "已切换命名隧道",
                 };
