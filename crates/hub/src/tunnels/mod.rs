@@ -281,13 +281,37 @@ impl TunnelCoordinator {
         local_port: u16,
     ) -> Result<(TunnelMode, TunnelMode), TunnelOpError> {
         let _guard = self.op_lock.lock().await;
-        let cfg_snapshot = self.config.read().await.clone();
+        let mut cfg_snapshot = self.config.read().await.clone();
         let active_mode = cfg_snapshot.effective_tunnel_mode();
+        let mut auto_created_tunnel: Option<crate::config::TunnelConfig> = None;
 
-        if next_mode == TunnelMode::Named && cfg_snapshot.tunnel.is_none() {
-            return Err(TunnelOpError::bad_request(
-                "未启用命名隧道（config.json 里没有 tunnel 段）",
-            ));
+        if next_mode == TunnelMode::Named {
+            if cfg_snapshot.tunnel.is_none() {
+                let default_cfg = cloudflared_bin::home_dir()
+                    .join(".cloudflared")
+                    .join("config.yml");
+                if default_cfg.is_file() {
+                    let tun = crate::config::TunnelConfig {
+                        cloudflared_path: None,
+                        config_path: None,
+                        auto_start: Some(true),
+                        auto_restart: Some(true),
+                        metrics_port: None,
+                    };
+                    cfg_snapshot.tunnel = Some(tun.clone());
+                    auto_created_tunnel = Some(tun);
+                } else {
+                    return Err(TunnelOpError::bad_request(format!(
+                        "未检测到命名隧道配置（{}），请先完成 cloudflared 命名隧道配置，或直接使用「自定义公网 URL」",
+                        default_cfg.display()
+                    )));
+                }
+            }
+            if cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot).is_none() {
+                return Err(TunnelOpError::bad_request(
+                    "未检测到 cloudflared 可执行文件，无法启用命名隧道",
+                ));
+            }
         }
 
         if active_mode != next_mode {
@@ -316,7 +340,12 @@ impl TunnelCoordinator {
             if active_mode != next_mode && active_mode != TunnelMode::None {
                 let mut cfg = self.config.write().await;
                 cfg.tunnel_mode = Some(TunnelMode::None);
-                let _ = save_config_to_path(&self.config_path, &cfg);
+                if let Err(save_err) = save_config_to_path(&self.config_path, &cfg) {
+                    self.logs.warn(
+                        "tunnel.config_save_failed",
+                        &[("err", json!(save_err))],
+                    );
+                }
             }
             self.sync_dynamic_urls();
             return Err(err);
@@ -325,10 +354,16 @@ impl TunnelCoordinator {
         {
             let mut cfg = self.config.write().await;
             cfg.tunnel_mode = Some(next_mode);
+            if let Some(tun) = auto_created_tunnel
+                && cfg.tunnel.is_none()
+            {
+                cfg.tunnel = Some(tun);
+            }
             if let Some(ts_u) = new_ts_url {
                 cfg.tailscale_url = Some(ts_u);
             }
-            let _ = save_config_to_path(&self.config_path, &cfg);
+            save_config_to_path(&self.config_path, &cfg)
+                .map_err(|e| TunnelOpError::runtime(format!("保存隧道配置失败：{e}")))?;
         }
         self.sync_dynamic_urls();
         Ok((active_mode, next_mode))
@@ -360,7 +395,12 @@ impl TunnelCoordinator {
                     let mut cfg = self.config.write().await;
                     if cfg.tailscale_url.as_deref() != Some(ts_u.as_str()) {
                         cfg.tailscale_url = Some(ts_u.clone());
-                        let _ = save_config_to_path(&self.config_path, &cfg);
+                        if let Err(save_err) = save_config_to_path(&self.config_path, &cfg) {
+                            self.logs.warn(
+                                "tunnel.config_save_failed",
+                                &[("err", json!(save_err))],
+                            );
+                        }
                     }
                 }
                 r

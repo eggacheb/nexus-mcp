@@ -195,17 +195,40 @@ pub fn normalize_public_url(raw: Option<&str>) -> Result<Option<String>, String>
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err("publicUrl 不能包含空白字符".to_string());
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("publicUrl 不能包含空白或控制字符".to_string());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|_| "publicUrl 不是合法 URL".to_string())?;
+    if trimmed.starts_with("//") {
+        return Err("publicUrl 不是合法 URL".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('[') {
+        format!("https://{trimmed}")
+    } else if let Some((_, after_colon)) = trimmed.split_once(':') {
+        // 区分 host:port 与非 http 协议（如 javascript: / mailto: / ftp:）
+        if after_colon.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            format!("https://{trimmed}")
+        } else {
+            return Err("publicUrl 仅支持 http:// 或 https:// 协议".to_string());
+        }
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|_| "publicUrl 不是合法 URL".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("publicUrl 仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("publicUrl 缺少合法主机名".to_string());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("publicUrl 禁止内嵌凭据（username/password）".to_string());
     }
-    Ok(Some(trimmed.trim_end_matches('/').to_string()))
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("publicUrl 仅支持根域名/原点地址，不能包含路径、查询参数或片段".to_string());
+    }
+    Ok(Some(parsed.origin().ascii_serialization()))
 }
 
 pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<AppConfig, String> {

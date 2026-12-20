@@ -161,8 +161,12 @@ export function AccessPage({
   const handleSavePublicUrl = async (val: string) => {
     setSavingUrl(true);
     try {
-      await apiPost("/api/public-url", { publicUrl: val.trim() });
-      toast(val.trim() ? "自定义公网 URL 已保存" : "已清空自定义公网 URL", "success");
+      const res = await apiPost<{ publicUrl?: string }>("/api/public-url", {
+        publicUrl: val.trim(),
+      });
+      const nextUrl = res?.publicUrl ?? val.trim();
+      setPublicUrlInput(nextUrl);
+      toast(nextUrl ? "自定义公网 URL 已保存" : "已清空自定义公网 URL", "success");
       await load(true);
       onRefresh();
     } catch (err) {
@@ -435,6 +439,9 @@ export function AccessPage({
                 {tunnelAssignedUrl}
               </CodeTag>
             )}
+            {status?.tunnel?.detail && (
+              <span className="nx-muted">{status.tunnel.detail}</span>
+            )}
           </KvRow>
 
           <KvRow
@@ -468,7 +475,7 @@ export function AccessPage({
               className="st-url-input"
               value={publicUrlInput}
               onChange={setPublicUrlInput}
-              placeholder="https://mcp.yourdomain.com（留空则走内置隧道）"
+              placeholder="mcp.yourdomain.com（支持裸域名，自动补 https://；留空走内置隧道）"
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
                   e.preventDefault();

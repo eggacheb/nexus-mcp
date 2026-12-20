@@ -102,3 +102,40 @@ fn lifecycle_retention_fields_normalize_orthogonally() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn normalize_public_url_accepts_bare_domain_and_rejects_bad_schemes() {
+    use super::normalize_public_url;
+
+    assert_eq!(
+        normalize_public_url(Some("mcp.example.com")).unwrap(),
+        Some("https://mcp.example.com".to_string())
+    );
+    assert_eq!(
+        normalize_public_url(Some("mcp.example.com:8443/")).unwrap(),
+        Some("https://mcp.example.com:8443".to_string())
+    );
+    assert_eq!(
+        normalize_public_url(Some("HTTPS://MCP.EXAMPLE.COM/")).unwrap(),
+        Some("https://mcp.example.com".to_string())
+    );
+    assert_eq!(
+        normalize_public_url(Some("[::1]:8787")).unwrap(),
+        Some("https://[::1]:8787".to_string())
+    );
+    assert_eq!(
+        normalize_public_url(Some("http://127.0.0.1:8787/")).unwrap(),
+        Some("http://127.0.0.1:8787".to_string())
+    );
+    assert_eq!(normalize_public_url(Some("   ")).unwrap(), None);
+    assert!(normalize_public_url(Some("//evil.example.com")).is_err());
+    assert!(normalize_public_url(Some("user@mcp.example.com")).is_err());
+    assert!(normalize_public_url(Some("mcp.example.com/mcp")).is_err());
+    assert!(normalize_public_url(Some("https://mcp.example.com/?a=1")).is_err());
+    assert!(normalize_public_url(Some("https://mcp.example.com/#frag")).is_err());
+    assert!(normalize_public_url(Some("javascript:alert(1)")).is_err());
+    assert!(normalize_public_url(Some("ftp://example.com")).is_err());
+    assert!(normalize_public_url(Some("https://user:pass@example.com")).is_err());
+    assert!(normalize_public_url(Some("mcp.example\n.com")).is_err());
+    assert!(normalize_public_url(Some("mcp.example.com\x07")).is_err());
+}
