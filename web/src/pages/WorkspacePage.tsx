@@ -257,6 +257,7 @@ export function WorkspacePage({
         setRenameModal={actions.setRenameModal} onSaveRename={actions.handleSaveRename}
         projectModal={actions.projectModal} setProjectModal={actions.setProjectModal}
         onSaveProject={actions.handleSaveProject} remoteNodes={remoteNodes} nodeMap={nodeMap}
+        remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
         deleteConfirm={actions.deleteConfirm} setDeleteConfirm={actions.setDeleteConfirm}
         onConfirmDeleteProject={actions.handleDeleteProject}
         permanentDeleteSession={actions.permanentDeleteSession}

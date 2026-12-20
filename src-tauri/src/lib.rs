@@ -281,6 +281,7 @@ pub fn run() {
         .manage(Arc::clone(&shared))
         .invoke_handler(tauri::generate_handler![
             commands::panel_api_request,
+            commands::desktop_pick_folder,
             commands::desktop_get_info,
             commands::desktop_get_connection_config,
             commands::desktop_save_connection_config,

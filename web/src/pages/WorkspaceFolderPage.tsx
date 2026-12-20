@@ -2,6 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { apiPost, formatLiveElapsed, formatRelativeTime } from "../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../lib/api";
 import {
+  isFolderPickerBusyError,
+  isTauriDesktop,
+  pickLocalFolder,
+  useDesktopConnectionInfo,
+} from "../lib/tauriDesktop";
+import {
   IconActivity,
   IconCheck,
   IconCompose,
@@ -72,6 +78,7 @@ export function WorkspaceFolderPage({
   openContextMenu,
 }: WorkspaceFolderPageProps) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const dirPath = formatPath(selectedProject ? selectedProject.path : defaultRoot);
   const [rootModalOpen, setRootModalOpen] = useState(false);
   const [rootInput, setRootInput] = useState("");
@@ -107,17 +114,39 @@ export function WorkspaceFolderPage({
   const handleBrowseDefaultRoot = async () => {
     const seq = ++browseSeqRef.current;
     setRootBrowsing(true);
+    const initialPath = rootInput.trim() || defaultRoot;
     try {
+      if (isTauriDesktop()) {
+        if (remoteAdminMode || desktopConn?.mode === "remote") {
+          setLocalBrowseOpen(true);
+          return;
+        }
+        const picked = await pickLocalFolder({
+          title: "选择默认工作区目录",
+          defaultPath: initialPath,
+        });
+        if (seq !== browseSeqRef.current) return;
+        if (picked) {
+          setRootInput(formatPath(picked));
+        }
+        return;
+      }
       const res = await apiPost<{ path?: string }>("/api/browse", {
-        path: rootInput.trim() || defaultRoot,
+        path: initialPath,
+        title: "选择默认工作区目录",
       });
       if (seq !== browseSeqRef.current) return;
       if (res.path) {
         setRootInput(formatPath(res.path));
       }
-    } catch {
+    } catch (e) {
       if (seq !== browseSeqRef.current) return;
-      setLocalBrowseOpen(true);
+      if (isFolderPickerBusyError(e)) {
+        const msg = e instanceof Error ? e.message : String(e || "");
+        toast(msg, "info");
+      } else {
+        setLocalBrowseOpen(true);
+      }
     } finally {
       if (seq === browseSeqRef.current) {
         setRootBrowsing(false);

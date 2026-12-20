@@ -40,18 +40,70 @@ impl Drop for PickerSingleFlightGuard {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-async fn pick_folder_for_platform(initial: &str) -> Result<String, String> {
+const DEFAULT_BROWSE_TITLE: &str = "选择文件夹";
+
+fn normalize_browse_title(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .unwrap_or("")
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        DEFAULT_BROWSE_TITLE.to_string()
+    } else {
+        normalized
+    }
+}
+
+#[cfg(windows)]
+fn build_windows_folder_dialog_script() -> String {
+    [
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -TypeDefinition @'",
+        "using System;",
+        "using System.Runtime.InteropServices;",
+        "using System.Windows.Forms;",
+        "public static class NexusWin32 {",
+        "  [DllImport(\"user32.dll\")]",
+        "  public static extern IntPtr GetForegroundWindow();",
+        "}",
+        "public class NexusOwner : IWin32Window {",
+        "  private readonly IntPtr handle;",
+        "  public NexusOwner(IntPtr h) { handle = h; }",
+        "  public IntPtr Handle { get { return handle; } }",
+        "}",
+        "'@ -ReferencedAssemblies System.Windows.Forms",
+        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
+        "$dialog.Description = if ($env:NEXUS_BROWSE_TITLE) { $env:NEXUS_BROWSE_TITLE } else { \"选择文件夹\" }",
+        "if ($env:NEXUS_BROWSE_INITIAL) { $dialog.SelectedPath = $env:NEXUS_BROWSE_INITIAL }",
+        "$dialog.ShowNewFolderButton = $true",
+        "$owner = [NexusWin32]::GetForegroundWindow()",
+        "if ($owner -ne [IntPtr]::Zero) {",
+        "  $result = $dialog.ShowDialog([NexusOwner]::new($owner))",
+        "} else {",
+        "  $result = $dialog.ShowDialog()",
+        "}",
+        "if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }",
+    ]
+    .join("\n")
+}
+
+async fn pick_folder_for_platform(initial: &str, title: &str) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let mut args: Vec<String> = vec![
             "-e".into(),
             "on run argv".into(),
             "-e".into(),
-            "if (count of argv) > 0 then".into(),
+            "set promptText to item 1 of argv".into(),
+            "-e".into(),
+            "if (count of argv) > 1 then".into(),
             "-e".into(),
             "  try".into(),
             "-e".into(),
-            "    return POSIX path of (choose folder with prompt \"选择 nexus-mcp 的沙箱根目录\" default location POSIX file (item 1 of argv))".into(),
+            "    return POSIX path of (choose folder with prompt promptText default location POSIX file (item 2 of argv))".into(),
             "-e".into(),
             "  on error number -128".into(),
             "-e".into(),
@@ -59,32 +111,35 @@ async fn pick_folder_for_platform(initial: &str) -> Result<String, String> {
             "-e".into(),
             "  on error".into(),
             "-e".into(),
-            "    return POSIX path of (choose folder with prompt \"选择 nexus-mcp 的沙箱根目录\")".into(),
+            "    return POSIX path of (choose folder with prompt promptText)".into(),
             "-e".into(),
             "  end try".into(),
             "-e".into(),
             "else".into(),
             "-e".into(),
-            "  return POSIX path of (choose folder with prompt \"选择 nexus-mcp 的沙箱根目录\")".into(),
+            "  return POSIX path of (choose folder with prompt promptText)".into(),
             "-e".into(),
             "end if".into(),
             "-e".into(),
             "end run".into(),
             "--".into(),
+            title.to_string(),
         ];
         if initial.starts_with('/') {
             args.push(initial.to_string());
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(180),
-            Command::new("osascript")
-                .args(&args)
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await
-        .map_err(|_| "目录选择框等待超时".to_string())?
-        .map_err(|e| e.to_string())?;
+        let child = Command::new("osascript")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+            .await
+            .map_err(|_| "目录选择框等待超时".to_string())?
+            .map_err(|e| e.to_string())?;
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             return Ok(if s.len() > 1 {
@@ -103,36 +158,7 @@ async fn pick_folder_for_platform(initial: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         let win_initial = initial.replace('/', "\\");
-        let script = [
-            "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
-            "Add-Type -AssemblyName System.Windows.Forms",
-            "Add-Type -TypeDefinition @'",
-            "using System;",
-            "using System.Runtime.InteropServices;",
-            "using System.Windows.Forms;",
-            "public static class NexusWin32 {",
-            "  [DllImport(\"user32.dll\")]",
-            "  public static extern IntPtr GetForegroundWindow();",
-            "}",
-            "public class NexusOwner : IWin32Window {",
-            "  private readonly IntPtr handle;",
-            "  public NexusOwner(IntPtr h) { handle = h; }",
-            "  public IntPtr Handle { get { return handle; } }",
-            "}",
-            "'@ -ReferencedAssemblies System.Windows.Forms",
-            "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
-            "$dialog.Description = \"选择 nexus-mcp 的沙箱根目录\"",
-            "if ($env:NEXUS_BROWSE_INITIAL) { $dialog.SelectedPath = $env:NEXUS_BROWSE_INITIAL }",
-            "$dialog.ShowNewFolderButton = $true",
-            "$owner = [NexusWin32]::GetForegroundWindow()",
-            "if ($owner -ne [IntPtr]::Zero) {",
-            "  $result = $dialog.ShowDialog([NexusOwner]::new($owner))",
-            "} else {",
-            "  $result = $dialog.ShowDialog()",
-            "}",
-            "if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }",
-        ]
-        .join("\n");
+        let script = build_windows_folder_dialog_script();
 
         let args = [
             "-NoProfile",
@@ -142,13 +168,16 @@ async fn pick_folder_for_platform(initial: &str) -> Result<String, String> {
             "-Command",
             &script,
         ];
+        let mut last_err: Option<String> = None;
         for prog in ["pwsh.exe", "powershell.exe"] {
             let mut cmd = Command::new(prog);
             cmd.args(args)
                 .env("NEXUS_BROWSE_INITIAL", &win_initial)
+                .env("NEXUS_BROWSE_TITLE", title)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                .kill_on_drop(true)
                 .creation_flags(CREATE_NO_WINDOW);
             match cmd.spawn() {
                 Ok(child) => {
@@ -160,22 +189,26 @@ async fn pick_folder_for_platform(initial: &str) -> Result<String, String> {
                         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
                     }
                     let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    return Err(if err_txt.is_empty() {
+                    last_err = Some(if err_txt.is_empty() {
                         format!("{prog} 退出码 {:?}", out.status.code())
                     } else {
                         err_txt
                     });
+                    continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
             }
         }
-        Err("未找到 pwsh.exe 或 powershell.exe".to_string())
+        Err(last_err.unwrap_or_else(|| "未找到 pwsh.exe 或 powershell.exe".to_string()))
     }
 
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = initial;
+        let _ = (initial, title);
         Err("当前无头环境不支持原生弹窗选目录，已自动切换为远程目录树浏览".to_string())
     }
 }
@@ -210,7 +243,8 @@ pub(super) async fn handle_browse_route(
             .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
             .map(String::from)
             .unwrap_or(default_root);
-        return match pick_folder_for_platform(&start).await {
+        let title = normalize_browse_title(body_map.get("title").and_then(Value::as_str));
+        return match pick_folder_for_platform(&start, &title).await {
             Ok(picked) => panel_json(StatusCode::OK, &json!({ "path": picked })),
             Err(e) => panel_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -257,4 +291,32 @@ pub(super) async fn handle_browse_route(
         StatusCode::NOT_FOUND,
         &json!({ "error": format!("没有这个接口: {pathname}") }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_browse_title_sanitizes_and_defaults() {
+        assert_eq!(normalize_browse_title(None), "选择文件夹");
+        assert_eq!(normalize_browse_title(Some("")), "选择文件夹");
+        assert_eq!(normalize_browse_title(Some("   \t\r\n  ")), "选择文件夹");
+        assert_eq!(
+            normalize_browse_title(Some("  选择默认工作区目录  ")),
+            "选择默认工作区目录"
+        );
+        assert_eq!(
+            normalize_browse_title(Some("选择目录\r\n第二行")),
+            "选择目录 第二行"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_browse_script_uses_env_title_without_legacy_hardcoded_copy() {
+        let script = build_windows_folder_dialog_script();
+        assert!(script.contains("$env:NEXUS_BROWSE_TITLE"));
+        assert!(!script.contains("沙箱根目录"));
+    }
 }

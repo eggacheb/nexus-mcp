@@ -62,6 +62,11 @@ export interface PanelApiProxyResponse {
   body: string;
 }
 
+export interface PickLocalFolderOptions {
+  title?: string;
+  defaultPath?: string;
+}
+
 export interface TauriWindowChromeController {
   platform: TauriPlatform;
   panelPort: number;
@@ -107,6 +112,48 @@ export async function invokePanelApi(
     path,
     body: body ?? null,
   });
+}
+
+const FOLDER_PICKER_BUSY_PREFIX = "DESKTOP_FOLDER_PICKER_BUSY:";
+
+export class DesktopFolderPickerBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DesktopFolderPickerBusyError";
+  }
+}
+
+export function isFolderPickerBusyError(err: unknown): boolean {
+  if (err instanceof DesktopFolderPickerBusyError) return true;
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return msg.includes(FOLDER_PICKER_BUSY_PREFIX);
+}
+
+/**
+ * 在 Tauri 桌面端调用进程内原生文件夹选择对话框（绑定主窗口真模态，避免 PowerShell 子进程与代理超时）。
+ * 返回所选目录路径；用户取消时返回 null。
+ */
+export async function pickLocalFolder(
+  options?: PickLocalFolderOptions
+): Promise<string | null> {
+  if (!isTauriDesktop()) {
+    throw new Error("当前非桌面端环境，无法调用原生目录选择框");
+  }
+  try {
+    const picked = await invoke<string | null>("desktop_pick_folder", {
+      title: options?.title?.trim() || null,
+      defaultPath: options?.defaultPath?.trim() || null,
+    });
+    return picked && picked.trim() ? picked.trim() : null;
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err || "");
+    if (raw.includes(FOLDER_PICKER_BUSY_PREFIX)) {
+      const clean = raw.split(FOLDER_PICKER_BUSY_PREFIX).pop()?.trim()
+        || "当前已有一个系统目录选择框处于打开状态，请先完成或关闭后再试";
+      throw new DesktopFolderPickerBusyError(clean);
+    }
+    throw err;
+  }
 }
 
 const MAX_EXTERNAL_URL_LEN = 4096;

@@ -1,12 +1,14 @@
 //! Tauri 2 命令层：提供双模 API 转发（本地回环 / 远程 HTTP(S)）、连接模式切换与测试、窗口置顶显隐及待授权弹窗收起能力。
 
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::approval_window::APPROVAL_LABEL;
 use crate::profile::{
@@ -41,6 +43,63 @@ fn is_approval_window_allowed_path(normalized_path: &str) -> bool {
     path_only == "/api/status"
         || path_only == "/api/approvals"
         || path_only.starts_with("/api/approvals/")
+}
+
+pub(crate) fn ensure_local_desktop_mode(mode: DesktopMode) -> Result<(), String> {
+    match mode {
+        DesktopMode::Local => Ok(()),
+        DesktopMode::Remote => Err("远程模式下不支持打开本机系统目录选择框".to_string()),
+    }
+}
+
+pub(crate) fn should_retry_local_panel_error(method: &str, kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::ConnectionRefused => true,
+        ErrorKind::TimedOut | ErrorKind::ConnectionReset => matches!(method, "GET" | "HEAD"),
+        _ => false,
+    }
+}
+
+static DESKTOP_FOLDER_PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct DesktopFolderPickerGuard;
+
+impl DesktopFolderPickerGuard {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        DESKTOP_FOLDER_PICKER_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DesktopFolderPickerGuard {
+    fn drop(&mut self) {
+        DESKTOP_FOLDER_PICKER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn normalize_picker_title(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "选择文件夹".to_string())
+}
+
+pub(crate) fn resolve_existing_initial_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut cursor = Some(path);
+    while let Some(candidate) = cursor {
+        if candidate.is_dir() {
+            return Some(candidate.to_path_buf());
+        }
+        cursor = candidate.parent();
+    }
+    None
 }
 
 fn read_main_window_flags(app: &AppHandle) -> (bool, bool) {
@@ -121,12 +180,7 @@ pub async fn panel_api_request(
                         Ok(res) => return Ok(res),
                         Err(e)
                             if retries < MAX_RETRIES
-                                && matches!(
-                                    e.kind(),
-                                    ErrorKind::ConnectionRefused
-                                        | ErrorKind::ConnectionReset
-                                        | ErrorKind::TimedOut
-                                ) =>
+                                && should_retry_local_panel_error(valid_method, e.kind()) =>
                         {
                             retries += 1;
                             thread::sleep(Duration::from_millis(100));
@@ -153,6 +207,49 @@ pub async fn panel_api_request(
                 body: resp.body,
             })
         }
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_pick_folder(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    title: Option<String>,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    ensure_main_window(&window)?;
+    ensure_local_desktop_mode(state.current_profile().mode)?;
+    let Some(guard) = DesktopFolderPickerGuard::try_acquire() else {
+        return Err(
+            "DESKTOP_FOLDER_PICKER_BUSY: 当前已有一个系统目录选择框处于打开状态，请先完成或关闭后再试"
+                .to_string(),
+        );
+    };
+    let effective_title = normalize_picker_title(title.as_deref());
+    let initial_dir = resolve_existing_initial_dir(default_path.as_deref());
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title(&effective_title);
+        if let Some(dir) = initial_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| format!("打开系统目录选择框失败：{e}"))?;
+
+    match picked {
+        Some(file_path) => file_path
+            .into_path()
+            .map(|p| Some(p.to_string_lossy().into_owned()))
+            .map_err(|e| format!("解析所选目录路径失败：{e}")),
+        None => Ok(None),
     }
 }
 
@@ -347,5 +444,102 @@ mod tests {
         assert!(ensure_known_window_label("popup").is_err());
         assert!(ensure_known_window_label("").is_err());
         assert!(ensure_known_window_label("MAIN").is_err());
+    }
+
+    #[test]
+    fn local_panel_retry_policy_blocks_non_idempotent_timeout_and_reset() {
+        // ConnectionRefused 表示连接未建立、请求未送达，任何方法均可安全重试
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"] {
+            assert!(
+                should_retry_local_panel_error(method, ErrorKind::ConnectionRefused),
+                "{method} should retry on ConnectionRefused"
+            );
+        }
+
+        // TimedOut 与 ConnectionReset 仅对只读幂等方法 GET / HEAD 允许重试
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset] {
+            assert!(should_retry_local_panel_error("GET", kind));
+            assert!(should_retry_local_panel_error("HEAD", kind));
+            for non_idempotent in ["POST", "PUT", "DELETE", "PATCH"] {
+                assert!(
+                    !should_retry_local_panel_error(non_idempotent, kind),
+                    "{non_idempotent} must NOT retry on {kind:?}"
+                );
+            }
+        }
+
+        // 非网络瞬断错误一律不重试
+        assert!(!should_retry_local_panel_error("GET", ErrorKind::PermissionDenied));
+        assert!(!should_retry_local_panel_error("POST", ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn resolve_existing_initial_dir_walks_up_and_rejects_relative() {
+        assert_eq!(resolve_existing_initial_dir(None), None);
+        assert_eq!(resolve_existing_initial_dir(Some("")), None);
+        assert_eq!(resolve_existing_initial_dir(Some("   ")), None);
+        assert_eq!(resolve_existing_initial_dir(Some("relative/path")), None);
+
+        let unique = format!(
+            "nexus-picker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let existing_sub = root.join("sub");
+        let existing_file = existing_sub.join("note.txt");
+        std::fs::create_dir_all(&existing_sub).expect("create temp dir");
+        std::fs::write(&existing_file, "ok").expect("create temp file");
+
+        assert_eq!(
+            resolve_existing_initial_dir(Some(&existing_sub.to_string_lossy())),
+            Some(existing_sub.clone())
+        );
+        assert_eq!(
+            resolve_existing_initial_dir(Some(&existing_file.to_string_lossy())),
+            Some(existing_sub.clone())
+        );
+        let missing_deep = existing_sub.join("nonexistent-a").join("nonexistent-b");
+        assert_eq!(
+            resolve_existing_initial_dir(Some(&missing_deep.to_string_lossy())),
+            Some(existing_sub.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_folder_picker_guard_enforces_single_flight_and_releases_on_drop() {
+        let first = DesktopFolderPickerGuard::try_acquire();
+        assert!(first.is_some(), "first acquire should succeed");
+        assert!(
+            DesktopFolderPickerGuard::try_acquire().is_none(),
+            "second acquire while held must fail"
+        );
+        drop(first);
+        assert!(
+            DesktopFolderPickerGuard::try_acquire().is_some(),
+            "acquire after drop should succeed"
+        );
+    }
+
+    #[test]
+    fn normalize_picker_title_falls_back_to_default() {
+        assert_eq!(normalize_picker_title(None), "选择文件夹");
+        assert_eq!(normalize_picker_title(Some("")), "选择文件夹");
+        assert_eq!(normalize_picker_title(Some("   \t\n  ")), "选择文件夹");
+        assert_eq!(
+            normalize_picker_title(Some("  选择默认工作区目录  ")),
+            "选择默认工作区目录"
+        );
+    }
+
+    #[test]
+    fn ensure_local_desktop_mode_rejects_remote() {
+        assert!(ensure_local_desktop_mode(DesktopMode::Local).is_ok());
+        assert!(ensure_local_desktop_mode(DesktopMode::Remote).is_err());
     }
 }

@@ -1,6 +1,12 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { apiPost } from "../../lib/api";
 import type { NodeItem, TargetItem } from "../../lib/api";
+import {
+  isFolderPickerBusyError,
+  isTauriDesktop,
+  pickLocalFolder,
+  useDesktopConnectionInfo,
+} from "../../lib/tauriDesktop";
 import { IconCheck } from "../../components/Icons";
 import { RemoteDirBrowserModal } from "../../components/RemoteDirBrowserModal";
 import {
@@ -31,6 +37,7 @@ export interface WorkspaceModalsProps {
   onSaveProject: () => Promise<void>;
   remoteNodes: NodeItem[];
   nodeMap: Map<string, NodeItem>;
+  remoteAdminMode?: boolean;
   deleteConfirm: TargetItem | null;
   setDeleteConfirm: React.Dispatch<React.SetStateAction<TargetItem | null>>;
   onConfirmDeleteProject: () => Promise<void>;
@@ -52,6 +59,7 @@ export function WorkspaceModals({
   onSaveProject,
   remoteNodes,
   nodeMap,
+  remoteAdminMode = false,
   deleteConfirm,
   setDeleteConfirm,
   onConfirmDeleteProject,
@@ -61,7 +69,27 @@ export function WorkspaceModals({
   resolveSessionTitle,
 }: WorkspaceModalsProps) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const [remoteBrowseOpen, setRemoteBrowseOpen] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  const browseSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!projectModal.open) {
+      browseSeqRef.current += 1;
+      setBrowsing(false);
+      setRemoteBrowseOpen(false);
+    }
+  }, [projectModal.open]);
+
+  const applyPickedPath = (rawPath: string) => {
+    const normalized = formatPath(rawPath);
+    setProjectModal((prev) => ({
+      ...prev,
+      path: normalized,
+      label: prev.label.trim() ? prev.label : inferProjectName(normalized),
+    }));
+  };
 
   const pickDirectory = async () => {
     if (projectModal.nodeId !== "local") {
@@ -76,18 +104,49 @@ export function WorkspaceModals({
       setRemoteBrowseOpen(true);
       return;
     }
-    try {
-      const res = await apiPost<{ path?: string; cancelled?: boolean }>("/api/browse", {});
-      if (res.path) {
-        const normalized = formatPath(res.path);
-        setProjectModal((prev) => ({
-          ...prev,
-          path: normalized,
-          label: prev.label.trim() ? prev.label : inferProjectName(normalized),
-        }));
-      }
-    } catch {
+    if (remoteAdminMode) {
       setRemoteBrowseOpen(true);
+      return;
+    }
+    const seq = ++browseSeqRef.current;
+    setBrowsing(true);
+    const initialPath = projectModal.path.trim() || undefined;
+    try {
+      if (isTauriDesktop()) {
+        if (desktopConn?.mode === "remote") {
+          setRemoteBrowseOpen(true);
+          return;
+        }
+        const picked = await pickLocalFolder({
+          title: "选择工作区目录",
+          defaultPath: initialPath,
+        });
+        if (seq !== browseSeqRef.current) return;
+        if (picked) {
+          applyPickedPath(picked);
+        }
+        return;
+      }
+      const res = await apiPost<{ path?: string; cancelled?: boolean }>("/api/browse", {
+        path: initialPath,
+        title: "选择工作区目录",
+      });
+      if (seq !== browseSeqRef.current) return;
+      if (res.path) {
+        applyPickedPath(res.path);
+      }
+    } catch (e) {
+      if (seq !== browseSeqRef.current) return;
+      if (isFolderPickerBusyError(e)) {
+        const msg = e instanceof Error ? e.message : String(e || "");
+        toast(msg, "info");
+      } else {
+        setRemoteBrowseOpen(true);
+      }
+    } finally {
+      if (seq === browseSeqRef.current) {
+        setBrowsing(false);
+      }
     }
   };
 
@@ -240,12 +299,15 @@ export function WorkspaceModals({
               <label className="nx-field-label">所在设备节点</label>
               <Select
                 value={projectModal.nodeId}
-                onChange={(nextNodeId) =>
+                onChange={(nextNodeId) => {
+                  browseSeqRef.current += 1;
+                  setBrowsing(false);
+                  setRemoteBrowseOpen(false);
                   setProjectModal((prev) => ({
                     ...prev,
                     nodeId: nextNodeId,
-                  }))
-                }
+                  }));
+                }}
                 options={[
                   { value: "local", label: "本机主控 (local)", hint: "进程内直连" },
                   ...remoteNodes.map((n) => ({
@@ -286,7 +348,13 @@ export function WorkspaceModals({
                   }
                 />
               </div>
-              <Button onClick={() => void pickDirectory()}>浏览</Button>
+              <Button
+                type="button"
+                disabled={browsing || projectModal.saving}
+                onClick={() => void pickDirectory()}
+              >
+                {browsing ? "选择中…" : "浏览"}
+              </Button>
             </div>
           </div>
 
