@@ -212,7 +212,13 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
     content = (
       <WorkspaceFolderPage
         folderId={p.activeWorkspaceFolderId} selectedProject={p.selectedWorkspaceProject}
-        defaultRoot={p.defaultRoot} sessions={p.activeWorkspaceChildren}
+        defaultRoot={p.defaultRoot}
+        remoteAdminMode={!p.status || Boolean(p.status.remoteAdminMode)}
+        onDefaultRootUpdated={() => {
+          p.onRefreshStatus();
+          void p.loadAll(true);
+        }}
+        sessions={p.activeWorkspaceChildren}
         globalRunningJobs={p.globalRunningJobs} longestGlobalRunningMs={p.longestGlobalRunningMs}
         resolveSessionTitle={p.resolveSessionTitle}
         onCopyText={(txt, msg) => p.onCopyText(txt, msg)}

@@ -1,22 +1,27 @@
-import React from "react";
-import { formatLiveElapsed, formatRelativeTime } from "../lib/api";
+import React, { useEffect, useRef, useState } from "react";
+import { apiPost, formatLiveElapsed, formatRelativeTime } from "../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../lib/api";
 import {
   IconActivity,
+  IconCheck,
   IconCompose,
   IconEdit,
   IconFolder,
   IconMessage,
   IconTrash,
 } from "../components/Icons";
+import { RemoteDirBrowserModal } from "../components/RemoteDirBrowserModal";
 import {
   Badge,
   Button,
   CodeTag,
   EmptyState,
+  Modal,
   PageHead,
   StatusIndicator,
   TableCard,
+  TextInput,
+  useToast,
 } from "../components/ui";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -33,6 +38,8 @@ export interface WorkspaceFolderPageProps {
   folderId: string;
   selectedProject: TargetItem | null;
   defaultRoot: string;
+  remoteAdminMode?: boolean;
+  onDefaultRootUpdated?: () => void;
   sessions: LogicalSession[];
   globalRunningJobs: BackgroundJobItem[];
   longestGlobalRunningMs: number;
@@ -50,6 +57,8 @@ export function WorkspaceFolderPage({
   folderId,
   selectedProject,
   defaultRoot,
+  remoteAdminMode = false,
+  onDefaultRootUpdated,
   sessions,
   globalRunningJobs,
   longestGlobalRunningMs,
@@ -62,7 +71,78 @@ export function WorkspaceFolderPage({
   onJumpToRunningJobs,
   openContextMenu,
 }: WorkspaceFolderPageProps) {
+  const toast = useToast();
   const dirPath = formatPath(selectedProject ? selectedProject.path : defaultRoot);
+  const [rootModalOpen, setRootModalOpen] = useState(false);
+  const [rootInput, setRootInput] = useState("");
+  const [rootSaving, setRootSaving] = useState(false);
+  const [rootBrowsing, setRootBrowsing] = useState(false);
+  const [localBrowseOpen, setLocalBrowseOpen] = useState(false);
+  const browseSeqRef = useRef(0);
+
+  const closeDefaultRootModal = () => {
+    browseSeqRef.current += 1;
+    setRootBrowsing(false);
+    setLocalBrowseOpen(false);
+    setRootModalOpen(false);
+  };
+
+  useEffect(() => {
+    if (selectedProject || remoteAdminMode) {
+      browseSeqRef.current += 1;
+      setRootBrowsing(false);
+      setLocalBrowseOpen(false);
+      setRootModalOpen(false);
+    }
+  }, [selectedProject, remoteAdminMode]);
+
+  const openDefaultRootModal = () => {
+    browseSeqRef.current += 1;
+    setRootBrowsing(false);
+    setLocalBrowseOpen(false);
+    setRootInput(formatPath(defaultRoot));
+    setRootModalOpen(true);
+  };
+
+  const handleBrowseDefaultRoot = async () => {
+    const seq = ++browseSeqRef.current;
+    setRootBrowsing(true);
+    try {
+      const res = await apiPost<{ path?: string }>("/api/browse", {
+        path: rootInput.trim() || defaultRoot,
+      });
+      if (seq !== browseSeqRef.current) return;
+      if (res.path) {
+        setRootInput(formatPath(res.path));
+      }
+    } catch {
+      if (seq !== browseSeqRef.current) return;
+      setLocalBrowseOpen(true);
+    } finally {
+      if (seq === browseSeqRef.current) {
+        setRootBrowsing(false);
+      }
+    }
+  };
+
+  const handleSaveDefaultRoot = async () => {
+    const next = rootInput.trim();
+    if (!next) {
+      toast("请填写默认工作区目录路径", "error");
+      return;
+    }
+    setRootSaving(true);
+    try {
+      await apiPost("/api/root", { root: next });
+      toast("已更新默认工作区目录", "success");
+      closeDefaultRootModal();
+      onDefaultRootUpdated?.();
+    } catch (e) {
+      toast((e as Error).message || "更新默认工作区目录失败", "error");
+    } finally {
+      setRootSaving(false);
+    }
+  };
 
   return (
     <div className="st-page-container">
@@ -100,7 +180,7 @@ export function WorkspaceFolderPage({
                 </span>
               </button>
             )}
-            {selectedProject && (
+            {selectedProject ? (
               <>
                 <Button onClick={() => onEditProject(selectedProject)}>
                   <IconEdit size={15} />
@@ -115,6 +195,13 @@ export function WorkspaceFolderPage({
                   删除
                 </Button>
               </>
+            ) : (
+              !remoteAdminMode && (
+                <Button onClick={openDefaultRootModal}>
+                  <IconEdit size={15} />
+                  修改目录
+                </Button>
+              )
             )}
             <Button
               variant="primary"
@@ -212,6 +299,74 @@ export function WorkspaceFolderPage({
           )}
         </TableCard>
       </div>
+
+      <Modal
+        open={rootModalOpen}
+        title="修改默认工作区目录"
+        onClose={() => {
+          if (!rootSaving) closeDefaultRootModal();
+        }}
+        footer={
+          <>
+            <Button disabled={rootSaving} onClick={closeDefaultRootModal}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={rootSaving || !rootInput.trim()}
+              onClick={() => void handleSaveDefaultRoot()}
+            >
+              <IconCheck size={16} />
+              {rootSaving ? "保存中…" : "保存"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!rootSaving) void handleSaveDefaultRoot();
+          }}
+        >
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="default-root-input">
+              本地目录路径
+            </label>
+            <div className="nx-row" style={{ flexWrap: "nowrap" }}>
+              <div className="nx-flex-1">
+                <TextInput
+                  id="default-root-input"
+                  autoFocus
+                  mono
+                  value={rootInput}
+                  onChange={setRootInput}
+                  placeholder="D:/code/my-project"
+                />
+              </div>
+              <Button
+                type="button"
+                disabled={rootBrowsing || rootSaving}
+                onClick={() => void handleBrowseDefaultRoot()}
+              >
+                {rootBrowsing ? "选择中…" : "浏览"}
+              </Button>
+            </div>
+            <p className="nx-muted" style={{ marginTop: 8 }}>
+              修改后立即生效，作为未绑定具体工作目标时的默认沙箱根目录（不支持盘符根目录或系统目录）。
+            </p>
+          </div>
+          <button type="submit" hidden aria-hidden="true" />
+        </form>
+      </Modal>
+
+      <RemoteDirBrowserModal
+        open={rootModalOpen && localBrowseOpen}
+        nodeId="local"
+        nodeLabel="本机主控 (local)"
+        initialPath={rootInput}
+        onSelect={(picked) => setRootInput(formatPath(picked))}
+        onClose={() => setLocalBrowseOpen(false)}
+      />
     </div>
   );
 }

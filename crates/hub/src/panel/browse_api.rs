@@ -239,13 +239,15 @@ pub(super) async fn handle_browse_route(
         {
             let _lock = deps.config_write_lock.lock().await;
             let mut cfg = deps.config.write().await;
-            cfg.root = canonical.clone();
-            if let Err(e) = save_config_to_path(&deps.config_path, &cfg) {
+            let mut next = cfg.clone();
+            next.root = canonical.clone();
+            if let Err(e) = save_config_to_path(&deps.config_path, &next) {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({ "error": format!("保存配置失败: {e}") }),
                 );
             }
+            *cfg = next;
         }
         deps.logs.info("panel.root", &[("root", json!(canonical))]);
         return panel_json(StatusCode::OK, &deps.status_payload().await);
