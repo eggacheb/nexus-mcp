@@ -13,10 +13,8 @@ use crate::config::{AppConfig, TunnelMode};
 use crate::log_store::LogStore;
 
 #[cfg(windows)]
-use super::cloudflared_bin::CREATE_NO_WINDOW;
-use super::cloudflared_bin::{
-    configure_hidden_command, home_dir, read_logfile_tail, resolve_cloudflared_binary,
-};
+use super::cloudflared_bin::{CREATE_NO_WINDOW, configure_hidden_command};
+use super::cloudflared_bin::{home_dir, read_logfile_tail, resolve_cloudflared_binary};
 use super::probe::{DEFAULT_METRICS_PORT, probe_cloudflared_metrics};
 use super::{TunnelOpError, TunnelProcessInfo, TunnelStartResult, TunnelStatus};
 

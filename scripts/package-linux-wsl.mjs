@@ -47,11 +47,12 @@ function main() {
   const skipBuild = extraArgs.includes("--skip-build");
   const safeRepo = wslRepo.replace(/'/g, "'\\''");
 
+  const targetDir = (process.env.NEXUS_LINUX_TARGET_DIR || "/tmp/nexus-mcp-linux-target").replace(/'/g, "'\\''");
   const lines = [
     "set -euo pipefail",
     'export PATH="$HOME/.cargo/bin:$PATH"',
     `cd '${safeRepo}'`,
-    'TARGET_DIR="${NEXUS_LINUX_TARGET_DIR:-/tmp/nexus-mcp-linux-target}"',
+    `TARGET_DIR='${targetDir}'`,
     'STAGE_DIR="/tmp/nexus-mcp-linux-stage"',
     ...(skipBuild
       ? []
@@ -67,7 +68,10 @@ function main() {
   ];
 
   console.log(`== 通过 WSL2 编译并打包 Linux x64 无头精简包 (${wslRepo})`);
-  execFileSync("wsl.exe", ["--", "bash", "-lc", lines.join("; ")], { stdio: "inherit" });
+  execFileSync("wsl.exe", ["--", "bash", "-s"], {
+    input: `${lines.join("\n")}\n`,
+    stdio: ["pipe", "inherit", "inherit"],
+  });
 }
 
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === __filename;
