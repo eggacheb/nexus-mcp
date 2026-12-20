@@ -33,7 +33,20 @@ impl<'a> SegmentCollector<'a> {
         let chars: Vec<char> = text.chars().collect();
         let mut current = String::new();
         let mut i = 0usize;
+        let mut case_depth = 0usize;
+        let is_pwsh = self.shell == ShellKind::Pwsh;
         while i < chars.len() {
+            if !is_pwsh
+                && chars[i] == '#'
+                && (i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], ';' | '&' | '|' | '('))
+            {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
             if let Some(next) = self.step_quoted_or_substitution(&chars, i, depth)? {
                 current.extend(&chars[i..next]);
                 i = next;
@@ -41,20 +54,19 @@ impl<'a> SegmentCollector<'a> {
             }
             match chars[i] {
                 '(' => {
-                    let is_pwsh = self.shell == ShellKind::Pwsh;
                     let (body, end) =
                         extract_delimited(&chars, i + 1, '(', ')', "括号未闭合", is_pwsh)?;
-                    if self.shell != ShellKind::Pwsh && is_trailing_array_assignment(&current) {
+                    if !is_pwsh && is_trailing_array_assignment(&current) {
                         // bash 数组赋值 VAR=(a b $(cmd))：元素本身不是命令，只递归扫描内部的命令替换
                         let before_last = current
                             .trim_end()
                             .rsplit_once(char::is_whitespace)
                             .map(|(head, _)| head)
                             .unwrap_or("");
-                        self.flush_segment(before_last, depth)?;
+                        self.flush_segment_tracking_case(before_last, depth, &mut case_depth)?;
                         current.clear();
                         self.collect_substitutions(&body, depth + 1)?;
-                    } else if self.shell == ShellKind::Pwsh && is_pwsh_condition_header(&current) {
+                    } else if is_pwsh && is_pwsh_condition_header(&current) {
                         // pwsh 控制流条件 `if ($true)` / `while ($x -lt 1)`：剥除控制流头，
                         // 先扫内部替换，若条件首词像命令字面量（如 `if (rm -Force x)`）也按命令段检查
                         current.clear();
@@ -62,7 +74,7 @@ impl<'a> SegmentCollector<'a> {
                         if pwsh_condition_looks_like_command(&body) {
                             self.collect_segments(&body, depth + 1)?;
                         }
-                    } else if self.shell == ShellKind::Pwsh && !current.trim().is_empty() {
+                    } else if is_pwsh && !current.trim().is_empty() {
                         // pwsh 非段首括号子表达式（如 `echo (git push ...)` 或 `$x = (curl ...)`）：
                         // 括号内管道会直接执行，必须递归按命令段检查；外层用字面占位保留主命令匹配
                         if is_pwsh_var_assignment_prefix(&current) {
@@ -73,14 +85,19 @@ impl<'a> SegmentCollector<'a> {
                         self.collect_segments(&body, depth + 1)?;
                     } else {
                         // git-bash 任意未引号 '('（子 shell / 函数头）与 pwsh 段首 '(...)'
-                        self.flush_segment(&current, depth)?;
+                        self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
                         current.clear();
                         self.collect_segments(&body, depth + 1)?;
                     }
                     i = end;
                 }
+                ')' if !is_pwsh && case_depth > 0 => {
+                    self.collect_substitutions(&current, depth + 1)?;
+                    current.clear();
+                    i += 1;
+                }
                 ')' => return Err("括号未闭合".to_string()),
-                '{' if self.shell == ShellKind::Pwsh => {
+                '{' if is_pwsh => {
                     // pwsh 脚本块 `{ ... }`（含 `if (...) { ... }`、`& { ... }`、`. { ... }`、`ForEach-Object { ... }`）
                     let before_block = strip_pwsh_block_prefix(&current);
                     self.flush_segment(before_block, depth)?;
@@ -90,11 +107,11 @@ impl<'a> SegmentCollector<'a> {
                     self.collect_segments(&body, depth + 1)?;
                     i = end;
                 }
-                '}' if self.shell == ShellKind::Pwsh => {
+                '}' if is_pwsh => {
                     return Err("花括号未闭合".to_string());
                 }
                 '&' | '|' | ';' | '\n' if is_separator(&chars, i) => {
-                    self.flush_segment(&current, depth)?;
+                    self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
                     current.clear();
                     i = separator_end(&chars, i);
                 }
@@ -104,8 +121,40 @@ impl<'a> SegmentCollector<'a> {
                 }
             }
         }
-        self.flush_segment(&current, depth)?;
+        self.flush_segment_tracking_case(&current, depth, &mut case_depth)?;
         Ok(())
+    }
+
+    fn flush_segment_tracking_case(
+        &mut self,
+        piece: &str,
+        depth: usize,
+        case_depth: &mut usize,
+    ) -> Result<(), String> {
+        if self.shell != ShellKind::Pwsh {
+            let trimmed = piece.trim();
+            if !trimmed.is_empty() {
+                let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+                let last_tok = trimmed.split_whitespace().last().unwrap_or("");
+                if first_tok == "case" && last_tok == "in" {
+                    *case_depth += 1;
+                    self.collect_substitutions(trimmed, depth + 1)?;
+                    return Ok(());
+                }
+                if first_tok == "esac" && *case_depth > 0 {
+                    *case_depth -= 1;
+                    let rest = trimmed.strip_prefix("esac").unwrap_or("").trim();
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    return self.flush_segment(rest, depth);
+                }
+                if *case_depth > 0 && matches!(first_tok, "in") && trimmed == "in" {
+                    return Ok(());
+                }
+            }
+        }
+        self.flush_segment(piece, depth)
     }
 
     /// 扫描非命令上下文（如数组字面量或纯变量条件括号）中潜藏的 `$(...)` / 反引号 / 进程替换。
@@ -244,11 +293,13 @@ impl<'a> SegmentCollector<'a> {
         let Some(first) = words.first() else {
             return Ok(());
         };
+        let is_posix_test_bracket =
+            self.shell != ShellKind::Pwsh && matches!(first.as_str(), "[" | "[[");
         if first.contains('$')
             || first.contains('`')
             || first.contains('*')
             || first.contains('?')
-            || first.contains('[')
+            || (!is_posix_test_bracket && first.contains('['))
             || (self.shell != ShellKind::Pwsh && first.contains('{'))
         {
             return Err(format!(

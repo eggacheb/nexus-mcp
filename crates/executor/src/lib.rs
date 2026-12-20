@@ -35,7 +35,9 @@ use serde_json::{Value, json};
 
 pub use command_policy::{
     AskHit, CommandPolicySpec, Decision as CommandPolicyDecision, OnUnmatched, TargetPlatform,
+    ScriptInspectionContext,
     evaluate_for_platform as evaluate_command_for_platform,
+    evaluate_for_platform_with_scripts as evaluate_command_for_platform_with_scripts,
 };
 pub use jobs::{
     kill_all_running_jobs, running_job_session_ids, seed_job_sequence,

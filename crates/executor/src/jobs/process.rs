@@ -29,16 +29,21 @@ pub(super) struct SpawnedJob {
 
 pub(super) fn prepare_job_command(request: &JobStartRequest) -> Result<(Command, String), Value> {
     let id = Some(request.id);
-    if let Some(response) = crate::command_policy::gate(
+    let work_dir = crate::sandbox::resolve_work_dir(&request.root, &request.cwd, id)?;
+    let script_ctx = crate::command_policy::ScriptInspectionContext {
+        root: std::path::Path::new(&request.root),
+        cwd: &work_dir,
+    };
+    if let Some(response) = crate::command_policy::gate_with_scripts(
         request.policy.as_ref(),
         &request.command,
         &request.shell.kind,
         id,
         request.approved_by_user,
+        Some(script_ctx),
     ) {
         return Err(response);
     }
-    let work_dir = crate::sandbox::resolve_work_dir(&request.root, &request.cwd, id)?;
     let resolved_cwd = crate::sandbox::display_path(&work_dir).replace('\\', "/");
     let mut command = crate::shell_ops::build_shell_command(
         &request.shell.kind,

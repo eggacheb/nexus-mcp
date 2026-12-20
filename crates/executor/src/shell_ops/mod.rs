@@ -68,21 +68,26 @@ pub(crate) fn run_bash(request: &BashRequest, cancel: &AtomicBool) -> Value {
     let max_bytes = request.max_output_bytes.clamp(1, MAX_OUTPUT_BYTES_CAP);
     let timeout_ms = request.timeout_ms.clamp(1, MAX_TIMEOUT_MS);
 
-    // 命令闸门：内置危险表 + 弹窗授权拦截 + 白/黑名单，拒绝发生在 spawn 之前
-    if let Some(response) = command_policy::gate(
+    let work_dir = match resolve_work_dir(&request.root, &request.cwd, Some(request.id)) {
+        Ok(dir) => dir,
+        Err(response) => return response,
+    };
+
+    // 命令闸门：内置危险表 + 审批小窗授权拦截 + 白/黑名单（支持沙箱内短脚本静态展开），拒绝发生在 spawn 之前
+    let script_ctx = command_policy::ScriptInspectionContext {
+        root: std::path::Path::new(&request.root),
+        cwd: &work_dir,
+    };
+    if let Some(response) = command_policy::gate_with_scripts(
         request.policy.as_ref(),
         &request.command,
         &request.shell.kind,
         Some(request.id),
         request.approved_by_user,
+        Some(script_ctx),
     ) {
         return response;
     }
-
-    let work_dir = match resolve_work_dir(&request.root, &request.cwd, Some(request.id)) {
-        Ok(dir) => dir,
-        Err(response) => return response,
-    };
     let resolved_cwd = crate::sandbox::display_path(&work_dir).replace('\\', "/");
 
     let mut command = match build_shell_command(

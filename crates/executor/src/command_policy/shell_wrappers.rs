@@ -1,16 +1,31 @@
 //! 嵌套 Shell 与命令执行器包装穿透：`bash -c`、`pwsh -Command`、`cmd /c`、`xargs`、`find -exec`。
 
+use std::path::Path;
+
 use super::parser::{SegmentCollector, ShellKind};
-use super::{MAX_WRAPPER_DEPTH, Segment, TargetPlatform, executable_lookup_key_for_platform};
+use super::{
+    MAX_WRAPPER_DEPTH, ScriptInspectionContext, Segment, TargetPlatform,
+    executable_lookup_key_for_platform,
+};
+
+/// 允许静态展开审计的沙箱内脚本最大体积（64 KiB）。超过则 fail-closed 转入审批小窗。
+const MAX_INSPECTABLE_SCRIPT_BYTES: u64 = 64 * 1024;
+
+enum PosixShellTarget {
+    InlineCommand(String),
+    ScriptFile(String),
+    StdinOrInteractive,
+}
 
 pub(super) fn expand_nested_segments(
     initial: Vec<Segment>,
     outer_shell: ShellKind,
     platform: TargetPlatform,
+    script_ctx: Option<ScriptInspectionContext<'_>>,
 ) -> Result<Vec<Segment>, String> {
     let mut out = Vec::with_capacity(initial.len());
     for seg in initial {
-        expand_one_segment(seg, outer_shell, platform, 1, &mut out)?;
+        expand_one_segment(seg, outer_shell, platform, script_ctx, 1, &mut out)?;
     }
     Ok(out)
 }
@@ -19,6 +34,7 @@ fn unwrap_and_expand_child_words(
     raw_words: Vec<String>,
     outer_shell: ShellKind,
     platform: TargetPlatform,
+    script_ctx: Option<ScriptInspectionContext<'_>>,
     depth: usize,
     context_label: &str,
     out: &mut Vec<Segment>,
@@ -33,7 +49,7 @@ fn unwrap_and_expand_child_words(
         collector.strip_wrappers(raw_words, depth + 1)?
     };
     for extra in wrapper_extras {
-        expand_one_segment(extra, outer_shell, platform, depth + 1, out)?;
+        expand_one_segment(extra, outer_shell, platform, script_ctx, depth + 1, out)?;
     }
     if let Some(head) = stripped.first() {
         if head.contains('$')
@@ -52,6 +68,7 @@ fn unwrap_and_expand_child_words(
             Segment::new(stripped),
             outer_shell,
             platform,
+            script_ctx,
             depth + 1,
             out,
         )?;
@@ -59,11 +76,100 @@ fn unwrap_and_expand_child_words(
     Ok(())
 }
 
+fn is_posix_shell_script_path_or_shebang(path: &Path, content: &str) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            return true;
+        }
+    }
+    let first_line = content.lines().next().unwrap_or("").trim();
+    if let Some(shebang) = first_line.strip_prefix("#!") {
+        let lower = shebang.to_ascii_lowercase();
+        return lower
+            .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+            .any(|tok| matches!(tok, "sh" | "bash" | "zsh" | "dash" | "ksh"));
+    }
+    false
+}
+
+fn inspect_sandbox_script_file(
+    script_arg: &str,
+    ctx: ScriptInspectionContext<'_>,
+) -> Result<String, String> {
+    if script_arg.trim().is_empty()
+        || script_arg.contains('$')
+        || script_arg.contains('`')
+        || script_arg.contains('%')
+        || script_arg.contains('*')
+        || script_arg.contains('?')
+        || script_arg.contains('[')
+        || script_arg.contains('{')
+        || script_arg.contains('\0')
+    {
+        return Err(format!(
+            "脚本路径 {script_arg} 含动态展开或特殊字符，无法静态审计，需审批小窗确认后执行。"
+        ));
+    }
+
+    let candidate = {
+        let p = Path::new(script_arg);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ctx.cwd.join(p)
+        }
+    };
+    let canon_root = std::fs::canonicalize(ctx.root).map_err(|_| {
+        format!("沙箱根无法解析，无法静态审计脚本 {script_arg}，需审批小窗确认后执行。")
+    })?;
+    let canon_script = std::fs::canonicalize(&candidate).map_err(|_| {
+        format!("脚本文件 {script_arg} 不存在或无法解析，无法静态审计，需审批小窗确认后执行。")
+    })?;
+    if !canon_script.starts_with(&canon_root) {
+        return Err(format!(
+            "脚本文件 {script_arg} 位于沙箱之外，拒绝静默放行，需审批小窗确认后执行。"
+        ));
+    }
+    let meta = std::fs::metadata(&canon_script).map_err(|_| {
+        format!("无法读取脚本文件 {script_arg} 元数据，无法静态审计，需审批小窗确认后执行。")
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "脚本路径 {script_arg} 不是普通文件，无法静态审计，需审批小窗确认后执行。"
+        ));
+    }
+    if meta.len() > MAX_INSPECTABLE_SCRIPT_BYTES {
+        return Err(format!(
+            "脚本文件 {script_arg} 体积超过 {} KiB 静态审计上限，需审批小窗确认后执行。",
+            MAX_INSPECTABLE_SCRIPT_BYTES / 1024
+        ));
+    }
+    let raw_bytes = std::fs::read(&canon_script).map_err(|_| {
+        format!("无法读取脚本文件 {script_arg} 内容，无法静态审计，需审批小窗确认后执行。")
+    })?;
+    if raw_bytes.contains(&0) {
+        return Err(format!(
+            "脚本文件 {script_arg} 含二进制空字节，无法静态审计，需审批小窗确认后执行。"
+        ));
+    }
+    let content = String::from_utf8(raw_bytes).map_err(|_| {
+        format!("脚本文件 {script_arg} 非合法 UTF-8 文本，无法静态审计，需审批小窗确认后执行。")
+    })?;
+    if !is_posix_shell_script_path_or_shebang(&canon_script, &content) {
+        return Err(format!(
+            "文件 {script_arg} 无 .sh 扩展名且无 POSIX Shell shebang，无法自动静态审计，需审批小窗确认后执行。"
+        ));
+    }
+    Ok(content)
+}
+
 #[allow(clippy::only_used_in_recursion)]
 fn expand_one_segment(
     mut seg: Segment,
     outer_shell: ShellKind,
     platform: TargetPlatform,
+    script_ctx: Option<ScriptInspectionContext<'_>>,
     depth: usize,
     out: &mut Vec<Segment>,
 ) -> Result<(), String> {
@@ -79,30 +185,92 @@ fn expand_one_segment(
 
     match exec_lower.as_str() {
         "bash" | "sh" | "zsh" | "dash" | "ksh" => {
-            let (script_opt, has_rcfile) = extract_posix_c_script(&seg.words[1..])?;
+            let (target, has_rcfile) = extract_posix_shell_target(&seg.words[1..])?;
             if has_rcfile {
                 seg.uninspectable_reason = Some(format!(
-                    "{exec_lower} 携带 --rcfile/--init-file 启动脚本参数，无法静态审计初始化文件内容，需客户端确认后执行。"
+                    "{exec_lower} 携带 --rcfile/--init-file 启动脚本参数，无法静态审计初始化文件内容，需审批小窗确认后执行。"
                 ));
             }
-            if let Some(script) = script_opt {
-                out.push(seg);
-                let mut inner = Vec::new();
-                let mut collector = SegmentCollector {
-                    shell: ShellKind::GitBash,
-                    platform,
-                    out: &mut inner,
-                };
-                collector.collect_segments(&script, depth)?;
-                for child in inner {
-                    expand_one_segment(child, ShellKind::GitBash, platform, depth + 1, out)?;
+            match target {
+                PosixShellTarget::InlineCommand(script) => {
+                    out.push(seg);
+                    let mut inner = Vec::new();
+                    let mut collector = SegmentCollector {
+                        shell: ShellKind::GitBash,
+                        platform,
+                        out: &mut inner,
+                    };
+                    collector.collect_segments(&script, depth)?;
+                    for child in inner {
+                        expand_one_segment(
+                            child,
+                            ShellKind::GitBash,
+                            platform,
+                            script_ctx,
+                            depth + 1,
+                            out,
+                        )?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if seg.uninspectable_reason.is_none() {
-                seg.uninspectable_reason = Some(format!(
-                    "{exec_lower} 未携带 -c 显式脚本参数（可能从 stdin/heredoc 或脚本文件读取命令），无法静态审计内部操作，需客户端确认后执行。"
-                ));
+                PosixShellTarget::ScriptFile(script_path) => {
+                    if !has_rcfile
+                        && let Some(ctx) = script_ctx
+                    {
+                        match inspect_sandbox_script_file(&script_path, ctx) {
+                            Ok(body) => {
+                                let mut inner = Vec::new();
+                                let mut expanded = Vec::new();
+                                let parse_res = (|| -> Result<(), String> {
+                                    let mut collector = SegmentCollector {
+                                        shell: ShellKind::GitBash,
+                                        platform,
+                                        out: &mut inner,
+                                    };
+                                    collector.collect_segments(&body, depth)?;
+                                    for child in inner {
+                                        expand_one_segment(
+                                            child,
+                                            ShellKind::GitBash,
+                                            platform,
+                                            Some(ctx),
+                                            depth + 1,
+                                            &mut expanded,
+                                        )?;
+                                    }
+                                    Ok(())
+                                })();
+                                match parse_res {
+                                    Ok(()) => {
+                                        out.push(seg);
+                                        out.extend(expanded);
+                                        return Ok(());
+                                    }
+                                    Err(parse_err) => {
+                                        seg.uninspectable_reason = Some(format!(
+                                            "脚本文件 {script_path} 含复杂或动态语法（{parse_err}），无法完全静态审计，需审批小窗确认后执行。"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                seg.uninspectable_reason = Some(why);
+                            }
+                        }
+                    }
+                    if seg.uninspectable_reason.is_none() {
+                        seg.uninspectable_reason = Some(format!(
+                            "{exec_lower} 执行脚本文件 {script_path} 但当前环境无法读取沙箱脚本正文，无法静态审计内部操作，需审批小窗确认后执行。"
+                        ));
+                    }
+                }
+                PosixShellTarget::StdinOrInteractive => {
+                    if seg.uninspectable_reason.is_none() {
+                        seg.uninspectable_reason = Some(format!(
+                            "{exec_lower} 未携带 -c 显式脚本参数（可能从 stdin/heredoc 读取命令），无法静态审计内部操作，需审批小窗确认后执行。"
+                        ));
+                    }
+                }
             }
         }
         "pwsh" | "powershell" => {
@@ -116,12 +284,19 @@ fn expand_one_segment(
                 };
                 collector.collect_segments(&script, depth)?;
                 for child in inner {
-                    expand_one_segment(child, ShellKind::Pwsh, platform, depth + 1, out)?;
+                    expand_one_segment(
+                        child,
+                        ShellKind::Pwsh,
+                        platform,
+                        script_ctx,
+                        depth + 1,
+                        out,
+                    )?;
                 }
                 return Ok(());
             }
             seg.uninspectable_reason = Some(format!(
-                "{exec_lower} 未携带 -Command 显式脚本参数（可能从 stdin 或 -File 脚本文件读取命令），无法静态审计内部操作，需客户端确认后执行。"
+                "{exec_lower} 未携带 -Command 显式脚本参数（可能从 stdin 或 -File 脚本文件读取命令），无法静态审计内部操作，需审批小窗确认后执行。"
             ));
         }
         "cmd" => {
@@ -132,6 +307,7 @@ fn expand_one_segment(
                         child.words,
                         outer_shell,
                         platform,
+                        script_ctx,
                         depth,
                         "cmd",
                         out,
@@ -140,7 +316,7 @@ fn expand_one_segment(
                 return Ok(());
             }
             seg.uninspectable_reason = Some(
-                "cmd 未携带 /c 或 /k 显式命令参数（可能从 stdin/管道读取命令），无法静态审计内部操作，需客户端确认后执行。"
+                "cmd 未携带 /c 或 /k 显式命令参数（可能从 stdin/管道读取命令），无法静态审计内部操作，需审批小窗确认后执行。"
                     .to_string(),
             );
         }
@@ -151,6 +327,7 @@ fn expand_one_segment(
                     child_words,
                     outer_shell,
                     platform,
+                    script_ctx,
                     depth,
                     "xargs",
                     out,
@@ -166,6 +343,7 @@ fn expand_one_segment(
                     child_words,
                     outer_shell,
                     platform,
+                    script_ctx,
                     depth,
                     "find -exec",
                     out,
@@ -208,7 +386,7 @@ fn is_known_posix_noarg_short_flag(ch: char) -> bool {
     )
 }
 
-fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), String> {
+fn extract_posix_shell_target(args: &[String]) -> Result<(PosixShellTarget, bool), String> {
     let mut i = 0usize;
     let mut has_c = false;
     let mut has_s = false;
@@ -222,9 +400,17 @@ fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), Str
                 let Some(script) = args.get(i + 1) else {
                     return Err("shell -c 缺少脚本参数".to_string());
                 };
-                return Ok((Some(script.clone()), has_rcfile));
+                return Ok((PosixShellTarget::InlineCommand(script.clone()), has_rcfile));
             }
-            return Ok((inline_command, has_rcfile));
+            if let Some(cmd) = inline_command {
+                return Ok((PosixShellTarget::InlineCommand(cmd), has_rcfile));
+            }
+            if !has_s
+                && let Some(file_arg) = args.get(i + 1)
+            {
+                return Ok((PosixShellTarget::ScriptFile(file_arg.clone()), has_rcfile));
+            }
+            return Ok((PosixShellTarget::StdinOrInteractive, has_rcfile));
         }
         if arg == "--command" {
             if has_c || inline_command.is_some() {
@@ -334,9 +520,15 @@ fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), Str
             continue;
         }
 
-        // 遇到第一个非选项操作数：若此前出现过 -c，该操作数即为真实脚本文本
+        // 遇到第一个非选项操作数：若此前出现过 -c，该操作数即为真实脚本文本；否则（非 -s）视为脚本文件路径
         if has_c {
-            return Ok((Some(arg.clone()), has_rcfile));
+            return Ok((PosixShellTarget::InlineCommand(arg.clone()), has_rcfile));
+        }
+        if let Some(cmd) = inline_command {
+            return Ok((PosixShellTarget::InlineCommand(cmd), has_rcfile));
+        }
+        if !has_s {
+            return Ok((PosixShellTarget::ScriptFile(arg.clone()), has_rcfile));
         }
         break;
     }
@@ -344,7 +536,10 @@ fn extract_posix_c_script(args: &[String]) -> Result<(Option<String>, bool), Str
     if has_c {
         return Err("shell -c 缺少脚本参数".to_string());
     }
-    Ok((inline_command, has_rcfile))
+    if let Some(cmd) = inline_command {
+        return Ok((PosixShellTarget::InlineCommand(cmd), has_rcfile));
+    }
+    Ok((PosixShellTarget::StdinOrInteractive, has_rcfile))
 }
 
 fn is_pwsh_prefix_of(flag: &str, min_prefix: &str, full: &str) -> bool {

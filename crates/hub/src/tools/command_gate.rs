@@ -3,7 +3,12 @@
 //! 2. 感知目标节点 OS 与 Shell 类型做静态三态策略评估（`Allow` / `Ask` / `Deny`）；
 //! 3. 命中 `Ask` 时优先检查 30 分钟同工作区同类规则放行缓存，未命中则挂起等待客户端弹窗决策。
 
-use nexus_executor::{CommandPolicyDecision, TargetPlatform, evaluate_command_for_platform};
+use std::path::Path;
+
+use nexus_executor::{
+    CommandPolicyDecision, ScriptInspectionContext, TargetPlatform,
+    evaluate_command_for_platform_with_scripts,
+};
 use serde_json::json;
 
 use crate::approvals::{ApprovalCreateParams, ApprovalOutcome, normalize_scope_key};
@@ -68,11 +73,21 @@ pub(super) async fn enforce_hub_command_gate(
         (TargetPlatform::from_os_name(&os_raw), sh_raw, label)
     };
 
-    let decision = evaluate_command_for_platform(
+    let script_ctx = if resolved.node_id == "local" {
+        Some(ScriptInspectionContext {
+            root: Path::new(effective_root),
+            cwd: Path::new(cwd_dir),
+        })
+    } else {
+        None
+    };
+
+    let decision = evaluate_command_for_platform_with_scripts(
         &env.config.command_policy,
         command,
         &shell_kind,
         platform,
+        script_ctx,
     );
 
     match decision {

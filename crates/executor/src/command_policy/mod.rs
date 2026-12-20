@@ -255,7 +255,15 @@ fn match_target_for_platform(words: &[String], platform: TargetPlatform) -> Stri
 
 const MAX_ALLOW_PATTERNS_SHOWN: usize = 8;
 
-/// 按当前宿主平台评估一条 shell 命令行。
+/// 沙箱内短脚本静态审计上下文：用于解析 `sh <script>` 相对路径并强制校验脚本位于沙箱根内。
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptInspectionContext<'a> {
+    pub root: &'a std::path::Path,
+    pub cwd: &'a std::path::Path,
+}
+
+/// 按当前宿主平台评估一条 shell 命令行（测试辅助）。
+#[cfg(test)]
 pub fn evaluate(spec: &CommandPolicySpec, command: &str, shell_kind: &str) -> Decision {
     evaluate_for_platform(spec, command, shell_kind, TargetPlatform::current())
 }
@@ -267,6 +275,17 @@ pub fn evaluate_for_platform(
     shell_kind: &str,
     platform: TargetPlatform,
 ) -> Decision {
+    evaluate_for_platform_with_scripts(spec, command, shell_kind, platform, None)
+}
+
+/// 按指定目标节点平台评估一条 shell 命令行，并在提供 `script_ctx` 时对沙箱内短 `.sh`/shebang 脚本静态展开审计。
+pub fn evaluate_for_platform_with_scripts(
+    spec: &CommandPolicySpec,
+    command: &str,
+    shell_kind: &str,
+    platform: TargetPlatform,
+    script_ctx: Option<ScriptInspectionContext<'_>>,
+) -> Decision {
     let shell = ShellKind::parse(shell_kind);
     let mut raw_segments: Vec<Segment> = Vec::new();
     let mut collector = SegmentCollector {
@@ -277,7 +296,7 @@ pub fn evaluate_for_platform(
     if let Err(reason) = collector.collect_segments(command, 0) {
         return Decision::Deny(fail_closed_message(command, &reason));
     }
-    let segments = match expand_nested_segments(raw_segments, shell, platform) {
+    let segments = match expand_nested_segments(raw_segments, shell, platform, script_ctx) {
         Ok(segs) => segs,
         Err(reason) => return Decision::Deny(fail_closed_message(command, &reason)),
     };
@@ -420,6 +439,7 @@ pub fn evaluate_for_platform(
 /// - `Ask` 且 `approved_by_user == true` -> `None`（已通过客户端弹窗授权）
 /// - `Ask` 且 `approved_by_user == false` -> 返回拒绝响应（防止绕过主控直接投递执行器）
 /// - `Deny` -> 始终返回拒绝响应
+#[cfg(test)]
 pub fn gate(
     policy: Option<&CommandPolicySpec>,
     command: &str,
@@ -427,8 +447,25 @@ pub fn gate(
     id: Option<u64>,
     approved_by_user: bool,
 ) -> Option<serde_json::Value> {
+    gate_with_scripts(policy, command, shell_kind, id, approved_by_user, None)
+}
+
+pub fn gate_with_scripts(
+    policy: Option<&CommandPolicySpec>,
+    command: &str,
+    shell_kind: &str,
+    id: Option<u64>,
+    approved_by_user: bool,
+    script_ctx: Option<ScriptInspectionContext<'_>>,
+) -> Option<serde_json::Value> {
     let default_policy = CommandPolicySpec::default();
-    match evaluate(policy.unwrap_or(&default_policy), command, shell_kind) {
+    match evaluate_for_platform_with_scripts(
+        policy.unwrap_or(&default_policy),
+        command,
+        shell_kind,
+        TargetPlatform::current(),
+        script_ctx,
+    ) {
         Decision::Allow => None,
         Decision::Ask { .. } if approved_by_user => None,
         Decision::Ask {

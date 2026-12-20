@@ -390,3 +390,151 @@ fn hardened_wrappers_and_recursive_grant_keys_are_enforced() {
     assert!(hits.iter().any(|h| h.grant_key == "custom:rm *"));
     assert!(hits.iter().all(|h| !h.segment.contains("mysecret")));
 }
+
+#[test]
+fn sandbox_short_shell_script_inspection_allows_safe_and_catches_dangerous() {
+    use super::{ScriptInspectionContext, TargetPlatform, evaluate_for_platform_with_scripts};
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "nexus_script_inspect_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = tmp_base.join("sandbox");
+    let outside = tmp_base.join("outside.sh");
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(&outside, "#!/bin/sh\necho outside\n").unwrap();
+
+    // 1. 沙箱内安全短 .sh 脚本（含注释中的单引号/括号与 case 语句）应静默放行
+    let safe_sh = root.join("scripts/safe.sh");
+    std::fs::write(
+        &safe_sh,
+        "#!/bin/sh\n# don't panic (test comment)\ncase \"$1\" in\n  \"\"|\\#*) echo empty ;;\nesac\ngit status --short\n",
+    )
+    .unwrap();
+
+    // 2. 沙箱内无扩展名但带 #!/bin/sh shebang 的安全脚本（模拟 scripts/hooks/pre-commit）应静默放行
+    let safe_hook = root.join("scripts/pre-commit");
+    std::fs::write(&safe_hook, "#!/bin/sh\nunset MSYS_NO_PATHCONV\nnpm run typecheck\n").unwrap();
+
+    // 3. 沙箱内脚本含 rm -rf 应命中内置高危 Ask（而非静默放行）
+    let rm_sh = root.join("scripts/danger_rm.sh");
+    std::fs::write(&rm_sh, "#!/bin/sh\necho cleaning\nrm -rf ./dist\n").unwrap();
+
+    // 4. 沙箱内脚本含 format 应命中内置硬拦截 Deny
+    let fmt_sh = root.join("scripts/danger_fmt.sh");
+    std::fs::write(&fmt_sh, "#!/bin/sh\nformat C:\n").unwrap();
+
+    // 5. 沙箱内脚本含 eval 应命中 Ask
+    let eval_sh = root.join("scripts/danger_eval.sh");
+    std::fs::write(&eval_sh, "#!/bin/sh\neval \"$USER_CMD\"\n").unwrap();
+
+    // 6. 超过 64 KiB 的脚本应 fail-closed 返回 Ask
+    let big_sh = root.join("scripts/big.sh");
+    std::fs::write(&big_sh, format!("#!/bin/sh\n{}\n", "echo ok\n".repeat(10_000))).unwrap();
+
+    let policy = CommandPolicySpec::default();
+    let ctx = ScriptInspectionContext {
+        root: &root,
+        cwd: &root,
+    };
+
+    assert_eq!(
+        evaluate_for_platform_with_scripts(
+            &policy,
+            "git add -A && sh scripts/safe.sh",
+            "git-bash",
+            TargetPlatform::current(),
+            Some(ctx)
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_for_platform_with_scripts(
+            &policy,
+            "git add -A && sh scripts/pre-commit",
+            "git-bash",
+            TargetPlatform::current(),
+            Some(ctx)
+        ),
+        Decision::Allow
+    );
+
+    let (_, rule_rm, hits_rm) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/danger_rm.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(rule_rm.contains("删除"), "应命中删除规则，实际: {rule_rm}");
+    assert!(hits_rm.iter().any(|h| h.grant_key == "builtin:rm_rf"));
+
+    let deny_msg = denied_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/danger_fmt.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(deny_msg.contains("格式化"), "应命中硬拦截格式化规则，实际: {deny_msg}");
+
+    let (_, rule_eval, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/danger_eval.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(
+        rule_eval.contains("eval") || rule_eval.contains("动态") || rule_eval.contains("不可静态审计"),
+        "eval 应触发 Ask，实际: {rule_eval}"
+    );
+
+    let (reason_big, _, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh scripts/big.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(reason_big.contains("64 KiB"), "超限脚本应提示 64 KiB 上限，实际: {reason_big}");
+
+    let (reason_out, _, _) = asked_of(evaluate_for_platform_with_scripts(
+        &policy,
+        "sh ../outside.sh",
+        "git-bash",
+        TargetPlatform::current(),
+        Some(ctx),
+    ));
+    assert!(reason_out.contains("沙箱之外"), "沙箱外脚本应拒绝静默放行，实际: {reason_out}");
+
+    // 7. 实测仓库自身 scripts/hooks/pre-commit 可直接静态审计通过
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    if repo_root.join("scripts/hooks/pre-commit").is_file() {
+        let repo_ctx = ScriptInspectionContext {
+            root: repo_root,
+            cwd: repo_root,
+        };
+        assert_eq!(
+            evaluate_for_platform_with_scripts(
+                &policy,
+                "git add -A && sh scripts/hooks/pre-commit",
+                "git-bash",
+                TargetPlatform::current(),
+                Some(repo_ctx)
+            ),
+            Decision::Allow,
+            "仓库自身 scripts/hooks/pre-commit 应静态审计放行"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
