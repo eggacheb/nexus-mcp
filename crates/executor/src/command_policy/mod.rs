@@ -130,11 +130,19 @@ pub enum Decision {
     Deny(String),
 }
 
+/// 不可静态审计调用的分类，确保会话级 `grant_key` 与审批文案语义严格隔离。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UninspectableKind {
+    Shell,
+    PwshMethodCall,
+}
+
 /// 一条简单命令段：wrapper/赋值剥离后的词序列（首词是待执行的可执行名）。
 pub(super) struct Segment {
     pub(super) words: Vec<String>,
-    /// 若该段是无法静态展开内部命令的嵌套 Shell（如无 `-c`/`-Command`/`/c` 的 stdin/heredoc/脚本文件调用），记录原因以便 fail-closed 要求弹窗授权。
+    /// 若该段无法静态展开内部命令（嵌套 Shell 或 PowerShell .NET/COM 方法调用），记录原因以便 fail-closed 要求审批小窗授权。
     pub(super) uninspectable_reason: Option<String>,
+    pub(super) uninspectable_kind: UninspectableKind,
 }
 
 impl Segment {
@@ -142,6 +150,7 @@ impl Segment {
         Self {
             words,
             uninspectable_reason: None,
+            uninspectable_kind: UninspectableKind::Shell,
         }
     }
 }
@@ -373,13 +382,22 @@ pub fn evaluate_for_platform_with_scripts(
         }
 
         if let Some(ref why) = segment.uninspectable_reason {
-            let grant_key = "builtin:uninspectable_shell".to_string();
+            let (grant_key, rule) = match segment.uninspectable_kind {
+                UninspectableKind::Shell => (
+                    "builtin:uninspectable_shell".to_string(),
+                    "不可静态审计的嵌套 Shell 调用".to_string(),
+                ),
+                UninspectableKind::PwshMethodCall => (
+                    "builtin:pwsh_method_call".to_string(),
+                    "PowerShell .NET/COM 方法调用".to_string(),
+                ),
+            };
             if !hits
                 .iter()
                 .any(|h| h.grant_key == grant_key && h.segment == safe_target)
             {
                 hits.push(AskHit {
-                    rule: "不可静态审计的嵌套 Shell 调用".to_string(),
+                    rule,
                     grant_key,
                     executable: exec.clone(),
                     why: why.clone(),

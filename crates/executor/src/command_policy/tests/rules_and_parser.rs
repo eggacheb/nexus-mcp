@@ -266,3 +266,140 @@ fn macos_apfs_case_folding_in_executable_key_and_wildcard() {
     assert!(wildcard_match_with_case("RM -RF /tmp/x", "rm *", true));
     assert!(!wildcard_match_with_case("RM -RF /tmp/x", "rm *", false));
 }
+
+#[test]
+fn posix_heredoc_bodies_skipped_and_unquoted_substitutions_checked() {
+    let default_policy = CommandPolicySpec::default();
+
+    // 1. 单引号 heredoc：正文为字面文本，不按 bash 命令拆解（复现 python3 - << 'EOF' f-string 误报）
+    let py_heredoc = "python3 - << 'EOF'\nimport sqlite3\ncon = sqlite3.connect(f\"file:{db_path}?mode=ro\", uri=True)\nprint(con)\nEOF";
+    assert!(
+        matches!(evaluate(&default_policy, py_heredoc, "git-bash"), Decision::Allow),
+        "python3 << 'EOF' 不应把 Python 正文误拆为 bash 命令"
+    );
+
+    // 2. 带 <<- 缩进剥离的单引号 heredoc（正文含 $var / {brace} / 伪 rm -rf 字面文本）
+    let cat_indented = "cat <<- 'EOF'\n\t$cmd {a,b}\n\trm -rf /tmp/fake\n\tEOF";
+    assert!(
+        matches!(evaluate(&default_policy, cat_indented, "git-bash"), Decision::Allow),
+        "cat <<- 'EOF' 应跳过字面正文"
+    );
+
+    // 3. 无引号 heredoc：正文中的 $(...) 仍会被 bash 展开，必须扫描并拦截危险替换
+    let unquoted_danger = "cat << EOF\nhello $(rm -rf /tmp/example)\nEOF";
+    assert_asked(unquoted_danger, "git-bash", "删除");
+
+    // 4. 嵌套 shell 读取 heredoc：仍由 shell_wrappers 标记为不可静态审计并走审批小窗
+    let sh_heredoc = "sh << 'EOF'\necho hi\nEOF";
+    let (reason, _, _) = asked_of(evaluate(&default_policy, sh_heredoc, "git-bash"));
+    assert!(
+        reason.contains("heredoc") || reason.contains("stdin"),
+        "sh << 'EOF' 应走审批小窗，实际: {reason}"
+    );
+
+    // 5. 未闭合 heredoc 必须 fail-closed
+    let unclosed = "cat << 'EOF'\nhello world\n";
+    assert_denied(unclosed, "heredoc");
+
+    // 6. $(...) 内部嵌套 heredoc（含未配对单引号与右括号）以及注释中的 << 不应误拒
+    let sub_heredoc = "x=$(cat << 'EOF'\nit's ok )\nEOF\n)";
+    assert!(
+        matches!(evaluate(&default_policy, sub_heredoc, "git-bash"), Decision::Allow),
+        "$(...) 内含单引号 heredoc 应正常放行"
+    );
+    let comment_in_sub = "x=$(echo ok # a << b\necho done)";
+    assert!(
+        matches!(evaluate(&default_policy, comment_in_sub, "git-bash"), Decision::Allow),
+        "$(...) 内注释里的 << 不应触发 heredoc 解析"
+    );
+}
+
+#[test]
+fn pwsh_method_calls_route_to_approval_instead_of_bogus_parse_deny() {
+    let default_policy = CommandPolicySpec::default();
+
+    // 1. 复现真实报错：WScript.Shell COM 方法调用不再误报「命令名含变量」，改为走审批小窗且独立 grant_key
+    let shortcut_cmd = r#"powershell -NoProfile -Command '(New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\nexus-mcp.lnk") | Select-Object TargetPath'"#;
+    let (reason, _, hits) = asked_of(evaluate(&default_policy, shortcut_cmd, "git-bash"));
+    assert!(
+        reason.contains(".NET/COM") || reason.contains("方法调用"),
+        "PowerShell COM 方法调用应走审批小窗并准确说明原因，实际: {reason}"
+    );
+    assert!(
+        hits.iter().any(|h| h.grant_key == "builtin:pwsh_method_call"),
+        "方法调用应绑定独立 builtin:pwsh_method_call，而非混入 uninspectable_shell，实际: {hits:?}"
+    );
+
+    // 2. .NET 静态方法调用同样走审批小窗，绝不静默放行
+    let dotnet_del = r#"[System.IO.File]::Delete("C:\temp\a.txt")"#;
+    let (reason2, _, _) = asked_of(evaluate(&default_policy, dotnet_del, "pwsh"));
+    assert!(
+        reason2.contains(".NET/COM") || reason2.contains("方法调用"),
+        ".NET 静态方法调用应走审批小窗，实际: {reason2}"
+    );
+
+    // 3. 变量对象方法调用 $shell.CreateShortcut(...) 同样走审批小窗
+    let var_method = r#"$shell.CreateShortcut("$env:APPDATA\x.lnk")"#;
+    let (reason3, _, _) = asked_of(evaluate(&default_policy, var_method, "pwsh"));
+    assert!(
+        reason3.contains(".NET/COM") || reason3.contains("方法调用"),
+        "$var.Method(...) 应走审批小窗，实际: {reason3}"
+    );
+
+    // 4. 方法参数里藏 $(Remove-Item ...) 与 {...} 脚本块依然被捕获
+    let nested_del = r#"(New-Object -ComObject WScript.Shell).CreateShortcut($(Remove-Item -Recurse -Force C:\temp\x))"#;
+    assert_asked(nested_del, "pwsh", "删除");
+    let scriptblock_deny = denied_of(evaluate(&default_policy, "$xs.ForEach({ format c: })", "pwsh"));
+    assert!(
+        scriptblock_deny.contains("磁盘"),
+        "方法参数内脚本块中的内置高危命令必须硬拒绝，实际: {scriptblock_deny}"
+    );
+
+    // 5. 同段前置危险命令不得被方法调用分支吞没（防 Deny 降级/Ask 漏失）
+    let prefix_builtin_deny = denied_of(evaluate(&default_policy, "format c: /q a.b(1)", "pwsh"));
+    assert!(
+        prefix_builtin_deny.contains("磁盘"),
+        "前置内置危险命令不得被后续方法调用吞没，实际: {prefix_builtin_deny}"
+    );
+    let blacklist = spec(&[], &["git push *"], OnUnmatched::Deny);
+    let prefix_blacklist = denied_of(evaluate(&blacklist, "git push $obj.GetRemote()", "pwsh"));
+    assert!(
+        prefix_blacklist.contains("git push *"),
+        "前置黑名单命令不得被后续方法调用吞没，实际: {prefix_blacklist}"
+    );
+    let (_, _, prefix_ask_hits) = asked_of(evaluate(
+        &default_policy,
+        r#"Remove-Item -Force C:\x foo.bar(1)"#,
+        "pwsh",
+    ));
+    assert!(
+        prefix_ask_hits.iter().any(|h| h.rule.contains("删除"))
+            && prefix_ask_hits
+                .iter()
+                .any(|h| h.grant_key == "builtin:pwsh_method_call"),
+        "前置删除命令与后续方法调用应双双保留，实际: {prefix_ask_hits:?}"
+    );
+
+    // 6. 动态命令名 `& $cmd`、`& $cmd.Method(1)` 与 `& (Get-Command rm)` 依然硬拒绝（安全底线不降级）
+    for dyn_cmd in [
+        "& $cmd -Force x",
+        "& $cmd.Method(1)",
+        "& (Get-Command rm) -Force x",
+    ] {
+        let dyn_msg = denied_of(evaluate(&default_policy, dyn_cmd, "pwsh"));
+        assert!(dyn_msg.contains("无法解析"), "{dyn_cmd}: {dyn_msg}");
+    }
+
+    // 7. `& { echo hi } $obj.Method(1)` 中脚本块结束后复位调用算子状态，后续方法调用仍正常走审批小窗
+    let (_, _, block_then_method_hits) = asked_of(evaluate(
+        &default_policy,
+        "& { echo hi } $obj.Method(1)",
+        "pwsh",
+    ));
+    assert!(
+        block_then_method_hits
+            .iter()
+            .any(|h| h.grant_key == "builtin:pwsh_method_call"),
+        "& {{ ... }} 后的 $obj.Method(1) 应走 builtin:pwsh_method_call，实际: {block_then_method_hits:?}"
+    );
+}

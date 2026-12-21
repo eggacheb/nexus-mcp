@@ -24,11 +24,11 @@ function createMemoryStorage() {
   };
 }
 
-test("默认连接器名与后端 serverInfo.title 对齐为 @Nexus MCP Workspace Hub", () => {
-  assert.equal(DEFAULT_CONNECTOR_MENTION, "@Nexus MCP Workspace Hub");
-  assert.equal(normalizeConnectorMention(""), "@Nexus MCP Workspace Hub");
-  assert.equal(normalizeConnectorMention("   "), "@Nexus MCP Workspace Hub");
-  assert.equal(normalizeConnectorMention("@"), "@Nexus MCP Workspace Hub");
+test("默认连接器名对齐新授权默认展示为 @Nexus MCP", () => {
+  assert.equal(DEFAULT_CONNECTOR_MENTION, "@Nexus MCP");
+  assert.equal(normalizeConnectorMention(""), "@Nexus MCP");
+  assert.equal(normalizeConnectorMention("   "), "@Nexus MCP");
+  assert.equal(normalizeConnectorMention("@"), "@Nexus MCP");
 });
 
 test("自定义连接器名自动补齐 @ 前缀，清空后回退默认值并清理存储", () => {

@@ -1,4 +1,4 @@
-export const DEFAULT_CONNECTOR_MENTION = "@Nexus MCP Workspace Hub";
+export const DEFAULT_CONNECTOR_MENTION = "@Nexus MCP";
 export const CONNECTOR_MENTION_STORAGE_KEY = "nexus_mcp_connector_mention_v1";
 
 export function normalizeConnectorMention(raw) {
