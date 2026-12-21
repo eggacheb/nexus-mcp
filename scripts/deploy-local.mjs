@@ -255,8 +255,10 @@ function requestLoopback(port, method, pathname, headers, bodyText, timeoutMs = 
         port,
         method,
         path: pathname,
+        agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
+          Connection: "close",
           ...headers,
           ...(bodyText !== undefined
             ? {

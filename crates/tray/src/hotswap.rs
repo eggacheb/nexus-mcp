@@ -374,6 +374,7 @@ impl Drop for ControlServerHandle {
 }
 
 fn write_http(mut stream: TcpStream, status: u16, reason: &str, body: &str) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -384,6 +385,9 @@ fn write_http(mut stream: TcpStream, status: u16, reason: &str, body: &str) {
 }
 
 fn parse_request(stream: &mut TcpStream) -> Option<(String, String, Option<String>, String)> {
+    // Windows Winsock2 下 accept() 会继承监听套接字的非阻塞属性（listener.set_nonblocking(true)），
+    // 必须显式切回阻塞模式，否则 set_read_timeout 不生效且客户端稍慢或分包时立刻 WouldBlock 断连并触发 ECONNRESET。
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -417,6 +421,7 @@ fn parse_request(stream: &mut TcpStream) -> Option<(String, String, Option<Strin
                     return None;
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -808,7 +813,137 @@ pub(crate) fn worker_creation_flags() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_utc_iso8601, worker_creation_flags};
+    use super::{
+        ControlHooks, format_utc_iso8601, start_control_server_with_hooks, worker_creation_flags,
+    };
+    use crate::server_proc::ServerLaunchSpec;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    fn dummy_spec(dir: &std::path::Path) -> ServerLaunchSpec {
+        ServerLaunchSpec {
+            program: dir.join("server"),
+            args: Vec::new(),
+            working_dir: dir.to_path_buf(),
+            config_path: Some(dir.join("config.json")),
+            mcp_port: 0,
+            panel_port: 0,
+        }
+    }
+
+    #[test]
+    fn control_server_handles_delayed_fragmented_and_node_http_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-tray-ctrl-repro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start_control_server_with_hooks(
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+            dummy_spec(&dir),
+            Arc::new(Mutex::new(None)),
+            Duration::from_secs(1),
+            ControlHooks {
+                on_quit: Arc::new(|_| {}),
+                on_show: Some(Arc::new(|| {})),
+                on_hotswapped: None,
+                allow_hotswap: Some(Arc::new(|| true)),
+            },
+        )
+        .expect("start control server");
+        let port = handle.info.port;
+        let token = handle.info.token.clone();
+
+        // Case 1: 连接后延迟 100ms（大于 accept 50ms 轮询间隔）+ 请求头与正文分包写入
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let body = r#"{"ok":true}"#;
+        let head = format!(
+            "POST /show HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Tray-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        s.write_all(body.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        let read_res = s.read_to_end(&mut resp);
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            read_res.is_ok() && resp_text.starts_with("HTTP/1.1 200 OK"),
+            "分包延迟请求应返回 200 OK 且不触发重置: read_res={read_res:?}, resp={resp_text:?}"
+        );
+
+        // Case 2: 真实 Node.js http.request（与 deploy-local.mjs 完全一致）连续发 20 次 POST
+        let script = r#"
+const http = require("node:http");
+const port = Number(process.env.TEST_PORT);
+const token = process.env.TEST_TOKEN;
+function reqOnce() {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({ program: process.execPath, args: ["--version"], cwd: process.cwd() });
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      method: "POST",
+      path: "/show",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "X-Tray-Token": token,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      },
+      timeout: 3000,
+    }, (res) => {
+      let data = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => resolve({ status: res.statusCode, data }));
+    });
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+(async () => {
+  for (let i = 0; i < 20; i++) {
+    const r = await reqOnce();
+    if (r.status !== 200) {
+      console.error("BAD_STATUS", i, r);
+      process.exit(2);
+    }
+  }
+  console.log("ALL_20_OK");
+})().catch((e) => { console.error("NODE_ERR", e.code, e.message); process.exit(1); });
+"#;
+        let out = Command::new("node")
+            .args(["-e", script])
+            .env("TEST_PORT", port.to_string())
+            .env("TEST_TOKEN", &token)
+            .output()
+            .expect("spawn node");
+        assert!(
+            out.status.success(),
+            "Node http.request 20 次连发应全部 200 OK: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn worker_creation_flags_avoids_detached_process_conflict() {
