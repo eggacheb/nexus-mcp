@@ -87,6 +87,7 @@ v2 统一通过 `stealth_404_response()` 返回极简 `text/plain` `"Not Found"`
 
 - **找不到 shell**：Windows 侧 `bash` 与**后台任务**需要 [Git for Windows](https://git-scm.com/download/win)（默认 Git Bash）或 PowerShell 7（`pwsh`），不支持 Windows PowerShell 5.1。安装后重启程序即可。
 - **审批队列已满**：高危命令待审队列上限为 **20 条**；若连续积压未处理，第 21 条会直接拒绝。请先在桌面端**面板**或**审批小窗**处理待审项后重试。
+- **本机热切换提示已阻断本地回退**：从 MCP 子进程（`nexus-executor` Windows Job Object）执行 `npm run deploy:local` 时，若委托**托盘宿主**失败或返回 `409`/已建连传输异常，脚本会保旧实例原样在线并中止；先核对 `deploy-hotswap.log`，确认未切换时在本机终端执行 `npm run deploy:local -- --reuse-stage` 即可。
 
 ### 9. 上游 MCP 离线、进入熔断、工具名截断或旧版 `sse` 被跳过
 
@@ -111,7 +112,7 @@ v2 统一通过 `stealth_404_response()` 返回极简 `text/plain` `"Not Found"`
 
 - `GET http://127.0.0.1:8787/health` — 服务存活与运行指纹（`{ version, buildId, startedAt, pid }`）
 - `GET http://127.0.0.1:8788/api/status` — 完整状态（需在请求头携带本机数据目录 `.panel-token` 中的**本地面板令牌**）
-- `GET http://127.0.0.1:8788/api/logs?level=&limit=&q=` — 查询最近 1000 行脱敏**服务日志**（同上，需携带**本地面板令牌**）
+- `GET http://127.0.0.1:8788/api/logs?level=&limit=&q=&afterSeq=&sids=` — 查询脱敏**服务日志**（存储于 SQLite `history.db` 的 `service_logs` 表，支持 `afterSeq` 增量游标与 `sids` 会话筛选；需携带**本地面板令牌**）
 - `GET http://127.0.0.1:8788/api/hotswap` — 查看最近一次本机**热切换**结果（同上）
 
-日志文件位于数据目录下的 `logs/` 目录，也可从**托盘宿主**右键菜单直接点击 **「打开日志目录」**。
+运维日志（如 `tunnel.log`、`deploy-hotswap.log`、`last-hotswap.json`）位于数据目录下的 `logs/` 目录，也可从**托盘宿主**右键菜单直接点击 **「打开日志目录」**。

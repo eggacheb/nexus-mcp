@@ -82,7 +82,7 @@
 | `job_start` | 后台启动构建、测试或监听任务，纳入系统进程树/进程组托管 |
 | `job_output` | 按字节偏移增量读取后台任务输出，支持 `wait_ms` / `wait_for_exit`，省略 `job_id` 返回任务概览 |
 | `job_kill` | 原子**树杀**整棵进程树（含 detached 孙进程） |
-| `target_bind` | 绑定、查看或切换当前**会话**的**工作目标**（本机或已配对远端**工作节点**的授权目录） |
+| `target_bind` | 绑定、查看或切换当前**会话**的**工作目标**（本机或已配对远端**工作节点**的授权目录），并支持同步网页会话标题/直达链接与子代理归属标记 |
 | `file_transfer` | 在本机与已配对**工作节点**之间经**主控**零落盘流式**跨机传输**文件 |
 
 ### 双模运行与三类令牌安全模型（ADR-0019 / ADR-0020）
@@ -117,7 +117,7 @@
 
 v2 先在 `v2-desktop` 分支发布 `v2.0.0-alpha`（GitHub Pre-release）进行真实日用试跑，以下 **5 项硬放行门槛全部通过**后再合并 `main` 发布正式版 `v2.0.0`：
 
-1. `npm run check` 全绿（含 `build:web`、`lint:rs` 双特性、`lint:rs:macos`、`test:rs` 与 `crates/server/tests/smoke.rs`）。
+1. `npm run check` 全绿（含 `build:web`、`lint:rs` 双特性、`lint:rs:macos`、`test:rs`、`test:scripts` 与 `crates/server/tests/smoke.rs`）。
 2. 独立端口隔离试跑（`npm run dev:isolated`）验收通过。
 3. 真实 Gemini 网页版**连接器**实测全部 11 个内置工具无描述截断且可正常调用。
 4. Windows / macOS / Linux 三平台发布产物（含桌面端与三平台无头精简包）冒烟与 `SHA256SUMS` 校验通过。
@@ -139,7 +139,7 @@ v2 先在 `v2-desktop` 分支发布 `v2.0.0-alpha`（GitHub Pre-release）进行
 ```bash
 npm run dev:isolated           # 隔离临时端口与目录试跑，不碰本机在线实例
 npm run build                  # 构建全部 Rust 二进制与 web/ 前端
-npm run check                  # 本地完整 CI：build:web + lint:rs + lint:rs:macos + test:rs
+npm run check                  # 本地完整 CI：build:web + lint:rs + lint:rs:macos + test:rs + test:scripts
 npm run package                # 产出 release/ 下的 Windows 安装包、绿色 zip 与无头精简包
 npm run package:smoke          # 隔离临时端口验证打包产物（/health + MCP initialize/tools/read）
 npm run package:linux:headless # 经 WSL 打包 Linux x64 无头精简包

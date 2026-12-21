@@ -106,11 +106,11 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 
 ## 命令闸门（`commandPolicy`）与审批小窗
 
-`bash` 与 `job_start` 的每条命令在创建进程前都会经过**命令闸门**（`crates/executor/src/command_policy/`）。复合命令与嵌套 Shell 包装（如 `sh -c`、`bash -lc`、`cmd /c`、`pwsh -Command`）会递归拆解，**任一子命令被拒则整条命令拒绝**，不可解析的复杂嵌套默认拒绝（fail-closed）。
+`bash` 与 `job_start` 的每条命令在创建进程前都会经过**命令闸门**（`crates/executor/src/command_policy/`）。复合命令、嵌套 Shell 包装（如 `sh -c`、`bash -lc`、`cmd /c`、`pwsh -Command`）以及沙箱内短 Shell 脚本会递归静态拆解，POSIX heredoc（`<< 'EOF'` / `<<EOF` / `<<-EOF`）会区分字面量与未引用展开内容分别检查；**任一子命令被拒则整条命令拒绝**，不可解析的复杂嵌套默认拒绝（fail-closed）。
 
 判定顺序固定：
 
-1. **内置危险表**（无条件生效，无法关闭）：开箱拦截 `rm -rf`、`format`、`diskpart`、`reg delete`、`cmd /c del /f` / `rd /s /q`、PowerShell `Remove-Item -Force` 等高危破坏命令；部分需人工确认的高危动作会挂起并自动弹出置顶**审批小窗**（待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回清晰提示）。
+1. **内置危险表**（无条件生效，无法关闭）：开箱拦截 `rm -rf`、`format`、`diskpart`、`reg delete`、`cmd /c del /f` / `rd /s /q`、PowerShell `Remove-Item -Force` 等高危破坏命令；部分需人工确认的高危动作（含 PowerShell `.NET` / COM 方法调用 `builtin:pwsh_method_call` 等）会挂起并自动弹出置顶**审批小窗**（待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回清晰提示）。
 2. **黑名单** `commandPolicy.deny`：通配模式数组，任一子命令命中即拒绝。
 3. **白名单** `commandPolicy.allow`：通配模式数组，非空时启用白名单模式；未命中的命令按 `onUnmatched` 处理（默认 `"deny"`）。
 

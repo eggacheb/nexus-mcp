@@ -35,7 +35,7 @@ git config core.hooksPath scripts/hooks
 | `crates/tray/` | Rust 纯进程生命周期与**热切换**监管库 |
 | `src-tauri/` | Tauri 2 跨平台桌面端（`nexus-mcp`），经 Cargo feature `local-engine` 实现本地一体化与远程纯客户端编译期隔离 |
 | `web/` | React 19 + Vite 桌面前端 UI（TypeScript 严格仅用于此目录） |
-| `scripts/` | 隔离试跑（`dev-isolated.mjs`）、三平台打包与冒烟（`package.mjs` / `package-linux-wsl.mjs`）、本机热切换（`deploy-local.mjs`）、发布（`release.mjs` / `build-macos-codemagic.mjs`）、macOS 交叉检查（`lint-rs-macos.mjs`）与 Git 钩子 |
+| `scripts/` | 隔离试跑（`dev-isolated.mjs`）、脚本测试自动发现（`run-script-tests.mjs`）、三平台打包与冒烟（`package.mjs` / `package-linux-wsl.mjs`）、本机热切换（`deploy-local.mjs`）、发布（`release.mjs` / `build-macos-codemagic.mjs`）、macOS 交叉检查（`lint-rs-macos.mjs`）与 Git 钩子 |
 | `docs/guides/` | 面向终端用户与开发者的详细教程 |
 | `docs/adr/` | 架构决策记录（ADR） |
 
@@ -57,13 +57,8 @@ npm run build         # build:server + build:desktop
 npm run lint:rs       # Rust workspace + src-tauri 双特性 clippy（-D warnings）
 npm run lint:rs:macos # 交叉检查 aarch64-apple-darwin clippy（-D warnings）
 npm run test:rs       # 运行全部 crates + src-tauri 单元与集成测试（含 smoke.rs）
-npm run check         # 本地完整 CI：build:web + lint:rs + lint:rs:macos + test:rs + 写入 .git/last-check-ok
-```
-
-运行 Node 脚本单元测试：
-
-```bash
-node --test scripts/dev-isolated.test.mjs scripts/release-pipeline.test.mjs
+npm run test:scripts  # 自动发现并运行全部 scripts/*.test.mjs 脚本契约测试
+npm run check         # 本地完整 CI：build:web + lint:rs + lint:rs:macos + test:rs + test:scripts + 写入 .git/last-check-ok
 ```
 
 > **Windows 重编译锁文件提示**：如果旧的 `crates/target/release/nexus-executor.exe` 正被占用导致 `cargo build --release` 报 `os error 5`，将其原地重命名为 `nexus-executor.running.exe` 即可解锁。
@@ -88,7 +83,8 @@ npm run deploy:local
 脚本会依次执行四件套最小打包（`build/package/`：`nexus-mcp.exe`、`nexus-server.exe`、`nexus-node.exe`、`nexus-executor.exe`）、隔离端口 `package:smoke` 冒烟，再通过**托盘宿主**完成原子换核：
 - 保持当前公网**隧道**不断线，不修改 `config.json` 与 `oauth-store.json`；
 - 10 秒内 `/health` 未就绪会自动回滚到上一版本；
-- 刚跑完打包且未改源码时可加 `--reuse-stage` 跳过重复编译；需跳过冒烟快速切换时可运行 `npm run deploy:fast`（即 `node scripts/deploy-local.mjs --skip-smoke`）。
+- 刚跑完打包且未改源码时可加 `--reuse-stage` 跳过重复编译；需跳过冒烟快速切换时可运行 `npm run deploy:fast`（即 `node scripts/deploy-local.mjs --skip-smoke`）；
+- **自举安全闸门**：若在 `nexus-executor` 派生的 shell 子进程中（`NEXUS_IN_EXECUTOR=1`）执行热切换且委托**托盘宿主**失败，或控制面返回 `409` 冷却 / 已建连传输异常，`deploy-local.mjs` 会主动阻断本地 `spawn` 回退以保旧实例不中断（此时直接在本机终端执行 `npm run deploy:local -- --reuse-stage` 即可）。
 
 ---
 
@@ -154,7 +150,7 @@ gh release upload v2.0.0-alpha.1 release/nexus-mcp-2.0.0-alpha.1-darwin-arm64.zi
 
 先在 `v2-desktop` 分支发布 `v2.0.0-alpha`（GitHub Pre-release）进行数日真实日用试跑；以下 5 项全部通过后方可合并 `main` 发布正式版 `v2.0.0`：
 
-1. `npm run check` 全绿（含 `build:web`、`lint:rs` 双特性、`lint:rs:macos`、`test:rs` 与 `crates/server/tests/smoke.rs`）。
+1. `npm run check` 全绿（含 `build:web`、`lint:rs` 双特性、`lint:rs:macos`、`test:rs`、`test:scripts` 与 `crates/server/tests/smoke.rs`）。
 2. 独立端口隔离试跑（`npm run dev:isolated`）验收通过。
 3. 真实 Gemini 网页版**连接器**实测全部 11 个内置工具无描述截断且可正常调用。
 4. Windows / macOS / Linux 三平台发布产物（含桌面端与三平台无头精简包）冒烟与 `SHA256SUMS` 校验通过。
