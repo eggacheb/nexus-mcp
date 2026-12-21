@@ -402,10 +402,14 @@ pub(crate) fn build_shell_command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("TERM", "dumb")
         .env("COLORTERM", "")
+        .env(IN_EXECUTOR_ENV, "1")
         .env_remove(output_store::OUTPUT_DIR_ENV);
     command.current_dir(cwd);
     Ok(command)
 }
+
+/// 标记当前 shell 子进程由 nexus-executor 派生（供热切换脚本识别 Windows Job Object 边界）。
+pub const IN_EXECUTOR_ENV: &str = "NEXUS_IN_EXECUTOR";
 
 /// 将 Unix 信号编号格式化为 `128 + sig (SIGNAME)` 形态，便于模型直接判断 OOM/SIGKILL/SIGTERM 等异常退出。
 #[cfg(any(unix, test))]
@@ -444,4 +448,28 @@ pub(crate) fn format_exit_termination(status: &std::process::ExitStatus) -> Opti
         }
     }
     Some("terminated".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_shell_command, IN_EXECUTOR_ENV};
+    use crate::output_store;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn build_shell_command_marks_in_executor_and_strips_output_dir() {
+        let cwd = std::env::temp_dir();
+        let cmd = build_shell_command("bash", "bash", "echo hi", &cwd).expect("build cmd");
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new(IN_EXECUTOR_ENV) && *v == Some(OsStr::new("1"))),
+            "应注入 {IN_EXECUTOR_ENV}=1 哨兵"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new(output_store::OUTPUT_DIR_ENV) && v.is_none()),
+            "应继续剔除内部输出目录变量"
+        );
+    }
 }

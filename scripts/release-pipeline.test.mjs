@@ -115,22 +115,49 @@ test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 cont
   assert.equal(existsSync(path.join(root, ".github", "workflows")), false);
 });
 
-test("deploy-local blocks unsafe local worker fallback inside nexus-executor on Windows", async () => {
+test("deploy-local blocks unsafe local worker fallback, validates CLI args, and avoids unsafe spawn-worker retries", async () => {
   const mod = await import("./deploy-local.mjs");
   assert.equal(typeof mod.shouldBlockUnsafeLocalWorkerFallback, "function");
+  assert.equal(typeof mod.shouldRetrySpawnWorker, "function");
+  assert.equal(typeof mod.parseArgs, "function");
 
+  const dataDir = "C:\\Users\\Admin\\AppData\\Local\\Programs\\nexus-mcp";
+  // 1) 新版执行层权威哨兵 NEXUS_IN_EXECUTOR=1
   assert.equal(
     mod.shouldBlockUnsafeLocalWorkerFallback({
       platform: "win32",
-      env: { NEXUS_OUTPUT_DIR: "C:\\tmp\\nexus-out" },
+      env: { NEXUS_IN_EXECUTOR: "1" },
+      dataDir,
       allowUnsafeLocalWorker: false,
     }),
     true,
   );
+  // 2) 兼容旧版执行层：NEXUS_MCP_CONFIG 指向目标数据目录（大小写不敏感）
   assert.equal(
     mod.shouldBlockUnsafeLocalWorkerFallback({
       platform: "win32",
-      env: {},
+      env: { NEXUS_MCP_CONFIG: "c:\\users\\admin\\appdata\\local\\programs\\nexus-mcp\\config.json" },
+      dataDir,
+      allowUnsafeLocalWorker: false,
+    }),
+    true,
+  );
+  // 3) NEXUS_MCP_CONFIG 指向其他隔离目录时不误拦
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "win32",
+      env: { NEXUS_MCP_CONFIG: "C:\\tmp\\isolated\\config.json" },
+      dataDir,
+      allowUnsafeLocalWorker: false,
+    }),
+    false,
+  );
+  // 4) 普通终端空 env / 空白 env / 显式放行 / 非 Windows 放行
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "win32",
+      env: { NEXUS_IN_EXECUTOR: "   ", NEXUS_MCP_CONFIG: "  " },
+      dataDir,
       allowUnsafeLocalWorker: false,
     }),
     false,
@@ -138,7 +165,8 @@ test("deploy-local blocks unsafe local worker fallback inside nexus-executor on 
   assert.equal(
     mod.shouldBlockUnsafeLocalWorkerFallback({
       platform: "win32",
-      env: { NEXUS_OUTPUT_DIR: "C:\\tmp\\nexus-out" },
+      env: { NEXUS_IN_EXECUTOR: "1" },
+      dataDir,
       allowUnsafeLocalWorker: true,
     }),
     false,
@@ -146,9 +174,40 @@ test("deploy-local blocks unsafe local worker fallback inside nexus-executor on 
   assert.equal(
     mod.shouldBlockUnsafeLocalWorkerFallback({
       platform: "darwin",
-      env: { NEXUS_OUTPUT_DIR: "/tmp/nexus-out" },
+      env: { NEXUS_IN_EXECUTOR: "1" },
+      dataDir,
       allowUnsafeLocalWorker: false,
     }),
     false,
   );
+
+  // 重试策略：仅 ECONNREFUSED 与 5xx 可重试，4xx / timeout / ECONNRESET / socket hang up 严禁重试
+  assert.equal(mod.shouldRetrySpawnWorker({ status: 500 }), true);
+  assert.equal(mod.shouldRetrySpawnWorker({ errorMessage: "connect ECONNREFUSED 127.0.0.1:12345" }), true);
+  assert.equal(mod.shouldRetrySpawnWorker({ status: 400 }), false);
+  assert.equal(mod.shouldRetrySpawnWorker({ status: 403 }), false);
+  assert.equal(mod.shouldRetrySpawnWorker({ status: 409 }), false);
+  assert.equal(mod.shouldRetrySpawnWorker({ errorMessage: "POST /spawn-worker timeout" }), false);
+  assert.equal(mod.shouldRetrySpawnWorker({ errorMessage: "read ECONNRESET" }), false);
+  assert.equal(mod.shouldRetrySpawnWorker({ errorMessage: "socket hang up" }), false);
+
+  // 重复拉起阻断：409 冷却与已建连传输异常（timeout/ECONNRESET/socket hang up）禁止本地回退；未建连或明确失败允许回退
+  assert.equal(typeof mod.shouldBlockDuplicateLocalWorkerFallback, "function");
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ status: 409 }), true);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ errorMessage: "POST /spawn-worker timeout" }), true);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ errorMessage: "read ECONNRESET" }), true);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ errorMessage: "socket hang up" }), true);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ errorMessage: "connect ECONNREFUSED 127.0.0.1:12345" }), false);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ status: 500 }), false);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({ status: 403 }), false);
+  assert.equal(mod.shouldBlockDuplicateLocalWorkerFallback({}), false);
+
+  // CLI 解析与参数校验
+  const parsed = mod.parseArgs(["--reuse-stage", "--allow-unsafe-local-worker", "--delay-ms", "2000"]);
+  assert.equal(parsed.skipBuild, true);
+  assert.equal(parsed.skipSmoke, true);
+  assert.equal(parsed.allowUnsafeLocalWorker, true);
+  assert.equal(parsed.delayMs, 2000);
+  assert.throws(() => mod.parseArgs(["--unknown-flag"]), /未知或缺少参数值的选项/);
+  assert.throws(() => mod.parseArgs(["--delay-ms", "not-a-number"]), /非负有限数字/);
 });

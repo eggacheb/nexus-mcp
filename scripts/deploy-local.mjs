@@ -4,7 +4,7 @@
  *
  * 用法：
  *   node scripts/deploy-local.mjs
- *   node scripts/deploy-local.mjs --target <dir> --stage-dir <dir> [--skip-build] [--skip-smoke]
+ *   node scripts/deploy-local.mjs --target <dir> --stage-dir <dir> [--skip-build] [--skip-smoke] [--reuse-stage] [--allow-unsafe-local-worker]
  */
 import { execFileSync, execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -64,18 +64,85 @@ function defaultDataDirFor(targetDir, platform = process.platform) {
   return targetDir;
 }
 
+function normalizeDirForCompare(dirPath, platform = process.platform) {
+  if (!dirPath || !String(dirPath).trim()) return "";
+  const resolved = (platform === "win32" ? path.win32 : path).resolve(String(dirPath).trim());
+  const trimmed = resolved.replace(/[\\/]+$/, "");
+  return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+/**
+ * 判断 Windows 下委托托盘失败后是否必须阻断本地 spawn 回退，防止热切换器落入
+ * nexus-executor 的 Windows Job Object（KILL_ON_JOB_CLOSE）并在旧实例退出时被连带树杀。
+ *
+ * 识别信号：
+ * 1) 权威哨兵 `NEXUS_IN_EXECUTOR=1`（由 nexus-executor 在派生 shell 子进程时注入）；
+ * 2) 兼容旧版未升级执行层：`NEXUS_MCP_CONFIG` 指向目标运行目录的配置文件（由托盘→主控→执行层透传）。
+ */
 export function shouldBlockUnsafeLocalWorkerFallback({
   platform = process.platform,
   env = process.env,
+  targetDir = "",
+  dataDir = "",
   allowUnsafeLocalWorker = false,
 } = {}) {
   if (allowUnsafeLocalWorker || platform !== "win32") {
     return false;
   }
-  return Boolean(env?.NEXUS_OUTPUT_DIR && String(env.NEXUS_OUTPUT_DIR).trim());
+  if (String(env?.NEXUS_IN_EXECUTOR ?? "").trim() === "1") {
+    return true;
+  }
+  const cfgPath = String(env?.NEXUS_MCP_CONFIG ?? "").trim();
+  if (cfgPath) {
+    const cfgDir = normalizeDirForCompare(path.win32.dirname(cfgPath), "win32");
+    const targetNorm = normalizeDirForCompare(targetDir, "win32");
+    const dataNorm = normalizeDirForCompare(dataDir, "win32");
+    if (cfgDir && (cfgDir === dataNorm || cfgDir === targetNorm)) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function parseArgs(argv) {
+export function shouldRetrySpawnWorker({ status = null, errorMessage = "" } = {}) {
+  if (status !== null) {
+    // 4xx（如 400/403/409）属非瞬态或已触发冷却，严禁盲目重试
+    return status >= 500;
+  }
+  const msg = String(errorMessage).toLowerCase();
+  // 仅对连接尚未建立的瞬态错误（如端口切换瞬态 ECONNREFUSED）重试；
+  // timeout / ECONNRESET / socket hang up 可能托盘已实际拉起切换器，严禁重试以免触发 409 或并发竞态
+  return msg.includes("econnrefused");
+}
+
+/**
+ * 判断即使在非 nexus-executor 的普通终端下，是否也必须阻断本地 spawn 回退，
+ * 避免托盘已实际拉起切换器（409 冷却或已建连后 timeout/ECONNRESET/socket hang up）时再并发拉起第二个 worker 互杀。
+ */
+export function shouldBlockDuplicateLocalWorkerFallback({ status = null, errorMessage = "" } = {}) {
+  if (status === 409) {
+    return true;
+  }
+  if (status !== null) {
+    return false;
+  }
+  const msg = String(errorMessage).trim().toLowerCase();
+  if (!msg) {
+    return false;
+  }
+  // 仅明确未建连（ECONNREFUSED）才确认托盘未拉起切换器；其他已建连传输异常一律视为可能已拉起
+  return !msg.includes("econnrefused");
+}
+
+function parseNonNegativeMs(flag, raw) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${flag} 必须为非负有限数字，实际收到: ${raw}`);
+  }
+  return value;
+}
+
+export function parseArgs(argv) {
   const opts = {
     worker: false,
     skipBuild: false,
@@ -100,9 +167,14 @@ function parseArgs(argv) {
     else if (arg === "--target" && argv[i + 1]) opts.targetDir = path.resolve(argv[++i]);
     else if (arg === "--data-dir" && argv[i + 1]) opts.dataDir = path.resolve(argv[++i]);
     else if (arg === "--stage-dir" && argv[i + 1]) opts.stageDir = path.resolve(argv[++i]);
-    else if (arg === "--delay-ms" && argv[i + 1]) opts.delayMs = Number(argv[++i]);
-    else if (arg === "--health-timeout-ms" && argv[i + 1]) opts.healthTimeoutMs = Number(argv[++i]);
-    else if (arg === "--log-path" && argv[i + 1]) opts.logPath = path.resolve(argv[++i]);
+    else if (arg === "--delay-ms" && argv[i + 1]) {
+      opts.delayMs = parseNonNegativeMs("--delay-ms", argv[++i]);
+    } else if (arg === "--health-timeout-ms" && argv[i + 1]) {
+      opts.healthTimeoutMs = parseNonNegativeMs("--health-timeout-ms", argv[++i]);
+    } else if (arg === "--log-path" && argv[i + 1]) opts.logPath = path.resolve(argv[++i]);
+    else {
+      throw new Error(`未知或缺少参数值的选项: ${arg}`);
+    }
   }
   if (!opts.dataDir) {
     opts.dataDir = defaultDataDirFor(opts.targetDir);
@@ -355,6 +427,7 @@ function spawnDetachedTray(targetDir, dataDir) {
   delete env.NEXUS_MCP_PORT;
   delete env.NEXUS_MCP_ROOT;
   delete env.NEXUS_MCP_TOKEN;
+  delete env.NEXUS_IN_EXECUTOR;
   const child = spawn(trayExe, [], {
     cwd: dataDir,
     env,
@@ -542,13 +615,19 @@ async function runMain(opts) {
   // 优先委托运行中的托盘宿主通过 POST /spawn-worker 拉起切换器，彻底跳出 nexus-executor 的 Job Object
   let spawnedByTray = false;
   let spawnByTrayError = "";
+  let lastSpawnStatus = null;
+  let lastSpawnErrMsg = "";
   let activeCtrl = ctrl;
   for (let attempt = 0; attempt < 3 && !spawnedByTray; attempt += 1) {
     if (attempt > 0) {
       await sleep(250 * attempt);
       activeCtrl = readControlInfo(opts.dataDir) ?? activeCtrl;
     }
-    if (!activeCtrl) break;
+    if (!activeCtrl) {
+      // 容忍 .tray-control.json 原子替换瞬态，再重试读取一次
+      if (attempt === 0) continue;
+      break;
+    }
     try {
       const resp = await requestLoopback(
         activeCtrl.port,
@@ -565,18 +644,41 @@ async function runMain(opts) {
       if (resp.status === 202) {
         spawnedByTray = true;
       } else {
+        lastSpawnStatus = resp.status;
+        lastSpawnErrMsg = "";
         spawnByTrayError = `HTTP ${resp.status}: ${resp.body.slice(0, 200)}`;
+        if (!shouldRetrySpawnWorker({ status: resp.status })) {
+          break;
+        }
       }
     } catch (err) {
-      spawnByTrayError = err instanceof Error ? err.message : String(err);
+      lastSpawnStatus = null;
+      lastSpawnErrMsg = err instanceof Error ? err.message : String(err);
+      spawnByTrayError = lastSpawnErrMsg;
+      if (!shouldRetrySpawnWorker({ errorMessage: lastSpawnErrMsg })) {
+        break;
+      }
     }
   }
 
   if (!spawnedByTray) {
     if (
+      shouldBlockDuplicateLocalWorkerFallback({
+        status: lastSpawnStatus,
+        errorMessage: lastSpawnErrMsg,
+      })
+    ) {
+      throw new Error(
+        `委托托盘拉起热切换器返回不确定状态（${spawnByTrayError}），托盘可能已拉起切换器或处于冷却期。` +
+          `已阻断本地重复 spawn 以避免并发覆写竞态，请先查看日志确认切换结果：${opts.logPath}`,
+      );
+    }
+    if (
       shouldBlockUnsafeLocalWorkerFallback({
         platform: process.platform,
         env: process.env,
+        targetDir: opts.targetDir,
+        dataDir: opts.dataDir,
         allowUnsafeLocalWorker: opts.allowUnsafeLocalWorker,
       })
     ) {

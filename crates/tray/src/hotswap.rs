@@ -567,6 +567,7 @@ pub fn start_control_server_with_hooks(
     let log_path = log_dir.join("hotswap.log");
 
     thread::spawn(move || {
+        let mut last_worker_spawn: Option<Instant> = None;
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
@@ -676,13 +677,29 @@ pub fn start_control_server_with_hooks(
                             );
                             continue;
                         }
+                        if last_worker_spawn
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                        {
+                            write_http(
+                                stream,
+                                409,
+                                "Conflict",
+                                r#"{"error":"worker already spawned recently"}"#,
+                            );
+                            continue;
+                        }
                         let Ok(req) = serde_json::from_str::<SpawnWorkerRequest>(&body) else {
                             write_http(stream, 400, "Bad Request", r#"{"error":"invalid json"}"#);
                             continue;
                         };
                         let prog = PathBuf::from(&req.program);
-                        if !prog.exists() {
-                            write_http(stream, 400, "Bad Request", r#"{"error":"program not found"}"#);
+                        if !prog.is_file() {
+                            write_http(
+                                stream,
+                                400,
+                                "Bad Request",
+                                r#"{"error":"program not found"}"#,
+                            );
                             continue;
                         }
                         let mut cmd = Command::new(&prog);
@@ -693,16 +710,22 @@ pub fn start_control_server_with_hooks(
                         if let Some(cwd) = &req.cwd
                             && !cwd.trim().is_empty()
                         {
-                            cmd.current_dir(cwd.trim());
+                            let cwd_path = PathBuf::from(cwd.trim());
+                            if !cwd_path.is_dir() {
+                                write_http(
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    r#"{"error":"cwd not found"}"#,
+                                );
+                                continue;
+                            }
+                            cmd.current_dir(cwd_path);
                         }
                         #[cfg(windows)]
                         {
                             use std::os::windows::process::CommandExt;
-                            // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW：避免与 DETACHED_PROCESS 互斥冲突，
-                            // 且由不在 nexus-executor Job Object 内的托盘宿主拉起，防止热切换时被连带树杀
-                            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+                            cmd.creation_flags(worker_creation_flags());
                         }
                         #[cfg(unix)]
                         {
@@ -711,10 +734,23 @@ pub fn start_control_server_with_hooks(
                             cmd.process_group(0);
                         }
                         match cmd.spawn() {
-                            Ok(child) => {
+                            Ok(mut child) => {
+                                last_worker_spawn = Some(Instant::now());
+                                let pid = child.id();
+                                #[cfg(unix)]
+                                {
+                                    // 后台回收子进程退出状态，避免 Unix 托盘宿主滞留僵尸进程
+                                    thread::spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = &mut child;
+                                }
                                 let resp_body = serde_json::json!({
                                     "ok": true,
-                                    "pid": child.id(),
+                                    "pid": pid,
                                 })
                                 .to_string();
                                 write_http(stream, 202, "Accepted", &resp_body);
@@ -761,9 +797,28 @@ pub fn start_control_server_with_hooks(
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn worker_creation_flags() -> u32 {
+    // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW：避免与 DETACHED_PROCESS 互斥冲突，
+    // 且由不在 nexus-executor Job Object 内的托盘宿主拉起，防止热切换时被连带树杀
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_utc_iso8601;
+    use super::{format_utc_iso8601, worker_creation_flags};
+
+    #[test]
+    fn worker_creation_flags_avoids_detached_process_conflict() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flags = worker_creation_flags();
+        assert_eq!(flags, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        assert_eq!(flags & DETACHED_PROCESS, 0);
+    }
 
     #[test]
     fn format_utc_iso8601_handles_epoch_leap_year_and_regular_dates() {
