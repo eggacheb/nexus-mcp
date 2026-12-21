@@ -68,7 +68,7 @@ export interface WorkspaceStageSwitchProps {
   status: StatusPayload | null;
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
-  onRefreshStatus: () => void;
+  onRefreshStatus: () => void | Promise<unknown>;
   targets: TargetItem[];
   targetMap: Map<string, TargetItem>;
   validTargetIds: Set<string>;

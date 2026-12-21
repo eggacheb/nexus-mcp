@@ -15,10 +15,26 @@ export function normalizeTunnelMode(mode) {
 }
 
 /**
+ * @param {...unknown} values
+ * @returns {string}
+ */
+function firstNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return "";
+}
+
+/**
  * @param {any} status
  * @returns {{
  *   mode: "none" | "quick" | "tailscale" | "named",
  *   state: string,
+ *   publicUrl: string,
+ *   tailscaleApprovalUrl: string,
  *   tone: "success" | "warning" | "error" | "neutral",
  *   label: string,
  *   shortLabel: string,
@@ -32,12 +48,11 @@ export function deriveTunnelView(status) {
   const tunnel = status?.tunnel;
   const mode = normalizeTunnelMode(tunnel?.mode);
   const state = typeof tunnel?.state === "string" ? tunnel.state : "";
-  const publicUrl = (
-    status?.publicUrl ||
-    tunnel?.publicUrl ||
-    tunnel?.url ||
-    ""
-  ).trim();
+  const publicUrl = firstNonEmptyString(
+    status?.publicUrl,
+    tunnel?.publicUrl,
+    tunnel?.url
+  );
   const rawLabel = typeof tunnel?.label === "string" ? tunnel.label.trim() : "";
 
   const ready = state === "up";
@@ -45,6 +60,18 @@ export function deriveTunnelView(status) {
   const unavailable = state === "unavailable";
   const unconfigured = state === "unconfigured";
   const down = state === "down";
+
+  const rawApprovalUrl =
+    typeof tunnel?.tailscale?.approvalUrl === "string"
+      ? tunnel.tailscale.approvalUrl.trim()
+      : "";
+  const tailscaleApprovalUrl =
+    mode === "tailscale" &&
+    rawApprovalUrl.startsWith("https://login.tailscale.com/")
+      ? rawApprovalUrl
+      : "";
+  const tailscalePendingApproval = Boolean(tailscaleApprovalUrl);
+  const autoRestarting = Boolean(tunnel?.process?.autoRestarting);
 
   /** @type {"success" | "warning" | "error" | "neutral"} */
   let tone = "neutral";
@@ -83,10 +110,16 @@ export function deriveTunnelView(status) {
               ? "已停止"
               : "待就绪";
 
-  const running =
-    typeof tunnel?.process?.running === "boolean"
-      ? tunnel.process.running
-      : ready || connecting;
+  let running;
+  if (tailscalePendingApproval) {
+    running = false;
+  } else if (autoRestarting) {
+    running = true;
+  } else if (typeof tunnel?.process?.running === "boolean") {
+    running = tunnel.process.running;
+  } else {
+    running = ready || connecting;
+  }
 
   const canToggle = mode !== "none" && !unconfigured;
   /** @type {"start" | "stop"} */
@@ -97,6 +130,8 @@ export function deriveTunnelView(status) {
   return {
     mode,
     state,
+    publicUrl,
+    tailscaleApprovalUrl,
     tone,
     label,
     shortLabel,

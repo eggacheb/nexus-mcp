@@ -7,6 +7,8 @@ export type TunnelToggleAction = "start" | "stop";
 export interface TunnelView {
   mode: TunnelMode;
   state: string;
+  publicUrl: string;
+  tailscaleApprovalUrl: string;
   tone: TunnelTone;
   label: string;
   shortLabel: string;

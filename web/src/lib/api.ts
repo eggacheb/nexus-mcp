@@ -177,6 +177,7 @@ export interface StatusPayload {
     ingressHint?: string;
     process?: {
       running?: boolean;
+      autoRestarting?: boolean;
       configPath?: string;
     };
     tailscale?: {

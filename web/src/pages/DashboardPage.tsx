@@ -48,7 +48,7 @@ export interface DashboardPageProps {
   onlineNodeCount?: number;
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
-  onRefreshStatus?: () => void;
+  onRefreshStatus?: () => void | Promise<unknown>;
   onNavigate: (tab: "workspace" | "jobs" | "nodes" | "access" | "advanced") => void;
 }
 
@@ -71,10 +71,10 @@ export function DashboardPage({
   const svcRunning = status?.service?.state === "running";
   const healthy = svcRunning && execOk;
   const mcpPort = status?.service?.port ?? 8787;
-  const publicUrl = status?.publicUrl || status?.tunnel?.publicUrl || status?.tunnel?.url || "";
   const localUrl = status?.service?.url || `http://127.0.0.1:${mcpPort}/mcp`;
   const effectiveRoot = formatPath(defaultRoot || status?.root);
   const tunnelView = deriveTunnelView(status);
+  const publicUrl = tunnelView.publicUrl;
 
   const handleToggleTunnel = async () => {
     if (!tunnelView.canToggle || tunnelBusy) return;
@@ -85,8 +85,13 @@ export function DashboardPage({
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
-      onRefreshStatus?.();
-      setTunnelBusy(false);
+      try {
+        await onRefreshStatus?.();
+      } catch {
+        // 状态刷新失败时仍释放按钮禁用态，避免界面卡死
+      } finally {
+        setTunnelBusy(false);
+      }
     }
   };
 

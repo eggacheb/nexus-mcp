@@ -50,7 +50,7 @@ export function AccessPage({
 }: {
   active?: boolean;
   status: StatusPayload | null;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<unknown>;
   tabSwitcher?: React.ReactNode;
   headMetaSlot?: HTMLElement | null;
   headActionsSlot?: HTMLElement | null;
@@ -271,9 +271,14 @@ export function AccessPage({
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
-      await load(true);
-      onRefresh();
-      setTunnelBusy(false);
+      try {
+        await load(true);
+        await onRefresh();
+      } catch {
+        // 刷新失败时仍释放按钮禁用态，避免界面卡死
+      } finally {
+        setTunnelBusy(false);
+      }
     }
   };
 
@@ -285,10 +290,7 @@ export function AccessPage({
   const tunnelView = deriveTunnelView(status);
   const currentTunnelMode: TunnelMode = tunnelView.mode;
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
-  const rawTailscaleApprovalUrl = status?.tunnel?.tailscale?.approvalUrl?.trim() || "";
-  const tailscaleApprovalUrl = rawTailscaleApprovalUrl.startsWith("https://login.tailscale.com/")
-    ? rawTailscaleApprovalUrl
-    : "";
+  const tailscaleApprovalUrl = tunnelView.tailscaleApprovalUrl;
   const tunnelTone = tunnelView.tone;
   const tunnelShortLabel = tunnelView.shortLabel;
 
@@ -408,7 +410,7 @@ export function AccessPage({
                     探测
                   </Button>
                 )}
-                {tunnelView.canToggle && (
+                {tunnelView.canToggle && !tailscaleApprovalUrl && (
                   <Button
                     size="xs"
                     variant={tunnelView.running ? "danger" : "primary"}
@@ -420,7 +422,7 @@ export function AccessPage({
                       )
                     }
                   >
-                    {tunnelView.toggleLabel}
+                    {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
                   </Button>
                 )}
               </div>

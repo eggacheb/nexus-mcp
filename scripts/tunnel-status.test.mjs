@@ -97,17 +97,91 @@ test("未开启内置隧道（mode=none）即使配置自定义外部入口也�
   assert.equal(none.canToggle, false);
 });
 
-test("DashboardPage 与 AccessPage 均接入 deriveTunnelView 且提供隧道启停操作", () => {
+test("命名隧道退避重启态应允许停止，Tailscale 待授权态按未运行处理", () => {
+  const restarting = deriveTunnelView({
+    tunnel: {
+      mode: "named",
+      state: "connecting",
+      label: "重启中",
+      process: { running: false, autoRestarting: true },
+    },
+  });
+  assert.equal(restarting.tone, "warning");
+  assert.equal(restarting.running, true);
+  assert.equal(restarting.canToggle, true);
+  assert.equal(restarting.nextAction, "stop");
+  assert.equal(restarting.toggleLabel, "停止隧道");
+
+  const pendingApproval = deriveTunnelView({
+    tunnel: {
+      mode: "tailscale",
+      state: "connecting",
+      label: "待授权",
+      tailscale: { approvalUrl: "https://login.tailscale.com/f/funnel?node=abc" },
+    },
+  });
+  assert.equal(pendingApproval.tone, "warning");
+  assert.equal(pendingApproval.running, false);
+  assert.equal(pendingApproval.canToggle, true);
+  assert.equal(pendingApproval.nextAction, "start");
+  assert.equal(pendingApproval.toggleLabel, "启动隧道");
+  assert.equal(
+    pendingApproval.tailscaleApprovalUrl,
+    "https://login.tailscale.com/f/funnel?node=abc"
+  );
+
+  const untrustedApproval = deriveTunnelView({
+    tunnel: {
+      mode: "tailscale",
+      state: "connecting",
+      tailscale: { approvalUrl: { invalid: true } },
+    },
+  });
+  assert.equal(untrustedApproval.tailscaleApprovalUrl, "");
+  assert.equal(untrustedApproval.running, true);
+});
+
+test("异常与边界载荷（null、非字符串 publicUrl、unconfigured、无 label、down+running）均安全降级", () => {
+  const empty = deriveTunnelView(null);
+  assert.equal(empty.tone, "neutral");
+  assert.equal(empty.canToggle, false);
+
+  const nonStringUrl = deriveTunnelView({
+    publicUrl: 12345,
+    tunnel: { mode: "none", state: "unconfigured", publicUrl: { bad: true }, url: null },
+  });
+  assert.equal(nonStringUrl.tone, "neutral");
+  assert.equal(nonStringUrl.label, "未启用");
+
+  const unconfiguredNamed = deriveTunnelView({
+    tunnel: { mode: "named", state: "unconfigured" },
+  });
+  assert.equal(unconfiguredNamed.tone, "warning");
+  assert.equal(unconfiguredNamed.canToggle, false);
+
+  const downButRunning = deriveTunnelView({
+    tunnel: { mode: "named", state: "down", process: { running: true } },
+  });
+  assert.equal(downButRunning.tone, "error");
+  assert.equal(downButRunning.label, "离线");
+  assert.equal(downButRunning.running, true);
+  assert.equal(downButRunning.nextAction, "stop");
+});
+
+test("DashboardPage 与 AccessPage 均接入 deriveTunnelView、等待状态刷新完成且避免待授权重复按钮", () => {
   const dashboard = readUtf8("web/src/pages/DashboardPage.tsx");
   const access = readUtf8("web/src/pages/AccessPage.tsx");
 
-  assert.equal(
-    /tone=\{publicUrl \? "success" : "neutral"\}/.test(dashboard),
-    false,
+  assert.doesNotMatch(
+    dashboard,
+    /tone\s*=\s*\{\s*publicUrl\s*\?/,
     "DashboardPage 不得再拿 publicUrl 直接决定公网隧道状态灯颜色"
   );
   assert.match(dashboard, /deriveTunnelView\(/);
-  assert.match(dashboard, /\/api\/tunnel/);
+  assert.match(dashboard, /tone=\{tunnelView\.tone\}/);
+  assert.match(dashboard, /await\s+onRefreshStatus\?\.\(\)/);
   assert.match(access, /deriveTunnelView\(/);
   assert.match(access, /tunnelView\.nextAction/);
+  assert.match(access, /await\s+onRefresh\(\)/);
+  assert.match(access, /tunnelView\.canToggle\s*&&\s*!tailscaleApprovalUrl/);
 });
