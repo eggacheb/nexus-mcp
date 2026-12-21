@@ -299,6 +299,7 @@ pub fn init_schema(conn: &Connection, now_ms: u64) -> Result<(), String> {
         .map_err(|e| format!("自愈残留活跃会话状态失败: {e}"))?;
 
     backfill_orphan_sessions_in_tx(&tx)?;
+    backfill_unbound_session_targets_in_tx(&tx)?;
 
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, val) VALUES ('schema_version', ?1)",
@@ -611,6 +612,137 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
     }
 
     Ok(rescued)
+}
+
+/// 历史无状态目标会话回填：为 `sessions` 中已存在但 `target_id` 为空、且从未显式执行过
+/// `target_bind(target_id / clear)` 的会话，按首次成功的非 `target_bind` 工具调用回填 `target_id`。
+fn backfill_unbound_session_targets_in_tx(conn: &Connection) -> Result<usize, String> {
+    let mut candidate_sids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.session_id
+                 FROM sessions s
+                 WHERE (s.target_id IS NULL OR TRIM(s.target_id) = '')
+                   AND s.session_id != '' AND s.session_id != 'stdio'
+                   AND EXISTS (
+                       SELECT 1 FROM tool_calls tc
+                       WHERE tc.session_id = s.session_id
+                         AND tc.tool != 'target_bind'
+                         AND tc.is_error = 0
+                         AND tc.status != 'error'
+                         AND tc.target_id IS NOT NULL
+                         AND TRIM(tc.target_id) != ''
+                   )",
+            )
+            .map_err(|e| format!("准备历史未绑定会话候选查询失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("执行历史未绑定会话候选查询失败: {e}"))?;
+        for row in rows {
+            candidate_sids.insert(row.map_err(|e| format!("读取候选会话 ID 失败: {e}"))?);
+        }
+    }
+    if candidate_sids.is_empty() {
+        return Ok(0);
+    }
+
+    type RawBindCall = (i64, i64, i64, Vec<u8>);
+    let mut bind_calls_by_sid: HashMap<String, Vec<RawBindCall>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, started_at, seq, args_encoding, args_blob FROM tool_calls
+                 WHERE tool = 'target_bind' AND is_error = 0 AND status != 'error'",
+            )
+            .map_err(|e| format!("准备历史 target_bind 扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| format!("执行历史 target_bind 扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, started_at, seq, enc, blob) =
+                row.map_err(|e| format!("读取历史 target_bind 行失败: {e}"))?;
+            if candidate_sids.contains(&sid) {
+                bind_calls_by_sid
+                    .entry(sid)
+                    .or_default()
+                    .push((started_at, seq, enc, blob));
+            }
+        }
+    }
+
+    let mut eligible_sids: HashSet<String> = HashSet::with_capacity(candidate_sids.len());
+    for sid in candidate_sids {
+        let mut bind_target_id = None;
+        let mut saw_bind_op = false;
+        let mut meta = SessionWebMeta::default();
+        if let Some(mut calls) = bind_calls_by_sid.remove(&sid) {
+            calls.sort_by_key(|(started_at, seq, _, _)| (*started_at, *seq));
+            for (_, _, enc, blob) in &calls {
+                apply_target_bind_call(*enc, blob, &mut bind_target_id, &mut saw_bind_op, &mut meta);
+            }
+        }
+        if !saw_bind_op {
+            eligible_sids.insert(sid);
+        }
+    }
+    if eligible_sids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut earliest_targets: HashMap<String, ((i64, i64), String)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, started_at, seq, target_id FROM tool_calls
+                 WHERE tool != 'target_bind'
+                   AND is_error = 0
+                   AND status != 'error'
+                   AND target_id IS NOT NULL
+                   AND TRIM(target_id) != ''",
+            )
+            .map_err(|e| format!("准备历史无状态 target_id 扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+            })
+            .map_err(|e| format!("执行历史无状态 target_id 扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, started_at, seq, raw_tid) =
+                row.map_err(|e| format!("读取历史无状态 target_id 行失败: {e}"))?;
+            let tid = raw_tid.trim();
+            if tid.is_empty() || !eligible_sids.contains(&sid) {
+                continue;
+            }
+            let key = (started_at, seq);
+            match earliest_targets.get_mut(&sid) {
+                Some((best_key, best_tid)) if key < *best_key => {
+                    *best_key = key;
+                    *best_tid = tid.to_string();
+                }
+                None => {
+                    earliest_targets.insert(sid, (key, tid.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut upd = conn
+        .prepare(
+            "UPDATE sessions SET target_id = ?2
+             WHERE session_id = ?1 AND (target_id IS NULL OR TRIM(target_id) = '')",
+        )
+        .map_err(|e| format!("准备历史会话 target_id 回填 UPDATE 失败: {e}"))?;
+    let mut updated = 0usize;
+    for (sid, (_, tid)) in earliest_targets {
+        updated += upd
+            .execute(params![sid, tid])
+            .map_err(|e| format!("回填历史会话 target_id 失败 ({sid}): {e}"))?;
+    }
+    Ok(updated)
 }
 
 /// 孤儿会话自动回填救援：从 `tool_calls` 中找回此前因 `DELETE FROM sessions` 丢失的历史归档会话与子代理。

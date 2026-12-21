@@ -681,3 +681,86 @@ fn auto_titled_sessions_do_not_act_as_explicit_identity_in_clustering_or_subagen
     db.shutdown_flush(Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_schema_backfills_existing_unbound_session_targets_from_tool_calls() {
+    let dir = temp_db_dir("unbound-target-backfill");
+    let db_path = dir.join("history.db");
+    let t0 = now_ms().saturating_sub(300_000) as i64;
+    {
+        let conn = schema::open_write_connection(&db_path, t0 as u64).unwrap();
+        let insert_sess = |sid: &str, tid: Option<&str>, title: &str| {
+            conn.execute(
+                "INSERT INTO sessions (session_id, created_at, last_seen, status, resumable, tool_call_count, target_id, web_title, web_title_auto, pinned)
+                 VALUES (?1, ?2, ?3, 'dormant', 1, 2, ?4, ?5, 1, 0)",
+                params![sid, t0, t0 + 10_000, tid, title],
+            )
+            .unwrap();
+        };
+        let insert_tc = |id: &str, seq: i64, sid: &str, tool: &str, tid: Option<&str>, st: &str, is_err: i64, args_val: serde_json::Value| {
+            let s = args_val.to_string();
+            let (enc, blob, raw_len) = encode_text(&s);
+            conn.execute(
+                "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob, is_error)
+                 VALUES (?1, ?2, ?3, 'shortid', ?4, 'builtin', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![id, seq, sid, tool, tid, st, t0 + seq * 100, t0 + seq * 100 + 20, raw_len as i64, enc, blob, is_err],
+            )
+            .unwrap();
+        };
+
+        // 1. 历史未绑定会话（热切换前只传无状态 target_id，外加一次仅报 web_title 的 target_bind）-> 应回填首次成功工具调用的 target_id
+        insert_sess("legacy-stateless", None, "查看 narrow_delete_ask.rs");
+        insert_tc("t1", 1, "legacy-stateless", "target_bind", None, "ok", 0, json!({ "web_title": "查看 narrow_delete_ask.rs" }));
+        insert_tc("t2", 2, "legacy-stateless", "read", Some("prj_l7nbzmpk"), "ok", 0, json!({ "path": "a.rs", "target_id": "prj_l7nbzmpk" }));
+        insert_tc("t3", 3, "legacy-stateless", "read", Some("prj_later"), "ok", 0, json!({ "path": "b.rs", "target_id": "prj_later" }));
+
+        // 2. 显式 target_bind { clear: true } 解绑过的会话 -> 绝不可复活旧 target_id
+        insert_sess("explicit-cleared", None, "手动解绑会话");
+        insert_tc("c1", 4, "explicit-cleared", "read", Some("prj_l7nbzmpk"), "ok", 0, json!({ "path": "a.rs", "target_id": "prj_l7nbzmpk" }));
+        insert_tc("c2", 5, "explicit-cleared", "target_bind", None, "ok", 0, json!({ "clear": true }));
+
+        // 3. 仅有失败工具调用的未绑定会话 -> 不可回填
+        insert_sess("only-error-calls", None, "失败调用会话");
+        insert_tc("e1", 6, "only-error-calls", "read", Some("prj_ghost"), "error", 1, json!({ "path": "x.rs", "target_id": "prj_ghost" }));
+
+        // 4. 已有 target_id 的会话 -> 不可被覆盖
+        insert_sess("already-bound", Some("prj_existing"), "已绑定会话");
+        insert_tc("b1", 7, "already-bound", "read", Some("prj_other"), "ok", 0, json!({ "path": "c.rs", "target_id": "prj_other" }));
+    }
+
+    let (db, seed) = HistoryDb::open(&dir, 7).expect("reopen and backfill unbound session targets");
+    let seed_by_id = |sid: &str| {
+        seed.sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .and_then(|s| s.target_id.clone())
+    };
+
+    assert_eq!(
+        seed_by_id("legacy-stateless").as_deref(),
+        Some("prj_l7nbzmpk"),
+        "历史无状态 target_id 会话应在启动时回填首次成功调用的 target_id"
+    );
+    assert_eq!(
+        db.get_session_by_id("legacy-stateless").unwrap().target_id.as_deref(),
+        Some("prj_l7nbzmpk")
+    );
+    assert_eq!(
+        seed_by_id("explicit-cleared"),
+        None,
+        "显式 clear: true 解绑后的会话不可被历史 tool_calls 复活"
+    );
+    assert_eq!(
+        seed_by_id("only-error-calls"),
+        None,
+        "仅失败工具调用不可触发历史 target_id 回填"
+    );
+    assert_eq!(
+        seed_by_id("already-bound").as_deref(),
+        Some("prj_existing"),
+        "已绑定 target_id 的会话不可被覆盖"
+    );
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
