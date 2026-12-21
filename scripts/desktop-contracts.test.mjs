@@ -70,3 +70,65 @@ test("src-tauri/capabilities/approval.json 收敛审批小窗未使用的置顶�
     );
   }
 });
+
+function walkRsFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "target" || entry.name.startsWith(".")) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkRsFiles(full, out);
+    else if (entry.name.endsWith(".rs")) out.push(full);
+  }
+  return out;
+}
+
+function stripLineComments(src) {
+  return src.replace(/\/\/.*$/gm, "");
+}
+
+export function hasDetachedNoWindowConflict(src) {
+  const code = stripLineComments(src);
+  return /creation_flags\s*\([^)]*(?:DETACHED_PROCESS[^)]*CREATE_NO_WINDOW|CREATE_NO_WINDOW[^)]*DETACHED_PROCESS)/s.test(
+    code
+  );
+}
+
+export function hasNonblockingAcceptWithoutReset(src) {
+  const code = stripLineComments(src);
+  return (
+    /\.set_nonblocking\s*\(\s*true\s*\)/.test(code) &&
+    /\.accept\s*\(\s*\)/.test(code) &&
+    !/\.set_nonblocking\s*\(\s*false\s*\)/.test(code)
+  );
+}
+
+test("Windows 进程创建严禁混用互斥标志 DETACHED_PROCESS | CREATE_NO_WINDOW", () => {
+  const files = [
+    ...walkRsFiles(path.join(REPO_ROOT, "crates")),
+    ...walkRsFiles(path.join(REPO_ROOT, "src-tauri")),
+  ];
+  assert.ok(files.length > 0, "应扫描到 Rust 源文件");
+  for (const file of files) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.equal(
+      hasDetachedNoWindowConflict(src),
+      false,
+      `${path.relative(REPO_ROOT, file)} 混用了互斥标志 DETACHED_PROCESS 与 CREATE_NO_WINDOW，请改用 CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
+    );
+  }
+});
+
+test("Windows Winsock2：非阻塞 TcpListener 的 accept() 必须对已接受连接显式调用 set_nonblocking(false)", () => {
+  const files = [
+    ...walkRsFiles(path.join(REPO_ROOT, "crates")),
+    ...walkRsFiles(path.join(REPO_ROOT, "src-tauri")),
+  ];
+  for (const file of files) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.equal(
+      hasNonblockingAcceptWithoutReset(src),
+      false,
+      `${path.relative(REPO_ROOT, file)} 对监听套接字调用了 set_nonblocking(true) 与 accept()，但未调用 set_nonblocking(false)；Windows 下新连接会继承非阻塞模式导致首读 WouldBlock / ECONNRESET`
+    );
+  }
+});

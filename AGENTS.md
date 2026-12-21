@@ -20,7 +20,7 @@
 
 ## 目录
 
-- `crates/executor/` — Rust **执行层**：唯一接触**沙箱根**磁盘与子进程的部分（支持**主控**进程内 0ms 直调与独立 `nexus-executor` 二进制；路径边界在 `sandbox.rs`；共享脱敏在 `redact.rs`；统一输出落盘在 `output_store.rs`，经 `NEXUS_OUTPUT_DIR` 传入；rg 自动下载见 `ripgrep.rs`；并发上限测试钩子 `NEXUS_MAX_RUNNING_JOBS` 见 `jobs.rs`）。
+- `crates/executor/` — Rust **执行层**：唯一接触**沙箱根**磁盘与子进程的部分（支持**主控**进程内 0ms 直调与独立 `nexus-executor` 二进制；路径边界在 `sandbox.rs`；共享脱敏在 `redact.rs`；统一输出落盘在 `output_store.rs`，经 `NEXUS_OUTPUT_DIR` 传入；子进程壳层由 `env_builder.rs` 注入 `NEXUS_IN_EXECUTOR=1` 并剔除 `NEXUS_OUTPUT_DIR`；rg 自动下载见 `ripgrep.rs`；并发上限测试钩子 `NEXUS_MAX_RUNNING_JOBS` 见 `jobs.rs`）。
 - `crates/hub/` — Rust **主控**：Axum + Tokio + SQLite WAL（`history.db`）的 MCP 协议与**会话**管理、**工作节点**反向 WebSocket 调度、零落盘**跨机传输**、OAuth 2.1 鉴权、**审批小窗**仲裁（上限 20 条）、HTTP **上游 MCP** 聚合（仅 Streamable HTTP）与纯 JSON 管理接口。
 - `crates/node/` — Rust 独立**工作节点**（`nexus-node`），支持局域网免码敲门与 `nxp1_` 一次性配对码反向接入，配置默认目录统一为 `nexus-mcp-node`（只读兼容旧 `nexus-node/node.json`）。
 - `crates/server/` — Rust 独立**无头服务端**入口（`nexus-server`），支持默认模式、`--mode hub`（关闭本地管理接口与局域网 UDP 发现）及 `--stdio` 模式；集成冒烟测试见 `crates/server/tests/smoke.rs`。
@@ -37,12 +37,12 @@
 - 独立隔离试跑：`npm run dev:isolated`（随机临时端口与独立临时目录拉起服务，不碰本机在线实例与仓库根 `config.json`）
 - 编译：`npm run build`（依次执行 `build:server` 编译 `nexus-server`/`nexus-node`/`nexus-executor` 与 `build:desktop` 构建前端和 Tauri 桌面端）；纯客户端编译：`npm run build:client`
 - Rust 测试与静态检查：`npm run test:rs`（`crates` + `src-tauri` 全部单元与集成测试，含 `crates/server/tests/smoke.rs`）、`npm run lint:rs`（workspace + `src-tauri` 双特性 clippy `-D warnings`）、`npm run lint:rs:macos`（`aarch64-apple-darwin` 交叉 clippy）
-- 脚本单元测试：`node --test scripts/dev-isolated.test.mjs scripts/release-pipeline.test.mjs scripts/web-external-links.test.mjs scripts/desktop-contracts.test.mjs scripts/approval-and-http-errors.test.mjs scripts/connector-mention.test.mjs scripts/log-cursor.test.mjs`
+- 脚本单元测试：`npm run test:scripts`（经 `scripts/run-script-tests.mjs` 自动发现并运行全部 `scripts/*.test.mjs`）
 - 打包与成品冒烟：`npm run package`（产出 Windows 安装包、绿色 zip 与无头精简包）、`npm run package:stage`（仅产出 `build/package/` 四件套跳过 NSIS）、`npm run package:smoke`（隔离临时端口实测 `/health`、`initialize`、`tools/list`、`tools/call read`）、`npm run package:linux:headless`（经 WSL 构建 Linux 无头精简包）
 - 本地一键发布：`npm run release`（默认创建 Draft，支持 `--update-draft` / `--publish` / `--subtitle` / `--highlights-file`，同步 5 类版本号，详见 `docs/guides/development-and-release.md`）
 - macOS 远端打包：`npm run package:macos:remote [-- --branch <branch> | --tag vX.Y.Z]`（走 GitLab 镜像仓 + Codemagic 免费版 `mac_mini_m2` 手动触发 `macos-arm64` 并拉回 `release/`）
 - 本机一键**热切换**：`npm run deploy:local`（`node scripts/deploy-local.mjs`，四件套打包 → 临时端口 `package:smoke` → 托盘内换核或脱离切换，保**隧道**不断、10 秒 `/health` 失败自动回滚，零改动 `config.json` / `oauth-store.json`）；快速跳过冒烟：`npm run deploy:fast`（即 `node scripts/deploy-local.mjs --skip-smoke`）；刚跑完打包未改源码可加 `--reuse-stage`
-- 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + 写入 `.git/last-check-ok`）
+- 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + `test:scripts` + 写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（每台机器克隆后执行一次）。`pre-commit` 拦截构建产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用词、外部残留与文档漂移，并运行 `typecheck` + `lint:rs`；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过），严禁 `--no-verify` 绕过。
 - **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
 - **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；耗时构建/全量检查走 `job_start` + `job_output(wait_for_exit: true)`。
@@ -62,7 +62,7 @@
 - 桌面**面板**状态灯只读本地信号：**命名隧道**看 `127.0.0.1:20241/ready` 的 `readyConnections`，不拿公网往返驱动颜色（详见 `docs/guides/troubleshooting.md`）。
 - 路径一律相对**沙箱根**解析，越界直接报错，不做静默裁剪；日志、错误摘要与 `history.db` 严守脱敏边界，绝不输出令牌、密码、文件正文或 `"Authorization"` 明文字样。
 - 先红后绿：新增能力或修 bug 先写失败测试确认变红，再写最小实现；票据完成后在票面 `## Comments` 逐条注明验收清单对应的测试用例。
-- 辅助脚本或托盘功能调用 `pwsh.exe` 回退 `powershell.exe` 时，必须同时处理 `NotFound` 与非零退出码。
+- **托盘宿主**侧禁止派生 `powershell.exe -WindowStyle Hidden`（防杀软拦截，快捷方式统一走 `crates/tray/src/autostart.rs` 原生 COM）；仅辅助脚本调用 `pwsh.exe` 回退 `powershell.exe` 时，必须同时处理 `NotFound` 与非零退出码。
 - 新增或调整核心匹配算法前：先读 `docs/adr/0007-command-policy-reuse-opencode-wildcard.md` 与 `docs/research/{codex,opencode}-reusable-parts.md`；本机参考仓 `cankaoproject/` 严格只读、禁止在其中执行构建。
 
 ## Agent skills
