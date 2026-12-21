@@ -107,7 +107,7 @@ pub(super) async fn enforce_hub_command_gate(
 
             if env
                 .approvals
-                .has_scoped_grant(&sid_full, &resolved.node_id, &scope_key, &hits)
+                .has_scoped_grant(&resolved.node_id, &scope_key, &hits)
             {
                 env.logs.info(
                     "approval.cached_allow",

@@ -389,3 +389,131 @@ fn concurrent_edits_same_file_do_not_lose_updates() {
     );
     cleanup(&root);
 }
+
+#[test]
+fn ticket04_edit_multi_hunk_atomic_crlf_overlap_and_validation() {
+    let root = temp_root("edit-multi-hunk");
+    let file = root.join("multi.txt");
+    let orig = "alpha = 1\r\nbeta = 2\r\ngamma = 3\r\ndup = x\r\ndup = x\r\n";
+    fs::write(&file, orig).unwrap();
+
+    let send = |body: serde_json::Value| -> serde_json::Value {
+        handle_request(&serde_json::to_string(&body).unwrap())
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let file_s = file.to_string_lossy().into_owned();
+
+    // 1. 正常多段原子替换（含 replace_all: true）且保留原文件 CRLF
+    let ok = send(json!({
+        "id": 1,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": [
+            { "old_string": "alpha = 1", "new_string": "alpha = 10\nalpha_extra = 11" },
+            { "old_string": "dup = x", "new_string": "dup = y", "replace_all": true }
+        ]
+    }));
+    assert_eq!(ok["ok"], json!(true), "多段编辑应成功: {ok}");
+    assert_eq!(ok["hunks_applied"], json!(2));
+    assert_eq!(ok["replacements"], json!(3));
+    let after = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        after,
+        "alpha = 10\r\nalpha_extra = 11\r\nbeta = 2\r\ngamma = 3\r\ndup = y\r\ndup = y\r\n"
+    );
+
+    // 2. 区间重叠（含两条相同 old_string 命中同一区间）整批报错且不修改磁盘文件
+    let snapshot_before_err = fs::read(&file).unwrap();
+    let overlap = send(json!({
+        "id": 2,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": [
+            { "old_string": "beta = 2\ngamma = 3", "new_string": "beta = 20\ngamma = 30" },
+            { "old_string": "gamma = 3", "new_string": "gamma = 99" }
+        ]
+    }));
+    assert_eq!(overlap["ok"], json!(false));
+    let overlap_err = overlap["error"].as_str().unwrap();
+    assert!(
+        overlap_err.contains("区间重叠") && overlap_err.contains("edits[0]") && overlap_err.contains("edits[1]"),
+        "区间重叠应标明冲突序号: {overlap_err}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), snapshot_before_err);
+
+    // 3. 任一段未命中或非唯一（未设 replace_all）整批报错且不修改磁盘文件
+    let partial_miss = send(json!({
+        "id": 3,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": [
+            { "old_string": "beta = 2", "new_string": "beta = 22" },
+            { "old_string": "not_found_anywhere", "new_string": "zzz" }
+        ]
+    }));
+    assert_eq!(partial_miss["ok"], json!(false));
+    assert!(partial_miss["error"].as_str().unwrap().contains("edits[1]"));
+    assert_eq!(fs::read(&file).unwrap(), snapshot_before_err);
+
+    let partial_ambig = send(json!({
+        "id": 4,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": [
+            { "old_string": "beta = 2", "new_string": "beta = 22" },
+            { "old_string": "dup = y", "new_string": "dup = z" }
+        ]
+    }));
+    assert_eq!(partial_ambig["ok"], json!(false));
+    assert!(partial_ambig["error"].as_str().unwrap().contains("edits[1]"));
+    assert_eq!(fs::read(&file).unwrap(), snapshot_before_err);
+
+    // 4. 参数互斥、edits: []、EditHunk 未知键拦截
+    let conflict = send(json!({
+        "id": 5,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "old_string": "beta = 2",
+        "new_string": "beta = 22",
+        "edits": [{ "old_string": "gamma = 3", "new_string": "gamma = 33" }]
+    }));
+    assert_eq!(conflict["ok"], json!(false));
+    assert!(conflict["error"].as_str().unwrap().contains("互斥"));
+
+    let conflict_ra = send(json!({
+        "id": 6,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "replace_all": false,
+        "edits": [{ "old_string": "gamma = 3", "new_string": "gamma = 33" }]
+    }));
+    assert_eq!(conflict_ra["ok"], json!(false));
+    assert!(conflict_ra["error"].as_str().unwrap().contains("互斥"));
+
+    let empty_edits = send(json!({
+        "id": 7,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": []
+    }));
+    assert_eq!(empty_edits["ok"], json!(false));
+
+    let unknown_hunk_key = send(json!({
+        "id": 8,
+        "op": "edit",
+        "root": root_s,
+        "path": file_s,
+        "edits": [{ "old_string": "gamma = 3", "new_string": "gamma = 33", "bogus": 1 }]
+    }));
+    assert_eq!(unknown_hunk_key["ok"], json!(false));
+    assert_eq!(fs::read(&file).unwrap(), snapshot_before_err);
+
+    cleanup(&root);
+}

@@ -430,6 +430,7 @@ impl PanelDeps {
             "defaultTimeoutMs": cfg.default_timeout_ms,
             "logLevel": cfg.log_level.as_str(),
             "ingressMode": cfg.ingress_mode.as_str(),
+            "toolAnnotationMode": cfg.tool_annotation_mode.as_str(),
             "tunnelUrl": cfg.tunnel_url.clone().unwrap_or_default(),
             "commandPolicy": policy_str,
             "historyRetentionDays": cfg.effective_history_retention_days(),

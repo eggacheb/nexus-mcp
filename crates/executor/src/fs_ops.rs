@@ -71,16 +71,31 @@ pub(crate) struct WriteRequest {
     pub(crate) content: String,
 }
 
-/// edit 请求体。old_string → new_string 精确替换；匹配与行尾保真算法见 edit_match。
+/// 单条多段 edit 片段（开启 deny_unknown_fields 拦截未知键与拼写错位）。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditHunk {
+    pub(crate) old_string: String,
+    pub(crate) new_string: String,
+    #[serde(default)]
+    pub(crate) replace_all: bool,
+}
+
+/// edit 请求体。支持单段 `old_string`/`new_string` 或批量 `edits` 数组（二选一互斥）；
+/// 匹配与行尾保真算法见 edit_match。
 #[derive(Deserialize)]
 pub(crate) struct EditRequest {
     pub(crate) id: u64,
     pub(crate) path: String,
     pub(crate) root: String,
-    pub(crate) old_string: String,
-    pub(crate) new_string: String,
     #[serde(default)]
-    pub(crate) replace_all: bool,
+    pub(crate) old_string: Option<String>,
+    #[serde(default)]
+    pub(crate) new_string: Option<String>,
+    #[serde(default)]
+    pub(crate) replace_all: Option<bool>,
+    #[serde(default)]
+    pub(crate) edits: Option<Vec<EditHunk>>,
 }
 
 /// read 与 edit 共用的 UTF-8 文本读取：先拦 NUL 二进制，再做 UTF-8 解码并识别单个前导 UTF-8 BOM。
@@ -524,14 +539,59 @@ fn build_edit_snippet(body: &str, start_line: u64, end_line: u64) -> Option<Stri
     Some(rendered.join("\n"))
 }
 
-/// edit op：old_string → new_string 精确替换。只在唯一匹配（或 replace_all）时
-/// 动手；匹配、行尾保真与失败提示见 edit_match 模块。只支持已存在的 UTF-8 文件。
+fn match_tier_rank(tier: MatchTier) -> u8 {
+    match tier {
+        MatchTier::Exact => 0,
+        MatchTier::UnicodeNormalized => 1,
+        MatchTier::TrailingWhitespace => 2,
+    }
+}
+
+/// edit op：支持单段 `old_string` → `new_string` 或批量 `edits` 数组原子替换（二选一互斥）。
+/// 匹配、行尾保真与失败提示见 edit_match 模块。只支持已存在的 UTF-8 文件。
 pub(crate) fn run_edit(request: &EditRequest) -> Value {
     let id = Some(request.id);
-    if request.old_string.is_empty() {
+    if let Some(ref edits) = request.edits {
+        if request.old_string.is_some()
+            || request.new_string.is_some()
+            || request.replace_all.is_some()
+        {
+            return error_response(
+                id,
+                "参数 edits 与顶层 old_string / new_string / replace_all 互斥，请仅选择其一",
+            );
+        }
+        if edits.is_empty() {
+            return error_response(id, "参数 edits 不能为空数组");
+        }
+        return run_edit_multi(request, edits);
+    }
+
+    let Some(ref old_string) = request.old_string else {
+        return error_response(id, "缺少必填字段 old_string（或改传 edits 数组）");
+    };
+    let Some(ref new_string) = request.new_string else {
+        return error_response(id, "缺少必填字段 new_string（或改传 edits 数组）");
+    };
+    run_edit_single(
+        request,
+        old_string,
+        new_string,
+        request.replace_all.unwrap_or(false),
+    )
+}
+
+fn run_edit_single(
+    request: &EditRequest,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Value {
+    let id = Some(request.id);
+    if old_string.is_empty() {
         return error_response(id, "old_string 不能为空；创建或覆盖整个文件请用 write");
     }
-    if request.old_string == request.new_string {
+    if old_string == new_string {
         return error_response(id, "old_string 与 new_string 相同，没有可应用的改动");
     }
     let (canonical, rel_path) = match open_within_sandbox(&request.root, &request.path, id) {
@@ -548,12 +608,11 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
     let source = file.text();
 
     // 只差 \r 的请求是在改行尾本身，按原样字节处理；其余都走 LF 视图匹配
-    let endings_only =
-        request.old_string.replace('\r', "") == request.new_string.replace('\r', "");
+    let endings_only = old_string.replace('\r', "") == new_string.replace('\r', "");
     let (matches, match_tier): (Vec<Match>, MatchTier) = if endings_only {
-        (find_occurrences(source, &request.old_string), MatchTier::Exact)
+        (find_occurrences(source, old_string), MatchTier::Exact)
     } else {
-        match_view_with_tier(source, &request.old_string)
+        match_view_with_tier(source, old_string)
     };
     let replacements = matches.len();
     if replacements == 0 {
@@ -562,12 +621,12 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
         );
         if raw_byte_len > EDIT_MISS_HINT_MAX_BYTES {
             message.push_str("\n\n文件较大已跳过近似行扫描，请用 grep 定位后重试。");
-        } else if let Some(hint) = miss_hint(source, &request.old_string, &request.new_string) {
+        } else if let Some(hint) = miss_hint(source, old_string, new_string) {
             message.push_str(&format!("\n\n{hint}"));
         }
         return error_response(id, message);
     }
-    if replacements > 1 && !request.replace_all {
+    if replacements > 1 && !replace_all {
         let shown: Vec<String> = matches
             .iter()
             .take(10)
@@ -594,9 +653,9 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
             ),
         );
     }
-    let replacement_lf = request.new_string.replace(CRLF, "\n");
+    let replacement_lf = new_string.replace(CRLF, "\n");
     let mut replaced = source.to_string();
-    let selected = if request.replace_all {
+    let selected = if replace_all {
         &matches[..]
     } else {
         &matches[..1]
@@ -605,7 +664,7 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
     let mut first_replacement_len = 0usize;
     for (idx, matched) in selected.iter().enumerate().rev() {
         let text = if endings_only {
-            request.new_string.clone()
+            new_string.to_string()
         } else {
             region_replacement(source, matched, &replacement_lf)
         };
@@ -671,6 +730,192 @@ pub(crate) fn run_edit(request: &EditRequest) -> Value {
         && let Some(snippet) = build_edit_snippet(body, start_line, end_line)
     {
         resp.insert("snippet".into(), json!(snippet));
+    }
+    Value::Object(resp)
+}
+
+fn run_edit_multi(request: &EditRequest, edits: &[EditHunk]) -> Value {
+    let id = Some(request.id);
+    for (idx, hunk) in edits.iter().enumerate() {
+        if hunk.old_string.is_empty() {
+            return error_response(
+                id,
+                format!("edits[{idx}] 的 old_string 不能为空；创建或覆盖整个文件请用 write"),
+            );
+        }
+        if hunk.old_string == hunk.new_string {
+            return error_response(
+                id,
+                format!("edits[{idx}] 的 old_string 与 new_string 相同，没有可应用的改动"),
+            );
+        }
+    }
+
+    let (canonical, rel_path) = match open_within_sandbox(&request.root, &request.path, id) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let _guard = file_lock::acquire(&canonical);
+    let file = match read_utf8_text_file(&canonical, &rel_path, "edit", id) {
+        Ok(f) => f,
+        Err(response) => return response,
+    };
+    let raw_byte_len = file.raw.len();
+    let orig_had_bom = file.had_bom;
+    let source = file.text();
+
+    struct PlannedSpan {
+        hunk_idx: usize,
+        start: usize,
+        end: usize,
+        replacement: String,
+    }
+
+    let mut planned: Vec<PlannedSpan> = Vec::new();
+    let mut worst_tier = MatchTier::Exact;
+    let mut all_endings_only = true;
+
+    for (idx, hunk) in edits.iter().enumerate() {
+        let endings_only =
+            hunk.old_string.replace('\r', "") == hunk.new_string.replace('\r', "");
+        if !endings_only {
+            all_endings_only = false;
+        }
+        let (matches, tier): (Vec<Match>, MatchTier) = if endings_only {
+            (find_occurrences(source, &hunk.old_string), MatchTier::Exact)
+        } else {
+            match_view_with_tier(source, &hunk.old_string)
+        };
+        if matches.is_empty() {
+            let mut message = format!(
+                "edits[{idx}] 在 {rel_path} 中找不到 old_string，可能是缩进或空白差异（整批编辑已取消且未修改文件）。"
+            );
+            if raw_byte_len > EDIT_MISS_HINT_MAX_BYTES {
+                message.push_str("\n\n文件较大已跳过近似行扫描，请用 grep 定位后重试。");
+            } else if let Some(hint) = miss_hint(source, &hunk.old_string, &hunk.new_string) {
+                message.push_str(&format!("\n\n{hint}"));
+            }
+            return error_response(id, message);
+        }
+        if matches.len() > 1 && !hunk.replace_all {
+            let shown: Vec<String> = matches
+                .iter()
+                .take(10)
+                .map(|m| line_number_at(source, m.start).to_string())
+                .collect();
+            let suffix = if matches.len() > 10 { " 等" } else { "" };
+            let previews: Vec<String> = matches
+                .iter()
+                .take(EDIT_MULTIMATCH_PREVIEW_LIMIT)
+                .map(|m| {
+                    let line_no = line_number_at(source, m.start);
+                    let preview = truncate_line_chars(
+                        line_slice_at(source, m.start),
+                        EDIT_MULTIMATCH_PREVIEW_CHARS,
+                    );
+                    format!("  {line_no}: {preview}")
+                })
+                .collect();
+            return error_response(
+                id,
+                format!(
+                    "edits[{idx}] 的 old_string 匹配到 {} 处（第 {} 行{suffix}），要求唯一（整批编辑已取消且未修改文件）。请补充上下文或在 edits[{idx}] 中把 replace_all 设为 true。\n\n前 {} 处匹配行预览：\n{}",
+                    matches.len(),
+                    shown.join("、"),
+                    previews.len(),
+                    previews.join("\n")
+                ),
+            );
+        }
+        if match_tier_rank(tier) > match_tier_rank(worst_tier) {
+            worst_tier = tier;
+        }
+        let replacement_lf = hunk.new_string.replace(CRLF, "\n");
+        let selected = if hunk.replace_all {
+            &matches[..]
+        } else {
+            &matches[..1]
+        };
+        for matched in selected {
+            let text = if endings_only {
+                hunk.new_string.clone()
+            } else {
+                region_replacement(source, matched, &replacement_lf)
+            };
+            planned.push(PlannedSpan {
+                hunk_idx: idx,
+                start: matched.start,
+                end: matched.end,
+                replacement: text,
+            });
+        }
+    }
+
+    planned.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.hunk_idx.cmp(&b.hunk_idx))
+    });
+    for pair in planned.windows(2) {
+        let prev = &pair[0];
+        let curr = &pair[1];
+        if prev.end > curr.start {
+            let (first_idx, second_idx) = if prev.hunk_idx <= curr.hunk_idx {
+                (prev.hunk_idx, curr.hunk_idx)
+            } else {
+                (curr.hunk_idx, prev.hunk_idx)
+            };
+            let prev_line = line_number_at(source, prev.start);
+            let curr_line = line_number_at(source, curr.start);
+            return error_response(
+                id,
+                format!(
+                    "edits[{first_idx}] 与 edits[{second_idx}] 匹配的字节区间重叠（第 {prev_line} 行与第 {curr_line} 行），整批编辑已取消且未修改文件。"
+                ),
+            );
+        }
+    }
+
+    let total_replacements = planned.len();
+    let mut replaced = source.to_string();
+    for span in planned.iter().rev() {
+        replaced.replace_range(span.start..span.end, &span.replacement);
+    }
+
+    let want_bom = orig_had_bom || replaced.starts_with('\u{FEFF}');
+    let body = replaced.trim_start_matches('\u{FEFF}');
+    let mut final_bytes =
+        Vec::with_capacity(body.len() + if want_bom { UTF8_BOM.len() } else { 0 });
+    if want_bom {
+        final_bytes.extend_from_slice(UTF8_BOM);
+    }
+    final_bytes.extend_from_slice(body.as_bytes());
+    if final_bytes.as_slice() == file.raw.as_bytes() {
+        return error_response(
+            id,
+            if all_endings_only {
+                format!("没有可应用的改动: {rel_path} 已经是这些行尾了。")
+            } else {
+                format!(
+                    "没有可应用的改动: 这次批量编辑不会改变 {rel_path} 的内容。行尾跟随原文件；要改行尾本身，请在 old_string 或 new_string 里显式写 \\r。"
+                )
+            },
+        );
+    }
+    if let Err(err) = fs::write(&canonical, &final_bytes) {
+        return error_response(id, format!("写入文件失败: {rel_path} ({err})"));
+    }
+
+    let total_lines = body.lines().count() as u64;
+    let mut resp = serde_json::Map::new();
+    resp.insert("id".into(), json!(request.id));
+    resp.insert("ok".into(), json!(true));
+    resp.insert("hunks_applied".into(), json!(edits.len()));
+    resp.insert("replacements".into(), json!(total_replacements));
+    resp.insert("total_lines".into(), json!(total_lines));
+    if worst_tier != MatchTier::Exact {
+        resp.insert("match_tier".into(), json!(worst_tier.as_str()));
     }
     Value::Object(resp)
 }

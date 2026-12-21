@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::config::{
     IngressMode, LogLevel, MAX_AUTO_ARCHIVE_IDLE_HOURS, MAX_HISTORY_RETENTION_DAYS,
-    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, normalize_log_retention_days,
-    normalize_public_url, save_config_to_path, validate_shell,
+    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, ToolAnnotationMode,
+    normalize_log_retention_days, normalize_public_url, save_config_to_path, validate_shell,
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
 
@@ -147,6 +147,7 @@ pub(super) async fn handle_status_settings_route(
             const LOCKED_REMOTE_FIELDS: &[&str] = &[
                 "commandPolicy",
                 "ingressMode",
+                "toolAnnotationMode",
                 "shell",
                 "token",
                 "remoteAdminToken",
@@ -169,6 +170,7 @@ pub(super) async fn handle_status_settings_route(
         let mut next_timeout: Option<u64> = None;
         let mut next_log_level: Option<LogLevel> = None;
         let mut next_ingress: Option<IngressMode> = None;
+        let mut next_tool_annotation_mode: Option<ToolAnnotationMode> = None;
         let mut next_tunnel_url: Option<Option<String>> = None;
         let mut next_cmd_policy: Option<CommandPolicySpec> = None;
         let mut next_history_retention_days: Option<u32> = None;
@@ -223,6 +225,18 @@ pub(super) async fn handle_status_settings_route(
             };
             match IngressMode::parse_str(s) {
                 Ok(m) => next_ingress = Some(m),
+                Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+            }
+        }
+        if let Some(v) = body_map.get("toolAnnotationMode") {
+            let Some(s) = v.as_str() else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "toolAnnotationMode 必须是字符串" }),
+                );
+            };
+            match ToolAnnotationMode::parse_str(s) {
+                Ok(m) => next_tool_annotation_mode = Some(m),
                 Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
             }
         }
@@ -308,9 +322,10 @@ pub(super) async fn handle_status_settings_route(
             || next_log_retention_days.is_some()
             || next_auto_archive_idle_hours.is_some();
 
-        {
+        let notify_tools_changed = {
             let _lock = deps.config_write_lock.lock().await;
             let mut candidate = deps.config.read().await.clone();
+            let prev_annotation_mode = candidate.tool_annotation_mode;
             if let Some(s) = next_shell {
                 candidate.shell = s;
             }
@@ -325,6 +340,9 @@ pub(super) async fn handle_status_settings_route(
             }
             if let Some(im) = next_ingress {
                 candidate.ingress_mode = im;
+            }
+            if let Some(am) = next_tool_annotation_mode {
+                candidate.tool_annotation_mode = am;
             }
             if let Some(tu) = next_tunnel_url {
                 candidate.tunnel_url = tu;
@@ -361,10 +379,15 @@ pub(super) async fn handle_status_settings_route(
                 ("shell", json!(candidate.shell)),
                 ("logLevel", json!(candidate.log_level.as_str())),
                 ("ingressMode", json!(candidate.ingress_mode.as_str())),
+                (
+                    "toolAnnotationMode",
+                    json!(candidate.tool_annotation_mode.as_str()),
+                ),
                 ("historyRetentionDays", json!(candidate.effective_history_retention_days())),
                 ("logRetentionDays", json!(candidate.effective_log_retention_days())),
                 ("autoArchiveIdleHours", json!(candidate.effective_auto_archive_idle_hours())),
             ];
+            let changed = prev_annotation_mode != candidate.tool_annotation_mode;
             {
                 let mut cfg = deps.config.write().await;
                 *cfg = candidate;
@@ -377,6 +400,11 @@ pub(super) async fn handle_status_settings_route(
                 deps.logs.add_pinned_secret(rat);
             }
             deps.logs.info("panel.settings", &log_fields);
+            changed
+        };
+
+        if notify_tools_changed {
+            deps.sessions.notify_tools_list_changed();
         }
 
         if trigger_sweep {

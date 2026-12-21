@@ -18,7 +18,7 @@ use super::command_gate::enforce_hub_command_gate;
 use super::formatting::{
     check_allowed_keys, fail_result, format_elapsed_ms, lexical_resolve_cross_os, ok_result,
     opt_bool, opt_str, opt_u64_range, req_str, resolve_access_root, resolve_execution_target,
-    unwrap_exec_response, validate_tool_path_input,
+    resolve_execution_target_required, unwrap_exec_response, validate_tool_path_input,
 };
 use super::schemas::{DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS};
 
@@ -46,10 +46,11 @@ pub(super) async fn exec_job_start(
         Err(e) => return (fail_result(e), None),
     };
 
-    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), None),
-    };
+    let resolved =
+        match resolve_execution_target_required(env.config, env.session, target_id, "target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), None),
+        };
     let tid = resolved.target_id.clone();
     let dir = lexical_resolve_cross_os(&resolved.root, cwd.as_deref().unwrap_or("."));
     let effective_root = match resolve_access_root(

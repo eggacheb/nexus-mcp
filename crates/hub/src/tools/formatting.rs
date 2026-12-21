@@ -282,10 +282,45 @@ pub(super) fn resolve_access_root(
     Ok(base_root.to_string())
 }
 
+fn format_available_targets(config: &AppConfig) -> String {
+    if config.targets.is_empty() {
+        return "当前尚未配置任何工作目标，请先在面板中添加工作目标".to_string();
+    }
+    let mut items: Vec<(&String, &crate::config::TargetConfig)> = config.targets.iter().collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    let formatted: Vec<String> = items
+        .into_iter()
+        .map(|(id, t)| match t.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(label) => format!("{id}（{label}）"),
+            None => id.clone(),
+        })
+        .collect();
+    format!("当前可用工作目标：{}", formatted.join("、"))
+}
+
 pub(super) fn resolve_execution_target(
     config: &AppConfig,
     session: &dyn SessionBindingContext,
     explicit_target_id: Option<&str>,
+) -> Result<ResolvedTarget, String> {
+    resolve_execution_target_inner(config, session, explicit_target_id, "target_id", false)
+}
+
+pub(super) fn resolve_execution_target_required(
+    config: &AppConfig,
+    session: &dyn SessionBindingContext,
+    explicit_target_id: Option<&str>,
+    param_name: &str,
+) -> Result<ResolvedTarget, String> {
+    resolve_execution_target_inner(config, session, explicit_target_id, param_name, true)
+}
+
+fn resolve_execution_target_inner(
+    config: &AppConfig,
+    session: &dyn SessionBindingContext,
+    explicit_target_id: Option<&str>,
+    param_name: &str,
+    enforce_when_targets_non_empty: bool,
 ) -> Result<ResolvedTarget, String> {
     let explicit = explicit_target_id.map(str::trim).filter(|s| !s.is_empty());
     let bound = session.get_target();
@@ -294,14 +329,9 @@ pub(super) fn resolve_execution_target(
 
     if let Some(tid) = chosen {
         let Some(target) = config.targets.get(tid) else {
-            let avail: Vec<String> = config.targets.keys().cloned().collect();
-            let avail_text = if avail.is_empty() {
-                "当前未配置任何目标（config.targets 为空）".to_string()
-            } else {
-                format!("当前可用目标：{}", avail.join("、"))
-            };
+            let avail_text = format_available_targets(config);
             return Err(format!(
-                "工作目标 \"{tid}\" 不存在。{avail_text}；请使用 target_bind 切换或清除绑定，或检查 target_id 参数。"
+                "工作目标 \"{tid}\" 不存在。{avail_text}；请使用 target_bind 切换或清除绑定，或检查 {param_name} 参数。"
             ));
         };
         return Ok(ResolvedTarget {
@@ -312,15 +342,17 @@ pub(super) fn resolve_execution_target(
         });
     }
 
-    if config.require_target_binding == Some(true) {
-        let avail: Vec<String> = config.targets.keys().cloned().collect();
-        let avail_text = if avail.is_empty() {
-            "当前尚未配置任何目标，请先在面板或 config.json 中添加目标。".to_string()
-        } else {
-            format!("当前可用目标：{}。", avail.join("、"))
-        };
+    if enforce_when_targets_non_empty && !config.targets.is_empty() {
+        let avail_text = format_available_targets(config);
         return Err(format!(
-            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 target_id。{avail_text}"
+            "缺少必填工作目标参数 `{param_name}`，且当前会话未绑定有效工作目标。请在参数中显式传入 `{param_name}`（或先调用 target_bind 绑定）。{avail_text}。"
+        ));
+    }
+
+    if config.require_target_binding == Some(true) {
+        let avail_text = format_available_targets(config);
+        return Err(format!(
+            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 `{param_name}`。{avail_text}。"
         ));
     }
 
@@ -403,7 +435,15 @@ pub(super) fn opt_u64_range(
 }
 
 fn append_recoverable_hint(err: &str) -> String {
-    if err.contains("old_string") || err.contains("不是唯一") || err.contains("未在文件中找到") {
+    if err.contains("区间重叠") {
+        format!(
+            "{err}\nHint: Merge overlapping `edits` hunks or adjust `old_string` context so each hunk targets a disjoint byte range."
+        )
+    } else if err.contains("edits[") {
+        format!(
+            "{err}\nHint: Call `read` on the target lines for the failing `edits[i]` hunk, exclude line-number prefixes, or set `replace_all: true` on that hunk if replacing multiple occurrences."
+        )
+    } else if err.contains("old_string") || err.contains("不是唯一") || err.contains("未在文件中找到") {
         format!(
             "{err}\nHint: Call `read` on the target lines first, exclude line-number prefixes, or pass `replace_all: true` if replacing multiple occurrences."
         )

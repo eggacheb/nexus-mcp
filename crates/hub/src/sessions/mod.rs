@@ -108,7 +108,6 @@ pub(super) struct RegistryInner {
     pub(super) last_persisted_at: HashMap<String, u64>,
     pub(super) restored_at: HashMap<String, u64>,
     pub(super) resumed_logged: HashSet<String>,
-    pub(super) title_hint_emitted: HashSet<String>,
 }
 
 impl RegistryInner {
@@ -191,7 +190,6 @@ impl SessionRegistry {
                 last_persisted_at,
                 restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
-                title_hint_emitted: HashSet::new(),
             }),
         }
     }
@@ -252,7 +250,6 @@ impl SessionRegistry {
                 last_persisted_at,
                 restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
-                title_hint_emitted: HashSet::new(),
             }),
         }
     }
@@ -585,47 +582,5 @@ impl SessionRegistry {
         guard.persisted.insert(trimmed.to_string(), rec.clone());
         self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
         Ok(true)
-    }
-
-    /// 活通道 B：检查并原子认领当前进程内该主会话的一次性元数据轻提示机会。
-    /// - 后台子代理绝不触发；
-    /// - 仅在 `web_chat_id` 缺失或缺少显式 `web_title`（为空或 `web_title_auto == Some(true)`）时触发；
-    /// - 进程内每会话最多返回一次 `true`（仅内存态，服务重启后允许仍缺元信息的主会话再提示一次）。
-    pub fn try_claim_title_hint(&self, sid: &str) -> bool {
-        let trimmed = sid.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let mut guard = self.lock_inner();
-        if guard.title_hint_emitted.contains(trimmed) {
-            return false;
-        }
-        let meta = if let Some(act) = guard.active.get(trimmed) {
-            &act.meta
-        } else if let Some(rec) = guard.persisted.get(trimmed) {
-            &rec.meta
-        } else {
-            return false;
-        };
-        let is_subagent = meta.is_subagent == Some(true)
-            || meta.parent_session_id.is_some()
-            || (meta.is_subagent != Some(false) && meta.agent_role.is_some());
-        if is_subagent {
-            return false;
-        }
-        let missing_chat_id = meta
-            .web_chat_id
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty());
-        let missing_explicit_title = meta
-            .web_title
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-            || meta.web_title_auto == Some(true);
-        if !missing_chat_id && !missing_explicit_title {
-            return false;
-        }
-        guard.title_hint_emitted.insert(trimmed.to_string());
-        true
     }
 }

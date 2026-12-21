@@ -8,7 +8,8 @@ use super::BuiltinToolsEnv;
 use super::formatting::{
     check_allowed_keys, display_rel_path, fail_result, format_binary_bytes,
     lexical_resolve_cross_os, ok_result, opt_bool, opt_i64, opt_str, opt_u64_range, req_str,
-    resolve_access_root, resolve_execution_target, unwrap_exec_response, validate_tool_path_input,
+    resolve_access_root, resolve_execution_target_required, unwrap_exec_response,
+    validate_tool_path_input,
 };
 use super::schemas::MAX_READ_LIMIT;
 
@@ -34,10 +35,11 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Err(e) => return (fail_result(e), None),
     };
 
-    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), None),
-    };
+    let resolved =
+        match resolve_execution_target_required(env.config, env.session, target_id, "target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), None),
+        };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
     let effective_root = match resolve_access_root(
@@ -274,10 +276,11 @@ pub(super) async fn exec_write(env: &BuiltinToolsEnv<'_>, args: &Map<String, Val
         Err(e) => return (fail_result(e), None),
     };
 
-    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), None),
-    };
+    let resolved =
+        match resolve_execution_target_required(env.config, env.session, target_id, "target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), None),
+        };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
     let effective_root = match resolve_access_root(
@@ -327,7 +330,7 @@ pub(super) async fn exec_write(env: &BuiltinToolsEnv<'_>, args: &Map<String, Val
 pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Value>) -> (Value, Option<String>) {
     if let Err(e) = check_allowed_keys(
         args,
-        &["path", "old_string", "new_string", "replace_all", "target_id"],
+        &["path", "old_string", "new_string", "replace_all", "edits", "target_id"],
     ) {
         return (fail_result(e), None);
     }
@@ -335,27 +338,85 @@ pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Ok(s) => s,
         Err(e) => return (fail_result(e), None),
     };
-    let old_string = match req_str(args, "old_string") {
-        Ok(s) => s,
-        Err(e) => return (fail_result(e), None),
-    };
-    let new_string = match req_str(args, "new_string") {
-        Ok(s) => s,
-        Err(e) => return (fail_result(e), None),
-    };
-    let replace_all = match opt_bool(args, "replace_all") {
-        Ok(v) => v.unwrap_or(false),
-        Err(e) => return (fail_result(e), None),
-    };
     let target_id = match opt_str(args, "target_id") {
         Ok(v) => v,
         Err(e) => return (fail_result(e), None),
     };
 
-    let resolved = match resolve_execution_target(env.config, env.session, target_id) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), None),
+    // 按顶层键存在性（含显式 null）严格判定单段/多段二选一互斥，防止 serde 将 null 折叠为 None 绕过校验
+    let has_edits = args.contains_key("edits");
+    let has_single = args.contains_key("old_string")
+        || args.contains_key("new_string")
+        || args.contains_key("replace_all");
+    if has_edits && has_single {
+        return (
+            fail_result("参数 edits 与顶层 old_string / new_string / replace_all 互斥，请仅选择其一"),
+            None,
+        );
+    }
+
+    let exec_payload_extra = if has_edits {
+        let Some(arr) = args.get("edits").and_then(Value::as_array) else {
+            return (fail_result("参数 edits 必须是非空数组（不能为 null 或非数组）"), None);
+        };
+        if arr.is_empty() {
+            return (fail_result("参数 edits 不能为空数组"), None);
+        }
+        let mut validated = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return (
+                    fail_result(format!("edits[{i}] 必须是包含 old_string 与 new_string 的对象")),
+                    None,
+                );
+            };
+            if let Err(e) = check_allowed_keys(obj, &["old_string", "new_string", "replace_all"]) {
+                return (fail_result(format!("edits[{i}] {e}")), None);
+            }
+            let Some(old_s) = obj.get("old_string").and_then(Value::as_str) else {
+                return (fail_result(format!("edits[{i}] 缺少字符串字段 old_string")), None);
+            };
+            let Some(new_s) = obj.get("new_string").and_then(Value::as_str) else {
+                return (fail_result(format!("edits[{i}] 缺少字符串字段 new_string")), None);
+            };
+            let replace_all = match obj.get("replace_all") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return (
+                        fail_result(format!("edits[{i}].replace_all 必须是布尔值（不能为 null 或其他类型）")),
+                        None,
+                    );
+                }
+            };
+            validated.push(json!({
+                "old_string": old_s,
+                "new_string": new_s,
+                "replace_all": replace_all,
+            }));
+        }
+        Ok(Value::Array(validated))
+    } else {
+        let old_string = match req_str(args, "old_string") {
+            Ok(s) => s,
+            Err(e) => return (fail_result(e), None),
+        };
+        let new_string = match req_str(args, "new_string") {
+            Ok(s) => s,
+            Err(e) => return (fail_result(e), None),
+        };
+        let replace_all = match opt_bool(args, "replace_all") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (fail_result(e), None),
+        };
+        Err((old_string.to_string(), new_string.to_string(), replace_all))
     };
+
+    let resolved =
+        match resolve_execution_target_required(env.config, env.session, target_id, "target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), None),
+        };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
     let effective_root = match resolve_access_root(
@@ -369,32 +430,51 @@ pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Err(e) => return (fail_result(e), tid),
     };
 
+    let exec_req = match exec_payload_extra {
+        Ok(edits_val) => json!({
+            "op": "edit",
+            "root": effective_root,
+            "path": abs_target,
+            "edits": edits_val,
+        }),
+        Err((old_string, new_string, replace_all)) => json!({
+            "op": "edit",
+            "root": effective_root,
+            "path": abs_target,
+            "old_string": old_string,
+            "new_string": new_string,
+            "replace_all": replace_all,
+        }),
+    };
+
     let resp = match unwrap_exec_response(
         env.router
-            .exec(
-                &resolved.node_id,
-                json!({
-                    "op": "edit",
-                    "root": effective_root,
-                    "path": abs_target,
-                    "old_string": old_string,
-                    "new_string": new_string,
-                    "replace_all": replace_all,
-                }),
-                Duration::from_secs(60),
-            )
+            .exec(&resolved.node_id, exec_req, Duration::from_secs(60))
             .await,
     ) {
         Ok(v) => v,
         Err(e) => return (fail_result(e), tid),
     };
 
-    let start_line = resp.get("start_line").and_then(Value::as_u64).unwrap_or(0);
-    let end_line = resp.get("end_line").and_then(Value::as_u64).unwrap_or(0);
     let total_lines = resp.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
     let replacements = resp.get("replacements").and_then(Value::as_u64).unwrap_or(1);
     let match_tier = resp.get("match_tier").and_then(Value::as_str).unwrap_or("");
+    let tier_note = match match_tier {
+        "unicode_normalized" => "，经 Unicode 归一化匹配",
+        "trailing_whitespace" => "，经行尾空白容忍匹配",
+        _ => "",
+    };
+    let rel = display_rel_path(&resolved.root, &abs_target);
 
+    if let Some(hunks_applied) = resp.get("hunks_applied").and_then(Value::as_u64) {
+        let header = format!(
+            "已编辑 {rel}（应用 {hunks_applied} 段，共替换 {replacements} 处，共 {total_lines} 行{tier_note}）"
+        );
+        return (ok_result(header), tid);
+    }
+
+    let start_line = resp.get("start_line").and_then(Value::as_u64).unwrap_or(0);
+    let end_line = resp.get("end_line").and_then(Value::as_u64).unwrap_or(0);
     let where_str = if start_line == 0 {
         "文件已清空".to_string()
     } else if start_line == end_line {
@@ -402,17 +482,11 @@ pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     } else {
         format!("第 {start_line}-{end_line} 行")
     };
-    let tier_note = match match_tier {
-        "unicode_normalized" => "，经 Unicode 归一化匹配",
-        "trailing_whitespace" => "，经行尾空白容忍匹配",
-        _ => "",
-    };
     let detail = if replacements == 1 {
         format!("{where_str}，共 {total_lines} 行{tier_note}")
     } else {
         format!("替换 {replacements} 处，首处{where_str}，共 {total_lines} 行{tier_note}")
     };
-    let rel = display_rel_path(&resolved.root, &abs_target);
     let header = format!("已编辑 {rel}（{detail}）");
     let text = if replacements == 1
         && let Some(snip) = resp.get("snippet").and_then(Value::as_str).filter(|s| !s.is_empty())

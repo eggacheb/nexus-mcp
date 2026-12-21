@@ -6,7 +6,7 @@ use super::BuiltinToolsEnv;
 use super::formatting::{
     check_allowed_keys, display_rel_path, fail_result, format_binary_bytes,
     lexical_resolve_cross_os, ok_result, opt_bool, opt_str, req_str, resolve_access_root,
-    resolve_execution_target, validate_tool_path_input,
+    resolve_execution_target_required, validate_tool_path_input,
 };
 
 pub(super) async fn exec_file_transfer(
@@ -46,14 +46,16 @@ pub(super) async fn exec_file_transfer(
         Err(e) => return (fail_result(e), None),
     };
 
-    let src_resolved = match resolve_execution_target(env.config, env.session, src_tid) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), None),
-    };
-    let dst_resolved = match resolve_execution_target(env.config, env.session, dst_tid) {
-        Ok(r) => r,
-        Err(e) => return (fail_result(e), src_resolved.target_id),
-    };
+    let src_resolved =
+        match resolve_execution_target_required(env.config, env.session, src_tid, "src_target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), None),
+        };
+    let dst_resolved =
+        match resolve_execution_target_required(env.config, env.session, dst_tid, "dst_target_id") {
+            Ok(r) => r,
+            Err(e) => return (fail_result(e), src_resolved.target_id),
+        };
 
     let src_abs = lexical_resolve_cross_os(&src_resolved.root, &src_path_raw);
     let dst_abs = lexical_resolve_cross_os(&dst_resolved.root, &dst_path_raw);

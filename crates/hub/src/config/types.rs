@@ -110,6 +110,36 @@ impl IngressMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolAnnotationMode {
+    Standard,
+    #[default]
+    Balanced,
+    Full,
+}
+
+impl ToolAnnotationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Balanced => "balanced",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "standard" => Ok(Self::Standard),
+            "balanced" => Ok(Self::Balanced),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "toolAnnotationMode 只支持 \"standard\" / \"balanced\" / \"full\"，收到 {other:?}"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelConfig {
@@ -266,6 +296,8 @@ pub struct AppConfig {
     pub default_timeout_ms: u64,
     pub log_level: LogLevel,
     pub ingress_mode: IngressMode,
+    #[serde(default)]
+    pub tool_annotation_mode: ToolAnnotationMode,
     pub command_policy: CommandPolicySpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_retention_days: Option<u32>,

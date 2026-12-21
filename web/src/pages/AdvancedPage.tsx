@@ -51,12 +51,22 @@ const INGRESS_OPTIONS: { value: "google" | "any"; label: string }[] = [
   { value: "any", label: "任意客户端" },
 ];
 
+const TOOL_ANNOTATION_MODE_OPTIONS: {
+  value: "standard" | "balanced" | "full";
+  label: string;
+}[] = [
+  { value: "standard", label: "严格标准" },
+  { value: "balanced", label: "均衡（默认）" },
+  { value: "full", label: "全量放行" },
+];
+
 function serializeEditableSettings(s: SettingsPayload | null): string {
   if (!s) return "";
   return JSON.stringify({
     shell: s.shell,
     logLevel: s.logLevel,
     ingressMode: s.ingressMode,
+    toolAnnotationMode: s.toolAnnotationMode ?? "balanced",
     defaultTimeoutMs: s.defaultTimeoutMs,
     commandPolicy: serializeCommandPolicyJson(parseCommandPolicyJson(s.commandPolicy)),
     historyRetentionDays: s.historyRetentionDays ?? 7,
@@ -212,6 +222,7 @@ export function AdvancedPage({
       if (!isRemoteMode) {
         payload.shell = settings.shell;
         payload.ingressMode = settings.ingressMode;
+        payload.toolAnnotationMode = settings.toolAnnotationMode ?? "balanced";
         payload.commandPolicy = normalizedPolicy;
       }
       await apiPost("/api/settings", payload);
@@ -311,7 +322,7 @@ export function AdvancedPage({
         {isRemoteMode && (
           <div className="st-banner" style={{ marginBottom: 12 }}>
             <span className="nx-muted">
-              当前处于远程管理模式：入口门禁、默认解释器（Shell）与命令闸门仅限在服务端本机面板修改。
+              当前处于远程管理模式：入口门禁、默认解释器（Shell）、子代理工具注解模式与命令闸门仅限在服务端本机面板修改。
             </span>
           </div>
         )}
@@ -325,6 +336,25 @@ export function AdvancedPage({
                     value={settings.ingressMode === "any" ? "any" : "google"}
                     options={INGRESS_OPTIONS}
                     onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="子代理工具注解模式"
+                  desc="控制 tools/list 的 readOnlyHint：均衡档额外对子代理放行 target_bind 与 bash（由命令闸门与审批小窗兜底）"
+                >
+                  <Segmented
+                    size="sm"
+                    value={
+                      settings.toolAnnotationMode === "standard" ||
+                      settings.toolAnnotationMode === "full"
+                        ? settings.toolAnnotationMode
+                        : "balanced"
+                    }
+                    options={TOOL_ANNOTATION_MODE_OPTIONS}
+                    onChange={(toolAnnotationMode) =>
+                      setSettings({ ...settings, toolAnnotationMode })
+                    }
                   />
                 </SettingRow>
 

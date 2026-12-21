@@ -1271,6 +1271,7 @@ mod tests {
             default_timeout_ms: 5000,
             log_level: crate::config::LogLevel::Warn,
             ingress_mode: crate::config::IngressMode::Any,
+            tool_annotation_mode: crate::config::ToolAnnotationMode::Balanced,
             command_policy: nexus_executor::CommandPolicySpec::default(),
             history_retention_days: Some(7),
             log_retention_days: Some(7),

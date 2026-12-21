@@ -139,3 +139,57 @@ fn normalize_public_url_accepts_bare_domain_and_rejects_bad_schemes() {
     assert!(normalize_public_url(Some("mcp.example\n.com")).is_err());
     assert!(normalize_public_url(Some("mcp.example.com\x07")).is_err());
 }
+
+#[test]
+fn ticket03_tool_annotation_mode_defaults_and_rejects_invalid_values() {
+    use super::{ToolAnnotationMode, save_config_to_path};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-hub-cfg-ann-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.json");
+
+    // 1. 缺省或显式 null 默认 Balanced
+    let root_str = dir.to_string_lossy().replace('\\', "/");
+    fs::write(
+        &file,
+        format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788 }}"#),
+    )
+    .unwrap();
+    let cfg_default = load_config_from_path(&file).unwrap();
+    assert_eq!(cfg_default.tool_annotation_mode, ToolAnnotationMode::Balanced);
+
+    fs::write(
+        &file,
+        format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788, "toolAnnotationMode": null }}"#),
+    )
+    .unwrap();
+    let cfg_null = load_config_from_path(&file).unwrap();
+    assert_eq!(cfg_null.tool_annotation_mode, ToolAnnotationMode::Balanced);
+
+    // 2. 合法三档可解析且持久化往返一致
+    let mut cfg_full = cfg_default;
+    cfg_full.tool_annotation_mode = ToolAnnotationMode::Full;
+    save_config_to_path(&file, &cfg_full).unwrap();
+    let reloaded = load_config_from_path(&file).unwrap();
+    assert_eq!(reloaded.tool_annotation_mode, ToolAnnotationMode::Full);
+
+    // 3. 非法枚举值或非字符串返回 Err 拒绝启动
+    for raw in [
+        format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788, "toolAnnotationMode": "unsafe" }}"#),
+        format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788, "toolAnnotationMode": 123 }}"#),
+    ] {
+        fs::write(&file, raw).unwrap();
+        let err = load_config_from_path(&file).unwrap_err();
+        assert!(
+            err.contains("toolAnnotationMode"),
+            "非法 toolAnnotationMode 应报错: {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

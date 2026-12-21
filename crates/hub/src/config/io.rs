@@ -219,6 +219,10 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
     map.insert("logLevel".into(), json!(config.log_level.as_str()));
     map.insert("ingressMode".into(), json!(config.ingress_mode.as_str()));
     map.insert(
+        "toolAnnotationMode".into(),
+        json!(config.tool_annotation_mode.as_str()),
+    );
+    map.insert(
         "commandPolicy".into(),
         serde_json::to_value(&config.command_policy).unwrap_or_else(|_| json!({})),
     );

@@ -300,16 +300,20 @@ impl PanelServiceControl for ServiceController {
                 media_cfg.resolved_max_image_bytes(),
                 media_cfg.resolved_max_total_bytes(),
             );
-            {
+            let builtin_schema_changed = {
                 let mut cfg = self.http_state.config.write().await;
+                let changed = cfg.targets.is_empty() != loaded.targets.is_empty()
+                    || cfg.tool_annotation_mode != loaded.tool_annotation_mode;
                 *cfg = loaded.clone();
-            }
+                changed
+            };
             if new_port != 0 && new_port != old_port && self.is_mcp_running() {
                 self.stop_mcp_inner().await?;
                 self.mcp_port.store(new_port, Ordering::Relaxed);
                 self.bind_and_spawn_mcp().await?;
             }
-            if self.http_state.upstreams.refresh_tools(&loaded, None).await {
+            let upstreams_changed = self.http_state.upstreams.refresh_tools(&loaded, None).await;
+            if upstreams_changed || builtin_schema_changed {
                 self.http_state.sessions.notify_tools_list_changed();
             }
             Ok(loaded_panel_port)

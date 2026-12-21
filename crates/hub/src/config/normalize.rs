@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use super::io::resolve_data_dir_from_config;
 use super::shell::validate_shell;
 use super::types::{
-    AppConfig, IngressMode, LogLevel, NodeConfig, TargetConfig, TunnelConfig, TunnelMode,
-    UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
+    AppConfig, IngressMode, LogLevel, NodeConfig, TargetConfig, ToolAnnotationMode, TunnelConfig,
+    TunnelMode, UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 7;
@@ -385,6 +385,12 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(other) => return Err(format!("config.json 的 ingressMode 非法: {other}")),
     };
 
+    let tool_annotation_mode = match raw.get("toolAnnotationMode") {
+        None | Some(Value::Null) => ToolAnnotationMode::Balanced,
+        Some(Value::String(s)) => ToolAnnotationMode::parse_str(s)?,
+        Some(other) => return Err(format!("config.json 的 toolAnnotationMode 非法: {other}")),
+    };
+
     let mut command_policy: CommandPolicySpec = match raw.get("commandPolicy") {
         None | Some(Value::Null) => CommandPolicySpec::default(),
         Some(v) => serde_json::from_value(v.clone())
@@ -590,6 +596,7 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         default_timeout_ms,
         log_level,
         ingress_mode,
+        tool_annotation_mode,
         command_policy,
         history_retention_days,
         log_retention_days,

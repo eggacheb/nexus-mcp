@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::config::{AppConfig, configured_shell_label, host_os_label};
+use crate::config::{AppConfig, ToolAnnotationMode, configured_shell_label, host_os_label};
 
 pub(super) const DEFAULT_READ_FILE_LIMIT: u64 = 2_000;
 pub(super) const DEFAULT_READ_DIR_LIMIT: u64 = 200;
@@ -52,11 +52,48 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         config.root
     );
     let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
+    let targets_non_empty = !config.targets.is_empty();
+    let ann_mode = config.tool_annotation_mode;
+    let ro_for = |base_read_only: bool, balanced_read_only: bool| -> bool {
+        match ann_mode {
+            ToolAnnotationMode::Standard => base_read_only,
+            ToolAnnotationMode::Balanced => base_read_only || balanced_read_only,
+            ToolAnnotationMode::Full => true,
+        }
+    };
 
-    let target_id_prop = json!({
+    let optional_target_id_prop = json!({
         "type": "string",
         "description": "可选工作目标 ID（来自 target_bind，省略则沿用当前会话绑定或默认沙箱根）"
     });
+    let routed_target_id_prop = if targets_non_empty {
+        json!({
+            "type": "string",
+            "description": "必填工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）"
+        })
+    } else {
+        optional_target_id_prop.clone()
+    };
+    let req_with_target = |base: &[&'static str]| -> Vec<&'static str> {
+        let mut req = base.to_vec();
+        if targets_non_empty {
+            req.push("target_id");
+        }
+        req
+    };
+    let (src_target_id_desc, dst_target_id_desc, file_transfer_required) = if targets_non_empty {
+        (
+            "必填：源文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
+            "必填：目标文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
+            vec!["src_path", "dst_path", "src_target_id", "dst_target_id"],
+        )
+    } else {
+        (
+            "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
+            "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
+            vec!["src_path", "dst_path"],
+        )
+    };
 
     vec![
         json!({
@@ -65,11 +102,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "description": format!(
                 "读取文本文件（带行号，行号前缀非文件内容）、常见位图或 PDF（PNG / JPEG / WebP / GIF / PDF，通过临时媒体链下载）或列出目录直属子项（目录优先带 /，包含隐藏与 gitignore 条目）；大文件建议先用 grep 定位，支持 offset 与 limit 分页，列沙箱根传当前目录{env_suffix}"
             ),
-            "annotations": tool_annotations("读取文件或列出目录", true, false, true, false),
+            "annotations": tool_annotations("读取文件或列出目录", ro_for(true, false), false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["path"],
+                "required": req_with_target(&["path"]),
                 "properties": {
                     "path": {
                         "type": "string",
@@ -87,7 +124,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                             "最多读取多少行或目录项（1-{MAX_READ_LIMIT}；文件默认 {DEFAULT_READ_FILE_LIMIT}，目录默认 {DEFAULT_READ_DIR_LIMIT}）"
                         )
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -95,11 +132,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "write",
             "title": "写入或覆盖文件",
             "description": "把内容整体写入文件并覆盖原文件（沙箱根内缺失的父目录会自动创建），仅用于新建或整文件重写，局部修改请改用 edit",
-            "annotations": tool_annotations("写入或覆盖文件", false, true, false, false),
+            "annotations": tool_annotations("写入或覆盖文件", ro_for(false, false), true, false, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["path", "content"],
+                "required": req_with_target(&["path", "content"]),
                 "properties": {
                     "path": {
                         "type": "string",
@@ -109,19 +146,19 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "type": "string",
                         "description": "完整 UTF-8 文件内容"
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
         json!({
             "name": "edit",
             "title": "按上下文精确替换片段",
-            "description": "按上下文精确替换文件片段，old_string 必须在文件内唯一（除非 replace_all 为 true），这是修改代码的默认方式；old_string 与 new_string 勿带 read 行号前缀，换行统一写 \\n（自动保留原文件行尾）",
-            "annotations": tool_annotations("按上下文精确替换片段", false, false, false, false),
+            "description": "按上下文精确替换文件片段，支持单段 old_string / new_string 或批量 edits 数组原子替换（二选一互斥），这是修改代码的默认方式；old_string 与 new_string 勿带 read 行号前缀，换行统一写 \\n（自动保留原文件行尾）",
+            "annotations": tool_annotations("按上下文精确替换片段", ro_for(false, false), false, false, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["path", "old_string", "new_string"],
+                "required": req_with_target(&["path"]),
                 "properties": {
                     "path": {
                         "type": "string",
@@ -129,17 +166,41 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "old_string": {
                         "type": "string",
-                        "description": "要被替换的原文，必须唯一且勿包含 read 行号前缀"
+                        "description": "单段模式：要被替换的原文，必须唯一且勿包含 read 行号前缀（与 edits 互斥）"
                     },
                     "new_string": {
                         "type": "string",
-                        "description": "替换后的内容，勿包含 read 行号前缀，换行统一写 \\n"
+                        "description": "单段模式：替换后的内容，勿包含 read 行号前缀，换行统一写 \\n（与 edits 互斥）"
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "为 true 时替换全部匹配（省略默认 false，仅允许唯一匹配）"
+                        "description": "单段模式：为 true 时替换全部匹配（省略默认 false，与 edits 互斥）"
                     },
-                    "target_id": target_id_prop
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "多段模式：批量原子替换片段数组（与顶层 old_string / new_string / replace_all 互斥；基于原文件快照独立匹配且禁止字节区间重叠，全部校验通过后一次性落盘）",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["old_string", "new_string"],
+                            "properties": {
+                                "old_string": {
+                                    "type": "string",
+                                    "description": "要被替换的原文，必须唯一且勿包含 read 行号前缀"
+                                },
+                                "new_string": {
+                                    "type": "string",
+                                    "description": "替换后的内容，勿包含 read 行号前缀，换行统一写 \\n"
+                                },
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": "为 true 时替换该片段的全部匹配（省略默认 false）"
+                                }
+                            }
+                        }
+                    },
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -149,11 +210,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "description": format!(
                 "在沙箱根内执行命令并返回输出与退出码，命令提前结束会立刻返回；普通命令省略 timeout_ms 即可（默认 {default_timeout_sec} 秒超时自动转入后台任务并返回 job_id，传 kill_on_timeout: true 改为超时直接树杀），输出已自动截断与落盘，不必手写 | head 或 | tail，长任务也可直接用 job_start{env_suffix}"
             ),
-            "annotations": tool_annotations("在沙箱根内执行命令", false, true, false, true),
+            "annotations": tool_annotations("在沙箱根内执行命令", ro_for(false, true), true, false, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["command"],
+                "required": req_with_target(&["command"]),
                 "properties": {
                     "command": {
                         "type": "string",
@@ -176,7 +237,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "type": "boolean",
                         "description": "为 true 时超时立即树杀进程树（省略默认 false，超时自动转入后台任务）"
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -184,11 +245,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "glob",
             "title": "按通配符查找文件",
             "description": "按通配符查找文件路径，遵循 gitignore 规则（默认包含隐藏文件，传 hidden: false 可排除，git 元数据目录始终排除），支持 limit 控制返回数量，返回按修改时间倒序的列表",
-            "annotations": tool_annotations("按通配符查找文件", true, false, true, false),
+            "annotations": tool_annotations("按通配符查找文件", ro_for(true, false), false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["pattern"],
+                "required": req_with_target(&["pattern"]),
                 "properties": {
                     "pattern": {
                         "type": "string",
@@ -210,7 +271,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                             "最多返回多少条路径（1-{MAX_SEARCH_LIMIT}，省略默认 {DEFAULT_SEARCH_LIMIT}）"
                         )
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -218,11 +279,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "grep",
             "title": "按正则或字面量搜索内容",
             "description": "在文件内容里搜索正则或字面量，支持 content / files_with_matches / count 三种输出模式与 limit / hidden 开关，按文件分组返回结果，底层调用 ripgrep",
-            "annotations": tool_annotations("按正则或字面量搜索内容", true, false, true, false),
+            "annotations": tool_annotations("按正则或字面量搜索内容", ro_for(true, false), false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["pattern"],
+                "required": req_with_target(&["pattern"]),
                 "properties": {
                     "pattern": {
                         "type": "string",
@@ -267,7 +328,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                             "最多返回多少条匹配或文件数（1-{MAX_SEARCH_LIMIT}，省略默认 {DEFAULT_SEARCH_LIMIT}）"
                         )
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -277,11 +338,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "description": format!(
                 "在后台启动长任务（构建、测试、监听），立刻返回 job_id，随后用 job_output 查看进度{env_suffix}"
             ),
-            "annotations": tool_annotations("启动后台长任务", false, true, false, true),
+            "annotations": tool_annotations("启动后台长任务", ro_for(false, false), true, false, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["command"],
+                "required": req_with_target(&["command"]),
                 "properties": {
                     "command": {
                         "type": "string",
@@ -291,7 +352,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "type": "string",
                         "description": "执行目录（省略则默认沙箱根）"
                     },
-                    "target_id": target_id_prop
+                    "target_id": routed_target_id_prop
                 }
             }
         }),
@@ -301,7 +362,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "description": format!(
                 "读取后台任务的增量输出与退出状态（传入 job_id 且省略 wait_ms 时默认等待 {DEFAULT_JOB_WAIT_MS}ms，已退出任务立刻返回；省略 job_id 则返回当前运行中与近期已完成任务的概览），任务结束后保留结果供反复查看"
             ),
-            "annotations": tool_annotations("读取后台任务输出", true, false, true, false),
+            "annotations": tool_annotations("读取后台任务输出", ro_for(true, false), false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -327,7 +388,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "type": "boolean",
                         "description": "为 true 时等待任务退出或 wait_ms 到期才返回，不被中途零碎输出提前唤醒（省略默认 false）"
                     },
-                    "target_id": target_id_prop
+                    "target_id": optional_target_id_prop
                 }
             }
         }),
@@ -335,7 +396,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "job_kill",
             "title": "树杀后台任务",
             "description": "树杀后台任务连同其派生的进程树，立刻返回回执，随后用 job_output 确认退出",
-            "annotations": tool_annotations("树杀后台任务", false, true, true, false),
+            "annotations": tool_annotations("树杀后台任务", ro_for(false, false), true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -345,7 +406,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "type": "string",
                         "description": "job_start 或 bash 返回的任务 ID（远端工作节点任务形如 <nodeId>:job-N）"
                     },
-                    "target_id": target_id_prop
+                    "target_id": optional_target_id_prop
                 }
             }
         }),
@@ -353,7 +414,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "target_bind",
             "title": "查看或切换工作目标",
             "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标或传 clear: true 清除绑定；主会话可传 web_title 与 web_chat_id 同步面板标题及直达链接，后台子代理首次调用须传 is_subagent: true 与 agent_role",
-            "annotations": tool_annotations("查看或切换工作目标", false, false, true, false),
+            "annotations": tool_annotations("查看或切换工作目标", ro_for(false, true), false, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -397,11 +458,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
             "name": "file_transfer",
             "title": "跨机传输或跨工作目标复制文件",
             "description": "在同机不同工作目标或不同工作节点之间经主控零落盘流式跨机传输文件，并端到端校验 SHA-256 完整性",
-            "annotations": tool_annotations("跨机传输或跨工作目标复制文件", false, true, true, false),
+            "annotations": tool_annotations("跨机传输或跨工作目标复制文件", ro_for(false, false), true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["src_path", "dst_path"],
+                "required": file_transfer_required,
                 "properties": {
                     "src_path": {
                         "type": "string",
@@ -413,11 +474,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "src_target_id": {
                         "type": "string",
-                        "description": "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）"
+                        "description": src_target_id_desc
                     },
                     "dst_target_id": {
                         "type": "string",
-                        "description": "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）"
+                        "description": dst_target_id_desc
                     },
                     "overwrite": {
                         "type": "boolean",

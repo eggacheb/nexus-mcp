@@ -308,6 +308,7 @@ export interface SettingsPayload {
   defaultTimeoutMs: number;
   logLevel: string;
   ingressMode: string;
+  toolAnnotationMode?: "standard" | "balanced" | "full" | string;
   tunnelUrl: string;
   commandPolicy: string;
   historyRetentionDays?: number;

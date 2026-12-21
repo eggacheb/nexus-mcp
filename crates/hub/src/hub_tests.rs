@@ -1059,6 +1059,7 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         ("POST", "/api/nodes/fake-node/update", json!({ "restricted": false })),
         ("POST", "/api/settings", json!({ "shell": "auto" })),
         ("POST", "/api/settings", json!({ "ingressMode": "any" })),
+        ("POST", "/api/settings", json!({ "toolAnnotationMode": "full" })),
         ("POST", "/api/settings", json!({ "commandPolicy": { "allow": [], "deny": [], "onUnmatched": "allow" } })),
         ("POST", "/api/settings", json!({ "token": "hijack" })),
         ("POST", "/api/settings", json!({ "remoteAdminToken": "hijack_remote_token_12345" })),
@@ -2076,6 +2077,833 @@ async fn upstreams_panel_api_enforces_adr0017_validation_and_empty_prefix() {
         .find(|u| u["id"] == "no_pref")
         .unwrap();
     assert_eq!(del_item["headerKeys"], json!([]));
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_approval_across_sessions()
+{
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket01-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+    std::fs::write(root.join("a.tmp"), "a").unwrap();
+    std::fs::write(root.join("b.tmp"), "b").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let cfg_path = tmp.join("config.json");
+    let token = "ticket01_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL_TEST}{}", hub.panel_port().unwrap());
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_session = |client: reqwest::Client, mcp_url: String, token: String| async move {
+        let resp = client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "gemini", "version": "1.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("应返回 Mcp-Session-Id")
+            .to_string()
+    };
+
+    // 1. 新会话不设 web_title/web_chat_id，调用 read 成功结果绝不包含尾部 [提示]
+    let sid_a = init_session(client.clone(), mcp_url.clone(), token.to_string()).await;
+    let read_resp: Value = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid_a)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "hello.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let read_text = read_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("read 返回文本");
+    assert!(read_text.contains("hello world"));
+    assert!(
+        !read_text.contains("[提示]"),
+        "工具成功返回绝不应再注入尾部 [提示]: {read_text}"
+    );
+
+    // 2. 会话 A 执行命中高危规则的 rm a.tmp，在审批小窗批准 allow_session
+    let client_a = client.clone();
+    let mcp_url_a = mcp_url.clone();
+    let sid_a_call = sid_a.clone();
+    let call_a = tokio::spawn(async move {
+        client_a
+            .post(&mcp_url_a)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &sid_a_call)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "bash", "arguments": { "command": "rm a.tmp" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    let mut pending_id = None;
+    for _ in 0..80 {
+        let snap: Value = client
+            .get(format!("{panel_base}/api/approvals"))
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(id) = snap["pending"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["id"].as_str())
+        {
+            pending_id = Some(id.to_string());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pending_id = pending_id.expect("会话 A 的 rm 命令应进入审批队列");
+    let decide_resp = client
+        .post(format!("{panel_base}/api/approvals/{pending_id}/decide"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "decision": "allow_session" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decide_resp.status(), 200);
+
+    let res_a = call_a.await.unwrap();
+    assert_ne!(
+        res_a["result"]["isError"].as_bool(),
+        Some(true),
+        "会话 A 批准后 rm a.tmp 应执行成功: {res_a}"
+    );
+    assert!(!root.join("a.tmp").exists());
+
+    // 3. 切换全新 Mcp-Session-Id（会话 B）在同节点同目录执行 rm b.tmp，应直接复用 30 分钟放行缓存不挂起
+    let sid_b = init_session(client.clone(), mcp_url.clone(), token.to_string()).await;
+    assert_ne!(sid_a, sid_b);
+    let res_b: Value = tokio::time::timeout(Duration::from_secs(5), async {
+        client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &sid_b)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "bash", "arguments": { "command": "rm b.tmp" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("会话 B 复用工作区级放行缓存不应二次挂起审批小窗");
+    assert_ne!(
+        res_b["result"]["isError"].as_bool(),
+        Some(true),
+        "会话 B 复用放行缓存后 rm b.tmp 应成功: {res_b}"
+    );
+    assert!(!root.join("b.tmp").exists());
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket02_non_empty_targets_enforces_required_target_id_and_allows_bound_session() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket02-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("default-root");
+    let repo_a = tmp.join("repo-a");
+    let repo_b = tmp.join("repo-b");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::write(repo_a.join("a.txt"), "from repo a\n").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let cfg_path = tmp.join("config.json");
+    let token = "ticket02_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "requireTargetBinding": false,
+            "targets": {
+                "prj_alpha": {
+                    "id": "prj_alpha",
+                    "nodeId": "local",
+                    "path": repo_a.to_string_lossy().replace('\\', "/"),
+                    "label": "前端仓库"
+                },
+                "prj_beta": {
+                    "id": "prj_beta",
+                    "nodeId": "local",
+                    "path": repo_b.to_string_lossy().replace('\\', "/"),
+                    "label": "后端仓库"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_mcp = |id: u64, method: &str, params: Value, sid: &str| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.to_string();
+        let method = method.to_string();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. tools/list 动态把 target_id / src_target_id / dst_target_id 标为 required（job_output / job_kill 豁免）
+    let list_res = call_mcp(2, "tools/list", json!({}), &sid).await;
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    let read_req = tools
+        .iter()
+        .find(|t| t["name"] == "read")
+        .unwrap()["inputSchema"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(read_req.iter().any(|v| v == "target_id"));
+    let job_out_req = tools
+        .iter()
+        .find(|t| t["name"] == "job_output")
+        .unwrap()["inputSchema"]
+        .get("required");
+    assert!(job_out_req.is_none());
+
+    // 2. 即使 requireTargetBinding == false，漏传 target_id 且未绑定也无条件拒绝并附带可用列表及标签
+    let miss_read = call_mcp(
+        3,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "a.txt" } }),
+        &sid,
+    )
+    .await;
+    assert_eq!(miss_read["result"]["isError"].as_bool(), Some(true));
+    let miss_txt = miss_read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        miss_txt.contains("target_id")
+            && miss_txt.contains("prj_alpha（前端仓库）")
+            && miss_txt.contains("prj_beta（后端仓库）"),
+        "缺参报错应包含字段名与全部可用工作目标及标签: {miss_txt}"
+    );
+
+    // 3. file_transfer 单边漏传分别明确报 src_target_id / dst_target_id
+    let miss_src = call_mcp(
+        4,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "a.txt",
+                "dst_path": "copied.txt",
+                "dst_target_id": "prj_beta"
+            }
+        }),
+        &sid,
+    )
+    .await;
+    assert_eq!(miss_src["result"]["isError"].as_bool(), Some(true));
+    let miss_src_txt = miss_src["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(miss_src_txt.contains("src_target_id") && miss_src_txt.contains("prj_alpha"));
+
+    let miss_dst = call_mcp(
+        5,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "a.txt",
+                "dst_path": "copied.txt",
+                "src_target_id": "prj_alpha"
+            }
+        }),
+        &sid,
+    )
+    .await;
+    assert_eq!(miss_dst["result"]["isError"].as_bool(), Some(true));
+    let miss_dst_txt = miss_dst["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(miss_dst_txt.contains("dst_target_id") && miss_dst_txt.contains("prj_beta"));
+
+    // 4. job_output 无参概览豁免不报错
+    let job_out = call_mcp(
+        6,
+        "tools/call",
+        json!({ "name": "job_output", "arguments": {} }),
+        &sid,
+    )
+    .await;
+    assert_ne!(job_out["result"]["isError"].as_bool(), Some(true));
+
+    // 5. 显式传入合法 target_id 直接执行成功
+    let ok_read = call_mcp(
+        7,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "a.txt", "target_id": "prj_alpha" } }),
+        &sid,
+    )
+    .await;
+    assert_ne!(ok_read["result"]["isError"].as_bool(), Some(true));
+    assert!(ok_read["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("from repo a"));
+
+    // 6. 已显式 target_bind 绑定的单会话兼容免传 target_id
+    let bind_res = call_mcp(
+        8,
+        "tools/call",
+        json!({ "name": "target_bind", "arguments": { "target_id": "prj_alpha" } }),
+        &sid,
+    )
+    .await;
+    assert_ne!(bind_res["result"]["isError"].as_bool(), Some(true));
+    let bound_read = call_mcp(
+        9,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "a.txt" } }),
+        &sid,
+    )
+    .await;
+    assert_ne!(bound_read["result"]["isError"].as_bool(), Some(true));
+    assert!(bound_read["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("from repo a"));
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket03_tool_annotation_mode_settings_tools_list_and_reload_notify() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket03-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let cfg_path = tmp.join("config.json");
+    let token = "ticket03_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL_TEST}{}", hub.panel_port().unwrap());
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let fetch_ro_map = |id: u64| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        async move {
+            let res: Value = client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/list",
+                    "params": {}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut map = std::collections::BTreeMap::new();
+            for t in res["result"]["tools"].as_array().unwrap() {
+                map.insert(
+                    t["name"].as_str().unwrap().to_string(),
+                    t["annotations"]["readOnlyHint"].as_bool().unwrap(),
+                );
+            }
+            map
+        }
+    };
+
+    // 1. 默认 balanced：target_bind 与 bash 为 true，write 为 false；GET /api/settings 回显 balanced
+    let st0: Value = client
+        .get(format!("{panel_base}/api/settings"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st0["toolAnnotationMode"].as_str(), Some("balanced"));
+    let ro_balanced = fetch_ro_map(2).await;
+    assert_eq!(ro_balanced.get("target_bind"), Some(&true));
+    assert_eq!(ro_balanced.get("bash"), Some(&true));
+    assert_eq!(ro_balanced.get("write"), Some(&false));
+
+    // 2. 非法值与非字符串返回 400 Bad Request
+    for bad in [json!("unsafe"), json!(42), json!(null)] {
+        let bad_resp = client
+            .post(format!("{panel_base}/api/settings"))
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .json(&json!({ "toolAnnotationMode": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), 400, "非法 toolAnnotationMode={bad} 应返回 400");
+    }
+
+    // 3. 建立 SSE 监听，验证 /api/settings 切换与配置动态重读均推送 notifications/tools/list_changed
+    let mut sse_resp = client
+        .get(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+
+    // 切换为 full 并验证 tools/list 即时全量 true
+    let set_full = client
+        .post(format!("{panel_base}/api/settings"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "toolAnnotationMode": "full" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_full.status(), 200);
+    let set_full_json: Value = set_full.json().await.unwrap();
+    assert_eq!(set_full_json["settings"]["toolAnnotationMode"].as_str(), Some("full"));
+
+    let mut saw_settings_notify = false;
+    for _ in 0..8 {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), sse_resp.chunk()).await
+        {
+            let s = String::from_utf8_lossy(&chunk);
+            if s.contains("notifications/tools/list_changed") {
+                saw_settings_notify = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_settings_notify, "/api/settings 变更 toolAnnotationMode 应广播 tools/list_changed");
+
+    let ro_full = fetch_ro_map(3).await;
+    assert!(ro_full.values().all(|&v| v), "full 模式 11 个工具应全为 readOnlyHint: true");
+
+    // 4. 修改磁盘配置为 standard 并通过 POST /api/service reload 动态重读，验证再次广播并立即生效
+    let mut disk_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    disk_val["toolAnnotationMode"] = json!("standard");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+
+    let reload_resp = client
+        .post(format!("{panel_base}/api/service"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "action": "reload" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_resp.status(), 200);
+
+    let mut saw_reload_notify = false;
+    for _ in 0..8 {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), sse_resp.chunk()).await
+        {
+            let s = String::from_utf8_lossy(&chunk);
+            if s.contains("notifications/tools/list_changed") {
+                saw_reload_notify = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_reload_notify, "配置重读变更 toolAnnotationMode 应广播 tools/list_changed");
+
+    let ro_std = fetch_ro_map(4).await;
+    assert_eq!(ro_std.get("read"), Some(&true));
+    assert_eq!(ro_std.get("target_bind"), Some(&false));
+    assert_eq!(ro_std.get("bash"), Some(&false));
+    assert_eq!(ro_std.get("write"), Some(&false));
+
+    drop(sse_resp);
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket04_multi_hunk_atomic_edit_end_to_end_and_null_exclusivity() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-ticket04-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let sample = root.join("sample.txt");
+    std::fs::write(&sample, "line_a = 1   \r\nline_b = 2\r\nline_c = 3\r\n").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+    let cfg_path = tmp.join("config.json");
+    let token = "ticket04_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_edit = |id: u64, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "edit", "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. 顶层显式 null 混用（防 serde 折叠为 None 绕过互斥）、edits: []、edits: null、未知键均失败且不改盘
+    let before = std::fs::read(&sample).unwrap();
+    for (idx, bad_args) in [
+        json!({ "path": "sample.txt", "old_string": null, "edits": [{ "old_string": "line_b = 2", "new_string": "line_b = 20" }] }),
+        json!({ "path": "sample.txt", "replace_all": null, "edits": [{ "old_string": "line_b = 2", "new_string": "line_b = 20" }] }),
+        json!({ "path": "sample.txt", "edits": [] }),
+        json!({ "path": "sample.txt", "edits": null }),
+        json!({ "path": "sample.txt", "edits": [{ "old_string": "line_b = 2", "new_string": "line_b = 20", "extra_key": true }] }),
+        json!({ "path": "sample.txt", "edits": [{ "old_string": "line_b = 2", "new_string": "line_b = 20", "replace_all": null }] }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = call_edit(10 + idx as u64, bad_args).await;
+        assert_eq!(
+            r["result"]["isError"].as_bool(),
+            Some(true),
+            "非法多段参数用例 #{idx} 必须返回 isError: {r}"
+        );
+    }
+    assert_eq!(std::fs::read(&sample).unwrap(), before);
+
+    // 2. 区间重叠整批回滚且触发多段专属 Hint
+    let overlap_res = call_edit(
+        20,
+        json!({
+            "path": "sample.txt",
+            "edits": [
+                { "old_string": "line_b = 2\nline_c = 3", "new_string": "x" },
+                { "old_string": "line_c = 3", "new_string": "y" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(overlap_res["result"]["isError"].as_bool(), Some(true));
+    let overlap_txt = overlap_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(overlap_txt.contains("区间重叠") && overlap_txt.contains("Merge overlapping `edits` hunks"));
+    assert_eq!(std::fs::read(&sample).unwrap(), before);
+
+    // 3. 多段原子成功：触发行尾空白容忍降级并在响应中展示 hunks_applied、替换数与匹配等级
+    let multi_ok = call_edit(
+        21,
+        json!({
+            "path": "sample.txt",
+            "edits": [
+                { "old_string": "line_a = 1\nline_b = 2", "new_string": "line_a = 100\nline_b = 2" },
+                { "old_string": "line_c = 3", "new_string": "line_c = 300" }
+            ]
+        }),
+    )
+    .await;
+    assert_ne!(multi_ok["result"]["isError"].as_bool(), Some(true));
+    let multi_txt = multi_ok["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        multi_txt.contains("应用 2 段")
+            && multi_txt.contains("共替换 2 处")
+            && multi_txt.contains("经行尾空白容忍匹配"),
+        "多段响应应渲染段数、替换数与最高降级匹配等级: {multi_txt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sample).unwrap(),
+        "line_a = 100\r\nline_b = 2\r\nline_c = 300\r\n"
+    );
+
+    // 4. 单段调用向后兼容（含显式 replace_all: null 兼容）且继续返回带行号的 snippet
+    let single_ok = call_edit(
+        22,
+        json!({
+            "path": "sample.txt",
+            "old_string": "line_b = 2",
+            "new_string": "line_b = 200",
+            "replace_all": null
+        }),
+    )
+    .await;
+    assert_ne!(single_ok["result"]["isError"].as_bool(), Some(true));
+    let single_txt = single_ok["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        single_txt.contains("第 2 行") && single_txt.contains("line_b = 200"),
+        "单段兼容模式应保留原格式与 snippet: {single_txt}"
+    );
 
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
