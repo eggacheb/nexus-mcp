@@ -14,10 +14,13 @@ export interface SessionClusteringOptions {
   preserveHistoricalTargets?: boolean;
 }
 
+const hasExplicitWebTitle = (s: SessionItem): boolean =>
+  !s.webTitleAuto && Boolean(s.webTitle?.trim());
+
 export function isExplicitSubagentItem(s: SessionItem): boolean {
   if (s.isSubagent === false) return false;
   if (s.isSubagent === true) return true;
-  if (s.webTitle?.trim() || s.webChatId?.trim()) return false;
+  if (hasExplicitWebTitle(s) || s.webChatId?.trim()) return false;
   return Boolean(s.parentSessionId?.trim() || s.agentRole?.trim());
 }
 
@@ -28,7 +31,7 @@ const itemExactCalls = (s: SessionItem): number =>
 
 function isEmptyTransportProbe(s: SessionItem): boolean {
   if (isExplicitSubagentItem(s) || isItemArchived(s) || s.pinned) return false;
-  if (s.webUrl || s.webChatId || s.webTitle?.trim() || s.targetId) {
+  if (s.webUrl || s.webChatId || hasExplicitWebTitle(s) || s.targetId) {
     return false;
   }
   return (s.clientName ?? "").trim().toLowerCase() === "mcp" && itemExactCalls(s) === 0;
@@ -163,7 +166,7 @@ export function buildLogicalSessions(
       Boolean(
         c.webUrl ||
           c.webChatId ||
-          c.webTitle?.trim() ||
+          hasExplicitWebTitle(c) ||
           customTitles[c.sessionId]?.trim() ||
           isPinnedItem(c)
       );
@@ -409,7 +412,8 @@ export function buildLogicalSessions(
 
       const reversedMain = [...nonExplicit].reverse();
       const linkSource = reversedMain.find((c) => c.webUrl || c.webChatId || c.webProvider);
-      const titleSource = reversedMain.find((c) => c.webTitle?.trim());
+      const titleSource =
+        reversedMain.find(hasExplicitWebTitle) ?? reversedMain.find((c) => c.webTitle?.trim());
       const firstRole = subagents.find((sa) => sa.agentRole?.trim())?.agentRole?.trim() || "子代理";
       const rawTitle =
         uniqueMainSids.length === 0
