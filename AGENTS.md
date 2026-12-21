@@ -16,7 +16,7 @@
 
 - **单层聚合表面（方案 A，零盒中盒）**：全局主色调为克制的皇家蓝 / 钴蓝色系（不使用紫罗兰色调），正文字号基准 `14px`，所有样式令牌统一使用 `--nx-*` / `nx-*`（`web/src/styles/nexus-*.css`）。同一视觉区域最多 1 层圆角卡片边框，卡片内部条目用 `1px` 细横线或 `.st-flush-split` 竖线分隔，展开区使用无框通栏 `.st-flush-band` + `<ShellCode frameless />`，不在卡片内嵌套描边子卡片。
 - **沉浸式桌面窗口与零 GPU 休眠**：采用无边框圆角窗口 + 自绘极简顶栏（仅保留拖拽区、窗口置顶、最小化 / 最大化还原 / 关闭缩进托盘）；最小化或缩进托盘时隐藏 WebView 停止后台出帧；高危命令触发时自动弹出独立置顶**审批小窗**（`approval`），队列清空后立即自动隐藏，且仅放行 `main` / `approval` 双窗调用特权桌面命令。
-- **SQLite `history.db` Schema v2 与三层自动巡检**：Zlib 按需压缩存储工具调用参数与输出摘要，归档（`archived_at`）与物理删除解耦，置顶（`pinned`）按主会话簇级保护。后台每 15 分钟执行三层巡检：`autoArchiveIdleHours`（默认 24h）自动归档空闲非置顶会话、`logRetentionDays`（默认 7d + 活跃日志超 10 MiB 按 UTF-8 行边界原地截断留 2 MiB，经 `LIVE_SPILL_PATHS` 保护活跃输出）、`historyRetentionDays`（默认 7d，置顶整簇豁免）+ `incremental_vacuum`。
+- **SQLite `history.db` Schema v2 与三层自动巡检**：Zlib 按需压缩存储工具调用参数与输出摘要，归档（`archived_at`）与物理删除解耦，置顶（`pinned`）按主会话簇级保护。后台每 15 分钟执行三层巡检：`autoArchiveIdleHours`（默认 24h）自动归档空闲非置顶会话、`logRetentionDays`（默认 7d + 活跃日志超 10 MiB 按 UTF-8 行边界原地截断留 2 MiB，经 `LIVE_SPILL_PATHS` 保护活跃输出）、`historyRetentionDays`（默认 7d，置顶整簇豁免）+ `incremental_vacuum`。新增或修改 `sessions` 派生字段写时回填时，同步评估 `crates/hub/src/history_db/schema.rs` 启动幂等存量回填。
 
 ## 目录
 
@@ -36,7 +36,7 @@
 - 前端开发与类型检查：`npm run dev:web`、`npm run typecheck`、`npm run build:web`
 - 独立隔离试跑：`npm run dev:isolated`（随机临时端口与独立临时目录拉起服务，不碰本机在线实例与仓库根 `config.json`）
 - 编译：`npm run build`（依次执行 `build:server` 编译 `nexus-server`/`nexus-node`/`nexus-executor` 与 `build:desktop` 构建前端和 Tauri 桌面端）；纯客户端编译：`npm run build:client`
-- Rust 测试与静态检查：`npm run test:rs`（`crates` + `src-tauri` 全部单元与集成测试，含 `crates/server/tests/smoke.rs`）、`npm run lint:rs`（workspace + `src-tauri` 双特性 clippy `-D warnings`）、`npm run lint:rs:macos`（`aarch64-apple-darwin` 交叉 clippy）
+- Rust 测试与静态检查：`npm run test:rs`（`crates` + `src-tauri` 全部单元与集成测试，含 `crates/server/tests/smoke.rs`；单跑用例传 `cwd: "crates"` 或 `--manifest-path crates/Cargo.toml`）、`npm run lint:rs`（workspace + `src-tauri` 双特性 clippy `-D warnings`）、`npm run lint:rs:macos`（`aarch64-apple-darwin` 交叉 clippy）
 - 脚本单元测试：`npm run test:scripts`（经 `scripts/run-script-tests.mjs` 自动发现并运行全部 `scripts/*.test.mjs`）
 - 打包与成品冒烟：`npm run package`（产出 Windows 安装包、绿色 zip 与无头精简包）、`npm run package:stage`（仅产出 `build/package/` 四件套跳过 NSIS）、`npm run package:smoke`（隔离临时端口实测 `/health`、`initialize`、`tools/list`、`tools/call read`）、`npm run package:linux:headless`（经 WSL 构建 Linux 无头精简包）
 - 本地一键发布：`npm run release`（默认创建 Draft，支持 `--update-draft` / `--publish` / `--subtitle` / `--highlights-file`，同步 5 类版本号，详见 `docs/guides/development-and-release.md`）
@@ -45,7 +45,7 @@
 - 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + `test:scripts` + 写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（每台机器克隆后执行一次）。`pre-commit` 拦截构建产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用词、外部残留与文档漂移，并运行 `typecheck` + `lint:rs`；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过），严禁 `--no-verify` 绕过。
 - **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
-- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；耗时构建/全量检查走 `job_start` + `job_output(wait_for_exit: true)`。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(wait_for_exit: true)`。
 
 ## 不能碰
 

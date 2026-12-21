@@ -13,7 +13,7 @@
     "build:desktop": "pnpm --dir web build && cargo build --release --manifest-path src-tauri/Cargo.toml",
     "build:client": "pnpm --dir web build && cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features --features custom-protocol",
     "build": "npm run build:server && npm run build:desktop",
-    "test:rs": "cargo test --manifest-path crates/Cargo.toml && cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:rs": "cargo test --manifest-path crates/Cargo.toml -- --test-threads=4 && cargo test --manifest-path src-tauri/Cargo.toml",
     "lint:rs": "cargo clippy --manifest-path crates/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --features custom-protocol --all-targets -- -D warnings",
     "lint:rs:macos": "node scripts/lint-rs-macos.mjs",
     "package": "node scripts/package.mjs",
