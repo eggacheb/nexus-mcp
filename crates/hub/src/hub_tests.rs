@@ -3346,3 +3346,749 @@ async fn t03_get_sessions_exposes_live_running_calls_count() {
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn ticket01_reserved_default_target_routing_and_normalization() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-default-t01-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("default-root");
+    let sibling_dir = root.join("sibling-ref");
+    let repo_a = root.join("repo-a");
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::write(sibling_dir.join("ref.txt"), "hello sibling default\n").unwrap();
+    std::fs::write(repo_a.join("a.txt"), "from repo a\n").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    let cfg_path = tmp.join("config.json");
+    let token = "default_t01_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root_norm,
+            "dataDir": tmp.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "requireTargetBinding": false,
+            "targets": {
+                "prj_alpha": {
+                    "id": "prj_alpha",
+                    "nodeId": "local",
+                    "path": repo_a.to_string_lossy().replace('\\', "/"),
+                    "label": "子仓库A"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_port = hub.panel_port().unwrap();
+    let panel_origin = format!("{HTTP_LOCAL_TEST}{panel_port}");
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. POST /api/targets 拒绝新建名为 default / Default 的自定义工作目标（返回 400）
+    for bad_id in ["default", "Default", "DEFAULT", " default "] {
+        let r = client
+            .post(format!("{panel_origin}/api/targets"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .json(&json!({
+                "id": bad_id,
+                "nodeId": "local",
+                "path": root_norm,
+                "label": "非法保留目标"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            400,
+            "POST /api/targets 应拒绝保留字 {bad_id:?}"
+        );
+    }
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_mcp = |id: u64, method: &str, params: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        let method = method.to_string();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 2. targets 非空时省略 target_id 仍拦截，且报错展示 default（默认工作区）: <defaultRoot>
+    let miss_res = call_mcp(
+        2,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "sibling-ref/ref.txt" } }),
+    )
+    .await;
+    assert_eq!(miss_res["result"]["isError"].as_bool(), Some(true));
+    let miss_txt = miss_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        miss_txt.contains(&format!("default（默认工作区）: {root_norm}"))
+            && miss_txt.contains("prj_alpha（子仓库A）"),
+        "漏传 target_id 报错应列出 default（默认工作区）及路径与命名目标: {miss_txt}"
+    );
+
+    // 3. 传 "default" / "DEFAULT" / " default " 覆盖 8 个必填目标工具
+    let read_res = call_mcp(
+        3,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "sibling-ref/ref.txt", "target_id": "default" } }),
+    )
+    .await;
+    assert_ne!(read_res["result"]["isError"].as_bool(), Some(true), "read(default) 应成功: {read_res}");
+    assert!(read_res["result"]["content"][0]["text"].as_str().unwrap().contains("hello sibling default"));
+
+    let write_res = call_mcp(
+        4,
+        "tools/call",
+        json!({ "name": "write", "arguments": { "path": "sibling-ref/w.txt", "content": "line1\n", "target_id": "DEFAULT" } }),
+    )
+    .await;
+    assert_ne!(write_res["result"]["isError"].as_bool(), Some(true), "write(DEFAULT) 应成功: {write_res}");
+
+    let edit_res = call_mcp(
+        5,
+        "tools/call",
+        json!({ "name": "edit", "arguments": { "path": "sibling-ref/w.txt", "old_string": "line1", "new_string": "line2", "target_id": " default " } }),
+    )
+    .await;
+    assert_ne!(edit_res["result"]["isError"].as_bool(), Some(true), "edit( default ) 应成功: {edit_res}");
+    assert_eq!(std::fs::read_to_string(sibling_dir.join("w.txt")).unwrap(), "line2\n");
+
+    let glob_res = call_mcp(
+        6,
+        "tools/call",
+        json!({ "name": "glob", "arguments": { "pattern": "sibling-ref/*.txt", "target_id": "default" } }),
+    )
+    .await;
+    assert_ne!(glob_res["result"]["isError"].as_bool(), Some(true), "glob(default) 应成功: {glob_res}");
+    assert!(glob_res["result"]["content"][0]["text"].as_str().unwrap().contains("sibling-ref/ref.txt"));
+
+    let grep_res = call_mcp(
+        7,
+        "tools/call",
+        json!({ "name": "grep", "arguments": { "pattern": "line2", "path": "sibling-ref", "target_id": "DEFAULT" } }),
+    )
+    .await;
+    assert_ne!(grep_res["result"]["isError"].as_bool(), Some(true), "grep(DEFAULT) 应成功: {grep_res}");
+    assert!(grep_res["result"]["content"][0]["text"].as_str().unwrap().contains("line2"));
+
+    let bash_res = call_mcp(
+        8,
+        "tools/call",
+        json!({ "name": "bash", "arguments": { "command": "echo default-bash-ok", "cwd": "sibling-ref", "target_id": "default" } }),
+    )
+    .await;
+    assert_ne!(bash_res["result"]["isError"].as_bool(), Some(true), "bash(default) 应成功: {bash_res}");
+    assert!(bash_res["result"]["content"][0]["text"].as_str().unwrap().contains("default-bash-ok"));
+
+    let job_start_res = call_mcp(
+        9,
+        "tools/call",
+        json!({ "name": "job_start", "arguments": { "command": "echo default-job-ok", "cwd": "sibling-ref", "target_id": "default" } }),
+    )
+    .await;
+    assert_ne!(job_start_res["result"]["isError"].as_bool(), Some(true), "job_start(default) 应成功: {job_start_res}");
+    let job_out_res = call_mcp(
+        10,
+        "tools/call",
+        json!({ "name": "job_output", "arguments": { "target_id": "default" } }),
+    )
+    .await;
+    assert_ne!(job_out_res["result"]["isError"].as_bool(), Some(true), "job_output(default) 应成功: {job_out_res}");
+
+    // 4. file_transfer: default -> prj_alpha, prj_alpha -> default (含失败路径), default -> default
+    let ft_def_to_a = call_mcp(
+        11,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "sibling-ref/ref.txt",
+                "dst_path": "from-default.txt",
+                "src_target_id": "default",
+                "dst_target_id": "prj_alpha"
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ft_def_to_a["result"]["isError"].as_bool(), Some(true), "file_transfer(default->prj_alpha) 应成功: {ft_def_to_a}");
+    assert_eq!(std::fs::read_to_string(repo_a.join("from-default.txt")).unwrap(), "hello sibling default\n");
+
+    let ft_a_to_def = call_mcp(
+        12,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "a.txt",
+                "dst_path": "sibling-ref/from-a.txt",
+                "src_target_id": "prj_alpha",
+                "dst_target_id": "DEFAULT"
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ft_a_to_def["result"]["isError"].as_bool(), Some(true), "file_transfer(prj_alpha->DEFAULT) 应成功: {ft_a_to_def}");
+    assert_eq!(std::fs::read_to_string(sibling_dir.join("from-a.txt")).unwrap(), "from repo a\n");
+
+    // 失败路径（dst 已存在且 overwrite=false）：src=prj_alpha, dst=default 仍应归属 prj_alpha
+    let ft_a_to_def_fail = call_mcp(
+        13,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "a.txt",
+                "dst_path": "sibling-ref/from-a.txt",
+                "src_target_id": "prj_alpha",
+                "dst_target_id": "default",
+                "overwrite": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ft_a_to_def_fail["result"]["isError"].as_bool(), Some(true));
+
+    // 双侧均为 default
+    let ft_def_to_def = call_mcp(
+        14,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "sibling-ref/ref.txt",
+                "dst_path": "sibling-ref/copy.txt",
+                "src_target_id": "default",
+                "dst_target_id": " default "
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ft_def_to_def["result"]["isError"].as_bool(), Some(true), "file_transfer(default->default) 应成功: {ft_def_to_def}");
+
+    // 5. 开启 requireTargetBinding: true 后拒绝 default 且报错不列出 default（默认工作区）
+    let policy_resp = client
+        .post(format!("{panel_origin}/api/targets/policy"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "requireTargetBinding": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(policy_resp.status(), 200);
+
+    let strict_read = call_mcp(
+        15,
+        "tools/call",
+        json!({ "name": "read", "arguments": { "path": "sibling-ref/ref.txt", "target_id": "default" } }),
+    )
+    .await;
+    assert_eq!(strict_read["result"]["isError"].as_bool(), Some(true));
+    let strict_read_txt = strict_read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        strict_read_txt.contains("requireTargetBinding") && !strict_read_txt.contains("default（默认工作区）"),
+        "requireTargetBinding=true 拒绝 default 时应说明原因且列表不含 default（默认工作区）: {strict_read_txt}"
+    );
+
+    let strict_ft = call_mcp(
+        16,
+        "tools/call",
+        json!({
+            "name": "file_transfer",
+            "arguments": {
+                "src_path": "sibling-ref/ref.txt",
+                "dst_path": "x.txt",
+                "src_target_id": "default",
+                "dst_target_id": "prj_alpha"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(strict_ft["result"]["isError"].as_bool(), Some(true));
+
+    let strict_init = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid_strict = strict_init
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let strict_miss: Value = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid_strict)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "a.txt" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(strict_miss["result"]["isError"].as_bool(), Some(true));
+    let strict_miss_txt = strict_miss["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !strict_miss_txt.contains("default（默认工作区）") && strict_miss_txt.contains("prj_alpha（子仓库A）"),
+        "requireTargetBinding=true 缺参报错不应展示 default（默认工作区）: {strict_miss_txt}"
+    );
+
+    hub.shutdown(false).await;
+
+    // 6. 直查 history.db 断言 tool_calls.target_id 归一化结果
+    let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT tool, target_id, status FROM tool_calls WHERE session_id = ?1 ORDER BY started_at ASC, id ASC")
+        .unwrap();
+    let rows: Vec<(String, Option<String>, String)> = stmt
+        .query_map([&sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+
+    for (tool, tid, _) in &rows {
+        assert!(
+            tid.as_deref().is_none_or(|t| !t.trim().eq_ignore_ascii_case("default")),
+            "history.db tool_calls.target_id 不得残留 default 变体: tool={tool}, target_id={tid:?}"
+        );
+    }
+    let ft_rows: Vec<(Option<String>, String)> = rows
+        .iter()
+        .filter(|(tool, _, _)| tool == "file_transfer")
+        .map(|(_, tid, st)| (tid.clone(), st.clone()))
+        .collect();
+    // 5 次 file_transfer：
+    // 1) default -> prj_alpha (ok): Some("prj_alpha")
+    // 2) prj_alpha -> DEFAULT (ok): Some("prj_alpha")
+    // 3) prj_alpha -> default (error): Some("prj_alpha")
+    // 4) default -> " default " (ok): None（即使会话已被前序调用自动归组到 prj_alpha，仍不残留）
+    // 5) requireTargetBinding=true default -> prj_alpha (error): Some("prj_alpha")
+    assert_eq!(ft_rows.len(), 5, "应记录 5 次 file_transfer: {ft_rows:?}");
+    assert_eq!(ft_rows[0].0.as_deref(), Some("prj_alpha"));
+    assert_eq!(ft_rows[1].0.as_deref(), Some("prj_alpha"));
+    assert_eq!(ft_rows[2].0.as_deref(), Some("prj_alpha"));
+    assert_eq!(ft_rows[3].0, None);
+    assert_eq!(ft_rows[4].0.as_deref(), Some("prj_alpha"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ticket02_target_bind_default_session_and_null_normalization() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-default-t02-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("default-root");
+    let sibling_dir = root.join("sibling-ref");
+    let repo_a = root.join("repo-a");
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::write(sibling_dir.join("ref.txt"), "hello default bind\n").unwrap();
+    std::fs::write(repo_a.join("a.txt"), "from repo a\n").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    let cfg_path = tmp.join("config.json");
+    let token = "default_t02_secret_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root_norm,
+            "dataDir": tmp.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "requireTargetBinding": false,
+            "targets": {
+                "prj_alpha": {
+                    "id": "prj_alpha",
+                    "nodeId": "local",
+                    "path": repo_a.to_string_lossy().replace('\\', "/"),
+                    "label": "子仓库A"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_port = hub.panel_port().unwrap();
+    let panel_origin = format!("{HTTP_LOCAL_TEST}{panel_port}");
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_mcp = |id: u64, name: &str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        let name = name.to_string();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. 未绑定态 target_bind{}（targets 非空，requireTargetBinding=false）
+    let unbound_list = call_mcp(2, "target_bind", json!({})).await;
+    assert_ne!(unbound_list["result"]["isError"].as_bool(), Some(true));
+    let unbound_txt = unbound_list["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !unbound_txt.contains("默认使用沙箱根"),
+        "targets 非空未绑定态不应误称默认使用沙箱根: {unbound_txt}"
+    );
+    assert!(
+        unbound_txt.contains("可用目标（共 2 个）：")
+            && unbound_txt.contains(&format!("- default（默认工作区）: {root_norm}"))
+            && unbound_txt.contains("- prj_alpha"),
+        "target_bind{{}} 应展示 default（默认工作区）且总数与项数一致: {unbound_txt}"
+    );
+
+    // 2. target_bind(invalid_tid) 复用 format_available_targets 展示 default（默认工作区）
+    let invalid_bind = call_mcp(3, "target_bind", json!({ "target_id": "nonexistent" })).await;
+    assert_eq!(invalid_bind["result"]["isError"].as_bool(), Some(true));
+    let invalid_txt = invalid_bind["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        invalid_txt.contains(&format!("default（默认工作区）: {root_norm}"))
+            && invalid_txt.contains("prj_alpha（子仓库A）"),
+        "无效目标报错应复用 format_available_targets: {invalid_txt}"
+    );
+
+    // 3. target_bind(target_id: " DEFAULT ") 显式绑定到默认工作区
+    let bind_def = call_mcp(4, "target_bind", json!({ "target_id": " DEFAULT " })).await;
+    assert_ne!(bind_def["result"]["isError"].as_bool(), Some(true), "target_bind(DEFAULT) 应成功: {bind_def}");
+    let bind_def_txt = bind_def["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        bind_def_txt.contains("default（默认工作区）") && bind_def_txt.contains(&root_norm),
+        "target_bind(DEFAULT) 回执应展示 default（默认工作区）与路径: {bind_def_txt}"
+    );
+
+    // 4. 绑定 default 后同会话省略 target_id 可直接读写默认工作区兄弟目录
+    let read_omitted = call_mcp(5, "read", json!({ "path": "sibling-ref/ref.txt" })).await;
+    assert_ne!(read_omitted["result"]["isError"].as_bool(), Some(true), "绑定 default 后免传 target_id 应成功: {read_omitted}");
+    assert!(read_omitted["result"]["content"][0]["text"].as_str().unwrap().contains("hello default bind"));
+
+    // 5. 同会话显式传 target_id: "prj_alpha" 调用 read 后，set_session_target_if_unbound 不得覆盖显式 default 绑定
+    let read_alpha = call_mcp(6, "read", json!({ "path": "a.txt", "target_id": "prj_alpha" })).await;
+    assert_ne!(read_alpha["result"]["isError"].as_bool(), Some(true));
+    let read_omitted_again = call_mcp(7, "read", json!({ "path": "sibling-ref/ref.txt" })).await;
+    assert_ne!(
+        read_omitted_again["result"]["isError"].as_bool(),
+        Some(true),
+        "显式 default 绑定不应被命名目标单次调用的 CAS 自动回写覆盖: {read_omitted_again}"
+    );
+
+    // 6. target_bind{} 清晰展示当前绑定至 default（默认工作区），不误报已失效
+    let bound_status = call_mcp(8, "target_bind", json!({})).await;
+    let bound_status_txt = bound_status["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        bound_status_txt.contains("当前绑定目标：default（默认工作区）")
+            && bound_status_txt.contains(&root_norm)
+            && !bound_status_txt.contains("已失效"),
+        "绑定 default 时 target_bind{{}} 应正确展示绑定态且不误报已失效: {bound_status_txt}"
+    );
+
+    // 7. GET /api/sessions 显式断言该会话存在且 targetId == null
+    let sess_snap: Value = client
+        .get(format!("{panel_origin}/api/sessions"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_entry = sess_snap["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(sid.as_str()))
+        .expect("GET /api/sessions 应包含当前绑定 default 的会话");
+    assert!(
+        sess_entry.get("targetId").is_none_or(Value::is_null),
+        "绑定 default 的会话在 GET /api/sessions 中应归一化为 targetId == null: {sess_entry}"
+    );
+
+    // 8. 热切换 requireTargetBinding: true -> fail-closed 拦截免参调用，target_bind{} 提示失效且隐藏 default
+    let set_strict = client
+        .post(format!("{panel_origin}/api/targets/policy"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "requireTargetBinding": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_strict.status(), 200);
+
+    let strict_omitted = call_mcp(9, "read", json!({ "path": "sibling-ref/ref.txt" })).await;
+    assert_eq!(strict_omitted["result"]["isError"].as_bool(), Some(true));
+    let strict_omitted_txt = strict_omitted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        strict_omitted_txt.contains("requireTargetBinding")
+            && !strict_omitted_txt.contains("default（默认工作区）"),
+        "热切换 requireTargetBinding=true 后应 fail-closed 拦截默认绑定会话的免参调用: {strict_omitted_txt}"
+    );
+
+    let strict_status = call_mcp(10, "target_bind", json!({})).await;
+    let strict_status_txt = strict_status["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        strict_status_txt.contains("requireTargetBinding")
+            && strict_status_txt.contains("失效")
+            && strict_status_txt.contains("可用目标（共 1 个）：")
+            && !strict_status_txt.contains("default（默认工作区）"),
+        "热切换强隔离后 target_bind{{}} 应提示默认绑定已失效且列表隐藏 default: {strict_status_txt}"
+    );
+
+    let strict_bind_def = call_mcp(11, "target_bind", json!({ "target_id": "default" })).await;
+    assert_eq!(strict_bind_def["result"]["isError"].as_bool(), Some(true));
+    let strict_bind_def_txt = strict_bind_def["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        strict_bind_def_txt.contains("requireTargetBinding")
+            && !strict_bind_def_txt.contains("default（默认工作区）"),
+        "requireTargetBinding=true 时 target_bind(default) 应被拒绝且列表隐藏 default: {strict_bind_def_txt}"
+    );
+
+    let strict_invalid = call_mcp(12, "target_bind", json!({ "target_id": "nonexistent" })).await;
+    assert_eq!(strict_invalid["result"]["isError"].as_bool(), Some(true));
+    let strict_invalid_txt = strict_invalid["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !strict_invalid_txt.contains("default（默认工作区）")
+            && strict_invalid_txt.contains("prj_alpha（子仓库A）"),
+        "requireTargetBinding=true 时无效目标报错应隐藏 default: {strict_invalid_txt}"
+    );
+
+    // 9. 切回 requireTargetBinding: false，执行 clear: true 恢复未绑定态
+    let unset_strict = client
+        .post(format!("{panel_origin}/api/targets/policy"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "requireTargetBinding": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unset_strict.status(), 200);
+
+    let clear_res = call_mcp(13, "target_bind", json!({ "clear": true })).await;
+    assert_ne!(clear_res["result"]["isError"].as_bool(), Some(true));
+    let clear_txt = clear_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !clear_txt.contains("后续将默认使用沙箱根")
+            && clear_txt.contains("target_id")
+            && clear_txt.contains("\"default\""),
+        "targets 非空时 clear: true 文案应准确提示需传 target_id（含 default）或重新绑定: {clear_txt}"
+    );
+
+    let after_clear_read = call_mcp(14, "read", json!({ "path": "sibling-ref/ref.txt" })).await;
+    assert_eq!(
+        after_clear_read["result"]["isError"].as_bool(),
+        Some(true),
+        "clear: true 后省略 target_id 应重新被 ADR-0021 拦截: {after_clear_read}"
+    );
+
+    // 10. targets 为空且 requireTargetBinding != true 时，target_bind{} 仍列出 default（默认工作区）且总数为 1
+    let del_alpha = client
+        .delete(format!("{panel_origin}/api/targets/prj_alpha"))
+        .header("Host", &panel_host)
+        .header("Origin", &panel_origin)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_alpha.status(), 200);
+
+    let empty_targets_list = call_mcp(15, "target_bind", json!({})).await;
+    let empty_targets_txt = empty_targets_list["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        empty_targets_txt.contains("可用目标（共 1 个）：")
+            && empty_targets_txt.contains(&format!("- default（默认工作区）: {root_norm}")),
+        "targets 为空且 requireTargetBinding!=true 时 target_bind{{}} 仍应列出 default（共 1 个）: {empty_targets_txt}"
+    );
+
+    hub.shutdown(false).await;
+
+    // 11. 直查 history.db 断言 sessions.target_id 为 NULL
+    let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+    let db_tid: Option<String> = conn
+        .query_row(
+            "SELECT target_id FROM sessions WHERE session_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(db_tid, None, "history.db sessions.target_id 应归一化为 NULL");
+
+    // 12. 显式验证 SessionRegistry::bind_session_default_target 递增 target_binding_gen 并与 set_session_target_if_unbound 互斥
+    let cas_reg = crate::sessions::SessionRegistry::new(tmp.join("cas-default-sessions.json"));
+    let cas_sid = cas_reg.open_session(Some("gemini".to_string()));
+    let gen0 = cas_reg.get_session_target_binding_gen(&cas_sid);
+    assert!(cas_reg.bind_session_default_target(&cas_sid));
+    let gen1 = cas_reg.get_session_target_binding_gen(&cas_sid);
+    assert!(gen1 > gen0, "bind_session_default_target 应递增 target_binding_gen");
+    assert!(cas_reg.is_session_default_target_bound(&cas_sid));
+    assert_eq!(cas_reg.get_session_target(&cas_sid), None);
+    assert!(
+        !cas_reg.set_session_target_if_unbound(&cas_sid, gen1, "prj_alpha"),
+        "即使持有最新 gen，default_target_bound=true 时 set_session_target_if_unbound 也必须拒绝覆写"
+    );
+    assert!(cas_reg.set_session_target(&cas_sid, None));
+    assert!(!cas_reg.is_session_default_target_bound(&cas_sid));
+    let gen2 = cas_reg.get_session_target_binding_gen(&cas_sid);
+    assert!(cas_reg.set_session_target_if_unbound(&cas_sid, gen2, "prj_alpha"));
+    assert_eq!(cas_reg.get_session_target(&cas_sid).as_deref(), Some("prj_alpha"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

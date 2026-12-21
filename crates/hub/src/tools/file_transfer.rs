@@ -68,7 +68,7 @@ pub(super) async fn exec_file_transfer(
         false,
     ) {
         Ok(r) => r,
-        Err(e) => return (fail_result(e), dst_resolved.target_id),
+        Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
     let dst_eff_root = match resolve_access_root(
         &dst_resolved.root,
@@ -78,7 +78,7 @@ pub(super) async fn exec_file_transfer(
         true,
     ) {
         Ok(r) => r,
-        Err(e) => return (fail_result(e), dst_resolved.target_id),
+        Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
 
     let outcome = match env
@@ -95,7 +95,7 @@ pub(super) async fn exec_file_transfer(
         .await
     {
         Ok(o) => o,
-        Err(e) => return (fail_result(e), dst_resolved.target_id),
+        Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
 
     let action = if outcome.created { "已传输新建" } else { "已传输覆盖" };

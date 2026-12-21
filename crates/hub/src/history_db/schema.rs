@@ -362,7 +362,11 @@ fn apply_target_bind_call(
         *saw_bind_op = true;
     }
     if let Some(tid) = get_str("target_id", "targetId") {
-        *bind_target_id = Some(tid);
+        if crate::config::is_reserved_default_target_id(&tid) {
+            *bind_target_id = None;
+        } else {
+            *bind_target_id = Some(tid);
+        }
         *saw_bind_op = true;
     }
 

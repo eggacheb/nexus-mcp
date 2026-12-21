@@ -193,3 +193,24 @@ fn ticket03_tool_annotation_mode_defaults_and_rejects_invalid_values() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn validate_target_id_rejects_reserved_default_variants() {
+    use super::validate_target_id;
+
+    for bad in ["default", "Default", "DEFAULT", " default ", "\tDeFaUlT\n"] {
+        let err = validate_target_id(bad)
+            .expect_err(&format!("应拒绝保留字 targetId: {bad:?}"));
+        assert!(
+            err.contains("default") && err.contains("保留"),
+            "拒绝保留字 targetId 应给出明确保留字提示，实际: {err}"
+        );
+    }
+
+    for ok in ["prj_alpha", "default_repo", "my-default", "default1"] {
+        assert!(
+            validate_target_id(ok).is_ok(),
+            "合法命名工作目标 {ok:?} 不应被误拦"
+        );
+    }
+}

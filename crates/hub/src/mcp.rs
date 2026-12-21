@@ -58,6 +58,14 @@ impl SessionBindingContext for HttpSessionBinding<'_> {
         self.registry.set_session_target(&self.sid, target_id);
     }
 
+    fn is_default_target_bound(&self) -> bool {
+        self.registry.is_session_default_target_bound(&self.sid)
+    }
+
+    fn bind_default_target(&self) {
+        self.registry.bind_session_default_target(&self.sid);
+    }
+
     fn get_meta(&self) -> SessionWebMeta {
         self.registry.get_session_meta(&self.sid).unwrap_or_default()
     }
@@ -70,6 +78,7 @@ impl SessionBindingContext for HttpSessionBinding<'_> {
 #[derive(Default)]
 struct StdioSessionState {
     target_id: Option<String>,
+    default_target_bound: bool,
     meta: SessionWebMeta,
 }
 
@@ -97,6 +106,21 @@ impl SessionBindingContext for StdioSessionBinding {
     fn set_target(&self, target_id: Option<String>) {
         if let Ok(mut g) = self.state.lock() {
             g.target_id = target_id;
+            g.default_target_bound = false;
+        }
+    }
+
+    fn is_default_target_bound(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.default_target_bound)
+            .unwrap_or(false)
+    }
+
+    fn bind_default_target(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.target_id = None;
+            g.default_target_bound = true;
         }
     }
 
@@ -603,11 +627,24 @@ async fn process_single_rpc(
             }
 
             if is_builtin_tool(tool_name) {
-                let initial_tid = arguments
-                    .get("target_id")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| session.get_target());
+                let resolve_initial_tid = |key: &str| -> Option<String> {
+                    match arguments
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(tid) if crate::config::is_reserved_default_target_id(tid) => None,
+                        Some(tid) => Some(tid.to_string()),
+                        None => session.get_target(),
+                    }
+                };
+                let initial_tid = if tool_name == "file_transfer" {
+                    resolve_initial_tid("dst_target_id")
+                        .or_else(|| resolve_initial_tid("src_target_id"))
+                } else {
+                    resolve_initial_tid("target_id")
+                };
                 let call_id = tool_calls.start_call(
                     session.session_id().as_deref(),
                     tool_name,

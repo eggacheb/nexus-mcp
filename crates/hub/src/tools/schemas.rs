@@ -53,6 +53,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
     );
     let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
     let targets_non_empty = !config.targets.is_empty();
+    let allow_default_target = config.require_target_binding != Some(true);
     let ann_mode = config.tool_annotation_mode;
     let ro_for = |base_read_only: bool, balanced_read_only: bool| -> bool {
         match ann_mode {
@@ -67,9 +68,14 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         "description": "可选工作目标 ID（来自 target_bind，省略则沿用当前会话绑定或默认沙箱根）"
     });
     let routed_target_id_prop = if targets_non_empty {
+        let desc = if allow_default_target {
+            "必填工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）"
+        } else {
+            "必填工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）"
+        };
         json!({
             "type": "string",
-            "description": "必填工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）"
+            "description": desc
         })
     } else {
         optional_target_id_prop.clone()
@@ -81,17 +87,27 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }
         req
     };
-    let (src_target_id_desc, dst_target_id_desc, file_transfer_required) = if targets_non_empty {
-        (
-            "必填：源文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
-            "必填：目标文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
-            vec!["src_path", "dst_path", "src_target_id", "dst_target_id"],
-        )
+    let file_transfer_required = if targets_non_empty {
+        vec!["src_path", "dst_path", "src_target_id", "dst_target_id"]
+    } else {
+        vec!["src_path", "dst_path"]
+    };
+    let (src_target_id_desc, dst_target_id_desc) = if targets_non_empty {
+        if allow_default_target {
+            (
+                "必填：源文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）",
+                "必填：目标文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）",
+            )
+        } else {
+            (
+                "必填：源文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
+                "必填：目标文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
+            )
+        }
     } else {
         (
             "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
             "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
-            vec!["src_path", "dst_path"],
         )
     };
 
@@ -421,7 +437,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "target_id": {
                         "type": "string",
-                        "description": "要绑定的工作目标 ID（省略则查看当前绑定状态与可用工作目标列表）"
+                        "description": if allow_default_target {
+                            "要绑定的工作目标 ID（传 \"default\" 绑定默认工作区；省略则查看当前绑定状态与可用工作目标列表）"
+                        } else {
+                            "要绑定的工作目标 ID（省略则查看当前绑定状态与可用工作目标列表）"
+                        }
                     },
                     "clear": {
                         "type": "boolean",

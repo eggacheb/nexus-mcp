@@ -1,32 +1,38 @@
 use serde_json::{Map, Value};
 
-use crate::config::{AppConfig, configured_shell_label, get_runtime_identity, host_os_label};
+use crate::config::{
+    AppConfig, configured_shell_label, get_runtime_identity, host_os_label,
+    is_reserved_default_target_id,
+};
 use crate::sessions::{SessionWebMeta, WebSessionPatch, merge_web_session_meta};
 
 use super::BuiltinToolsEnv;
-use super::formatting::{check_allowed_keys, fail_result, ok_result, opt_bool, opt_str};
+use super::formatting::{
+    check_allowed_keys, fail_result, format_available_targets, ok_result, opt_bool, opt_str,
+};
 
 fn format_targets_list(config: &AppConfig) -> String {
-    if config.targets.is_empty() {
+    let allow_default = config.require_target_binding != Some(true);
+    if !allow_default && config.targets.is_empty() {
         return "可用目标：无（尚未在 config.json 或面板中配置 targets）".to_string();
     }
-    let lines: Vec<String> = config
-        .targets
-        .values()
-        .map(|t| {
-            let label_part = t
-                .label
-                .as_ref()
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default();
-            let node_part = if t.node_id != "local" {
-                format!(" [节点: {}]", t.node_id)
-            } else {
-                String::new()
-            };
-            format!("- {}{label_part}: {}{node_part}", t.id, t.path)
-        })
-        .collect();
+    let mut lines: Vec<String> = Vec::with_capacity(config.targets.len() + usize::from(allow_default));
+    if allow_default {
+        lines.push(format!("- default（默认工作区）: {}", config.root));
+    }
+    for t in config.targets.values() {
+        let label_part = t
+            .label
+            .as_ref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        let node_part = if t.node_id != "local" {
+            format!(" [节点: {}]", t.node_id)
+        } else {
+            String::new()
+        };
+        lines.push(format!("- {}{label_part}: {}{node_part}", t.id, t.path));
+    }
     format!("可用目标（共 {} 个）：\n{}", lines.len(), lines.join("\n"))
 }
 
@@ -153,6 +159,8 @@ pub(super) async fn exec_target_bind(
         }
         let fallback_note = if env.config.require_target_binding == Some(true) {
             "当前服务已开启强制目标绑定（requireTargetBinding），后续执行工具前需重新绑定目标或传 target_id。".to_string()
+        } else if !env.config.targets.is_empty() {
+            "当前已配置命名工作目标，后续调用核心工具须显式传入 target_id（传 \"default\" 访问默认工作区）或重新调用 target_bind 绑定。".to_string()
         } else {
             format!("后续将默认使用沙箱根：{}", env.config.root)
         };
@@ -189,13 +197,38 @@ pub(super) async fn exec_target_bind(
     };
 
     if let Some(tid) = target_id {
-        let Some(target) = env.config.targets.get(tid) else {
-            let avail: Vec<String> = env.config.targets.keys().cloned().collect();
-            let avail_text = if avail.is_empty() {
-                "当前未配置任何目标（config.targets 为空）".to_string()
+        if is_reserved_default_target_id(tid) {
+            if env.config.require_target_binding == Some(true) {
+                let avail_text = format_available_targets(env.config);
+                return (
+                    fail_result(format!(
+                        "当前服务已开启强制目标绑定（requireTargetBinding），禁止绑定保留工作目标 \"default\"。{avail_text}"
+                    )),
+                    None,
+                );
+            }
+            env.session.bind_default_target();
+            if let Some(ref p) = patch
+                && let Err(e) = env.session.set_meta(Some(p))
+            {
+                return (fail_result(e), None);
+            }
+            let web_lines = format_web_meta_lines(&env.session.get_meta());
+            let extra_web = if web_lines.is_empty() {
+                String::new()
             } else {
-                format!("当前可用目标：{}", avail.join("、"))
+                format!("\n{}", web_lines.join("\n"))
             };
+            return (
+                ok_result(format!(
+                    "已将当前会话绑定到工作目标：default（默认工作区）\n路径：{}\n节点：local\n系统：{os_label}\nShell：{shell_label}{extra_web}",
+                    env.config.root
+                )),
+                None,
+            );
+        }
+        let Some(target) = env.config.targets.get(tid) else {
+            let avail_text = format_available_targets(env.config);
             return (fail_result(format!("工作目标 \"{tid}\" 不存在。{avail_text}")), None);
         };
         env.session.set_target(Some(target.id.clone()));
@@ -234,6 +267,7 @@ pub(super) async fn exec_target_bind(
     }
 
     let current_id = env.session.get_target();
+    let default_bound = current_id.is_none() && env.session.is_default_target_bound();
     let mut status_lines = if let Some(ref cid) = current_id {
         if let Some(t) = env.config.targets.get(cid) {
             let (t_os, t_sh) = resolve_node_os_shell(&t.node_id);
@@ -256,9 +290,27 @@ pub(super) async fn exec_target_bind(
                 format!("Shell：{shell_label}"),
             ]
         }
+    } else if default_bound {
+        if env.config.require_target_binding == Some(true) {
+            vec![
+                "当前绑定目标：default（已因开启 requireTargetBinding 强隔离失效，请重新绑定命名工作目标或传 clear: true 清除）".to_string(),
+                format!("系统：{os_label}"),
+                format!("Shell：{shell_label}"),
+            ]
+        } else {
+            vec![
+                "当前绑定目标：default（默认工作区）".to_string(),
+                format!("路径：{}", env.config.root),
+                "节点：local".to_string(),
+                format!("系统：{os_label}"),
+                format!("Shell：{shell_label}"),
+            ]
+        }
     } else {
         let mode_note = if env.config.require_target_binding == Some(true) {
             "未绑定（已开启 requireTargetBinding，执行工具前需先绑定目标）"
+        } else if !env.config.targets.is_empty() {
+            "未绑定（已配置命名工作目标，调用核心工具须显式传 target_id，传 \"default\" 访问默认工作区，或先调用 target_bind 绑定）"
         } else {
             "未绑定（默认使用沙箱根）"
         };

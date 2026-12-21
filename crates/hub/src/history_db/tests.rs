@@ -764,3 +764,66 @@ fn init_schema_backfills_existing_unbound_session_targets_from_tool_calls() {
     db.shutdown_flush(Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn apply_target_bind_call_normalizes_default_and_blocks_backfill_override() {
+    let dir = temp_db_dir("default-target-bind-replay");
+    let db_path = dir.join("history.db");
+    let t0 = now_ms().saturating_sub(300_000) as i64;
+    {
+        let conn = schema::open_write_connection(&db_path, t0 as u64).unwrap();
+        let insert_sess = |sid: &str, tid: Option<&str>, title: &str| {
+            conn.execute(
+                "INSERT INTO sessions (session_id, created_at, last_seen, status, resumable, tool_call_count, target_id, web_title, web_title_auto, pinned)
+                 VALUES (?1, ?2, ?3, 'dormant', 1, 2, ?4, ?5, 1, 0)",
+                params![sid, t0, t0 + 10_000, tid, title],
+            )
+            .unwrap();
+        };
+        let insert_tc = |id: &str, seq: i64, sid: &str, tool: &str, tid: Option<&str>, args_val: serde_json::Value| {
+            let s = args_val.to_string();
+            let (enc, blob, raw_len) = encode_text(&s);
+            conn.execute(
+                "INSERT INTO tool_calls (id, seq, session_id, sid, tool, source, target_id, status, started_at, ended_at, args_raw_len, args_encoding, args_blob, is_error)
+                 VALUES (?1, ?2, ?3, 'shortid', ?4, 'builtin', ?5, 'ok', ?6, ?7, ?8, ?9, ?10, 0)",
+                params![id, seq, sid, tool, tid, t0 + seq * 100, t0 + seq * 100 + 20, raw_len as i64, enc, blob],
+            )
+            .unwrap();
+        };
+
+        // 1. 先有命名目标工具调用，再显式 target_bind(target_id: " DEFAULT ") -> 启动回填不得写入 "DEFAULT" 也不得改写为 prj_alpha
+        insert_sess("explicit-default-sess", None, "显式默认工作区会话");
+        insert_tc("d1", 1, "explicit-default-sess", "read", Some("prj_alpha"), json!({ "path": "a.rs", "target_id": "prj_alpha" }));
+        insert_tc("d2", 2, "explicit-default-sess", "target_bind", None, json!({ "target_id": " DEFAULT " }));
+
+        // 2. 孤儿会话救援：仅有 target_bind(target_id: "default") 后带命名目标读 -> 救援落库 target_id 必须为 NULL
+        insert_tc("o1", 3, "orphan-default-sess", "target_bind", None, json!({ "target_id": "default" }));
+        insert_tc("o2", 4, "orphan-default-sess", "read", Some("prj_alpha"), json!({ "path": "b.rs", "target_id": "prj_alpha" }));
+    }
+
+    let (db, seed) = HistoryDb::open(&dir, 7).expect("reopen and replay default target_bind");
+    let seed_by_id = |sid: &str| {
+        seed.sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .map(|s| s.target_id.clone())
+    };
+
+    assert_eq!(
+        seed_by_id("explicit-default-sess"),
+        Some(None),
+        "显式 target_bind(default) 会话在启动回填后应保持 target_id == None，不可写入 default 或被 prj_alpha 覆写"
+    );
+    assert_eq!(
+        db.get_session_by_id("explicit-default-sess").unwrap().target_id,
+        None
+    );
+    assert_eq!(
+        db.get_session_by_id("orphan-default-sess").unwrap().target_id,
+        None,
+        "孤儿会话重放 target_bind(default) 后应保持 target_id == None"
+    );
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -282,19 +282,24 @@ pub(super) fn resolve_access_root(
     Ok(base_root.to_string())
 }
 
-fn format_available_targets(config: &AppConfig) -> String {
-    if config.targets.is_empty() {
+pub(super) fn format_available_targets(config: &AppConfig) -> String {
+    let allow_default = config.require_target_binding != Some(true);
+    if !allow_default && config.targets.is_empty() {
         return "当前尚未配置任何工作目标，请先在面板中添加工作目标".to_string();
+    }
+    let mut formatted: Vec<String> = Vec::with_capacity(config.targets.len() + usize::from(allow_default));
+    if allow_default {
+        formatted.push(format!("default（默认工作区）: {}", config.root));
     }
     let mut items: Vec<(&String, &crate::config::TargetConfig)> = config.targets.iter().collect();
     items.sort_by(|a, b| a.0.cmp(b.0));
-    let formatted: Vec<String> = items
-        .into_iter()
-        .map(|(id, t)| match t.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    for (id, t) in items {
+        let entry = match t.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(label) => format!("{id}（{label}）"),
             None => id.clone(),
-        })
-        .collect();
+        };
+        formatted.push(entry);
+    }
     format!("当前可用工作目标：{}", formatted.join("、"))
 }
 
@@ -328,6 +333,20 @@ fn resolve_execution_target_inner(
     let chosen = explicit.or(bound_ref);
 
     if let Some(tid) = chosen {
+        if crate::config::is_reserved_default_target_id(tid) {
+            if config.require_target_binding == Some(true) {
+                let avail_text = format_available_targets(config);
+                return Err(format!(
+                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止使用保留工作目标 \"default\"。{avail_text}；请在 `{param_name}` 中传入已配置的命名工作目标。"
+                ));
+            }
+            return Ok(ResolvedTarget {
+                root: config.root.clone(),
+                target_id: None,
+                node_id: "local".to_string(),
+                scope: config.root.clone(),
+            });
+        }
         let Some(target) = config.targets.get(tid) else {
             let avail_text = format_available_targets(config);
             return Err(format!(
@@ -339,6 +358,21 @@ fn resolve_execution_target_inner(
             target_id: Some(target.id.clone()),
             node_id: target.node_id.clone(),
             scope: target.id.clone(),
+        });
+    }
+
+    if session.is_default_target_bound() {
+        if config.require_target_binding == Some(true) {
+            let avail_text = format_available_targets(config);
+            return Err(format!(
+                "当前服务已开启强制目标绑定（requireTargetBinding），本会话的保留工作目标 \"default\" 绑定已失效。{avail_text}；请重新调用 target_bind 绑定命名工作目标或在 `{param_name}` 中显式传入。"
+            ));
+        }
+        return Ok(ResolvedTarget {
+            root: config.root.clone(),
+            target_id: None,
+            node_id: "local".to_string(),
+            scope: config.root.clone(),
         });
     }
 

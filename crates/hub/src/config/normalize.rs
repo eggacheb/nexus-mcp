@@ -31,7 +31,16 @@ pub fn normalize_auto_archive_idle_hours(raw: u64) -> u32 {
     raw.min(MAX_AUTO_ARCHIVE_IDLE_HOURS as u64) as u32
 }
 
+pub const RESERVED_DEFAULT_TARGET_ID: &str = "default";
+
+pub fn is_reserved_default_target_id(id: &str) -> bool {
+    id.trim().eq_ignore_ascii_case(RESERVED_DEFAULT_TARGET_ID)
+}
+
 pub fn validate_target_id(id: &str) -> Result<(), String> {
+    if is_reserved_default_target_id(id) {
+        return Err("targetId 不能为保留字 \"default\"".to_string());
+    }
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 || !bytes[0].is_ascii_alphanumeric() {
         return Err(format!(

@@ -38,6 +38,8 @@ pub trait SessionBindingContext: Send + Sync {
     fn session_id(&self) -> Option<String>;
     fn get_target(&self) -> Option<String>;
     fn set_target(&self, target_id: Option<String>);
+    fn is_default_target_bound(&self) -> bool;
+    fn bind_default_target(&self);
     fn get_meta(&self) -> SessionWebMeta;
     fn set_meta(&self, patch: Option<&WebSessionPatch>) -> Result<(), String>;
 }

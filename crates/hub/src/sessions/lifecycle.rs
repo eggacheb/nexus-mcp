@@ -111,6 +111,7 @@ impl SessionRegistry {
                 tool_call_count: existing.tool_call_count,
                 pinned: existing.pinned,
                 target_id: existing.target_id.clone(),
+                default_target_bound: false,
                 client_name: existing.client_name.clone(),
                 meta: existing.meta.clone(),
                 sse_tx,

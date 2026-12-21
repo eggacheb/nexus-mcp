@@ -96,6 +96,7 @@ pub(super) struct ActiveSession {
     pub(super) tool_call_count: u64,
     pub(super) pinned: bool,
     pub(super) target_id: Option<String>,
+    pub(super) default_target_bound: bool,
     pub(super) client_name: Option<String>,
     pub(super) meta: SessionWebMeta,
     pub(super) sse_tx: broadcast::Sender<String>,
@@ -288,6 +289,7 @@ impl SessionRegistry {
                 tool_call_count: 0,
                 pinned: false,
                 target_id: None,
+                default_target_bound: false,
                 client_name: clean_client.clone(),
                 meta: initial_meta.clone(),
                 sse_tx,
@@ -452,7 +454,23 @@ impl SessionRegistry {
     }
 
     pub fn set_session_target(&self, sid: &str, target_id: Option<String>) -> bool {
-        self.set_session_target_inner(sid, target_id, None)
+        self.set_session_target_inner(sid, target_id, false, None)
+    }
+
+    pub fn is_session_default_target_bound(&self, sid: &str) -> bool {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let guard = self.lock_inner();
+        guard
+            .active
+            .get(trimmed)
+            .is_some_and(|act| act.default_target_bound)
+    }
+
+    pub fn bind_session_default_target(&self, sid: &str) -> bool {
+        self.set_session_target_inner(sid, None, true, None)
     }
 
     pub fn get_session_target_binding_gen(&self, sid: &str) -> u64 {
@@ -465,7 +483,7 @@ impl SessionRegistry {
     }
 
     /// 原子 CAS 自动回写未绑定 HTTP 会话的工作目标归属：
-    /// 仅当 `target_id.is_none()` 且 `binding_gen == expected_gen` 时写入并落盘，避免 TOCTOU 覆盖显式 `target_bind` 或 `clear: true`。
+    /// 仅当 `target_id.is_none()`、`!default_target_bound` 且 `binding_gen == expected_gen` 时写入并落盘，避免 TOCTOU 覆盖显式 `target_bind` 或 `clear: true`。
     pub fn set_session_target_if_unbound(
         &self,
         sid: &str,
@@ -473,16 +491,17 @@ impl SessionRegistry {
         target_id: &str,
     ) -> bool {
         let norm_target = target_id.trim();
-        if norm_target.is_empty() {
+        if norm_target.is_empty() || crate::config::is_reserved_default_target_id(norm_target) {
             return false;
         }
-        self.set_session_target_inner(sid, Some(norm_target.to_string()), Some(expected_gen))
+        self.set_session_target_inner(sid, Some(norm_target.to_string()), false, Some(expected_gen))
     }
 
     fn set_session_target_inner(
         &self,
         sid: &str,
         target_id: Option<String>,
+        default_target_bound: bool,
         cas_expected_gen: Option<u64>,
     ) -> bool {
         let trimmed = sid.trim();
@@ -504,10 +523,11 @@ impl SessionRegistry {
         let ttl_ms = guard.ttl_ms;
 
         let mut rec = if let Some(act) = guard.active.get_mut(trimmed) {
-            if only_if_unbound && act.target_id.is_some() {
+            if only_if_unbound && (act.target_id.is_some() || act.default_target_bound) {
                 return false;
             }
             act.target_id = norm_target.clone();
+            act.default_target_bound = default_target_bound;
             PersistedSessionRecord {
                 created_at: Some(act.created_at),
                 last_seen: act.last_seen,

@@ -292,3 +292,82 @@ fn ticket02_dynamic_required_target_id_schema_switches_by_targets_empty() {
         assert!(desc.contains("可选"), "{name}.target_id 应保留可选描述: {desc}");
     }
 }
+
+#[test]
+fn builtin_tool_schemas_advertise_default_target_unless_require_target_binding() {
+    let cfg_path = std::env::temp_dir().join(format!(
+        "nexus-tools-default-schema-test-{}-{}.json",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let mut cfg = load_config_from_path(&cfg_path).unwrap();
+    let _ = std::fs::remove_file(&cfg_path);
+
+    cfg.targets.insert(
+        "prj_demo".to_string(),
+        crate::config::TargetConfig {
+            id: "prj_demo".to_string(),
+            node_id: "local".to_string(),
+            path: cfg.root.clone(),
+            label: Some("演示仓库".to_string()),
+        },
+    );
+
+    let prop_desc_of = |tools: &[Value], tool_name: &str, prop: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["inputSchema"]["properties"][prop]["description"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. requireTargetBinding != true 时，8 个必填目标工具参数描述应提示可传 "default" 访问默认工作区
+    cfg.require_target_binding = Some(false);
+    let tools_allow = builtin_tool_definitions(&cfg);
+    for name in ["read", "write", "edit", "bash", "glob", "grep", "job_start"] {
+        let desc = prop_desc_of(&tools_allow, name, "target_id");
+        assert!(
+            desc.contains("\"default\"") && desc.contains("默认工作区"),
+            "{name}.target_id 应提示可传 \"default\" 访问默认工作区: {desc}"
+        );
+        assert!(!desc.contains(". "), "{name}.target_id 不得含裸句点加空格: {desc}");
+    }
+    for prop in ["src_target_id", "dst_target_id"] {
+        let desc = prop_desc_of(&tools_allow, "file_transfer", prop);
+        assert!(
+            desc.contains("\"default\"") && desc.contains("默认工作区"),
+            "file_transfer.{prop} 应提示可传 \"default\" 访问默认工作区: {desc}"
+        );
+        assert!(!desc.contains(". "), "file_transfer.{prop} 不得含裸句点加空格: {desc}");
+    }
+    let tb_allow_desc = prop_desc_of(&tools_allow, "target_bind", "target_id");
+    assert!(
+        tb_allow_desc.contains("\"default\"") && tb_allow_desc.contains("默认工作区"),
+        "requireTargetBinding!=true 时 target_bind.target_id 应提示可传 \"default\" 绑定默认工作区: {tb_allow_desc}"
+    );
+    assert!(!tb_allow_desc.contains(". "), "target_bind.target_id 不得含裸句点加空格: {tb_allow_desc}");
+
+    // 2. requireTargetBinding == true 时，8 个必填目标工具参数描述不应展示 default
+    cfg.require_target_binding = Some(true);
+    let tools_strict = builtin_tool_definitions(&cfg);
+    for name in ["read", "write", "edit", "bash", "glob", "grep", "job_start"] {
+        let desc = prop_desc_of(&tools_strict, name, "target_id");
+        assert!(
+            !desc.to_ascii_lowercase().contains("default"),
+            "requireTargetBinding=true 时 {name}.target_id 不应展示 default: {desc}"
+        );
+    }
+    for prop in ["src_target_id", "dst_target_id"] {
+        let desc = prop_desc_of(&tools_strict, "file_transfer", prop);
+        assert!(
+            !desc.to_ascii_lowercase().contains("default"),
+            "requireTargetBinding=true 时 file_transfer.{prop} 不应展示 default: {desc}"
+        );
+    }
+    let tb_strict_desc = prop_desc_of(&tools_strict, "target_bind", "target_id");
+    assert!(
+        !tb_strict_desc.to_ascii_lowercase().contains("default"),
+        "requireTargetBinding=true 时 target_bind.target_id 不应展示 default: {tb_strict_desc}"
+    );
+}
