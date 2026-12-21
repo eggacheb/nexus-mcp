@@ -698,10 +698,11 @@ pub fn start_control_server_with_hooks(
                         #[cfg(windows)]
                         {
                             use std::os::windows::process::CommandExt;
-                            // DETACHED_PROCESS | CREATE_NO_WINDOW：由不在 nexus-executor Job 内的托盘宿主拉起，彻底避免被连带树杀
-                            const DETACHED_PROCESS: u32 = 0x0000_0008;
+                            // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW：避免与 DETACHED_PROCESS 互斥冲突，
+                            // 且由不在 nexus-executor Job Object 内的托盘宿主拉起，防止热切换时被连带树杀
+                            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                            cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+                            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
                         }
                         #[cfg(unix)]
                         {

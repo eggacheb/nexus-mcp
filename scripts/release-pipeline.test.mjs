@@ -114,3 +114,41 @@ test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 cont
   // ADR-0003: no .github/workflows
   assert.equal(existsSync(path.join(root, ".github", "workflows")), false);
 });
+
+test("deploy-local blocks unsafe local worker fallback inside nexus-executor on Windows", async () => {
+  const mod = await import("./deploy-local.mjs");
+  assert.equal(typeof mod.shouldBlockUnsafeLocalWorkerFallback, "function");
+
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "win32",
+      env: { NEXUS_OUTPUT_DIR: "C:\\tmp\\nexus-out" },
+      allowUnsafeLocalWorker: false,
+    }),
+    true,
+  );
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "win32",
+      env: {},
+      allowUnsafeLocalWorker: false,
+    }),
+    false,
+  );
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "win32",
+      env: { NEXUS_OUTPUT_DIR: "C:\\tmp\\nexus-out" },
+      allowUnsafeLocalWorker: true,
+    }),
+    false,
+  );
+  assert.equal(
+    mod.shouldBlockUnsafeLocalWorkerFallback({
+      platform: "darwin",
+      env: { NEXUS_OUTPUT_DIR: "/tmp/nexus-out" },
+      allowUnsafeLocalWorker: false,
+    }),
+    false,
+  );
+});

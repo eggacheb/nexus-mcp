@@ -64,11 +64,23 @@ function defaultDataDirFor(targetDir, platform = process.platform) {
   return targetDir;
 }
 
+export function shouldBlockUnsafeLocalWorkerFallback({
+  platform = process.platform,
+  env = process.env,
+  allowUnsafeLocalWorker = false,
+} = {}) {
+  if (allowUnsafeLocalWorker || platform !== "win32") {
+    return false;
+  }
+  return Boolean(env?.NEXUS_OUTPUT_DIR && String(env.NEXUS_OUTPUT_DIR).trim());
+}
+
 function parseArgs(argv) {
   const opts = {
     worker: false,
     skipBuild: false,
     skipSmoke: false,
+    allowUnsafeLocalWorker: false,
     targetDir: defaultTargetDir(),
     dataDir: "",
     stageDir: defaultStageDir(),
@@ -79,6 +91,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--worker") opts.worker = true;
+    else if (arg === "--allow-unsafe-local-worker") opts.allowUnsafeLocalWorker = true;
     else if (arg === "--reuse-stage") {
       opts.skipBuild = true;
       opts.skipSmoke = true;
@@ -528,13 +541,20 @@ async function runMain(opts) {
 
   // 优先委托运行中的托盘宿主通过 POST /spawn-worker 拉起切换器，彻底跳出 nexus-executor 的 Job Object
   let spawnedByTray = false;
-  if (ctrl) {
+  let spawnByTrayError = "";
+  let activeCtrl = ctrl;
+  for (let attempt = 0; attempt < 3 && !spawnedByTray; attempt += 1) {
+    if (attempt > 0) {
+      await sleep(250 * attempt);
+      activeCtrl = readControlInfo(opts.dataDir) ?? activeCtrl;
+    }
+    if (!activeCtrl) break;
     try {
       const resp = await requestLoopback(
-        ctrl.port,
+        activeCtrl.port,
         "POST",
         "/spawn-worker",
-        { "X-Tray-Token": ctrl.token },
+        { "X-Tray-Token": activeCtrl.token },
         JSON.stringify({
           program: process.execPath,
           args: workerArgs,
@@ -544,13 +564,28 @@ async function runMain(opts) {
       );
       if (resp.status === 202) {
         spawnedByTray = true;
+      } else {
+        spawnByTrayError = `HTTP ${resp.status}: ${resp.body.slice(0, 200)}`;
       }
-    } catch {
-      // 旧版托盘无此端点或不可达，退回本地 detached spawn
+    } catch (err) {
+      spawnByTrayError = err instanceof Error ? err.message : String(err);
     }
   }
 
   if (!spawnedByTray) {
+    if (
+      shouldBlockUnsafeLocalWorkerFallback({
+        platform: process.platform,
+        env: process.env,
+        allowUnsafeLocalWorker: opts.allowUnsafeLocalWorker,
+      })
+    ) {
+      throw new Error(
+        `委托托盘拉起热切换器失败（${spawnByTrayError || "control port unreachable"}）。` +
+          `当前运行在 nexus-executor 的 Windows Job Object 内，禁止回退本地 spawn（退出旧实例时会连带树杀切换器导致 502），旧实例保持原样未中断。` +
+          `请在本机终端执行：npm run deploy:local -- --reuse-stage`,
+      );
+    }
     const worker = spawn(process.execPath, workerArgs, {
       cwd: rootDir,
       env: { ...process.env },
