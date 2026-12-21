@@ -154,6 +154,7 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
         nodeCount={p.remoteNodes.length}
         onlineNodeCount={p.remoteNodes.filter((n) => n.online).length}
         svcBusy={p.svcBusy} onServiceAction={p.onServiceAction}
+        onRefreshStatus={p.onRefreshStatus}
         onNavigate={(dest) => {
           if (dest === "workspace") p.setMainView("workspace");
           else if (dest === "jobs") p.setMainView("jobs");

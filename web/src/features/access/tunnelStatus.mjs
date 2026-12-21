@@ -1,0 +1,108 @@
+/**
+ * 统一公网隧道状态灯、文案与启停动作判定，供 DashboardPage 与 AccessPage 共用，
+ * 语义与 crates/tray/src/status_mapper.rs 及 src-tauri/src/tray.rs 保持一致。
+ */
+
+/**
+ * @param {string | undefined | null} mode
+ * @returns {"none" | "quick" | "tailscale" | "named"}
+ */
+export function normalizeTunnelMode(mode) {
+  if (mode === "quick" || mode === "tailscale" || mode === "named") {
+    return mode;
+  }
+  return "none";
+}
+
+/**
+ * @param {any} status
+ * @returns {{
+ *   mode: "none" | "quick" | "tailscale" | "named",
+ *   state: string,
+ *   tone: "success" | "warning" | "error" | "neutral",
+ *   label: string,
+ *   shortLabel: string,
+ *   running: boolean,
+ *   canToggle: boolean,
+ *   nextAction: "start" | "stop",
+ *   toggleLabel: "启动隧道" | "停止隧道",
+ * }}
+ */
+export function deriveTunnelView(status) {
+  const tunnel = status?.tunnel;
+  const mode = normalizeTunnelMode(tunnel?.mode);
+  const state = typeof tunnel?.state === "string" ? tunnel.state : "";
+  const publicUrl = (
+    status?.publicUrl ||
+    tunnel?.publicUrl ||
+    tunnel?.url ||
+    ""
+  ).trim();
+  const rawLabel = typeof tunnel?.label === "string" ? tunnel.label.trim() : "";
+
+  const ready = state === "up";
+  const connecting = state === "connecting";
+  const unavailable = state === "unavailable";
+  const unconfigured = state === "unconfigured";
+  const down = state === "down";
+
+  /** @type {"success" | "warning" | "error" | "neutral"} */
+  let tone = "neutral";
+  if (mode !== "none") {
+    if (ready) tone = "success";
+    else if (connecting || unavailable || unconfigured) tone = "warning";
+    else if (down) tone = "error";
+  }
+
+  const fallbackLabel =
+    mode === "none"
+      ? publicUrl
+        ? "外部入口"
+        : "未启用"
+      : ready
+        ? "已连通"
+        : connecting
+          ? "连接中"
+          : unavailable
+            ? "不可用"
+            : down
+              ? "离线"
+              : "未启用";
+
+  const label = rawLabel || fallbackLabel;
+  const shortLabel =
+    rawLabel && rawLabel.length <= 14
+      ? rawLabel
+      : ready
+        ? "已连通"
+        : connecting
+          ? "连接中"
+          : unavailable
+            ? "不可用"
+            : down
+              ? "已停止"
+              : "待就绪";
+
+  const running =
+    typeof tunnel?.process?.running === "boolean"
+      ? tunnel.process.running
+      : ready || connecting;
+
+  const canToggle = mode !== "none" && !unconfigured;
+  /** @type {"start" | "stop"} */
+  const nextAction = running ? "stop" : "start";
+  /** @type {"启动隧道" | "停止隧道"} */
+  const toggleLabel = running ? "停止隧道" : "启动隧道";
+
+  return {
+    mode,
+    state,
+    tone,
+    label,
+    shortLabel,
+    running,
+    canToggle,
+    nextAction,
+    toggleLabel,
+  };
+}

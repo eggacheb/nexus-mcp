@@ -1,5 +1,7 @@
-import { parseTimestampMs } from "../lib/api";
+import { useState } from "react";
+import { apiPost, parseTimestampMs } from "../lib/api";
 import type { StatusPayload } from "../lib/api";
+import { deriveTunnelView } from "../features/access/tunnelStatus.mjs";
 import { IconPower, IconRefresh } from "../components/Icons";
 import {
   Badge,
@@ -14,6 +16,7 @@ import {
   StatItem,
   StatStrip,
   StatusIndicator,
+  useToast,
 } from "../components/ui";
 
 function formatPath(p?: string): string {
@@ -45,6 +48,7 @@ export interface DashboardPageProps {
   onlineNodeCount?: number;
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
+  onRefreshStatus?: () => void;
   onNavigate: (tab: "workspace" | "jobs" | "nodes" | "access" | "advanced") => void;
 }
 
@@ -58,8 +62,11 @@ export function DashboardPage({
   onlineNodeCount = 0,
   svcBusy,
   onServiceAction,
+  onRefreshStatus,
   onNavigate,
 }: DashboardPageProps) {
+  const toast = useToast();
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const svcRunning = status?.service?.state === "running";
   const healthy = svcRunning && execOk;
@@ -67,6 +74,21 @@ export function DashboardPage({
   const publicUrl = status?.publicUrl || status?.tunnel?.publicUrl || status?.tunnel?.url || "";
   const localUrl = status?.service?.url || `http://127.0.0.1:${mcpPort}/mcp`;
   const effectiveRoot = formatPath(defaultRoot || status?.root);
+  const tunnelView = deriveTunnelView(status);
+
+  const handleToggleTunnel = async () => {
+    if (!tunnelView.canToggle || tunnelBusy) return;
+    setTunnelBusy(true);
+    try {
+      await apiPost("/api/tunnel", { action: tunnelView.nextAction });
+      toast(tunnelView.running ? "已停止公网隧道" : "已启动公网隧道", "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      onRefreshStatus?.();
+      setTunnelBusy(false);
+    }
+  };
 
   const authorizedClients = status?.security?.authorizedClients ?? 0;
   const locked = status?.security?.locked ?? true;
@@ -260,11 +282,22 @@ export function DashboardPage({
                   label={execOk ? `Rust 原生直调 (${execLatency ?? 0}ms)` : "离线"}
                 />
               </KvRow>
-              <KvRow label="公网隧道状态">
-                <StatusIndicator
-                  tone={publicUrl ? "success" : "neutral"}
-                  label={status?.tunnel?.label || (publicUrl ? "已连通" : "未启用")}
-                />
+              <KvRow
+                label="公网隧道状态"
+                actions={
+                  tunnelView.canToggle ? (
+                    <Button
+                      size="xs"
+                      variant={tunnelView.running ? "danger" : "primary"}
+                      disabled={tunnelBusy}
+                      onClick={() => void handleToggleTunnel()}
+                    >
+                      {tunnelBusy ? "处理中…" : tunnelView.running ? "停止" : "启动"}
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <StatusIndicator tone={tunnelView.tone} label={tunnelView.label} />
               </KvRow>
               <KvRow label="注册配对门禁">
                 <Badge tone={locked ? "success" : "warning"}>

@@ -31,8 +31,7 @@ import {
   stateSortRank,
   type ClassifiedOAuthClient,
 } from "../features/access/oauthClientState";
-
-type TunnelMode = "none" | "quick" | "tailscale" | "named";
+import { deriveTunnelView, type TunnelMode } from "../features/access/tunnelStatus.mjs";
 
 const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "none", label: "关闭" },
@@ -283,41 +282,15 @@ export function AccessPage({
   const savedPublicUrl = (status?.publicUrl ?? "").trim();
   const urlDirty = publicUrlInput.trim() !== savedPublicUrl;
 
-  const rawMode = status?.tunnel?.mode ?? "none";
-  const currentTunnelMode: TunnelMode =
-    rawMode === "quick" || rawMode === "tailscale" || rawMode === "named" ? rawMode : "none";
-
-  const tunnelState = status?.tunnel?.state ?? "";
+  const tunnelView = deriveTunnelView(status);
+  const currentTunnelMode: TunnelMode = tunnelView.mode;
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
   const rawTailscaleApprovalUrl = status?.tunnel?.tailscale?.approvalUrl?.trim() || "";
   const tailscaleApprovalUrl = rawTailscaleApprovalUrl.startsWith("https://login.tailscale.com/")
     ? rawTailscaleApprovalUrl
     : "";
-  const tunnelReady = tunnelState === "up";
-  const tunnelStarting = tunnelState === "connecting";
-  const tunnelUnavailable = tunnelState === "unavailable";
-  const tunnelUnconfigured = tunnelState === "unconfigured";
-  const tunnelDown = tunnelState === "down";
-  const tunnelTone: "success" | "warning" | "error" | "neutral" = tunnelReady
-    ? "success"
-    : tunnelStarting || tunnelUnavailable || tunnelUnconfigured
-      ? "warning"
-      : tunnelDown
-        ? "error"
-        : "neutral";
-  const rawTunnelLabel = status?.tunnel?.label?.trim() || "";
-  const tunnelShortLabel =
-    rawTunnelLabel && rawTunnelLabel.length <= 14
-      ? rawTunnelLabel
-      : tunnelReady
-        ? "已连通"
-        : tunnelStarting
-          ? "连接中"
-          : tunnelUnavailable
-            ? "不可用"
-            : tunnelDown
-              ? "已停止"
-              : "待就绪";
+  const tunnelTone = tunnelView.tone;
+  const tunnelShortLabel = tunnelView.shortLabel;
 
   const pairingOpenUntil = status?.security?.openUntil ?? null;
   const headMetaContent = (
@@ -433,6 +406,21 @@ export function AccessPage({
                   >
                     <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
                     探测
+                  </Button>
+                )}
+                {tunnelView.canToggle && (
+                  <Button
+                    size="xs"
+                    variant={tunnelView.running ? "danger" : "primary"}
+                    disabled={tunnelBusy}
+                    onClick={() =>
+                      void handleTunnelAction(
+                        { action: tunnelView.nextAction },
+                        tunnelView.running ? "已停止公网隧道" : "已启动公网隧道"
+                      )
+                    }
+                  >
+                    {tunnelView.toggleLabel}
                   </Button>
                 )}
               </div>
