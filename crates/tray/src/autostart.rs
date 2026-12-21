@@ -295,26 +295,30 @@ mod win_lnk {
     }
 
     struct ComPtr {
-        ptr: *mut c_void,
+        ptr: std::ptr::NonNull<c_void>,
     }
 
     impl ComPtr {
+        fn new(action: &str, raw: *mut c_void) -> io::Result<Self> {
+            std::ptr::NonNull::new(raw)
+                .map(|ptr| Self { ptr })
+                .ok_or_else(|| io::Error::other(format!("{action} 返回了空 COM 指针")))
+        }
+
         fn as_ptr(&self) -> *mut c_void {
-            self.ptr
+            self.ptr.as_ptr()
         }
 
         unsafe fn vtbl<V>(&self) -> &V {
-            unsafe { &*(*(self.ptr as *const *const V)) }
+            unsafe { &*(*(self.ptr.as_ptr() as *const *const V)) }
         }
     }
 
     impl Drop for ComPtr {
         fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                unsafe {
-                    let vtbl = self.vtbl::<IUnknownVtbl>();
-                    (vtbl.release)(self.ptr);
-                }
+            unsafe {
+                let vtbl = self.vtbl::<IUnknownVtbl>();
+                (vtbl.release)(self.ptr.as_ptr());
             }
         }
     }
@@ -331,8 +335,16 @@ mod win_lnk {
         }
     }
 
-    fn to_wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
+    pub(super) fn to_wide_null(s: &OsStr) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = s.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "快捷方式路径或参数不能包含内嵌 NUL 字符",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
     }
 
     fn create_shell_link() -> io::Result<(ComPtr, ComPtr)> {
@@ -347,7 +359,7 @@ mod win_lnk {
             )
         };
         check_hr("CoCreateInstance(CLSID_ShellLink)", hr)?;
-        let link = ComPtr { ptr: raw_link };
+        let link = ComPtr::new("CoCreateInstance(CLSID_ShellLink)", raw_link)?;
 
         let mut raw_pf: *mut c_void = null_mut();
         let hr = unsafe {
@@ -355,7 +367,7 @@ mod win_lnk {
             (vtbl.base.query_interface)(link.as_ptr(), &IID_IPERSIST_FILE, &mut raw_pf)
         };
         check_hr("QueryInterface(IPersistFile)", hr)?;
-        let pf = ComPtr { ptr: raw_pf };
+        let pf = ComPtr::new("QueryInterface(IPersistFile)", raw_pf)?;
         Ok((link, pf))
     }
 
@@ -363,13 +375,14 @@ mod win_lnk {
         let _com = ComGuard::init()?;
         let (link, pf) = create_shell_link()?;
 
-        let target_w = to_wide_null(target_exe.as_os_str());
-        let args_w = to_wide_null(OsStr::new(args));
+        let target_w = to_wide_null(target_exe.as_os_str())?;
+        let args_w = to_wide_null(OsStr::new(args))?;
         let workdir_w = target_exe
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| to_wide_null(p.as_os_str()));
-        let lnk_w = to_wide_null(lnk.as_os_str());
+            .map(|p| to_wide_null(p.as_os_str()))
+            .transpose()?;
+        let lnk_w = to_wide_null(lnk.as_os_str())?;
 
         unsafe {
             let link_vtbl = link.vtbl::<IShellLinkWVtbl>();
@@ -405,7 +418,7 @@ mod win_lnk {
     pub(super) fn read_shortcut(lnk: &Path) -> io::Result<(String, String, String)> {
         let _com = ComGuard::init()?;
         let (link, pf) = create_shell_link()?;
-        let lnk_w = to_wide_null(lnk.as_os_str());
+        let lnk_w = to_wide_null(lnk.as_os_str())?;
 
         let mut target_buf = vec![0u16; 1024];
         let mut args_buf = vec![0u16; 1024];
@@ -530,5 +543,89 @@ mod tests {
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<true/>"));
         assert!(plist.contains("Nexus MCP.app/Contents/MacOS/nexus-mcp"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcut_supports_unicode_spaces_overwrite_and_rejects_invalid_inputs() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStringExt;
+
+        let base = env::temp_dir().join(format!(
+            "nexus-tray-中文 路径-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let exe_v1 = base.join("nexus mcp v1.exe");
+        let exe_v2 = base.join("nexus mcp v2.exe");
+        fs::write(&exe_v1, b"v1").unwrap();
+        fs::write(&exe_v2, b"v2").unwrap();
+
+        set_enabled_in(&base, &exe_v1, true).expect("含中文与空格路径应成功创建 .lnk");
+        let lnk = shortcut_path(&base);
+        let (t1, args1, wd1) = win_lnk::read_shortcut(&lnk).expect("应能读回中文路径 .lnk");
+        assert_eq!(args1, AUTOSTART_ARGS);
+        assert_eq!(fs::canonicalize(&t1).unwrap(), fs::canonicalize(&exe_v1).unwrap());
+        assert_eq!(fs::canonicalize(&wd1).unwrap(), fs::canonicalize(&base).unwrap());
+
+        // 覆盖已有 .lnk 指向新目标
+        set_enabled_in(&base, &exe_v2, true).expect("应能覆盖已有 .lnk");
+        let (t2, args2, _) = win_lnk::read_shortcut(&lnk).expect("应能读回覆盖后的 .lnk");
+        assert_eq!(args2, AUTOSTART_ARGS);
+        assert_eq!(fs::canonicalize(&t2).unwrap(), fs::canonicalize(&exe_v2).unwrap());
+
+        // 内嵌 NUL 字符应被拒绝
+        let nul_os = std::ffi::OsString::from_wide(&['a' as u16, 0, 'b' as u16]);
+        let err = win_lnk::to_wide_null(OsStr::new(&nul_os)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 不存在的 .lnk 读取应报错
+        assert!(win_lnk::read_shortcut(&base.join("missing.lnk")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcut_works_on_preinitialized_mta_thread() {
+        use std::ptr::null;
+        use windows_sys::Win32::System::Com::{
+            COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        let base = env::temp_dir().join(format!(
+            "nexus-tray-mta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let fake_exe = base.join("nexus-mcp.exe");
+        fs::write(&fake_exe, b"stub").unwrap();
+        let lnk = shortcut_path(&base);
+
+        let base_c = base.clone();
+        let exe_c = fake_exe.clone();
+        let lnk_c = lnk.clone();
+        let handle = std::thread::spawn(move || {
+            let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+            assert!(hr >= 0, "新线程初始化 MTA 应成功: 0x{:08X}", hr as u32);
+            // ComGuard 遇 RPC_E_CHANGED_MODE 时不得误调 CoUninitialize，连续读写均应正常
+            win_lnk::create_shortcut(&lnk_c, &exe_c, AUTOSTART_ARGS)
+                .expect("MTA 线程应能创建快捷方式");
+            let (target, args, _) =
+                win_lnk::read_shortcut(&lnk_c).expect("MTA 线程应能继续读回快捷方式");
+            assert_eq!(args, AUTOSTART_ARGS);
+            assert_eq!(fs::canonicalize(&target).unwrap(), fs::canonicalize(&exe_c).unwrap());
+            unsafe { CoUninitialize() };
+            let _ = fs::remove_dir_all(&base_c);
+        });
+        handle.join().expect("MTA 测试线程不应 panic");
     }
 }
