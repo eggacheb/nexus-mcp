@@ -610,3 +610,74 @@ fn global_tool_calls_cursor_pagination_category_search_and_3_level_attribution()
     db.shutdown_flush(Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn auto_titled_sessions_do_not_act_as_explicit_identity_in_clustering_or_subagent_detection() {
+    use super::{has_explicit_web_title, is_subagent_meta};
+
+    // 1. Channel A 自动标题（web_title_auto = Some(true)）不算显式身份，也不会把子代理误判为主会话
+    let auto_sub_meta = SessionWebMeta {
+        web_title: Some("查看 parser.rs".into()),
+        web_title_auto: Some(true),
+        agent_role: Some("Reviewer".into()),
+        ..Default::default()
+    };
+    assert!(!has_explicit_web_title(&auto_sub_meta));
+    assert!(
+        is_subagent_meta(&auto_sub_meta),
+        "含 agent_role 且仅有自动标题的会话仍应判定为子代理"
+    );
+
+    let explicit_main_meta = SessionWebMeta {
+        web_title: Some("显式主会话".into()),
+        web_title_auto: None,
+        agent_role: Some("Reviewer".into()),
+        ..Default::default()
+    };
+    assert!(has_explicit_web_title(&explicit_main_meta));
+    assert!(!is_subagent_meta(&explicit_main_meta));
+
+    // 2. 同时间窗口内两个仅带自动标题的主会话在簇扩展中合并；两个显式标题主会话保持隔离
+    let dir = temp_db_dir("auto-title-cluster");
+    let (db, _) = HistoryDb::open(&dir, 7).expect("open db");
+    let base_ts = 1_700_000_000_000u64;
+
+    let make_row = |sid: &str, ts: u64, title: &str, auto: Option<bool>| PersistedSessionRow {
+        session_id: sid.into(),
+        created_at: ts,
+        last_seen: ts + 10_000,
+        status: "dormant".into(),
+        resumable: true,
+        tool_call_count: 2,
+        target_id: None,
+        client_name: Some("Gemini".into()),
+        meta: SessionWebMeta {
+            web_title: Some(title.into()),
+            web_title_auto: auto,
+            ..Default::default()
+        },
+        archived_at: None,
+        pinned: false,
+    };
+
+    db.upsert_session(make_row("auto-sess-1", base_ts, "查看 parser.rs", Some(true)));
+    db.upsert_session(make_row("auto-sess-2", base_ts + 30_000, "编辑 parser.rs", Some(true)));
+    db.upsert_session(make_row("explicit-a", base_ts + 40_000, "主会话 A", None));
+    db.upsert_session(make_row("explicit-b", base_ts + 50_000, "主会话 B", None));
+    db.flush_sync(Duration::from_secs(2));
+
+    let auto_cluster = db.expand_session_cluster_ids(&["auto-sess-1".into()], true, true);
+    assert!(
+        auto_cluster.iter().any(|s| s == "auto-sess-2"),
+        "同窗口两个自动标题会话应合并到同一簇，实际: {auto_cluster:?}"
+    );
+
+    let explicit_cluster = db.expand_session_cluster_ids(&["explicit-a".into()], true, true);
+    assert!(
+        !explicit_cluster.iter().any(|s| s == "explicit-b"),
+        "同窗口两个显式命名主会话必须保持隔离，实际: {explicit_cluster:?}"
+    );
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}

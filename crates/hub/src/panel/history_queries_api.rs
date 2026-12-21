@@ -153,9 +153,9 @@ fn enrich_history_item(
     }
 
     let has_identity = pinned
-        || meta.web_chat_id.is_some()
-        || meta.web_url.is_some()
-        || meta.web_title.is_some();
+        || meta.web_chat_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || meta.web_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || crate::history_db::has_explicit_web_title(&meta);
 
     EnrichedHistorySession {
         session_id: row.session_id, bucket, created_at: row.created_at, last_seen,

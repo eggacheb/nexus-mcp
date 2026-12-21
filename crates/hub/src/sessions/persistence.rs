@@ -63,10 +63,7 @@ impl SessionRegistry {
                 .web_chat_id
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-                || cand_meta
-                    .web_title
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
+                || crate::history_db::has_explicit_web_title(cand_meta);
             let has_real_signal =
                 tool_calls > 0 || has_web_identity || cand_meta.web_url.is_some();
             if !has_real_signal {

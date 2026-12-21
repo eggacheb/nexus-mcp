@@ -31,7 +31,7 @@ use crate::tool_calls::{ToolCallRecord, ToolCallStatus};
 pub use archive_queries::{
     GlobalToolCallsPage, GlobalToolCallsQuery, HistorySessionCounts, HistorySessionItem,
     HistorySessionQuery, HistorySessionStateFilter, HistorySessionsResult, category_matches_tool,
-    is_subagent_meta,
+    has_explicit_web_title, is_subagent_meta,
 };
 pub use queries::{LogQueryOutput, StartupSeed};
 pub use schema::{

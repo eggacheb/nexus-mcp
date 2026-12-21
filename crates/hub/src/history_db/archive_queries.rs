@@ -77,6 +77,12 @@ pub struct HistorySessionsResult {
     pub counts: HistorySessionCounts,
 }
 
+/// 仅人工或显式 `target_bind` 写入的非空 `web_title` 才视为显式身份；Channel A 自动标题（`web_title_auto == Some(true)`）不算显式身份。
+pub fn has_explicit_web_title(meta: &SessionWebMeta) -> bool {
+    meta.web_title_auto != Some(true)
+        && meta.web_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn is_subagent_meta(meta: &SessionWebMeta) -> bool {
     if meta.is_subagent == Some(false) {
         return false;
@@ -84,7 +90,7 @@ pub fn is_subagent_meta(meta: &SessionWebMeta) -> bool {
     if meta.is_subagent == Some(true) {
         return true;
     }
-    if meta.web_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+    if has_explicit_web_title(meta)
         || meta.web_chat_id.as_deref().is_some_and(|s| !s.trim().is_empty())
     {
         return false;
@@ -140,7 +146,10 @@ fn within_guarded_window(child_birth: u64, gap_ms: u64, anchor: &PersistedSessio
 }
 
 fn has_main_identity(r: &PersistedSessionRow) -> bool {
-    r.pinned || r.meta.web_chat_id.is_some() || r.meta.web_url.is_some() || r.meta.web_title.is_some()
+    r.pinned
+        || r.meta.web_chat_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || r.meta.web_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || has_explicit_web_title(&r.meta)
 }
 
 struct DisjointSet {

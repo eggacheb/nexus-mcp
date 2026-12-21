@@ -7,21 +7,18 @@ import {
   type SubagentMember,
 } from "./workspaceTypes";
 import { shortSid } from "./workspaceUtils";
+import {
+  hasExplicitWebTitle,
+  hasSessionIdentity,
+  isExplicitSubagentItem,
+  pickClusterMetaSources,
+} from "./sessionIdentity.mjs";
 
 export * from "./subagentLanes";
+export { isExplicitSubagentItem };
 
 export interface SessionClusteringOptions {
   preserveHistoricalTargets?: boolean;
-}
-
-const hasExplicitWebTitle = (s: SessionItem): boolean =>
-  !s.webTitleAuto && Boolean(s.webTitle?.trim());
-
-export function isExplicitSubagentItem(s: SessionItem): boolean {
-  if (s.isSubagent === false) return false;
-  if (s.isSubagent === true) return true;
-  if (hasExplicitWebTitle(s) || s.webChatId?.trim()) return false;
-  return Boolean(s.parentSessionId?.trim() || s.agentRole?.trim());
 }
 
 const isItemArchived = (s: SessionItem): boolean => s.status === "archived";
@@ -31,7 +28,7 @@ const itemExactCalls = (s: SessionItem): number =>
 
 function isEmptyTransportProbe(s: SessionItem): boolean {
   if (isExplicitSubagentItem(s) || isItemArchived(s) || s.pinned) return false;
-  if (s.webUrl || s.webChatId || hasExplicitWebTitle(s) || s.targetId) {
+  if (s.webUrl?.trim() || s.webChatId?.trim() || hasExplicitWebTitle(s) || s.targetId) {
     return false;
   }
   return (s.clientName ?? "").trim().toLowerCase() === "mcp" && itemExactCalls(s) === 0;
@@ -162,14 +159,7 @@ export function buildLogicalSessions(
       Boolean(c.pinned) || pinnedSet.has(c.sessionId) || pinnedSet.has(shortSid(c.sessionId));
 
     const hasIdentity = (c: SessionItem): boolean =>
-      !isExplicitSubagentItem(c) &&
-      Boolean(
-        c.webUrl ||
-          c.webChatId ||
-          hasExplicitWebTitle(c) ||
-          customTitles[c.sessionId]?.trim() ||
-          isPinnedItem(c)
-      );
+      hasSessionIdentity(c, customTitles[c.sessionId], isPinnedItem(c));
 
     const findWebMainCluster = (item: SessionItem, itemArch: boolean) => {
       if (!item.webUrl && !item.webChatId) return undefined;
@@ -410,10 +400,7 @@ export function buildLogicalSessions(
       const startedAt = birthTimes.length > 0 ? Math.min(...birthTimes) : 0;
       const lastSeen = seenTimes.length > 0 ? Math.max(...seenTimes) : startedAt;
 
-      const reversedMain = [...nonExplicit].reverse();
-      const linkSource = reversedMain.find((c) => c.webUrl || c.webChatId || c.webProvider);
-      const titleSource =
-        reversedMain.find(hasExplicitWebTitle) ?? reversedMain.find((c) => c.webTitle?.trim());
+      const { linkSource, titleSource, webProvider } = pickClusterMetaSources(nonExplicit);
       const firstRole = subagents.find((sa) => sa.agentRole?.trim())?.agentRole?.trim() || "子代理";
       const rawTitle =
         uniqueMainSids.length === 0
@@ -443,7 +430,7 @@ export function buildLogicalSessions(
         lastSeen,
         rawTitle,
         clientName,
-        webProvider: linkSource?.webProvider ?? titleSource?.webProvider,
+        webProvider,
         webChatId: linkSource?.webChatId,
         webUrl: linkSource?.webUrl,
         webTitle: titleSource?.webTitle,
