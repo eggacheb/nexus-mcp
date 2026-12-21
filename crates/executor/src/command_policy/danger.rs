@@ -1,4 +1,4 @@
-//! 内置硬拦截（`builtin_deny`）与内置客户端弹窗授权（`builtin_ask`）规则集。
+//! 内置危险表（`builtin_deny`）与内置审批表（`builtin_ask`）规则集。
 
 use super::parser::ShellKind;
 use super::{Segment, TargetPlatform, executable_lookup_key_for_platform};

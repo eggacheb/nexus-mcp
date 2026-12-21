@@ -283,6 +283,10 @@ fn t01_outside_and_dynamic_deletes_fail_closed_to_outside_delete() {
         "cmd /c del '\\\\server\\share\\foo.tmp'",
         "cmd /c del //server/share/foo.tmp",
         "cmd /c del '%TEMP%\\foo.tmp'",
+        "cmd /c 'del ..\\secret.txt'",
+        "cmd /c 'del \\foo.tmp'",
+        "cmd /c 'del C:\\temp\\foo.tmp'",
+        "cmd /c 'del \\\\server\\share\\a.tmp'",
     ] {
         assert_grant_key(cmd, "git-bash", win(), "builtin:outside_delete");
     }

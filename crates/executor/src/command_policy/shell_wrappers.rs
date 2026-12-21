@@ -833,7 +833,8 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
             } else {
                 trimmed
             };
-            shlex::split(unquoted).ok_or_else(|| "cmd 子命令引号未闭合或嵌套过深".to_string())?
+            split_cmd_words(unquoted)
+                .ok_or_else(|| "cmd 子命令引号未闭合或嵌套过深".to_string())?
         }
         many => many.to_vec(),
     };
@@ -851,7 +852,7 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
                 continue;
             }
             if trimmed.chars().any(char::is_whitespace) {
-                let resplit = shlex::split(trimmed)
+                let resplit = split_cmd_words(trimmed)
                     .ok_or_else(|| "cmd 子命令拆分后含未闭合引号，无法安全静态解析".to_string())?;
                 words.extend(resplit.into_iter().filter(|w| !w.is_empty()));
             } else {
@@ -885,6 +886,41 @@ fn extract_cmd_segments(args: &[String]) -> Result<Option<Vec<Segment>>, String>
         }
     }
     Ok(Some(out))
+}
+
+/// 按 Windows `cmd.exe` 词法拆分参数：支持成对双引号且始终保留字面反斜杠 `\`（避免 POSIX `shlex` 吞掉 `..\` / `\foo` 路径分隔符）；未闭合双引号返回 `None` 走 fail-closed。
+fn split_cmd_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_double_quote = false;
+    let mut has_token = false;
+    for ch in input.chars() {
+        if in_double_quote {
+            if ch == '"' {
+                in_double_quote = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_double_quote = true;
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                words.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if in_double_quote {
+        return None;
+    }
+    if has_token {
+        words.push(current);
+    }
+    Some(words)
 }
 
 fn split_embedded_cmd_operators(token: &str) -> Vec<String> {
