@@ -618,6 +618,14 @@ async fn process_single_rpc(
                     &secrets,
                 );
 
+                let expected_binding_gen = if tool_name != "target_bind" {
+                    registry_opt
+                        .zip(session.session_id())
+                        .map(|(reg, sid)| (sid.clone(), reg.get_session_target_binding_gen(&sid)))
+                } else {
+                    None
+                };
+
                 let env = BuiltinToolsEnv {
                     config: cfg,
                     router,
@@ -630,7 +638,25 @@ async fn process_single_rpc(
                     history_db,
                 };
                 let (res_val, eff_tid) = call_builtin_tool(&env, tool_name, &arguments).await;
+                let eff_tid_for_bind = eff_tid.clone();
                 tool_calls.finish_call(&call_id, Some(&res_val), None, eff_tid, &secrets);
+
+                // ADR-0021 缺陷修复：无状态显式传 target_id 的未绑定 HTTP 在线会话在调用成功后，
+                // 以原子 CAS 回写工作目标归属，确保面板侧边栏正确归组而不受并发 target_bind/clear 竞态污染。
+                let is_tool_err = res_val
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !is_tool_err
+                    && let (Some(reg), Some((sid, expected_gen)), Some(tid)) = (
+                        registry_opt,
+                        expected_binding_gen,
+                        eff_tid_for_bind.as_deref(),
+                    )
+                    && !tid.trim().is_empty()
+                {
+                    reg.set_session_target_if_unbound(&sid, expected_gen, tid);
+                }
 
                 // 活通道 A：首条真实工具调用且无显式标题时，生成脱敏摘要标题落库
                 if tool_name != "target_bind" {

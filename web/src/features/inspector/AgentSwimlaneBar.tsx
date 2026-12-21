@@ -8,7 +8,11 @@ import type {
   LogicalSession,
   SubagentMember,
 } from "../workspace/workspaceTypes";
-import { computeSubagentElapsed, shortSid } from "../workspace/workspaceUtils";
+import {
+  computeSubagentElapsed,
+  isSubagentLiveRunning,
+  shortSid,
+} from "../workspace/workspaceUtils";
 
 export interface AgentSwimlaneBarProps {
   selectedSession: LogicalSession;
@@ -66,8 +70,13 @@ export function AgentSwimlaneBar({
           (effectiveAgentFilter !== "ALL" &&
             effectiveAgentFilter !== "MAIN" &&
             sa.sids.some((sid) => shortSid(sid) === shortSid(effectiveAgentFilter)));
-        const { roleLabel, actionHint } = resolveSubagentDisplayInfo(sa, bgJobs, toolCalls);
-        const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick), true);
+        const { roleLabel, actionHint, hasRunningJob } = resolveSubagentDisplayInfo(
+          sa,
+          bgJobs,
+          toolCalls
+        );
+        const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
+        const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick, isLive), true);
         const isSubBusy =
           busySid === sa.sessionId || (busySid !== null && sa.sids.includes(busySid));
 
@@ -89,7 +98,7 @@ export function AgentSwimlaneBar({
               onClick={() => onSelectLane(isLaneActive ? "ALL" : sa.sessionId)}
             >
               <span
-                className={`ws-subagent-dot hue-${sa.colorIndex} ${sa.active ? "is-active" : ""}`}
+                className={`ws-subagent-dot hue-${sa.colorIndex} ${isLive ? "is-active" : ""}`}
               />
               <span className="ws-lane-pill__name">
                 #{sa.index} {roleLabel}

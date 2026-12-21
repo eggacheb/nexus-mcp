@@ -5,7 +5,7 @@
 //! 2. 用户黑名单（`config.commandPolicy.deny`）
 //! 3. 用户白名单（`config.commandPolicy.allow` 非空且 `onUnmatched == deny` 时未命中即拒绝）
 //! 4. 用户自定义弹窗授权规则（`config.commandPolicy.ask`）
-//! 5. 内置高危弹窗授权表（`builtin_ask_enabled` 默认开启：`rm`、`del`、`Remove-Item`、`rmdir`、`git reset --hard`、`git clean -f`、`git push --force` 等）
+//! 5. 内置审批表（`builtin_ask_enabled` 默认开启：递归/批量/越界删除、`shred`、`find -delete`、`git reset --hard`、`git clean -f`、`git push --force` 等）
 //! 6. 其余放行（`Allow`）
 
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ pub struct CommandPolicySpec {
     pub deny: Vec<String>,
     /// 白名单非空且子命令未命中时的处理
     pub on_unmatched: OnUnmatched,
-    /// 是否启用内置删除/破坏性命令（rm / del / Remove-Item / git reset --hard 等）弹窗授权拦截（默认 true）
+    /// 是否启用内置审批表（递归/批量/越界删除、shred、git reset --hard 等，命中触发审批小窗，默认 true）
     #[serde(default = "default_true")]
     pub builtin_ask_enabled: bool,
     /// 审批小窗等待超时秒数（默认 120 秒，范围 15..=600）
@@ -143,6 +143,12 @@ pub(super) struct Segment {
     /// 若该段无法静态展开内部命令（嵌套 Shell 或 PowerShell .NET/COM 方法调用），记录原因以便 fail-closed 要求审批小窗授权。
     pub(super) uninspectable_reason: Option<String>,
     pub(super) uninspectable_kind: UninspectableKind,
+    /// 该段是否由 `xargs` 或 `find -exec`（含嵌套 wrapper 与子 Shell）批量驱动展开而来。
+    pub(super) batch_driven: bool,
+    /// 非 PowerShell 词法阶段检测到包含未引号花括号 `{...}` 的词值集合（用于精准识别花括号展开而非引号字面名）。
+    pub(super) unquoted_brace_words: Vec<String>,
+    /// 跨 Shell 嵌套展开时记录子段自身的真实 Shell（如 `git-bash` 下调用 `pwsh -Command` 或 `pwsh` 下调用 `cmd /c`）。
+    effective_shell: Option<ShellKind>,
 }
 
 impl Segment {
@@ -151,6 +157,9 @@ impl Segment {
             words,
             uninspectable_reason: None,
             uninspectable_kind: UninspectableKind::Shell,
+            batch_driven: false,
+            unquoted_brace_words: Vec::new(),
+            effective_shell: None,
         }
     }
 }
@@ -407,7 +416,7 @@ pub fn evaluate_for_platform_with_scripts(
         }
 
         if spec.builtin_ask_enabled
-            && let Some(b) = builtin_ask(&segment.words, shell, platform)
+            && let Some(b) = builtin_ask(segment, segment.effective_shell.unwrap_or(shell), platform)
         {
             let grant_key = b.grant_key.to_string();
             if !hits
@@ -595,10 +604,10 @@ mod ticket05_gate_tests {
             fold_case: true,
         };
         for cmd in [
-            r#"cmd /c echo "ok&del /f /q a.txt""#,
-            r#"cmd /r "echo ok" "&& del /f a.txt""#,
+            r#"cmd /c echo "ok&del /s /q a.txt""#,
+            r#"cmd /r "echo ok" "&& del /f *.txt""#,
             r#"cmd /k "echo ok|rmdir /s /q foo""#,
-            r#"cmd /c "echo ok || del /f a.txt""#,
+            r#"cmd /c "echo ok || del /f ../a.txt""#,
         ] {
             let dec = evaluate_for_platform(&spec, cmd, "git-bash", win);
             assert!(

@@ -3,6 +3,7 @@
 //! 覆盖三态闸门验收线：前缀匹配、参数位置、大小写、路径形式、
 //! 内置硬拦截（Deny）、内置/自定义客户端授权拦截（Ask）、嵌套包装穿透、白名单未命中策略、fail-closed。
 
+mod narrow_delete_ask;
 mod rules_and_parser;
 
 #[cfg(windows)]
@@ -120,10 +121,8 @@ pub(super) fn assert_asked(command: &str, shell: &str, needle: &str) {
 #[test]
 fn all_rm_variants_require_client_approval() {
     for command in [
-        "rm file.txt",
-        "rm -f build.log",
         "rm -r /tmp/example",
-        "rm -- x",
+        "rm -- ../x",
         "rm -rf /tmp/example",
         "rm -fr /tmp/example",
         "rm -r -f /tmp/example",
@@ -136,11 +135,12 @@ fn all_rm_variants_require_client_approval() {
         "command rm /tmp/example",
         "exec -cl rm -rf /tmp/example",
         "builtin exec rm /tmp/example",
-        "rmdir empty_dir",
-        "unlink old.bin",
+        "rmdir /s empty_dir",
+        "unlink ../old.bin",
     ] {
         assert_asked(command, "git-bash", "删除");
     }
+    assert_asked("shred old.bin", "git-bash", "粉碎");
 
     // env -S 等未知选项、sudo -s 带命令参数仍按 fail-closed 硬拦截（Deny）
     assert!(matches!(
@@ -176,7 +176,7 @@ fn all_rm_variants_require_client_approval() {
     ));
 
     #[cfg(windows)]
-    for command in ["RM.EXE -RF x", r#""C:\Windows\System32\rm.exe" x"#] {
+    for command in ["RM.EXE -RF x", r#""C:\Windows\System32\rm.exe" ../x"#] {
         assert_asked(command, "git-bash", "删除");
     }
 }
@@ -217,14 +217,14 @@ fn reg_non_delete_allowed() {
 #[test]
 fn cmd_and_pwsh_and_nested_wrappers_require_approval_or_fail_closed() {
     for command in [
-        "cmd /c del x.txt",
-        "cmd /c del /f x.txt",
+        "cmd /c del /s x.txt",
+        "cmd /c del /f *.txt",
         "cmd /c rd /s /q tmpdir",
-        "cmd /c rmdir tmpdir",
-        r#"cmd /c "echo hi&del x.txt""#,
-        r#"bash -c "echo ok && rm build.tmp""#,
+        "cmd /c rmdir /s tmpdir",
+        r#"cmd /c "echo hi&del *.txt""#,
+        r#"bash -c "echo ok && rm *.tmp""#,
         r#"sh -lc "rm -rf dist""#,
-        r#"pwsh -NoProfile -Command "Remove-Item x -Force""#,
+        r#"pwsh -NoProfile -Command "Remove-Item -Recurse x -Force""#,
         "find . -name '*.tmp' -delete",
         "find . -name '*.tmp' -exec rm {} +",
         "find . -name '*.tmp' | xargs -0 rm -f",
@@ -246,11 +246,11 @@ fn cmd_and_pwsh_and_nested_wrappers_require_approval_or_fail_closed() {
     assert_denied("powershell -enc ZWNobyBoaQ==", "EncodedCommand");
 
     for command in [
-        "Remove-Item x",
-        "Remove-Item x -Force",
-        "rm x -Force",
-        "ri x",
-        "if ($true) { Remove-Item x -Force }",
+        "Remove-Item -Recurse x",
+        "Remove-Item *.tmp -Force",
+        "rm -Recurse x -Force",
+        "ri ../x",
+        "if ($true) { Remove-Item -Recurse x -Force }",
     ] {
         assert_asked(command, "pwsh", "删除");
     }
@@ -292,22 +292,22 @@ fn git_destructive_subcommands_require_approval_while_safe_git_allowed() {
 
 #[test]
 fn deny_always_wins_over_ask_even_when_ask_appears_first() {
-    // 先出现 rm（Ask），后面串联 format / 黑名单（Deny）时，绝不能在 Ask 处短路放过 Deny！
+    // 先出现高危删除（Ask），后面串联 format / 黑名单（Deny）时，绝不能在 Ask 处短路放过 Deny！
     let d1 = evaluate(
         &CommandPolicySpec::default(),
-        "rm temp.txt && format c:",
+        "rm -rf temp_dir && format c:",
         "git-bash",
     );
     assert!(matches!(d1, Decision::Deny(_)), "Deny 必须优先于前序 Ask: {d1:?}");
 
     let mut custom = CommandPolicySpec::default();
     custom.deny.push("curl *".to_string());
-    let d2 = evaluate(&custom, "rm temp.txt && curl local.test", "git-bash");
+    let d2 = evaluate(&custom, "rm -rf temp_dir && curl local.test", "git-bash");
     assert!(matches!(d2, Decision::Deny(_)), "黑名单 Deny 必须优先于前序 Ask: {d2:?}");
 
     // gate() 在 approved_by_user=false 时拦截 Ask，在 approved_by_user=true 时放行 Ask 但绝不放行 Deny
-    assert!(gate(None, "rm temp.txt", "git-bash", Some(1), false).is_some());
-    assert!(gate(None, "rm temp.txt", "git-bash", Some(1), true).is_none());
+    assert!(gate(None, "rm -rf temp_dir", "git-bash", Some(1), false).is_some());
+    assert!(gate(None, "rm -rf temp_dir", "git-bash", Some(1), true).is_none());
     assert!(gate(None, "format c:", "git-bash", Some(1), true).is_some());
 }
 
@@ -364,8 +364,8 @@ fn hardened_wrappers_and_recursive_grant_keys_are_enforced() {
     }
     for asked_pwsh in [
         "pwsh /c Remove-Item -Recurse ./dist",
-        "pwsh -co \"rm ./dist\"",
-        "powershell -nop -noni -ex Bypass -com \"del a.txt\"",
+        "pwsh -co \"rm -Recurse ./dist\"",
+        "powershell -nop -noni -ex Bypass -com \"del *.txt\"",
     ] {
         assert_asked(asked_pwsh, "git-bash", "删除");
     }
@@ -375,8 +375,8 @@ fn hardened_wrappers_and_recursive_grant_keys_are_enforced() {
     assert_denied("dd if=/dev/zero 'of=\\\\.\\Volume{1234}'", "裸设备");
     assert_denied("dd if=/dev/zero of=\\\\.\\PhysicalDrive0", "裸设备");
     assert_asked("find . -name '*.tmp' -exec env rm -rf {} +", "git-bash", "删除");
-    assert_asked("bash --norc --noprofile -eo pipefail -c \"rm a.txt\"", "git-bash", "删除");
-    assert_asked("cmd /s/c \"@del build.log\"", "git-bash", "删除");
+    assert_asked("bash --norc --noprofile -eo pipefail -c \"rm *.txt\"", "git-bash", "删除");
+    assert_asked("cmd /s/c \"@del /s build.log\"", "git-bash", "删除");
     assert_denied("cmd /c \"d^el build.log\"", "无法解析");
 
     // 3. 递归删除与单文件删除的 grant_key 严格隔离，且自定义宽泛 ask 不掩盖内置 grant_key

@@ -221,6 +221,7 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
         }}
         sessions={p.activeWorkspaceChildren}
         globalRunningJobs={p.globalRunningJobs} longestGlobalRunningMs={p.longestGlobalRunningMs}
+        nowTick={p.nowTick}
         resolveSessionTitle={p.resolveSessionTitle}
         onCopyText={(txt, msg) => p.onCopyText(txt, msg)}
         onEditProject={p.openEditProject} onDeleteProject={p.onDeleteProject}

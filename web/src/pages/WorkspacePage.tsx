@@ -24,6 +24,10 @@ import {
   type JobsScopeMode,
   type WorkspacePageProps,
 } from "../features/workspace/workspaceTypes";
+import {
+  SUBAGENT_IDLE_RUNNING_WINDOW_MS,
+  subagentHasRunningJob,
+} from "../features/workspace/workspaceUtils";
 import { WorkspaceStageSwitch } from "./WorkspaceStageSwitch";
 
 export function WorkspacePage({
@@ -93,10 +97,30 @@ export function WorkspacePage({
   });
 
   const selectedSidsKey = derived.selectedSession ? derived.selectedSession.sids.join(",") : "";
-  const hasActiveSubagents = useMemo(
-    () => derived.logicalSessions.some((s) => s.subagents.some((sa) => sa.active)),
-    [derived.logicalSessions]
-  );
+  const subagentLiveSnapshot = useMemo(() => {
+    let alwaysLive = false;
+    let latestIdleCandidateSeen = 0;
+    for (const s of derived.logicalSessions) {
+      for (const sa of s.subagents) {
+        if (!sa.active || sa.status === "archived" || sa.status === "ended") continue;
+        if ((sa.runningCalls ?? 0) > 0 || subagentHasRunningJob(sa, globalRunningJobs)) {
+          alwaysLive = true;
+          break;
+        }
+        if (sa.lastSeen > latestIdleCandidateSeen) {
+          latestIdleCandidateSeen = sa.lastSeen;
+        }
+      }
+      if (alwaysLive) break;
+    }
+    return { alwaysLive, latestIdleCandidateSeen };
+  }, [derived.logicalSessions, globalRunningJobs]);
+
+  const hasActiveSubagents =
+    subagentLiveSnapshot.alwaysLive ||
+    (subagentLiveSnapshot.latestIdleCandidateSeen > 0 &&
+      nowTick - subagentLiveSnapshot.latestIdleCandidateSeen <=
+        SUBAGENT_IDLE_RUNNING_WINDOW_MS);
 
   useWorkspaceAutoSync({
     selectedSidsKey,

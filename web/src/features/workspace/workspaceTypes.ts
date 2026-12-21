@@ -62,6 +62,7 @@ export interface SubagentMember {
   lastSeen: number;
   status: string;
   toolCallCount: number;
+  runningCalls?: number;
   errorCount: number;
   agentRole?: string;
   colorIndex: number;

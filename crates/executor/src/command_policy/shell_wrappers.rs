@@ -31,26 +31,47 @@ pub(super) fn expand_nested_segments(
     Ok(out)
 }
 
-fn unwrap_and_expand_child_words(
-    raw_words: Vec<String>,
+#[derive(Clone, Copy)]
+struct ChildExpandCtx<'a> {
     outer_shell: ShellKind,
     platform: TargetPlatform,
-    script_ctx: Option<ScriptInspectionContext<'_>>,
+    script_ctx: Option<ScriptInspectionContext<'a>>,
     depth: usize,
-    context_label: &str,
+    context_label: &'a str,
+    batch_driven: bool,
+    inherited_brace_words: &'a [String],
+}
+
+fn unwrap_and_expand_child_words(
+    raw_words: Vec<String>,
+    ctx: ChildExpandCtx<'_>,
     out: &mut Vec<Segment>,
 ) -> Result<(), String> {
     let mut wrapper_extras = Vec::new();
     let stripped = {
         let collector = SegmentCollector {
-            shell: outer_shell,
-            platform,
+            shell: ctx.outer_shell,
+            platform: ctx.platform,
             out: &mut wrapper_extras,
         };
-        collector.strip_wrappers(raw_words, depth + 1)?
+        collector.strip_wrappers(raw_words, ctx.depth + 1)?
     };
-    for extra in wrapper_extras {
-        expand_one_segment(extra, outer_shell, platform, script_ctx, depth + 1, out)?;
+    for mut extra in wrapper_extras {
+        extra.batch_driven |= ctx.batch_driven;
+        if extra.effective_shell.is_none() {
+            extra.effective_shell = Some(ctx.outer_shell);
+        }
+        if extra.unquoted_brace_words.is_empty() && !ctx.inherited_brace_words.is_empty() {
+            extra.unquoted_brace_words = ctx.inherited_brace_words.to_vec();
+        }
+        expand_one_segment(
+            extra,
+            ctx.outer_shell,
+            ctx.platform,
+            ctx.script_ctx,
+            ctx.depth + 1,
+            out,
+        )?;
     }
     if let Some(head) = stripped.first() {
         if head.contains('$')
@@ -59,18 +80,23 @@ fn unwrap_and_expand_child_words(
             || head.contains('*')
             || head.contains('?')
             || head.contains('[')
-            || (outer_shell != ShellKind::Pwsh && head.contains('{'))
+            || (ctx.outer_shell != ShellKind::Pwsh && head.contains('{'))
         {
             return Err(format!(
-                "{context_label} 目标命令含动态展开或通配符（{head}），无法安全判定将要执行什么"
+                "{} 目标命令含动态展开或通配符（{head}），无法安全判定将要执行什么",
+                ctx.context_label
             ));
         }
+        let mut child_seg = Segment::new(stripped);
+        child_seg.batch_driven = ctx.batch_driven;
+        child_seg.effective_shell = Some(ctx.outer_shell);
+        child_seg.unquoted_brace_words = ctx.inherited_brace_words.to_vec();
         expand_one_segment(
-            Segment::new(stripped),
-            outer_shell,
-            platform,
-            script_ctx,
-            depth + 1,
+            child_seg,
+            ctx.outer_shell,
+            ctx.platform,
+            ctx.script_ctx,
+            ctx.depth + 1,
             out,
         )?;
     }
@@ -254,6 +280,7 @@ fn expand_one_segment(
     let Some(first) = seg.words.first() else {
         return Ok(());
     };
+    let inherited_batch = seg.batch_driven;
     let exec = executable_lookup_key_for_platform(first, platform.is_windows, platform.fold_case)
         .unwrap_or_else(|| first.clone());
     let exec_lower = exec.to_ascii_lowercase();
@@ -276,7 +303,9 @@ fn expand_one_segment(
                         out: &mut inner,
                     };
                     collector.collect_segments(&script, depth)?;
-                    for child in inner {
+                    for mut child in inner {
+                        child.batch_driven |= inherited_batch;
+                        child.effective_shell = Some(ShellKind::GitBash);
                         expand_one_segment(
                             child,
                             ShellKind::GitBash,
@@ -310,7 +339,9 @@ fn expand_one_segment(
                                         out: &mut inner,
                                     };
                                     collector.collect_segments(&body, depth)?;
-                                    for child in inner {
+                                    for mut child in inner {
+                                        child.batch_driven |= inherited_batch;
+                                        child.effective_shell = Some(ShellKind::GitBash);
                                         expand_one_segment(
                                             child,
                                             ShellKind::GitBash,
@@ -365,7 +396,9 @@ fn expand_one_segment(
                     out: &mut inner,
                 };
                 collector.collect_segments(&script, depth)?;
-                for child in inner {
+                for mut child in inner {
+                    child.batch_driven |= inherited_batch;
+                    child.effective_shell = Some(ShellKind::Pwsh);
                     expand_one_segment(
                         child,
                         ShellKind::Pwsh,
@@ -387,11 +420,15 @@ fn expand_one_segment(
                 for child in children {
                     unwrap_and_expand_child_words(
                         child.words,
-                        outer_shell,
-                        platform,
-                        script_ctx,
-                        depth,
-                        "cmd",
+                        ChildExpandCtx {
+                            outer_shell: ShellKind::Other,
+                            platform,
+                            script_ctx,
+                            depth,
+                            context_label: "cmd",
+                            batch_driven: inherited_batch,
+                            inherited_brace_words: &[],
+                        },
                         out,
                     )?;
                 }
@@ -404,14 +441,19 @@ fn expand_one_segment(
         }
         "xargs" => {
             if let Some(child_words) = extract_xargs_command(&seg.words[1..])? {
+                let brace_words = seg.unquoted_brace_words.clone();
                 out.push(seg);
                 unwrap_and_expand_child_words(
                     child_words,
-                    outer_shell,
-                    platform,
-                    script_ctx,
-                    depth,
-                    "xargs",
+                    ChildExpandCtx {
+                        outer_shell,
+                        platform,
+                        script_ctx,
+                        depth,
+                        context_label: "xargs",
+                        batch_driven: true,
+                        inherited_brace_words: &brace_words,
+                    },
                     out,
                 )?;
                 return Ok(());
@@ -419,15 +461,20 @@ fn expand_one_segment(
         }
         "find" => {
             let exec_children = extract_find_exec_commands(&seg.words[1..])?;
+            let brace_words = seg.unquoted_brace_words.clone();
             out.push(seg);
             for child_words in exec_children {
                 unwrap_and_expand_child_words(
                     child_words,
-                    outer_shell,
-                    platform,
-                    script_ctx,
-                    depth,
-                    "find -exec",
+                    ChildExpandCtx {
+                        outer_shell,
+                        platform,
+                        script_ctx,
+                        depth,
+                        context_label: "find -exec",
+                        batch_driven: true,
+                        inherited_brace_words: &brace_words,
+                    },
                     out,
                 )?;
             }

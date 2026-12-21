@@ -70,6 +70,7 @@ impl SessionRegistry {
             guard.last_persisted_at.remove(&evict_sid);
             guard.restored_at.remove(&evict_sid);
             guard.resumed_logged.remove(&evict_sid);
+            guard.target_binding_gen.remove(&evict_sid);
         }
     }
 
@@ -514,6 +515,7 @@ impl SessionRegistry {
             guard.last_persisted_at.remove(sid);
             guard.restored_at.remove(sid);
             guard.resumed_logged.remove(sid);
+            guard.target_binding_gen.remove(sid);
             if let Some(ref db) = self.history_db {
                 db.delete_session(sid);
             }
@@ -532,6 +534,7 @@ impl SessionRegistry {
             ref mut persisted,
             ref mut last_persisted_at,
             ref mut restored_at,
+            ref mut target_binding_gen,
             ..
         } = *guard;
         persisted.retain(|sid, rec| {
@@ -545,6 +548,7 @@ impl SessionRegistry {
         });
         last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
         restored_at.retain(|sid, _| persisted.contains_key(sid));
+        target_binding_gen.retain(|sid, _| persisted.contains_key(sid));
     }
 
     pub fn sync_retention_cutoff(&self, retention_days: u32) {
@@ -558,6 +562,7 @@ impl SessionRegistry {
             ref mut persisted,
             ref mut last_persisted_at,
             ref mut restored_at,
+            ref mut target_binding_gen,
             ..
         } = *guard;
         persisted.retain(|sid, rec| {
@@ -569,6 +574,7 @@ impl SessionRegistry {
         });
         last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
         restored_at.retain(|sid, _| persisted.contains_key(sid));
+        target_binding_gen.retain(|sid, _| persisted.contains_key(sid));
     }
 
     pub fn sweep_idle(&self) {
@@ -602,6 +608,7 @@ impl SessionRegistry {
                 ref mut persisted,
                 ref mut last_persisted_at,
                 ref mut restored_at,
+                ref mut target_binding_gen,
                 ..
             } = *guard;
             persisted.retain(|sid, rec| {
@@ -613,6 +620,7 @@ impl SessionRegistry {
             });
             last_persisted_at.retain(|sid, _| persisted.contains_key(sid));
             restored_at.retain(|sid, _| persisted.contains_key(sid));
+            target_binding_gen.retain(|sid, _| persisted.contains_key(sid));
         }
         if guard.persisted.len() != before && self.history_db.is_none() {
             self.persist_json_locked(&mut guard);
@@ -655,6 +663,7 @@ impl SessionRegistry {
         guard.last_persisted_at.clear();
         guard.restored_at.clear();
         guard.resumed_logged.clear();
+        guard.target_binding_gen.clear();
         if let Some(ref db) = self.history_db {
             db.delete_all_sessions();
         } else {

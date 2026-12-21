@@ -480,11 +480,11 @@ mod tests {
     async fn approval_broker_supports_allow_session_grant_and_raii_drop_cleanup() {
         let broker = ApprovalBroker::new();
         let hit = AskHit {
-            rule: "文件/目录删除 (rm)".into(),
-            grant_key: "builtin:rm".into(),
+            rule: "批量文件删除".into(),
+            grant_key: "builtin:batch_delete".into(),
             executable: "rm".into(),
-            why: "删除文件".into(),
-            segment: "rm build.tmp".into(),
+            why: "批量删除文件".into(),
+            segment: "rm *.tmp".into(),
         };
 
         let b2 = Arc::clone(&broker);
@@ -503,8 +503,8 @@ mod tests {
                     target_label: None,
                     cwd: "D:/repo".into(),
                     shell_kind: "git-bash".into(),
-                    raw_command: "rm build.tmp".into(),
-                    matched_rule: "文件/目录删除 (rm)".into(),
+                    raw_command: "rm *.tmp".into(),
+                    matched_rule: "批量文件删除".into(),
                     reason: "测试删除".into(),
                     hits: vec![hit_clone],
                 },
@@ -569,15 +569,15 @@ mod tests {
             target_label: None,
             cwd: "D:/repo".into(),
             shell_kind: "git-bash".into(),
-            raw_command: format!("rm temp-{idx}.tmp"),
-            matched_rule: "文件/目录删除 (rm)".into(),
+            raw_command: format!("rm -rf temp-{idx}"),
+            matched_rule: "递归强制删除 (rm -rf)".into(),
             reason: "测试队列上限".into(),
             hits: vec![AskHit {
-                rule: "文件/目录删除 (rm)".into(),
-                grant_key: "builtin:rm".into(),
+                rule: "递归强制删除 (rm -rf)".into(),
+                grant_key: "builtin:rm_rf".into(),
                 executable: "rm".into(),
-                why: "删除文件".into(),
-                segment: format!("rm temp-{idx}.tmp"),
+                why: "递归删除".into(),
+                segment: format!("rm -rf temp-{idx}"),
             }],
         };
 

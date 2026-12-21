@@ -193,14 +193,14 @@ mod tests {
             "pendingApprovalsCount": 2,
             "pendingApprovalLatestSeq": 9,
             "pendingApprovalSummary": "rm -rf ./tmp",
-            "pendingApprovalRule": "builtin:rm"
+            "pendingApprovalRule": "builtin:rm_rf"
         }"#;
         let mapped = map_status_json(json, 8787);
         assert_eq!(mapped.color, LightColor::Yellow);
         assert_eq!(mapped.pending_approvals_count, 2);
         assert_eq!(mapped.pending_approval_latest_seq, 9);
         assert_eq!(mapped.pending_approval_summary.as_deref(), Some("rm -rf ./tmp"));
-        assert_eq!(mapped.pending_approval_rule.as_deref(), Some("builtin:rm"));
+        assert_eq!(mapped.pending_approval_rule.as_deref(), Some("builtin:rm_rf"));
         assert!(mapped.tooltip.contains("待授权:2"));
     }
 

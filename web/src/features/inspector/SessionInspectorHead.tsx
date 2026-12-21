@@ -30,9 +30,11 @@ import {
 import {
   computeJobLiveElapsed,
   isExternalWebUrl,
+  isSubagentLiveRunning,
   projectDisplayName,
   providerDisplayLabel,
   shortSid,
+  subagentHasRunningJob,
 } from "../workspace/workspaceUtils";
 
 export interface SessionInspectorHeadProps {
@@ -91,7 +93,9 @@ export function SessionInspectorHead({
     selectedSession.webProvider,
     selectedSession.clientName
   );
-  const activeSubCount = selectedSession.subagents.filter((sa) => sa.active).length;
+  const activeSubCount = selectedSession.subagents.filter((sa) =>
+    isSubagentLiveRunning(sa, nowTick, subagentHasRunningJob(sa, sessionRunningJobs))
+  ).length;
   const isRemovedProject = Boolean(
     selectedSession.targetId &&
       selectedSession.targetId !== DEFAULT_WORKSPACE_ID &&

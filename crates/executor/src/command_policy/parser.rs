@@ -418,10 +418,12 @@ impl<'a> SegmentCollector<'a> {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let words = if self.shell == ShellKind::Pwsh {
-            split_pwsh_words(trimmed)?
+        let (words, unquoted_brace_words) = if self.shell == ShellKind::Pwsh {
+            (split_pwsh_words(trimmed)?, Vec::new())
         } else {
-            shlex::split(trimmed).ok_or_else(|| "引号未闭合".to_string())?
+            let words = shlex::split(trimmed).ok_or_else(|| "引号未闭合".to_string())?;
+            let brace_words = collect_unquoted_brace_words(trimmed);
+            (words, brace_words)
         };
         if words.is_empty() {
             return Ok(());
@@ -455,9 +457,79 @@ impl<'a> SegmentCollector<'a> {
                 "命令名含变量、命令替换、花括号展开或通配符（{first}），无法判定将要执行什么"
             ));
         }
-        self.out.push(Segment::new(words));
+        let mut seg = Segment::new(words);
+        seg.unquoted_brace_words = unquoted_brace_words;
+        self.out.push(seg);
         Ok(())
     }
+}
+
+/// 扫描非 PowerShell 命令段，找出在词法层面包含未引号且未转义 `{` 与 `}` 的词（用于区分花括号展开与引号包裹的字面文件名）。
+fn collect_unquoted_brace_words(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut word = String::new();
+        let mut has_unquoted_open = false;
+        let mut has_unquoted_close = false;
+        while i < len && !chars[i].is_whitespace() {
+            match chars[i] {
+                '\'' => {
+                    i += 1;
+                    while i < len && chars[i] != '\'' {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    i += 1;
+                    while i < len && chars[i] != '"' {
+                        if chars[i] == '\\'
+                            && i + 1 < len
+                            && matches!(chars[i + 1], '"' | '\\' | '$' | '`' | '\n')
+                        {
+                            word.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                }
+                '\\' if i + 1 < len => {
+                    word.push(chars[i + 1]);
+                    i += 2;
+                }
+                ch => {
+                    if ch == '{' {
+                        has_unquoted_open = true;
+                    } else if ch == '}' {
+                        has_unquoted_close = true;
+                    }
+                    word.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        if has_unquoted_open && has_unquoted_close {
+            out.push(word);
+        }
+    }
+    out
 }
 
 /// 判断 `'('` 紧邻的前缀末尾是否是 `VAR=` 形态的数组赋值头。

@@ -59,7 +59,7 @@ fn pwsh_subexpressions_and_scriptblocks_checked() {
 #[cfg(windows)]
 fn deletion_rules_case_insensitive_on_windows() {
     assert_asked("RM -R -F x", "git-bash", "删除");
-    assert_asked("CMD /C DEL /F x.txt", "git-bash", "删除");
+    assert_asked("CMD /C DEL /S x.txt", "git-bash", "删除");
 }
 
 #[test]
@@ -113,10 +113,10 @@ fn custom_ask_patterns_and_builtin_toggle_work() {
     assert!(rule.contains("docker rm *"));
     assert_eq!(hits[0].grant_key, "custom:docker rm *");
 
-    // 显式关闭 builtin_ask_enabled 时，rm 不再触发内置 Ask（但自定义 ask 与 builtin_deny 依然生效）
+    // 显式关闭 builtin_ask_enabled 时，高危删除不再触发内置 Ask（但自定义 ask 与 builtin_deny 依然生效）
     policy.builtin_ask_enabled = false;
     assert_eq!(
-        evaluate(&policy, "rm temp.txt", "git-bash"),
+        evaluate(&policy, "rm -rf ./dist", "git-bash"),
         Decision::Allow
     );
     assert!(matches!(

@@ -36,8 +36,10 @@ import {
 } from "../features/workspace/workspaceTypes";
 import {
   formatPath,
+  isSubagentLiveRunning,
   projectDisplayName,
   providerDisplayLabel,
+  subagentHasRunningJob,
 } from "../features/workspace/workspaceUtils";
 
 export interface WorkspaceFolderPageProps {
@@ -49,6 +51,7 @@ export interface WorkspaceFolderPageProps {
   sessions: LogicalSession[];
   globalRunningJobs: BackgroundJobItem[];
   longestGlobalRunningMs: number;
+  nowTick: number;
   resolveSessionTitle: (s: LogicalSession) => string;
   onCopyText: (text: string, msg: string) => void;
   onEditProject: (proj: TargetItem) => void;
@@ -68,6 +71,7 @@ export function WorkspaceFolderPage({
   sessions,
   globalRunningJobs,
   longestGlobalRunningMs,
+  nowTick,
   resolveSessionTitle,
   onCopyText,
   onEditProject,
@@ -278,7 +282,13 @@ export function WorkspaceFolderPage({
                 <tbody>
                   {sessions.map((s) => {
                     const prov = providerDisplayLabel(s.webProvider, s.clientName);
-                    const runningSubs = s.subagents.filter((sa) => sa.active).length;
+                    const runningSubs = s.subagents.filter((sa) =>
+                      isSubagentLiveRunning(
+                        sa,
+                        nowTick,
+                        subagentHasRunningJob(sa, globalRunningJobs)
+                      )
+                    ).length;
                     return (
                       <tr
                         key={s.id}

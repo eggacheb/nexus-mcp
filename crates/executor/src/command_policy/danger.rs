@@ -1,7 +1,7 @@
 //! 内置硬拦截（`builtin_deny`）与内置客户端弹窗授权（`builtin_ask`）规则集。
 
 use super::parser::ShellKind;
-use super::{TargetPlatform, executable_lookup_key_for_platform};
+use super::{Segment, TargetPlatform, executable_lookup_key_for_platform};
 
 pub(super) struct BuiltinAskMatch {
     pub(super) rule: &'static str,
@@ -84,12 +84,13 @@ pub(super) fn builtin_deny(
     }
 }
 
-/// 第二层：内置高危操作客户端弹窗授权表（`rm` / `del` / `Remove-Item` / `rmdir` / 破坏性 `git` / 强杀进程）。
+/// 第二层：内置审批表（递归/批量/越界删除、`shred`、`find -delete` / 破坏性 `git` / 强制终止进程）。
 pub(super) fn builtin_ask(
-    words: &[String],
+    segment: &Segment,
     shell: ShellKind,
     platform: TargetPlatform,
 ) -> Option<BuiltinAskMatch> {
+    let words = &segment.words;
     let first = words.first()?;
     let exec = executable_lookup_key_for_platform(first, platform.is_windows, platform.fold_case)
         .unwrap_or_else(|| first.clone());
@@ -98,46 +99,49 @@ pub(super) fn builtin_ask(
 
     match lower.as_str() {
         "rm" => {
-            let has_rec = rm_has_flag(args, &['r', 'R'], "--recursive")
-                || (shell == ShellKind::Pwsh
-                    && args.iter().any(|a| {
-                        let l = a.to_ascii_lowercase();
-                        l == "-r" || (l.starts_with("-rec") && "-recurse".starts_with(&l))
-                    }));
-            let has_force = rm_has_flag(args, &['f'], "--force")
-                || (shell == ShellKind::Pwsh
-                    && args.iter().any(|a| {
-                        let l = a.to_ascii_lowercase();
-                        l == "-fo" || (l.starts_with("-for") && "-force".starts_with(&l))
-                    }));
-            if has_rec && has_force {
-                Some(BuiltinAskMatch {
-                    rule: "递归强制删除 (rm -rf)",
-                    grant_key: "builtin:rm_rf",
-                    executable: "rm".to_string(),
-                    why: "rm 同时携带递归与强制标记，将无确认删除目标目录树或文件。",
-                })
-            } else if has_rec {
-                Some(BuiltinAskMatch {
-                    rule: "递归目录删除 (rm -r)",
-                    grant_key: "builtin:rm_rf",
-                    executable: "rm".to_string(),
-                    why: "rm 携带递归标记，将删除整棵目录树及其子文件。",
-                })
+            if shell == ShellKind::Pwsh {
+                let parsed = parse_pwsh_remove_item_args(args);
+                if parsed.is_recursive {
+                    return Some(rm_recursive_ask_match(parsed.has_force));
+                }
+                return classify_delete_paths(
+                    &parsed.paths,
+                    segment,
+                    shell,
+                    "rm",
+                    parsed.has_batch_filter,
+                    parsed.has_unknown_flag,
+                );
+            }
+            let has_rec = rm_has_flag(args, &['r', 'R'], "--recursive");
+            if has_rec {
+                Some(rm_recursive_ask_match(rm_has_flag(args, &['f'], "--force")))
             } else {
-                Some(BuiltinAskMatch {
-                    rule: "文件/目录删除 (rm)",
-                    grant_key: "builtin:rm",
-                    executable: "rm".to_string(),
-                    why: "rm 将直接删除工作区文件或目录，需在客户端确认后执行。",
-                })
+                let paths = extract_posix_delete_paths(args);
+                classify_delete_paths(&paths, segment, shell, "rm", false, false)
             }
         }
         "rmdir" | "rd" => {
-            let is_rec = args.iter().any(|a| {
-                let l = a.to_ascii_lowercase();
-                l == "/s" || l == "-s" || l.starts_with("/s/")
-            });
+            if shell == ShellKind::Pwsh {
+                let parsed = parse_pwsh_remove_item_args(args);
+                if parsed.is_recursive {
+                    return Some(BuiltinAskMatch {
+                        rule: "递归删除目录树 (rmdir /s)",
+                        grant_key: "builtin:rmdir_recursive",
+                        executable: lower,
+                        why: "rmdir / rd 携带递归标记将删除整棵目录树及其中所有文件。",
+                    });
+                }
+                return classify_delete_paths(
+                    &parsed.paths,
+                    segment,
+                    shell,
+                    &lower,
+                    parsed.has_batch_filter,
+                    parsed.has_unknown_flag,
+                );
+            }
+            let (is_rec, paths) = parse_rmdir_args(args);
             if is_rec {
                 Some(BuiltinAskMatch {
                     rule: "递归删除目录树 (rmdir /s)",
@@ -146,32 +150,54 @@ pub(super) fn builtin_ask(
                     why: "rmdir / rd 携带 /s 将递归删除整棵目录树及其中所有文件。",
                 })
             } else {
-                Some(BuiltinAskMatch {
-                    rule: "目录删除 (rmdir/rd)",
-                    grant_key: "builtin:rmdir",
-                    executable: lower,
-                    why: "rmdir / rd 将删除目标目录。",
-                })
+                classify_delete_paths(&paths, segment, shell, &lower, false, false)
             }
         }
-        "unlink" | "shred" => Some(BuiltinAskMatch {
-            rule: "文件删除/粉碎 (unlink/shred)",
-            grant_key: "builtin:unlink",
-            executable: lower,
-            why: "该命令将直接移除或覆写磁盘文件，需确认后执行。",
+        "unlink" => {
+            let paths = extract_posix_delete_paths(args);
+            classify_delete_paths(&paths, segment, shell, "unlink", false, false)
+        }
+        "shred" => Some(BuiltinAskMatch {
+            rule: "文件粉碎覆写 (shred)",
+            grant_key: "builtin:shred",
+            executable: "shred".to_string(),
+            why: "shred 会多次覆写并销毁目标文件内容，数据不可恢复。",
         }),
-        "del" | "erase" => Some(BuiltinAskMatch {
-            rule: "文件删除 (del/erase)",
-            grant_key: "builtin:del",
-            executable: lower,
-            why: "del / erase 将删除目标文件，需确认后执行。",
-        }),
-        "remove-item" | "ri" => {
-            let is_rec = args.iter().any(|a| {
-                let l = a.to_ascii_lowercase();
-                l == "-r" || (l.starts_with("-rec") && "-recurse".starts_with(&l))
-            });
+        "del" | "erase" => {
+            if shell == ShellKind::Pwsh {
+                let parsed = parse_pwsh_remove_item_args(args);
+                if parsed.is_recursive {
+                    return Some(BuiltinAskMatch {
+                        rule: "递归删除文件 (del /s)",
+                        grant_key: "builtin:del_recursive",
+                        executable: lower,
+                        why: "del / erase 携带递归标记将删除所在目录及所有子目录中的目标文件。",
+                    });
+                }
+                return classify_delete_paths(
+                    &parsed.paths,
+                    segment,
+                    shell,
+                    &lower,
+                    parsed.has_batch_filter,
+                    parsed.has_unknown_flag,
+                );
+            }
+            let (is_rec, paths) = parse_del_args(args);
             if is_rec {
+                Some(BuiltinAskMatch {
+                    rule: "递归删除文件 (del /s)",
+                    grant_key: "builtin:del_recursive",
+                    executable: lower,
+                    why: "del / erase 携带 /s 将递归删除所在目录及所有子目录中的目标文件。",
+                })
+            } else {
+                classify_delete_paths(&paths, segment, shell, &lower, false, false)
+            }
+        }
+        "remove-item" | "ri" => {
+            let parsed = parse_pwsh_remove_item_args(args);
+            if parsed.is_recursive {
                 Some(BuiltinAskMatch {
                     rule: "PowerShell 递归删除 (Remove-Item -Recurse)",
                     grant_key: "builtin:remove_item_recursive",
@@ -179,12 +205,14 @@ pub(super) fn builtin_ask(
                     why: "Remove-Item 携带 -Recurse 将递归删除整棵目录树。",
                 })
             } else {
-                Some(BuiltinAskMatch {
-                    rule: "PowerShell 删除项 (Remove-Item)",
-                    grant_key: "builtin:remove_item",
-                    executable: "remove-item".to_string(),
-                    why: "Remove-Item 将删除目标文件或目录，需在客户端确认后执行。",
-                })
+                classify_delete_paths(
+                    &parsed.paths,
+                    segment,
+                    shell,
+                    "remove-item",
+                    parsed.has_batch_filter,
+                    parsed.has_unknown_flag,
+                )
             }
         }
         "find" if args.iter().any(|a| a == "-delete") => Some(BuiltinAskMatch {
@@ -220,6 +248,24 @@ pub(super) fn builtin_ask(
     }
 }
 
+fn rm_recursive_ask_match(has_force: bool) -> BuiltinAskMatch {
+    if has_force {
+        BuiltinAskMatch {
+            rule: "递归强制删除 (rm -rf)",
+            grant_key: "builtin:rm_rf",
+            executable: "rm".to_string(),
+            why: "rm 同时携带递归与强制标记，将无确认删除目标目录树或文件。",
+        }
+    } else {
+        BuiltinAskMatch {
+            rule: "递归目录删除 (rm -r)",
+            grant_key: "builtin:rm_rf",
+            executable: "rm".to_string(),
+            why: "rm 携带递归标记，将删除整棵目录树及其子文件。",
+        }
+    }
+}
+
 fn rm_has_flag(args: &[String], short_chars: &[char], long: &str) -> bool {
     args.iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -231,6 +277,419 @@ fn rm_has_flag(args: &[String], short_chars: &[char], long: &str) -> bool {
                         .chars()
                         .any(|c| short_chars.iter().any(|s| s.eq_ignore_ascii_case(&c))))
         })
+}
+
+fn extract_posix_delete_paths(args: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') && arg != "-" {
+            continue;
+        }
+        paths.push(arg.clone());
+    }
+    paths
+}
+
+fn parse_rmdir_args(args: &[String]) -> (bool, Vec<String>) {
+    let mut is_rec = false;
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd {
+            let lower = arg.to_ascii_lowercase();
+            // 识别 cmd 风格开关（/s、/q、/s/q、/sq、/qs、//s、-s、-q）及 POSIX rmdir 选项
+            if let Some(sw) = parse_cmd_flag_group(&lower, &['s', 'q']) {
+                if sw.contains(&'s') {
+                    is_rec = true;
+                }
+                continue;
+            }
+            if matches!(
+                lower.as_str(),
+                "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose" | "--ignore-fail-on-non-empty"
+            ) {
+                continue;
+            }
+            if lower.starts_with('-') && lower != "-" {
+                continue;
+            }
+        }
+        paths.push(arg.clone());
+    }
+    (is_rec, paths)
+}
+
+fn parse_del_args(args: &[String]) -> (bool, Vec<String>) {
+    let mut is_rec = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if let Some(rec) = parse_del_switch(&lower) {
+            if rec {
+                is_rec = true;
+            }
+            continue;
+        }
+        paths.push(arg.clone());
+    }
+    (is_rec, paths)
+}
+
+fn strip_cmd_switch_prefix(lower: &str) -> Option<&str> {
+    let rest = if let Some(s) = lower.strip_prefix("//") {
+        s
+    } else if let Some(s) = lower.strip_prefix('/') {
+        s
+    } else {
+        let s = lower.strip_prefix('-')?;
+        if s.starts_with('-') {
+            return None;
+        }
+        s
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// 识别 `cmd` 风格的短开关组（如 `/s`、`/q`、`/s/q`、`/sq`、`-s`、`//s`），返回命中的开关字母集合；
+/// 非合法开关（如 POSIX 绝对路径 `/tmp/foo`）返回 `None`，交由路径校验 fail-closed 拦截。
+fn parse_cmd_flag_group(lower: &str, allowed: &[char]) -> Option<Vec<char>> {
+    let rest = strip_cmd_switch_prefix(lower)?;
+    let mut found = Vec::new();
+    for part in rest.split('/') {
+        if part.is_empty() {
+            return None;
+        }
+        for ch in part.chars() {
+            if !allowed.contains(&ch) {
+                return None;
+            }
+            found.push(ch);
+        }
+    }
+    Some(found)
+}
+
+/// 识别 `del` / `erase` 合法开关（`/p`、`/f`、`/s`、`/q`、`/a[:attrs]` 及黏连或 `-` 形式）。
+/// 返回 `Some(is_recursive)` 表示为开关，返回 `None` 表示非开关（视为目标路径）。
+fn parse_del_switch(lower: &str) -> Option<bool> {
+    let rest = strip_cmd_switch_prefix(lower)?;
+    let mut is_rec = false;
+    for part in rest.split('/') {
+        if part.is_empty() {
+            return None;
+        }
+        if part == "a" || part.starts_with("a:") {
+            continue;
+        }
+        for ch in part.chars() {
+            match ch {
+                's' => is_rec = true,
+                'p' | 'f' | 'q' => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(is_rec)
+}
+
+struct ParsedPwshRemoveItem {
+    is_recursive: bool,
+    has_force: bool,
+    has_batch_filter: bool,
+    has_unknown_flag: bool,
+    paths: Vec<String>,
+}
+
+fn pwsh_flag_matches(flag: &str, min_prefix: &str, full: &str) -> bool {
+    flag.starts_with(min_prefix) && full.starts_with(flag)
+}
+
+fn push_pwsh_comma_paths(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+fn parse_pwsh_remove_item_args(args: &[String]) -> ParsedPwshRemoveItem {
+    let mut parsed = ParsedPwshRemoveItem {
+        is_recursive: false,
+        has_force: false,
+        has_batch_filter: false,
+        has_unknown_flag: false,
+        paths: Vec::new(),
+    };
+    let mut after_dd = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if after_dd || !arg.starts_with('-') || arg == "-" {
+            if arg != "," {
+                push_pwsh_comma_paths(&mut parsed.paths, arg);
+            }
+            i += 1;
+            continue;
+        }
+
+        let lower = arg.to_ascii_lowercase();
+        let (flag, inline_val) = match lower.split_once(':') {
+            Some((f, _)) => (f, Some(&arg[f.len() + 1..])),
+            None => (lower.as_str(), None),
+        };
+
+        // 递归开关：-r / -re / -rec ... -recurse
+        if flag == "-r" || pwsh_flag_matches(flag, "-re", "-recurse") {
+            let explicit_false = inline_val.is_some_and(|v| {
+                let vl = v.trim().to_ascii_lowercase();
+                matches!(vl.as_str(), "$false" | "false" | "0")
+            });
+            if !explicit_false {
+                parsed.is_recursive = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        // 路径参数：-Path / -LiteralPath（含缩写、:value 内联与逗号列表；-pa 与 -PassThru 存在歧义，留给 fail-closed）
+        if pwsh_flag_matches(flag, "-pat", "-path")
+            || flag == "-lp"
+            || flag == "-pspath"
+            || pwsh_flag_matches(flag, "-li", "-literalpath")
+        {
+            if let Some(val) = inline_val {
+                if val.trim().is_empty() {
+                    parsed.has_unknown_flag = true;
+                } else {
+                    push_pwsh_comma_paths(&mut parsed.paths, val);
+                }
+                i += 1;
+            } else if i + 1 < args.len() {
+                i += 1;
+                push_pwsh_comma_paths(&mut parsed.paths, &args[i]);
+                // 支持 `-Path a.txt, b.txt` 或 `-Path a.txt , b.txt`
+                while i + 1 < args.len() {
+                    if args[i].ends_with(',') {
+                        i += 1;
+                        push_pwsh_comma_paths(&mut parsed.paths, &args[i]);
+                    } else if args[i + 1] == "," && i + 2 < args.len() {
+                        i += 2;
+                        push_pwsh_comma_paths(&mut parsed.paths, &args[i]);
+                    } else if args[i + 1].starts_with(',') {
+                        i += 1;
+                        push_pwsh_comma_paths(&mut parsed.paths, &args[i]);
+                    } else {
+                        break;
+                    }
+                }
+                i += 1;
+            } else {
+                parsed.has_unknown_flag = true;
+                i += 1;
+            }
+            continue;
+        }
+
+        // 批量筛选参数：-Include / -Exclude / -Filter
+        if pwsh_flag_matches(flag, "-inc", "-include")
+            || pwsh_flag_matches(flag, "-exc", "-exclude")
+            || pwsh_flag_matches(flag, "-fi", "-filter")
+        {
+            parsed.has_batch_filter = true;
+            if inline_val.is_none() && i + 1 < args.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 已知无值布尔开关
+        if flag == "-fo" || pwsh_flag_matches(flag, "-for", "-force") {
+            parsed.has_force = true;
+            i += 1;
+            continue;
+        }
+        if matches!(flag, "-cf" | "-wi" | "-vb" | "-db")
+            || pwsh_flag_matches(flag, "-con", "-confirm")
+            || pwsh_flag_matches(flag, "-wh", "-whatif")
+            || pwsh_flag_matches(flag, "-v", "-verbose")
+            || pwsh_flag_matches(flag, "-d", "-debug")
+            || pwsh_flag_matches(flag, "-pas", "-passthru")
+            || pwsh_flag_matches(flag, "-use", "-usetransaction")
+        {
+            i += 1;
+            continue;
+        }
+
+        // 已知带单值的 PowerShell 通用参数
+        if matches!(
+            flag,
+            "-ea" | "-wa" | "-infa" | "-ev" | "-wv" | "-ov" | "-ob" | "-pv"
+        ) || pwsh_flag_matches(flag, "-errora", "-erroraction")
+            || pwsh_flag_matches(flag, "-warninga", "-warningaction")
+            || pwsh_flag_matches(flag, "-informationa", "-informationaction")
+            || pwsh_flag_matches(flag, "-progressa", "-progressaction")
+            || pwsh_flag_matches(flag, "-errorv", "-errorvariable")
+            || pwsh_flag_matches(flag, "-warningv", "-warningvariable")
+            || pwsh_flag_matches(flag, "-outv", "-outvariable")
+            || pwsh_flag_matches(flag, "-outb", "-outbuffer")
+            || pwsh_flag_matches(flag, "-pipelinev", "-pipelinevariable")
+            || pwsh_flag_matches(flag, "-st", "-stream")
+            || pwsh_flag_matches(flag, "-cr", "-credential")
+        {
+            if inline_val.is_none() && i + 1 < args.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 无法识别且可能吞并路径值的开关：fail-closed
+        parsed.has_unknown_flag = true;
+        i += 1;
+    }
+    parsed
+}
+
+fn has_cmd_env_var(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'%')
+        {
+            let inner = &path[i + 1..i + 1 + rel_end];
+            if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+                return true;
+            }
+            i += 1 + rel_end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_single_path_outside_or_dynamic(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    // 变量或命令替换
+    if path.contains('$') || path.contains('`') || has_cmd_env_var(path) {
+        return true;
+    }
+    // 根路径、UNC 路径、家目录
+    if path.starts_with('/') || path.starts_with('\\') || path.starts_with('~') {
+        return true;
+    }
+    // Windows 盘符路径（含绝对与盘符相对路径 C:foo）
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    // `..` 路径段
+    path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn split_brace_parts(word: &str) -> Option<(&str, &str, &str)> {
+    let open = word.find('{')?;
+    let rel_close = word[open + 1..].rfind('}')?;
+    let prefix = &word[..open];
+    let inner = &word[open + 1..open + 1 + rel_close];
+    let suffix = &word[open + 1 + rel_close + 1..];
+    Some((prefix, inner, suffix))
+}
+
+/// 检测非 PowerShell 下是否包含有效花括号展开（`{...,...}` 或 `{... .. ...}`）。
+fn is_brace_expansion(word: &str) -> bool {
+    split_brace_parts(word).is_some_and(|(_, inner, _)| inner.contains(',') || inner.contains(".."))
+}
+
+/// 若路径含未引号花括号展开，拆解花括号内各分支并检查任一分支是否越界/动态（含嵌套花括号与多组相邻花括号如 `rm a/{.,}{.,.}/x`）。
+fn brace_branches_outside_or_dynamic(word: &str) -> bool {
+    if word.contains("}{") {
+        return true;
+    }
+    let Some((prefix, inner, suffix)) = split_brace_parts(word) else {
+        return false;
+    };
+    for branch in inner.split(',') {
+        let cleaned = branch.replace(['{', '}'], "");
+        let expanded = format!("{prefix}{cleaned}{suffix}");
+        if is_single_path_outside_or_dynamic(&expanded) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 按 ADR-0022 统一口径评估非递归删除命令的目标路径：
+/// 优先级：越界/动态（`builtin:outside_delete`） > 批量（`builtin:batch_delete`） > 放行（`None`）。
+fn classify_delete_paths(
+    paths: &[String],
+    segment: &Segment,
+    shell: ShellKind,
+    executable: &str,
+    has_batch_filter: bool,
+    has_unknown_flag: bool,
+) -> Option<BuiltinAskMatch> {
+    let mut is_outside = has_unknown_flag;
+    let mut is_batch = has_batch_filter || segment.batch_driven;
+
+    for path in paths {
+        if is_single_path_outside_or_dynamic(path) {
+            is_outside = true;
+            continue;
+        }
+        let has_unquoted_brace = shell != ShellKind::Pwsh
+            && segment.unquoted_brace_words.iter().any(|w| w == path)
+            && is_brace_expansion(path);
+        if has_unquoted_brace {
+            if brace_branches_outside_or_dynamic(path) {
+                is_outside = true;
+            } else {
+                is_batch = true;
+            }
+        }
+        if path.contains('*') || path.contains('?') || path.contains('[') {
+            is_batch = true;
+        }
+    }
+
+    if is_outside {
+        return Some(BuiltinAskMatch {
+            rule: "越界或动态路径删除",
+            grant_key: "builtin:outside_delete",
+            executable: executable.to_string(),
+            why: "删除目标包含工作区外路径、动态变量/命令替换或无法静态确认的开关，需审批小窗确认后执行。",
+        });
+    }
+    if is_batch {
+        return Some(BuiltinAskMatch {
+            rule: "批量文件删除",
+            grant_key: "builtin:batch_delete",
+            executable: executable.to_string(),
+            why: "该删除命令包含通配符、花括号展开、筛选参数或由 xargs / find -exec 批量驱动，需审批小窗确认后执行。",
+        });
+    }
+    None
 }
 
 fn git_destructive_ask(args: &[String]) -> Option<BuiltinAskMatch> {

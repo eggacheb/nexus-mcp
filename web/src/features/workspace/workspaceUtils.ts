@@ -202,10 +202,52 @@ export function computeJobLiveElapsed(
   return job.elapsedMs + Math.max(0, nowTick - jobsFetchedAt);
 }
 
-export function computeSubagentElapsed(sa: SubagentMember, nowTick: number): number {
+/** 子代理无运行中工具调用/后台任务时的短静默窗口（90 秒），超窗自动停表但保留后端 30 分钟保活 */
+export const SUBAGENT_IDLE_RUNNING_WINDOW_MS = 90_000;
+
+export function findSubagentRunningJob(
+  sa: SubagentMember,
+  jobs: BackgroundJobItem[]
+): BackgroundJobItem | undefined {
+  if (jobs.length === 0 || sa.sids.length === 0) return undefined;
+  const fullSet = new Set(sa.sids);
+  const shortSet = new Set(sa.sids.map(shortSid));
+  return jobs.find(
+    (j) =>
+      j.status === "running" &&
+      Boolean(j.sessionId && (fullSet.has(j.sessionId) || shortSet.has(shortSid(j.sessionId))))
+  );
+}
+
+export function subagentHasRunningJob(
+  sa: SubagentMember,
+  jobs: BackgroundJobItem[]
+): boolean {
+  return Boolean(findSubagentRunningJob(sa, jobs));
+}
+
+export function isSubagentLiveRunning(
+  sa: SubagentMember,
+  nowMs: number,
+  hasRunningJob: boolean
+): boolean {
+  if (!sa.active || sa.status === "archived" || sa.status === "ended") {
+    return false;
+  }
+  if ((sa.runningCalls ?? 0) > 0 || hasRunningJob) {
+    return true;
+  }
+  return sa.lastSeen > 0 && nowMs - sa.lastSeen <= SUBAGENT_IDLE_RUNNING_WINDOW_MS;
+}
+
+export function computeSubagentElapsed(
+  sa: SubagentMember,
+  nowTick: number,
+  isLive: boolean
+): number {
   const start = sa.createdAt || sa.lastSeen;
   if (!start) return 0;
-  if (sa.active) return Math.max(0, nowTick - start);
+  if (isLive) return Math.max(0, nowTick - start);
   return Math.max(0, (sa.lastSeen || start) - start);
 }
 

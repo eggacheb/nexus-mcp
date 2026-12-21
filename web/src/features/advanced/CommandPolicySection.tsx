@@ -148,7 +148,7 @@ export function CommandPolicySection({
         title="高危命令审批小窗授权与策略闸门"
         meta={
           policy.builtinAskEnabled
-            ? "内置删除/破坏性命令审批小窗保护已开启"
+            ? "内置高危破坏性命令审批小窗保护已开启"
             : "内置审批小窗拦截已关闭"
         }
         trailing={
@@ -171,8 +171,8 @@ export function CommandPolicySection({
 
       <div className="st-setting-list">
         <SettingRow
-          title="内置破坏性命令审批小窗授权 (rm / del / git reset --hard 等)"
-          desc="执行 rm、rmdir、del、Remove-Item、find -delete、git reset --hard、git clean -f、git push --force、taskkill 等命令前，强制弹出审批小窗并推送托盘提醒（自动穿透 bash -c / pwsh / cmd / xargs / find -exec）"
+          title="内置高危破坏性命令审批小窗授权（递归/批量/越界删除、破坏性 Git、终止进程等）"
+          desc="执行递归删除（rm -rf / rmdir /s / del /s / Remove-Item -Recurse）、批量或越界/动态路径删除、shred、find -delete、git reset --hard、git clean -f、git push --force、taskkill 等高危命令前弹出审批小窗（工作区内普通单/多文件字面删除直接放行，自动穿透 bash -c / pwsh / cmd / xargs / find -exec）"
         >
           <Switch
             checked={policy.builtinAskEnabled}

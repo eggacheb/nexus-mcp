@@ -277,6 +277,7 @@ impl SessionRegistry {
                     guard.last_persisted_at.remove(sid);
                 }
                 guard.restored_at.remove(sid);
+                guard.target_binding_gen.remove(sid);
                 guard.resumed_logged.remove(sid);
 
                 if removed_active.is_none() && removed_persisted.is_none() {
@@ -534,6 +535,7 @@ impl SessionRegistry {
                 guard.last_persisted_at.remove(sid);
                 guard.restored_at.remove(sid);
                 guard.resumed_logged.remove(sid);
+                guard.target_binding_gen.remove(sid);
                 if r_act || r_per {
                     mem_removed += 1;
                 }
@@ -563,6 +565,7 @@ impl SessionRegistry {
                 guard.last_persisted_at.remove(sid);
                 guard.restored_at.remove(sid);
                 guard.resumed_logged.remove(sid);
+                guard.target_binding_gen.remove(sid);
             }
         }
     }

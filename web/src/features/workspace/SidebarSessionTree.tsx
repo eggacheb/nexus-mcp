@@ -11,7 +11,14 @@ import {
   DEFAULT_WORKSPACE_ID, MAX_VISIBLE_CHILDREN, type AgentLaneFilter, type ContextMenuState,
   type InspectorTab, type JobsScopeMode, type LogicalSession, type MainView, type Selection,
 } from "./workspaceTypes";
-import { computeSubagentElapsed, formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
+import {
+  computeSubagentElapsed,
+  formatPath,
+  isSubagentLiveRunning,
+  projectDisplayName,
+  shortSid,
+  subagentHasRunningJob,
+} from "./workspaceUtils";
 
 function TreeChevron({ size = 11, className }: { size?: number; className?: string }) {
   return (
@@ -95,7 +102,9 @@ export function SidebarSessionTree({
     const pinned = isSessionPinned(s);
     const title = resolveSessionTitle(s);
     const subCount = s.subagents.length;
-    const activeSubCount = s.subagents.filter((sa) => sa.active).length;
+    const activeSubCount = s.subagents.filter((sa) =>
+      isSubagentLiveRunning(sa, nowTick, subagentHasRunningJob(sa, bgJobs))
+    ).length;
     const explicitCollapsed =
       collapsedSubTrees[s.id] ??
       s.sids.map((sid) => collapsedSubTrees[sid]).find((v): v is boolean => v !== undefined) ??
@@ -243,7 +252,8 @@ export function SidebarSessionTree({
                   bgJobs,
                   toolCalls
                 );
-                const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick), true);
+                const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
+                const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick, isLive), true);
 
                 return (
                   <button
@@ -268,7 +278,7 @@ export function SidebarSessionTree({
                     }}
                   >
                     <span
-                      className={`ws-subagent-dot hue-${sa.colorIndex} ${sa.active ? "is-active" : ""}`}
+                      className={`ws-subagent-dot hue-${sa.colorIndex} ${isLive ? "is-active" : ""}`}
                     />
                     <span className="ws-subagent-row__name">{roleLabel}</span>
                     <span className="ws-subagent-row__time">{elapsed}</span>

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::log_store::redact_with_secrets;
@@ -30,11 +31,26 @@ pub(super) fn redact_session_summary(mut s: SessionSummary, secrets: &[String]) 
     s
 }
 
-fn redacted_sessions_list(deps: &PanelDeps, secrets: &[String]) -> Vec<SessionSummary> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionWithRuntime {
+    #[serde(flatten)]
+    summary: SessionSummary,
+    running_calls: u64,
+}
+
+fn redacted_sessions_list(deps: &PanelDeps, secrets: &[String]) -> Vec<SessionWithRuntime> {
+    let running_map = deps.tool_calls.running_counts_by_session();
     deps.sessions
         .list_sessions()
         .into_iter()
-        .map(|s| redact_session_summary(s, secrets))
+        .map(|s| {
+            let running_calls = running_map.get(&s.session_id).copied().unwrap_or(0);
+            SessionWithRuntime {
+                summary: redact_session_summary(s, secrets),
+                running_calls,
+            }
+        })
         .collect()
 }
 

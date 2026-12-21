@@ -108,6 +108,7 @@ pub(super) struct RegistryInner {
     pub(super) last_persisted_at: HashMap<String, u64>,
     pub(super) restored_at: HashMap<String, u64>,
     pub(super) resumed_logged: HashSet<String>,
+    pub(super) target_binding_gen: HashMap<String, u64>,
 }
 
 impl RegistryInner {
@@ -190,6 +191,7 @@ impl SessionRegistry {
                 last_persisted_at,
                 restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
+                target_binding_gen: HashMap::new(),
             }),
         }
     }
@@ -250,6 +252,7 @@ impl SessionRegistry {
                 last_persisted_at,
                 restored_at: HashMap::new(),
                 resumed_logged: HashSet::new(),
+                target_binding_gen: HashMap::new(),
             }),
         }
     }
@@ -387,6 +390,7 @@ impl SessionRegistry {
                     guard.last_persisted_at.remove(sid);
                     guard.restored_at.remove(sid);
                     guard.resumed_logged.remove(sid);
+                    guard.target_binding_gen.remove(sid);
                 }
                 return None;
             }
@@ -448,18 +452,61 @@ impl SessionRegistry {
     }
 
     pub fn set_session_target(&self, sid: &str, target_id: Option<String>) -> bool {
+        self.set_session_target_inner(sid, target_id, None)
+    }
+
+    pub fn get_session_target_binding_gen(&self, sid: &str) -> u64 {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let guard = self.lock_inner();
+        guard.target_binding_gen.get(trimmed).copied().unwrap_or(0)
+    }
+
+    /// 原子 CAS 自动回写未绑定 HTTP 会话的工作目标归属：
+    /// 仅当 `target_id.is_none()` 且 `binding_gen == expected_gen` 时写入并落盘，避免 TOCTOU 覆盖显式 `target_bind` 或 `clear: true`。
+    pub fn set_session_target_if_unbound(
+        &self,
+        sid: &str,
+        expected_gen: u64,
+        target_id: &str,
+    ) -> bool {
+        let norm_target = target_id.trim();
+        if norm_target.is_empty() {
+            return false;
+        }
+        self.set_session_target_inner(sid, Some(norm_target.to_string()), Some(expected_gen))
+    }
+
+    fn set_session_target_inner(
+        &self,
+        sid: &str,
+        target_id: Option<String>,
+        cas_expected_gen: Option<u64>,
+    ) -> bool {
         let trimmed = sid.trim();
         if trimmed.is_empty() {
             return false;
         }
         let now = now_ms();
         let mut guard = self.lock_inner();
+        let cur_gen = guard.target_binding_gen.get(trimmed).copied().unwrap_or(0);
+        if let Some(expected_gen) = cas_expected_gen
+            && cur_gen != expected_gen
+        {
+            return false;
+        }
+        let only_if_unbound = cas_expected_gen.is_some();
         let norm_target = target_id
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         let ttl_ms = guard.ttl_ms;
 
         let mut rec = if let Some(act) = guard.active.get_mut(trimmed) {
+            if only_if_unbound && act.target_id.is_some() {
+                return false;
+            }
             act.target_id = norm_target.clone();
             PersistedSessionRecord {
                 created_at: Some(act.created_at),
@@ -475,7 +522,8 @@ impl SessionRegistry {
             }
         } else if let Some(existing) = guard.persisted.get(trimmed) {
             let eff_seen = guard.effective_retention_ts(trimmed, existing.last_seen);
-            if existing.status == "archived"
+            if (only_if_unbound && existing.target_id.is_some())
+                || existing.status == "archived"
                 || (!existing.pinned && now.saturating_sub(eff_seen) > ttl_ms)
             {
                 return false;
@@ -497,6 +545,9 @@ impl SessionRegistry {
         }
 
         guard.persisted.insert(trimmed.to_string(), rec.clone());
+        guard
+            .target_binding_gen
+            .insert(trimmed.to_string(), cur_gen.saturating_add(1));
         self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
         true
     }

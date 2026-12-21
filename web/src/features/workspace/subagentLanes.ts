@@ -4,7 +4,7 @@ import type {
   LogicalSession,
   SubagentMember,
 } from "./workspaceTypes";
-import { shortSid, summarizeToolArgs } from "./workspaceUtils";
+import { findSubagentRunningJob, shortSid, summarizeToolArgs } from "./workspaceUtils";
 
 export type SubagentLookupMap = Map<string, { sa: SubagentMember; parent: LogicalSession }>;
 
@@ -28,11 +28,7 @@ export function resolveSubagentDisplayInfo(
 ): { roleLabel: string; actionHint: string; hasRunningJob: boolean } {
   const fullSet = new Set(sa.sids);
   const shortSet = new Set(sa.sids.map(shortSid));
-  const runningJob = bgJobs.find(
-    (j) =>
-      j.status === "running" &&
-      Boolean(j.sessionId && (fullSet.has(j.sessionId) || shortSet.has(shortSid(j.sessionId))))
-  );
+  const runningJob = findSubagentRunningJob(sa, bgJobs);
   const saCalls = toolCalls
     .filter(
       (c) =>

@@ -364,6 +364,7 @@ export function buildLogicalSessions(
           lastSeen,
           status: saStatus,
           toolCallCount: uniq.reduce((acc, m) => acc + itemExactCalls(m), 0),
+          runningCalls: uniq.reduce((acc, m) => acc + (m.runningCalls ?? 0), 0),
           errorCount: uniq.reduce((acc, m) => acc + (m.errorCount ?? 0), 0),
           agentRole: g.role,
           colorIndex: sIdx % 6,

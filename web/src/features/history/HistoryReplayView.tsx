@@ -103,6 +103,7 @@ function mergeCrossArchiveClusters(
       lastSeen: extra.lastSeen,
       status: extra.lifecycleStatus,
       toolCallCount: extra.totalToolCalls,
+      runningCalls: 0,
       errorCount: extra.errorCount,
       agentRole: extra.rawTitle,
       colorIndex: (nextIdx - 1) % 6,

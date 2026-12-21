@@ -2186,7 +2186,7 @@ async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_a
         "工具成功返回绝不应再注入尾部 [提示]: {read_text}"
     );
 
-    // 2. 会话 A 执行命中高危规则的 rm a.tmp，在审批小窗批准 allow_session
+    // 2. 会话 A 执行命中高危规则的 rm -rf a.tmp，在审批小窗批准 allow_session
     let client_a = client.clone();
     let mcp_url_a = mcp_url.clone();
     let sid_a_call = sid_a.clone();
@@ -2200,7 +2200,7 @@ async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_a
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "bash", "arguments": { "command": "rm a.tmp" } }
+                "params": { "name": "bash", "arguments": { "command": "rm -rf a.tmp" } }
             }))
             .send()
             .await
@@ -2245,11 +2245,11 @@ async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_a
     assert_ne!(
         res_a["result"]["isError"].as_bool(),
         Some(true),
-        "会话 A 批准后 rm a.tmp 应执行成功: {res_a}"
+        "会话 A 批准后 rm -rf a.tmp 应执行成功: {res_a}"
     );
     assert!(!root.join("a.tmp").exists());
 
-    // 3. 切换全新 Mcp-Session-Id（会话 B）在同节点同目录执行 rm b.tmp，应直接复用 30 分钟放行缓存不挂起
+    // 3. 切换全新 Mcp-Session-Id（会话 B）在同节点同目录执行 rm -rf b.tmp，应直接复用 30 分钟放行缓存不挂起
     let sid_b = init_session(client.clone(), mcp_url.clone(), token.to_string()).await;
     assert_ne!(sid_a, sid_b);
     let res_b: Value = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2262,7 +2262,7 @@ async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_a
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": { "name": "bash", "arguments": { "command": "rm b.tmp" } }
+                "params": { "name": "bash", "arguments": { "command": "rm -rf b.tmp" } }
             }))
             .send()
             .await
@@ -2276,7 +2276,7 @@ async fn ticket01_tool_call_success_omits_tail_title_hint_and_reuses_workspace_a
     assert_ne!(
         res_b["result"]["isError"].as_bool(),
         Some(true),
-        "会话 B 复用放行缓存后 rm b.tmp 应成功: {res_b}"
+        "会话 B 复用放行缓存后 rm -rf b.tmp 应成功: {res_b}"
     );
     assert!(!root.join("b.tmp").exists());
 
@@ -2904,6 +2904,444 @@ async fn ticket04_multi_hunk_atomic_edit_end_to_end_and_null_exclusivity() {
         single_txt.contains("第 2 行") && single_txt.contains("line_b = 200"),
         "单段兼容模式应保留原格式与 snippet: {single_txt}"
     );
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn t02_stateless_target_id_auto_binds_unbound_http_session_with_cas_guards() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-t02-autobind-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("default-root");
+    let repo_a = tmp.join("repo-a");
+    let repo_b = tmp.join("repo-b");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::write(repo_a.join("a.txt"), "alpha content\n").unwrap();
+    std::fs::write(repo_b.join("b.txt"), "beta content\n").unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let cfg_path = tmp.join("config.json");
+    let token = "t02_autobind_secret_token_123456";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "targets": {
+                "prj_alpha": {
+                    "name": "Alpha",
+                    "nodeId": "local",
+                    "path": repo_a.to_string_lossy().replace('\\', "/")
+                },
+                "prj_beta": {
+                    "name": "Beta",
+                    "nodeId": "local",
+                    "path": repo_b.to_string_lossy().replace('\\', "/")
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL_TEST}{}", hub.panel_port().unwrap());
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_session = |client: reqwest::Client, mcp_url: String, token: String| async move {
+        let resp = client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t02-test", "version": "1.0" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let call_tool = |client: reqwest::Client, mcp_url: String, token: String, sid: String, id: u64, name: String, arguments: Value| async move {
+        client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    let fetch_session_target = |sid: String| {
+        let client = client.clone();
+        let panel_base = panel_base.clone();
+        let panel_tok = panel_tok.clone();
+        async move {
+            let body: Value = client
+                .get(format!("{panel_base}/api/sessions"))
+                .header("X-Nexus-Panel-Token", &panel_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["sessionId"].as_str() == Some(sid.as_str()))
+                .and_then(|s| s.get("targetId"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        }
+    };
+
+    // 1. 失败调用（isError == true）不得触发自动回写
+    let sid1 = init_session(client.clone(), mcp_url.clone(), token.to_string()).await;
+    let err_read = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid1.clone(),
+        2,
+        "read".to_string(),
+        json!({ "path": "missing.txt", "target_id": "prj_alpha" }),
+    )
+    .await;
+    assert_eq!(err_read["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        fetch_session_target(sid1.clone()).await,
+        None,
+        "工具调用失败不得污染会话 targetId"
+    );
+
+    // 2. 未绑定会话显式传 target_id 成功调用内置工具后，自动回写会话 targetId
+    let ok_read = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid1.clone(),
+        3,
+        "read".to_string(),
+        json!({ "path": "a.txt", "target_id": "prj_alpha" }),
+    )
+    .await;
+    assert_ne!(ok_read["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        fetch_session_target(sid1.clone()).await.as_deref(),
+        Some("prj_alpha"),
+        "无状态成功调用后应自动将 eff_tid 回写到会话归属"
+    );
+
+    // 3. 已绑定会话跨目标读文件不静默跳组
+    let cross_read = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid1.clone(),
+        4,
+        "read".to_string(),
+        json!({ "path": "b.txt", "target_id": "prj_beta" }),
+    )
+    .await;
+    assert_ne!(cross_read["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        fetch_session_target(sid1.clone()).await.as_deref(),
+        Some("prj_alpha"),
+        "已绑定会话单次跨目标调用不得静默跳组"
+    );
+
+    // 4. 显式 target_bind 切换与 clear: true 保持既有语义
+    let bind_beta = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid1.clone(),
+        5,
+        "target_bind".to_string(),
+        json!({ "target_id": "prj_beta" }),
+    )
+    .await;
+    assert_ne!(bind_beta["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        fetch_session_target(sid1.clone()).await.as_deref(),
+        Some("prj_beta")
+    );
+
+    let clear_res = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid1.clone(),
+        6,
+        "target_bind".to_string(),
+        json!({ "clear": true }),
+    )
+    .await;
+    assert_ne!(clear_res["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(fetch_session_target(sid1.clone()).await, None);
+
+    // 5. file_transfer 未绑定会话优先回写目的端 dst_target_id
+    let sid_ft = init_session(client.clone(), mcp_url.clone(), token.to_string()).await;
+    let ft_res = call_tool(
+        client.clone(),
+        mcp_url.clone(),
+        token.to_string(),
+        sid_ft.clone(),
+        7,
+        "file_transfer".to_string(),
+        json!({
+            "src_path": "a.txt",
+            "dst_path": "copied_a.txt",
+            "src_target_id": "prj_alpha",
+            "dst_target_id": "prj_beta"
+        }),
+    )
+    .await;
+    assert_ne!(ft_res["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        fetch_session_target(sid_ft.clone()).await.as_deref(),
+        Some("prj_beta"),
+        "file_transfer 成功后应优先回写目的端 dst_target_id"
+    );
+
+    // 6. 确定性无墙钟 CAS 验证：模拟在途请求采样 gen 后并发 target_bind(clear: true) 递增 gen，CAS 必须拒绝写回
+    {
+        let cas_reg = crate::sessions::SessionRegistry::new(tmp.join("cas-sessions.json"));
+        let cas_sid = cas_reg.open_session(Some("cas-test".to_string()));
+        let expected_gen = cas_reg.get_session_target_binding_gen(&cas_sid);
+        assert!(cas_reg.set_session_target(&cas_sid, None));
+        assert!(
+            !cas_reg.set_session_target_if_unbound(&cas_sid, expected_gen, "prj_alpha"),
+            "并发 target_bind(clear: true) 递增 binding_gen 后，CAS 回写必须返回 false"
+        );
+        assert_eq!(cas_reg.get_session_target(&cas_sid), None);
+
+        // 新的 expected_gen 在未绑定状态下可正常写入，且二次写入不会覆写已绑定目标
+        let fresh_gen = cas_reg.get_session_target_binding_gen(&cas_sid);
+        assert!(cas_reg.set_session_target_if_unbound(&cas_sid, fresh_gen, "prj_alpha"));
+        assert_eq!(
+            cas_reg.get_session_target(&cas_sid).as_deref(),
+            Some("prj_alpha")
+        );
+        let after_gen = cas_reg.get_session_target_binding_gen(&cas_sid);
+        assert!(!cas_reg.set_session_target_if_unbound(&cas_sid, after_gen, "prj_beta"));
+        assert_eq!(
+            cas_reg.get_session_target(&cas_sid).as_deref(),
+            Some("prj_alpha")
+        );
+    }
+
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn t03_get_sessions_exposes_live_running_calls_count() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-t03-running-calls-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    let cfg_path = tmp.join("config.json");
+    let token = "t03_running_calls_secret_token_123";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL_TEST}{}", hub.panel_port().unwrap());
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t03-test", "version": "1.0" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 1. 初始空闲态应返回 runningCalls == 0
+    let idle_snap: Value = client
+        .get(format!("{panel_base}/api/sessions"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let idle_rc = idle_snap["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(sid.as_str()))
+        .and_then(|s| s.get("runningCalls"))
+        .and_then(Value::as_u64);
+    assert_eq!(
+        idle_rc,
+        Some(0),
+        "GET /api/sessions 应对空闲会话透传 runningCalls == 0: {idle_snap}"
+    );
+
+    // 2. 发起运行中的 bash 调用，期间轮询观测到 runningCalls >= 1
+    let c2 = client.clone();
+    let mcp_url2 = mcp_url.clone();
+    let sid2 = sid.clone();
+    let slow_call = tokio::spawn(async move {
+        c2.post(&mcp_url2)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &sid2)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "bash", "arguments": { "command": "sleep 0.5 && echo ok" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    let mut saw_running = false;
+    for _ in 0..60 {
+        let snap: Value = client
+            .get(format!("{panel_base}/api/sessions"))
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rc = snap["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["sessionId"].as_str() == Some(sid.as_str()))
+            .and_then(|s| s.get("runningCalls"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if rc >= 1 {
+            saw_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_running, "工具运行期间 GET /api/sessions 应返回 runningCalls >= 1");
+
+    let call_res = slow_call.await.unwrap();
+    assert_ne!(call_res["result"]["isError"].as_bool(), Some(true));
+
+    // 3. 工具结束后 runningCalls 归零
+    let done_snap: Value = client
+        .get(format!("{panel_base}/api/sessions"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done_rc = done_snap["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(sid.as_str()))
+        .and_then(|s| s.get("runningCalls"))
+        .and_then(Value::as_u64);
+    assert_eq!(done_rc, Some(0), "工具调用结束后 runningCalls 应归零");
 
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
