@@ -40,9 +40,10 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 | `port` | `8787` | MCP HTTP 服务监听端口（仅绑定 `127.0.0.1`） |
 | `panelPort` | `port + 1`（`8788`） | 本机回环纯 JSON 管理 API 端口（供同机桌面端使用，不提供浏览器网页；`--mode hub` 下关闭） |
 | `token` | 首次随机生成 | **MCP 令牌**；非空时静态 Bearer 与 OAuth 2.1 并存。严禁复用于远程管理接口，设为空串仅限纯本机调试 |
-| `remoteAdminToken` | 未设置（关闭） | 独立**远程管理令牌**（ADR-0020）；缺省或留空即关闭非本机经主端口访问 `/api/*`。必须为至少 16 字符且与 `token` 不同的强密钥，否则记错日志并强制按关闭处理 |
+| `remoteAdminToken` | 未设置（关闭） | 独立**远程管理令牌**；缺省或留空即关闭非本机经主端口访问 `/api/*`。必须为至少 16 字符且与 `token` 不同的强密钥，否则记错日志并强制按关闭处理 |
 | `shell` | `"auto"` | `bash` / `job_*` 使用的 shell：Windows 支持 `"auto"` / `"git-bash"` / `"pwsh"`（不支持 PowerShell 5.1）；macOS / Linux 支持 `"auto"` / `"zsh"` / `"bash"` |
 | `ingressMode` | `"google"` | **入口门禁**：`"google"`（仅放行 Google 官方来源与本机回环）或 `"any"`（放行全部来源，供 ChatGPT 等使用）；**面板**支持免重启切换 |
+| `toolAnnotationMode` | `"balanced"` | 工具注解模式：`"balanced"`（默认，读查与 `bash` / `target_bind` 免前端确认卡）、`"full"`（全部 11 项内置工具免前端确认卡，交本机沙箱与**审批小窗**把关）或 `"standard"`（仅纯只读工具免确认）；切换后需在云端**连接器**点击 `Sync schema` / `Refresh` |
 | `logLevel` | `"info"` | **服务日志**等级：`"debug"` / `"info"` / `"warn"` / `"error"`，按日滚动并自动脱敏 |
 | `maxOutputBytes` | `65536`（64 KB） | 单次工具返回的最大字节数（`bash` 超大输出自动落盘并附只读 `job_id` 供 `job_output` 分段回查） |
 | `defaultTimeoutMs` | `120000`（120 秒） | `bash` 默认超时，超时自动转入**后台任务**并返回 `job_id` |
@@ -106,13 +107,14 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 
 ## 命令闸门（`commandPolicy`）与审批小窗
 
-`bash` 与 `job_start` 的每条命令在创建进程前都会经过**命令闸门**（`crates/executor/src/command_policy/`）。复合命令、嵌套 Shell 包装（如 `sh -c`、`bash -lc`、`cmd /c`、`pwsh -Command`）以及沙箱内短 Shell 脚本会递归静态拆解，POSIX heredoc（`<< 'EOF'` / `<<EOF` / `<<-EOF`）会区分字面量与未引用展开内容分别检查；**任一子命令被拒则整条命令拒绝**，不可解析的复杂嵌套默认拒绝（fail-closed）。
+`bash` 与 `job_start` 的每条命令在创建进程前都会经过**命令闸门**（`crates/executor/src/command_policy/`）。复合命令、嵌套 Shell 包装（`sh -c`、`bash -lc`、`cmd /c`、`pwsh -Command`）、PowerShell 7 常规标量变量赋值（`$dir = ...`、`${dir} = ...`）、`@(...)` 数组子表达式及无调用运算符的插值回显会递归静态拆解，POSIX heredoc（`<< 'EOF'` / `<<EOF` / `<<-EOF`）会区分字面量与未引用展开内容分别检查；**任一子命令被拒则整条命令拒绝**，动态命令名或不可解析的复杂嵌套默认拒绝（fail-closed）。
 
 判定顺序固定：
 
-1. **内置危险表**（无条件生效，无法关闭）：开箱拦截 `rm -rf`、`format`、`diskpart`、`reg delete`、`cmd /c del /f` / `rd /s /q`、PowerShell `Remove-Item -Force` 等高危破坏命令；部分需人工确认的高危动作（含 PowerShell `.NET` / COM 方法调用 `builtin:pwsh_method_call` 等）会挂起并自动弹出置顶**审批小窗**（待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回清晰提示）。
+1. **内置危险表**（无条件生效，无法关闭）：直接拦截 `format`、`diskpart`、`reg delete`、混淆动态调用（如 `& $cmd`、`` i`e`x ``）等高破坏性操作。
 2. **黑名单** `commandPolicy.deny`：通配模式数组，任一子命令命中即拒绝。
-3. **白名单** `commandPolicy.allow`：通配模式数组，非空时启用白名单模式；未命中的命令按 `onUnmatched` 处理（默认 `"deny"`）。
+3. **内置审批表**（触发置顶**审批小窗**）：**沙箱根**内精确字面量单常规文件删除直接放行；递归或通配批量删除（如 `rm -rf`、`Remove-Item -Recurse`）、越界删除、PowerShell 未加引号 `.NET` 静态成员访问（`[Type]::Member`）以及可执行搜索路径环境变量改写（`$env:PATH` / `PATHEXT` / `PSModulePath`）会自动挂起并弹出置顶**审批小窗**（待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回提示）。
+4. **白名单** `commandPolicy.allow`：通配模式数组，非空时启用白名单模式（PowerShell 纯字面量与已过审内嵌子表达式的变量回显直接兼容放行）；未命中的命令按 `onUnmatched` 处理（默认 `"deny"`）。
 
 ### 示例：仅允许常用开发命令，同时禁止强推
 

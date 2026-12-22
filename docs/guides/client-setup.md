@@ -17,11 +17,22 @@
    - 粘贴刚才复制的 **MCP 令牌**并点击批准。
 5. 跳回 Gemini 后，确认连接器列表出现 11 个内置工具（`read`、`write`、`edit`、`bash`、`glob`、`grep`、`job_start`、`job_output`、`job_kill`、`target_bind`、`file_transfer`）以及你已启用的**上游 MCP** 工具，即接入成功。
 
-> **增删直出上游 MCP 后的刷新提示**：Gemini 网页版会快照锁定连接器的工具列表，不会自动响应服务端推送的 `notifications/tools/list_changed`。在**面板**或 `config.json` 中增删、启停或修改直出**上游 MCP** 工具后，请前往 Gemini 连接器设置手动点击 **`Sync schema`** 同步最新工具表。
+> **工具表与注解变更后的刷新提示**：Gemini 网页版会快照缓存连接器的工具定义，不会自动响应服务端推送的 `notifications/tools/list_changed`。在**面板**或 `config.json` 中切换「工具注解模式」（`toolAnnotationMode`）、首次增删命名**工作目标**、切换 `requireTargetBinding` 或修改直出**上游 MCP** 后，请前往 Gemini 连接器设置手动点击 **`Sync schema`** 同步最新定义。
 
-### 首次授权后的「配对锁」机制
+### Gemini 网页版深度调优与确认卡策略
 
-首个**连接器**授权完成后，系统会自动开启**配对锁**（公网访问 `/oauth/register` 与 `/oauth/authorize` 会返回极简 404 隐身拒绝，已配对**连接器**的正常使用和刷新令牌不受影响）。
+- **一键注入协作记忆（推荐）**：配对完成后，直接复制仓库首页 **[README 第 4 步](../../README.md#第-4-步推荐一键写入-gemini-网页版长期记忆)** 的提示词发给 Gemini，让其调用 `memory_save` 一次性记住延迟工具展开、主会话 `target_bind` 网页直达链接、后台子代理 `target_id: "<目标ID>#c_<16hex>/<角色名>"` 零回合跨连接归属、`file_transfer(delete_source: true)` 单次校验移动以及 `job_output(tail_only: true)` 尾窗读取习惯。
+- **三档工具注解模式（`toolAnnotationMode`）**：云端客户端依据工具的 `readOnlyHint` 决定是否在网页前端弹出每次点击的确认卡片。可在桌面端**面板**或 `config.json` 按需切换（切换后点击 **`Sync schema`** 生效）：
+
+| 模式 | 免点网页确认卡的内置工具 | 适用场景 |
+|---|---|---|
+| `balanced`（默认） | `read`、`glob`、`grep`、`job_output`、`bash`、`target_bind` | 日常主力推荐：高频读查与受本机**命令闸门**保护的 `bash` 直接执行，文件写入、跨机传输与后台任务启停保留网页确认 |
+| `full` | 全部 11 项内置工具 | 多子代理长流程自动化：网页端全程免点卡，高危操作统一交由本机**沙箱根**、**命令闸门**与置顶**审批小窗**拦截确认 |
+| `standard` | 仅 `read`、`glob`、`grep`、`job_output` | 严格手动审查：除纯只读查询外，每次命令执行与文件改动均在网页端先点确认 |
+
+### 首次授权后的「配对锁」与刷新宽限机制
+
+首个**连接器**授权完成后，系统会自动开启**配对锁**（公网访问 `/oauth/register` 与 `/oauth/authorize` 会返回极简 404 隐身拒绝）。已配对**连接器**不受**配对锁**影响，且 OAuth 2.1 刷新令牌内置 **10 分钟持久化哈希宽限期**（保存于 `oauth-store.json`），自动吸收 Gemini 分布式多工作节点并发刷新与本机**热切换**，长期使用无需重复授权。
 
 如果你以后需要**重新配对或添加第二个连接器**：
 1. 在桌面端**面板**点击 **「开放配对 5 分钟」**。
@@ -55,7 +66,7 @@ ChatGPT 连接器或其他非 Google 云端连接器支持直接携带静态 `Au
 1. 在远端 `nexus-server` 的 `config.json` 中显式配置独立的 **远程管理令牌**（`remoteAdminToken`，至少 16 字符且**严禁**与 `token` 相同；留空则默认关闭远程管理接口，详见 [配置参考与命令闸门](./configuration.md)）。
 2. 在本机打开 `nexus-mcp` 桌面端，切换为「远程纯客户端模式」，填入远端 `nexus-server` 地址（如 `https://<远端域名>` 或局域网地址）与 `remoteAdminToken`。
 3. 连接成功后，即可在本地**面板**查看远端**会话**、**工作节点**、**服务日志**，并在触发高危命令时自动弹出置顶**审批小窗**（可选同时挂载本机**工作节点** `nexus-node`）。
-4. 出于安全隔离（ADR-0020），远程模式仅允许运行态运维操作，**不允许**通过远程接口修改远端 `root`、`allowedPaths`、`targets`、`token` 或 `remoteAdminToken`。
+4. 出于权限隔离原则，远程模式仅允许运行态运维操作，**不允许**通过远程接口修改远端 `root`、`allowedPaths`、`targets`、`token` 或 `remoteAdminToken`。
 
 ---
 

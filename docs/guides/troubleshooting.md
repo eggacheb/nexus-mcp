@@ -60,9 +60,15 @@ v2 统一通过 `stealth_404_response()` 返回极简 `text/plain` `"Not Found"`
 - **公网访问局域网免码敲门接口**：`/node/knock` 与 `/node/knock/poll` 仅允许局域网直连，公网来源直接隐身 404 拒绝；跨公网接入**工作节点**请使用一次性 `nxp1_` 配对码。
 - **损坏的 `oauth-store.json` 自动降级保锁**：若启动时发现 `oauth-store.json` 损坏，**主控**会自动将其备份为 `oauth-store.json.corrupt.<时间戳>`、保持**配对锁**开启并在**面板**给出恢复告警，避免静默清空或覆盖原始凭据文件。
 
+### 4.5 Gemini 网页版误报「未挂载连接器」、闲置后并发单条 `401` 或写入报 `tool call denied by user`
+
+- **误报未挂载或报 `unknown_tool`**：Gemini Task 模式下第三方连接器工具位于第 2 个延迟工具块，跨轮追问或子代理回调后会退回延迟态。将 [README 第 4 步](../../README.md#第-4-步推荐一键写入-gemini-网页版长期记忆) 的协作记忆提示词发给 Gemini 存入长期记忆，让其先扫全延迟块并调用 `expand_tools` 即可消除误报。
+- **闲置超 1 小时后首轮多工具并发偶发单条 `401`**：访问令牌到期瞬间，多个云端工作节点同时请求会触发并发刷新；**主控**已在 `oauth-store.json` 内置 10 分钟持久化哈希刷新宽限期，新令牌生效后直接重试失败的那条调用即可恢复，无需重新配对。
+- **写入调用报 `tool call denied by user`**：默认 `balanced` 模式下文件写入需点击网页确认卡片；若后台子代理在此时完成并插入回传通知，网页前端会自动中断挂起的确认卡片。等子代理全部返回后再按单轮单卡串行执行，或在桌面端**面板**将「工具注解模式」切为 `full` 并到 Gemini 连接器设置点击 **`Sync schema`** 免除网页确认卡。
+
 ### 5. 远程纯客户端连接报 `401` / `403` 或提示「未开启远程管理」
 
-- **原因**：v2 实施三类令牌隔离（ADR-0020）。
+- **原因**：v2 实施三类令牌物理隔离。
   1. `config.json` 未配置 `remoteAdminToken`，或配置值与 `token`（**MCP 令牌**）相同、或长度不足 16 字符，**主控**会记录错误级**服务日志**并强制关闭远程管理接口。
   2. 远程客户端尝试调用仅限本机的扩权接口（如修改 `root`、`allowedPaths`、`targets`、`token`、`remoteAdminToken` 或打开系统目录选择弹窗），被服务端直接返回 `403`。
 - **解决**：在远端 `config.json` 配置至少 16 字符且独立于 `token` 的 `remoteAdminToken` 并重载配置；涉及文件边界与密钥的修改请在远端宿主机本地操作。
@@ -114,5 +120,6 @@ v2 统一通过 `stealth_404_response()` 返回极简 `text/plain` `"Not Found"`
 - `GET http://127.0.0.1:8788/api/status` — 完整状态（需在请求头携带本机数据目录 `.panel-token` 中的**本地面板令牌**）
 - `GET http://127.0.0.1:8788/api/logs?level=&limit=&q=&afterSeq=&sids=` — 查询脱敏**服务日志**（存储于 SQLite `history.db` 的 `service_logs` 表，支持 `afterSeq` 增量游标与 `sids` 会话筛选；需携带**本地面板令牌**）
 - `GET http://127.0.0.1:8788/api/hotswap` — 查看最近一次本机**热切换**结果（同上）
+- `node scripts/inspect-history.mjs [--chat c_<16hex>] [--job job-N] [--limit N]` — 源码仓库下免令牌只读核查本机 `history.db`（自动按整型 `seq` 倒序、剔除二进制列并脱敏 `session_id`）
 
 运维日志（如 `tunnel.log`、`deploy-hotswap.log`、`last-hotswap.json`）位于数据目录下的 `logs/` 目录，也可从**托盘宿主**右键菜单直接点击 **「打开日志目录」**。
