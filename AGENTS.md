@@ -5,7 +5,7 @@
 
 工具描述的目标读者是模型，不是人：工具描述要短、参数要少、返回要能直接读懂，且内置工具描述严禁出现裸 ASCII 句点与内部治理元数据。
 
-## 已拍板架构四项铁律（ADR-0018 / ADR-0019 / ADR-0020）
+## 已拍板架构四项铁律（ADR-0018..0024）
 
 1. **后端 100% 纯 Rust，TS 严格仅写前端**：后端、节点、执行层与进程监管全部使用 Rust；TypeScript 严格只用于 `web/` 前端 UI，严禁重新引入遗留 Node.js 后端或单文件打包链路。
 2. **彻底去网页化与编译期解耦**：`crates/hub` 不内嵌 `web/dist/index.html`，不提供浏览器网页版界面；本地 `:8788` 仅提供纯 JSON 管理 API（须携带**本地面板令牌**与同源校验），解除 Rust 后端对 Node/前端构建产物的编译期耦合。
@@ -44,8 +44,8 @@
 - 本机一键**热切换**：`npm run deploy:local`（`node scripts/deploy-local.mjs`，四件套打包 → 临时端口 `package:smoke` → 托盘内换核或脱离切换，保**隧道**不断、10 秒 `/health` 失败自动回滚，零改动 `config.json` / `oauth-store.json`）；快速跳过冒烟：`npm run deploy:fast`（即 `node scripts/deploy-local.mjs --skip-smoke`）；刚跑完打包未改源码可加 `--reuse-stage`
 - 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + `test:scripts` + 写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（每台机器克隆后执行一次）。`pre-commit` 拦截构建产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用词、外部残留与文档漂移，并运行 `typecheck` + `lint:rs`；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过），严禁 `--no-verify` 绕过。
-- **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
-- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`；调用 WSL 统一写 `wsl.exe -- bash -s << 'EOF'` 经标准输入传脚本，避开 MSYS 路径改写与引号剥离）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(wait_for_exit: true)`。
+- **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；只读核查在线 `history.db` 统一运行 `node scripts/inspect-history.mjs [--chat c_<16hex>] [--job job-N]`（自动脱敏 `session_id`、按整型 `seq` 倒序并排除二进制列）；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`；调用 WSL 统一写 `wsl.exe -- bash -s << 'EOF'` 经标准输入传脚本，避开 MSYS 路径改写与引号剥离）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(tail_only: true, wait_for_exit: true, wait_ms: 75000)`。
 
 ## 不能碰
 

@@ -71,20 +71,20 @@ if [ -n "$brand_backflow_hits" ]; then
   exit 1
 fi
 
-# 文档与代码/术语一致性检查（扫描公开文档暂存新增行，防止 v0.7 浏览器面板、Node SEA、旧协议层路径或已删除记忆文件回流）
-docs_consistency_hits=$(git diff --cached -U0 -- README.md AGENTS.md docs/guides | grep -E '^\+[^+]' | grep -Ev 'http://127\.0\.0\.1:8788/api/' | grep -Ein 'http://127\.0\.0\.1:8788([^/]|$)|Node[[:space:]]+SEA|dist/index\.js|src/config\.ts|NODE_USE_ENV_PROXY|docs/PROJECT_MEMORY\.md|协议层' || true)
+# 文档与代码/术语一致性检查（扫描公开文档暂存新增行，防止 v0.7 浏览器面板、Node SEA、旧协议层路径、已删除记忆文件或 ADR-0021 前强制先 target_bind 旧表述回流）
+docs_consistency_hits=$(git diff --cached -U0 -- README.md AGENTS.md docs/guides | grep -E '^\+[^+]' | grep -Ev 'http://127\.0\.0\.1:8788/api/' | grep -Ein 'http://127\.0\.0\.1:8788([^/]|$)|Node[[:space:]]+SEA|dist/index\.js|src/config\.ts|NODE_USE_ENV_PROXY|docs/PROJECT_MEMORY\.md|协议层|调用文件/命令工具前先通过[[:space:]]*`target_bind`[[:space:]]*绑定' || true)
 if [ -n "$docs_consistency_hits" ]; then
-  echo "pre-commit: 公开文档暂存新增行命中已废弃的 v0.7 架构表述（:8788 网页地址 / Node SEA / dist/index.js / src/config.ts / docs/PROJECT_MEMORY.md / 协议层），请按 v2 桌面端现状修正：" >&2
+  echo "pre-commit: 公开文档暂存新增行命中已废弃表述（:8788 网页地址 / Node SEA / dist/index.js / src/config.ts / docs/PROJECT_MEMORY.md / 协议层 / requireTargetBinding 旧版强制先 target_bind——按 ADR-0021/0023 应写为禁止回退访问默认工作区）：" >&2
   printf '%s\n' "$docs_consistency_hits" | sed 's/^/  /' >&2
   exit 1
 fi
 
-# 票 08 复盘：提交前快速检查（约 5 秒），暂存涉及打包/辅助脚本或安装器时同步跑脚本契约测试；全量检查在 pre-push
+# 票 08 复盘：提交前快速检查（约 5 秒），暂存涉及打包/辅助脚本、安装器或公开文档时同步跑脚本契约测试；全量检查在 pre-push
 cd "$(git rev-parse --show-toplevel)" || exit 1
 echo "pre-commit: typecheck + lint:rs"
 npm run typecheck || exit 1
 npm run lint:rs || exit 1
-if printf '%s\n' "$staged" | grep -Eq '(^|/)scripts/|\.nsi$|^codemagic\.yaml$|^package\.json$'; then
+if printf '%s\n' "$staged" | grep -Eq '(^|/)scripts/|\.nsi$|^codemagic\.yaml$|^package\.json$|^README\.md$|^AGENTS\.md$|^docs/guides/'; then
   echo "pre-commit: test:scripts"
   npm run test:scripts || exit 1
 fi

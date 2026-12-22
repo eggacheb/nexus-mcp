@@ -51,8 +51,8 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 | `logRetentionDays` | `7` | 磁盘服务日志保留天数（`1–365`，活跃日志超 10 MiB 按 UTF-8 行边界原地截断留 2 MiB） |
 | `autoArchiveIdleHours` | `24` | 空闲非置顶**会话**自动转入归档的小时数（`0–8760`） |
 | `allowedPaths` | `[]` | 本机额外授权的只读/读写目录列表（仅限本机桌面端或手动编辑 `config.json` 修改，远程管理接口严禁写入） |
-| `targets` | `{}` | 命名**工作目标**映射表（供 `target_bind` 绑定切换，远程管理接口严禁修改） |
-| `requireTargetBinding` | `false` | 是否强制 AI 调用文件/命令工具前先通过 `target_bind` 绑定**工作目标** |
+| `targets` | `{}` | 命名**工作目标**映射表（供 `target_bind` 绑定或工具参数 `target_id` 显式路由，子代理可附 `#<角色名>` 自动归属；远程管理接口严禁修改） |
+| `requireTargetBinding` | `false` | 设为 `true` 时禁用 `"default"` 与未绑定回退（禁止访问**默认工作区**），要求通过 `target_bind` 绑定或在 `target_id` 中显式传入已配置的命名**工作目标** |
 | `nodes` | `{}` | 已配对远端**工作节点**持久化表（仅保存 `tokenHash` SHA-256 摘要，绝不明文落盘） |
 | `publicUrl` | — | 无头部署自定义公网基址（优先于自动推导的隧道地址） |
 | `tunnelMode` | 自动推导 | 激活的公网渠道：`"none"` / `"quick"` / `"tailscale"` / `"named"`（省略时有 `tunnel` 段推导为 `"named"`，否则 `"none"`） |
