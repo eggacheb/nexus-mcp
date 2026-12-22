@@ -59,22 +59,54 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道），缺失或超时再 taskkill 兜底
+; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道，且兼容旧实例以高权限运行时的跨权限自退），轮询等待进程释放文件锁后再用 taskkill 兜底
+; 注意：NSIS 3.11 默认 NSIS_MAX_STRLEN=1024，整条命令展开后须严格控制在 900 字符以内，防止被静默截断。
 !macro StopRunningApp includeTunnel
   System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", t "$INSTDIR")'
-  nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f = Join-Path $$env:NEXUS_INSTDIR \".tray-control.json\"; if (Test-Path $$f) { try { $$c = Get-Content $$f -Raw | ConvertFrom-Json; Invoke-RestMethod -Method Post -Uri (\"http://127.0.0.1:\" + $$c.port + \"/quit\") -Headers @{ \"X-Tray-Token\" = $$c.token } -ContentType \"application/json\" -Body \"{\\\"includeTunnel\\\":${includeTunnel}}\" -TimeoutSec 3 | Out-Null; Start-Sleep -Milliseconds 1500 } catch {} }"'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_APPS", t "${APP_EXE};${APP_SERVER};${APP_NODE};${APP_EXECUTOR}")'
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f=Join-Path $$env:NEXUS_INSTDIR '.tray-control.json';$$p=0;if(Test-Path -LiteralPath $$f){try{$$c=Get-Content -LiteralPath $$f -Raw|ConvertFrom-Json;$$p=[int]$$c.pid;$$b=@{includeTunnel=$$${includeTunnel}}|ConvertTo-Json -Compress;Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:'+$$c.port+'/quit') -Headers @{'X-Tray-Token'=[string]$$c.token} -ContentType 'application/json' -Body $$b -TimeoutSec 3|Out-Null}catch{}};$$n=($$env:NEXUS_APPS -split ';')|%{[IO.Path]::GetFileNameWithoutExtension($$_)}|?{$$_};for($$i=0;$$i -lt 40;$$i++){if(!(($$p -gt 0 -and (Get-Process -Id $$p -EA 0)) -or ($$n -and (Get-Process -Name $$n -EA 0)))){break};Start-Sleep -m 200}"`
+  Pop $0
+  Pop $1
   System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", i 0)'
-  nsExec::Exec 'taskkill /F /IM ${APP_EXE}'
-  nsExec::Exec 'taskkill /F /IM ${APP_SERVER}'
-  nsExec::Exec 'taskkill /F /IM ${APP_NODE}'
-  nsExec::Exec 'taskkill /F /IM ${APP_EXECUTOR}'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_APPS", i 0)'
+  nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM ${APP_SERVER}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM ${APP_NODE}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM ${APP_EXECUTOR}'
+  Pop $0
+  Pop $1
 !macroend
 
 Section "安装" SecInstall
   SetShellVarContext current
 
-  ; 覆盖安装前先优雅停止托盘（保隧道不断），超时再兜底强杀
+  ; 覆盖安装前先优雅停止托盘（保隧道不断），若无控制文件且旧实例以管理员权限锁定二进制，则在解压任何文件前提示退出
+retry_stop_running:
   !insertmacro StopRunningApp "false"
+  IfSilent extract_files
+  ClearErrors
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 check_server_lock
+  FileOpen $0 "$INSTDIR\${APP_EXE}" a
+  IfErrors prompt_manual_quit
+  FileClose $0
+check_server_lock:
+  ClearErrors
+  IfFileExists "$INSTDIR\${APP_SERVER}" 0 extract_files
+  FileOpen $0 "$INSTDIR\${APP_SERVER}" a
+  IfErrors prompt_manual_quit
+  FileClose $0
+  Goto extract_files
+prompt_manual_quit:
+  ClearErrors
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到旧版 ${APP_NAME} 仍在运行且无法自动关闭（通常是因为旧实例以管理员权限启动且控制文件缺失）。$\r$\n$\r$\n请先右键右下角托盘图标点击「退出」，再点击「重试」继续安装。" IDRETRY retry_stop_running
+  Abort
+extract_files:
 
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"

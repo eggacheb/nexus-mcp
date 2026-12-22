@@ -403,3 +403,150 @@ test("package-linux-wsl.mjs packages exact 2-binary headless tar.gz matching pac
   assert.doesNotMatch(script, /nexus-executor/);
   assert.match(script, /sha256sum "nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" > "SHA256SUMS-linux-x64\.txt"/);
 });
+
+test("NSIS StopRunningApp macro sends valid JSON POST /quit and waits for running binary to exit before overwrite", async () => {
+  const { execFileSync, spawn } = await import("node:child_process");
+  const http = await import("node:http");
+
+  const makensis = path.join(root, "build", "tools", "nsis", "nsis-3.11", "makensis.exe");
+  if (process.platform !== "win32" || !existsSync(makensis)) return;
+
+  const nsiRaw = readFileSync(path.join(root, "scripts", "installer", "nexus-mcp.nsi"), "utf8");
+  const macroStart = nsiRaw.indexOf("!macro StopRunningApp");
+  const macroEnd = nsiRaw.indexOf("!macroend", macroStart);
+  assert.notEqual(macroStart, -1, "应找到 StopRunningApp 宏");
+  assert.notEqual(macroEnd, -1, "应找到 StopRunningApp 结束标记");
+  const stopMacroBlock = nsiRaw.slice(macroStart, macroEnd + "!macroend".length);
+  const psExecLine = stopMacroBlock.split(/\r?\n/).find((l) => l.includes("Invoke-RestMethod"));
+  assert.ok(psExecLine, "StopRunningApp 应包含 Invoke-RestMethod /quit 调用");
+  assert.ok(
+    psExecLine.length < 900,
+    `NSIS 默认 NSIS_MAX_STRLEN=1024，PowerShell 命令长度须 <900 防截断（当前 ${psExecLine.length}）`,
+  );
+
+  const tmpBase = path.join(root, "build", `tmp-nsis-quit-${process.pid}`);
+  const instDir = path.join(tmpBase, "inst");
+  const stageDir = path.join(tmpBase, "stage");
+  const probeExe = path.join(tmpBase, "probe-quit.exe");
+  mkdirSync(instDir, { recursive: true });
+  mkdirSync(stageDir, { recursive: true });
+
+  // 使用不存在于宿主在线环境的独立测试进程名，模拟 taskkill 按默认名无法代劳、必须靠 /quit 自行退出的高权限旧托盘场景
+  const testAppExe = `nexus-quit-probe-${process.pid}.exe`;
+  const pingBin = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "ping.exe");
+  const runningExePath = path.join(instDir, testAppExe);
+  writeFileSync(runningExePath, readFileSync(pingBin));
+  writeFileSync(path.join(stageDir, testAppExe), "new-version-payload");
+
+  const probeNsiPath = path.join(tmpBase, "probe-quit.nsi");
+  const probeNsi = [
+    "Unicode true",
+    '!define APP_EXE "nexus-nonexistent-app-probe.exe"',
+    '!define APP_SERVER "nexus-nonexistent-srv-probe.exe"',
+    '!define APP_NODE "nexus-nonexistent-node-probe.exe"',
+    '!define APP_EXECUTOR "nexus-nonexistent-exec-probe.exe"',
+    `OutFile "${probeExe}"`,
+    "RequestExecutionLevel user",
+    "SilentInstall silent",
+    `InstallDir "${instDir}"`,
+    stopMacroBlock,
+    'Section "InstallProbe"',
+    '  !insertmacro StopRunningApp "false"',
+    '  SetOutPath "$INSTDIR"',
+    "  SetOverwrite on",
+    `  File "${path.join(stageDir, testAppExe)}"`,
+    "SectionEnd",
+  ].join("\r\n");
+  writeFileSync(probeNsiPath, probeNsi, "utf8");
+  execFileSync(makensis, ["/INPUTCHARSET", "UTF8", probeNsiPath], { cwd: root, stdio: "pipe" });
+
+  let child = null;
+  let receivedQuit = null;
+  const srv = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      receivedQuit = {
+        method: req.method,
+        url: req.url,
+        token: req.headers["x-tray-token"],
+        body,
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ok":true,"includeTunnel":false}');
+      // 模拟托盘收到 /quit 返回 200 后异步执行优雅停机（耗时 ~1.8s 超过旧版硬编码 1.5s），随后退出释放 exe 文件锁
+      setTimeout(() => {
+        try {
+          child?.kill();
+        } catch {
+          // ignore
+        }
+      }, 1800);
+    });
+  });
+
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    child = spawn(runningExePath, ["-n", "30", "127.0.0.1"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    writeFileSync(
+      path.join(instDir, ".tray-control.json"),
+      JSON.stringify({ port, token: "tray_quit_secret_tok", pid: child.pid }),
+      "utf8",
+    );
+
+    await new Promise((resolve, reject) => {
+      const installer = spawn(probeExe, ["/S"], {
+        cwd: tmpBase,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        try {
+          installer.kill();
+        } catch {
+          // ignore
+        }
+        reject(new Error("probe-quit.exe /S 超时（>15s）"));
+      }, 15000);
+      installer.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      installer.on("exit", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(`probe-quit.exe 退出码异常：${code}`));
+      });
+    });
+
+    assert.ok(receivedQuit, "StopRunningApp 必须向 .tray-control.json 控制端口发送 POST /quit");
+    assert.equal(receivedQuit.method, "POST");
+    assert.equal(receivedQuit.url, "/quit");
+    assert.equal(receivedQuit.token, "tray_quit_secret_tok");
+    assert.deepEqual(JSON.parse(receivedQuit.body), { includeTunnel: false });
+    assert.equal(
+      readFileSync(runningExePath, "utf8"),
+      "new-version-payload",
+      "StopRunningApp 应等待旧进程退出释放文件锁后再写入新二进制",
+    );
+  } finally {
+    try {
+      child?.kill();
+    } catch {
+      // ignore
+    }
+    await new Promise((resolve) => srv.close(() => resolve()));
+    // 等待内核释放子进程句柄后再清理临时目录
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
