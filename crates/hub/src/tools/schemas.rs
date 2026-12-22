@@ -10,7 +10,7 @@ pub(super) const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 pub(super) const MAX_GREP_CONTEXT: u64 = 10;
 pub(super) const DEFAULT_SEARCH_LIMIT: u64 = 100;
 pub(super) const MAX_SEARCH_LIMIT: u64 = 1_000;
-pub(super) const MAX_JOB_WAIT_MS: u64 = 30_000;
+pub(super) const MAX_JOB_WAIT_MS: u64 = 75_000;
 pub(super) const DEFAULT_JOB_WAIT_MS: u64 = 5_000;
 
 pub const TOOL_SUMMARY: &[(&str, &str)] = &[
@@ -397,12 +397,16 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                         "minimum": 0,
                         "maximum": MAX_JOB_WAIT_MS,
                         "description": format!(
-                            "可选短等待毫秒数（0-{MAX_JOB_WAIT_MS}，传入 job_id 且省略时默认 {DEFAULT_JOB_WAIT_MS}；传 0 立刻返回）"
+                            "可选等待毫秒数（0-{MAX_JOB_WAIT_MS}，传入 job_id 且省略时默认 {DEFAULT_JOB_WAIT_MS}；传 0 立刻返回）"
                         )
                     },
                     "wait_for_exit": {
                         "type": "boolean",
                         "description": "为 true 时等待任务退出或 wait_ms 到期才返回，不被中途零碎输出提前唤醒（省略默认 false）"
+                    },
+                    "tail_only": {
+                        "type": "boolean",
+                        "description": "为 true 时仅返回当前输出末尾最多 8192 字节的 UTF-8 尾窗而不从头读取（与 offset 互斥，仅在传入 job_id 时可用；配合 wait_for_exit 为 true 且任务仍在运行时不回传中途正文；省略默认 false）"
                     },
                     "target_id": optional_target_id_prop
                 }

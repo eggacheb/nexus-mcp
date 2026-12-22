@@ -528,9 +528,9 @@ pub(super) fn exec_upsert_job(tx: &Connection, r: &PersistedJobRow) {
             command_raw_len = CASE WHEN excluded.command_raw_len > 0 THEN excluded.command_raw_len ELSE jobs_history.command_raw_len END,
             command_encoding = CASE WHEN excluded.command_raw_len > 0 THEN excluded.command_encoding ELSE jobs_history.command_encoding END,
             command_blob = CASE WHEN excluded.command_raw_len > 0 THEN excluded.command_blob ELSE jobs_history.command_blob END,
-            output_raw_len = CASE WHEN ?28 != 0 AND excluded.output_raw_len >= jobs_history.output_raw_len THEN excluded.output_raw_len ELSE jobs_history.output_raw_len END,
-            output_encoding = CASE WHEN ?28 != 0 AND excluded.output_raw_len >= jobs_history.output_raw_len THEN excluded.output_encoding ELSE jobs_history.output_encoding END,
-            output_blob = CASE WHEN ?28 != 0 AND excluded.output_raw_len >= jobs_history.output_raw_len THEN excluded.output_blob ELSE jobs_history.output_blob END",
+            output_raw_len = CASE WHEN ?28 != 0 AND (jobs_history.output_raw_len = 0 OR excluded.output_raw_len > jobs_history.output_raw_len) THEN excluded.output_raw_len ELSE jobs_history.output_raw_len END,
+            output_encoding = CASE WHEN ?28 != 0 AND (jobs_history.output_raw_len = 0 OR excluded.output_raw_len > jobs_history.output_raw_len) THEN excluded.output_encoding ELSE jobs_history.output_encoding END,
+            output_blob = CASE WHEN ?28 != 0 AND (jobs_history.output_raw_len = 0 OR excluded.output_raw_len > jobs_history.output_raw_len) THEN excluded.output_blob ELSE jobs_history.output_blob END",
         params![
             r.job_key,
             r.job_id,

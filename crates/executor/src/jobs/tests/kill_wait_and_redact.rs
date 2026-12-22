@@ -136,6 +136,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
         wait_for_exit: false,
+        tail_only: false,
         scope: None,
     });
     assert!(
@@ -157,6 +158,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
         wait_for_exit: false,
+        tail_only: false,
         scope: None,
     });
     assert_eq!(woke["status"], "exited");
@@ -174,6 +176,7 @@ fn wait_ms_returns_immediately_when_output_exists_and_wakes_on_exit() {
         max_output_bytes: 4096,
         wait_ms: Some(5_000),
         wait_for_exit: true,
+        tail_only: false,
         scope: None,
     });
     assert_eq!(waited["status"], "exited");
@@ -223,6 +226,7 @@ fn wait_for_job_progress_wakes_immediately_on_cancel() {
             max_output_bytes: 4096,
             wait_ms: Some(5_000),
             wait_for_exit: true,
+            tail_only: false,
             scope: None,
         },
         &cancel,
@@ -303,4 +307,188 @@ fn redact_command_summary_masks_secrets_and_authorization() {
         None,
     );
     assert_eq!(jid, "job-41");
+}
+
+#[test]
+fn tail_only_waits_for_new_progress_and_slices_utf8_tail_across_memory_and_spill() {
+    let _guard = spawn_lock();
+    let mut reg = JobRegistry::new_in_memory();
+
+    // 1) tail_only=true && wait_for_exit=false 以当前 total_bytes 为基准等待新增输出，不因已有历史字节秒回
+    let start_wait = reg.start(&start_request(
+        "echo head-ready; sleep 0.35; echo tail-arrived; sleep 2",
+        12_000,
+    ));
+    let jid_wait = start_wait["job_id"].as_str().unwrap().to_string();
+    let wait_ready_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let probe = reg.output(&output_request(&jid_wait, Some(0), 4096));
+        if probe["output"].as_str().unwrap_or("").contains("head-ready") {
+            break;
+        }
+        assert!(Instant::now() < wait_ready_deadline, "head-ready 未按时出现");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let t_poll = Instant::now();
+    let tail_live_req: JobOutputRequest = serde_json::from_value(serde_json::json!({
+        "id": 201,
+        "job_id": jid_wait,
+        "max_output_bytes": 65536,
+        "wait_ms": 3000,
+        "wait_for_exit": false,
+        "tail_only": true
+    }))
+    .unwrap();
+    let tail_live = reg.output(&tail_live_req);
+    let poll_elapsed = t_poll.elapsed();
+    reg.kill(&kill_request(tail_live_req.job_id.as_deref().unwrap()));
+    assert!(
+        poll_elapsed >= Duration::from_millis(180),
+        "tail_only=true && wait_for_exit=false 已有历史输出时也应等待新输出，实际耗时 {poll_elapsed:?}"
+    );
+    assert!(
+        tail_live["output"].as_str().unwrap_or("").contains("tail-arrived"),
+        "唤醒后尾窗应包含新增输出 tail-arrived: {tail_live}"
+    );
+
+    // 2) 内存 HeadTailBuffer（缓冲 12000 -> head 6000 + tail 6000，无省略）产出约 10KB 多字节中文，8192 尾窗跨头尾拼接且严守 UTF-8 字符边界
+    let big_cn = format!("HEAD_ONLY_{}{}", "汉".repeat(3400), "TAIL_END");
+    let mut mem_sink = crate::output_store::OutputSink::new(12_000, None);
+    mem_sink.push_chunk(big_cn.as_bytes());
+    let jid_mem = reg.register_readonly_archive(
+        std::sync::Arc::new(std::sync::Mutex::new(mem_sink)),
+        Some(0),
+        None,
+        12,
+        "cn-mem".into(),
+        "cn-mem".into(),
+        None,
+    );
+    let mem_tail_req: JobOutputRequest = serde_json::from_value(serde_json::json!({
+        "id": 202,
+        "job_id": jid_mem,
+        "max_output_bytes": 65536,
+        "wait_ms": 0,
+        "tail_only": true
+    }))
+    .unwrap();
+    let mem_tail = reg.output(&mem_tail_req);
+    let mem_out = mem_tail["output"].as_str().unwrap();
+    assert_eq!(mem_tail["total_bytes"].as_u64(), Some(big_cn.len() as u64));
+    assert!(
+        mem_out.len() <= 8_192 && mem_out.len() >= 8_190,
+        "尾窗字节长度应紧贴 8192 UTF-8 边界，实际 {}",
+        mem_out.len()
+    );
+    assert!(!mem_out.contains("HEAD_ONLY"));
+    assert!(mem_out.starts_with('汉') && mem_out.ends_with("TAIL_END"));
+    assert!(!mem_out.contains('\u{FFFD}'));
+    assert_eq!(mem_tail["next_offset"].as_u64(), Some(big_cn.len() as u64));
+
+    // 3) 落盘模式（spill file）截取末尾 <= 8192 字节，空输出与短输出正常返回，且尾窗全为 1~3 字节损坏 UTF-8 续字节时退化为空串
+    let spill_dir = std::env::temp_dir().join(format!(
+        "nexus-job-tail-spill-{}-{}",
+        std::process::id(),
+        crate::jobs::now_epoch_ms()
+    ));
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let mut spill_sink = crate::output_store::OutputSink::new(512, Some(&spill_dir));
+    spill_sink.push_chunk(big_cn.as_bytes());
+    let jid_spill = reg.register_readonly_archive(
+        std::sync::Arc::new(std::sync::Mutex::new(spill_sink)),
+        Some(0),
+        None,
+        15,
+        "cn-spill".into(),
+        "cn-spill".into(),
+        None,
+    );
+    let spill_tail = reg.output(
+        &serde_json::from_value(serde_json::json!({
+            "id": 203,
+            "job_id": jid_spill,
+            "max_output_bytes": 65536,
+            "tail_only": true
+        }))
+        .unwrap(),
+    );
+    let spill_out = spill_tail["output"].as_str().unwrap();
+    assert_eq!(spill_out, mem_out, "落盘尾窗与跨头尾内存尾窗结果应完全一致");
+    assert_eq!(spill_tail["next_offset"].as_u64(), Some(big_cn.len() as u64));
+
+    let empty_sink = crate::output_store::OutputSink::new(512, Some(&spill_dir));
+    let jid_empty = reg.register_readonly_archive(
+        std::sync::Arc::new(std::sync::Mutex::new(empty_sink)),
+        Some(0),
+        None,
+        1,
+        "empty".into(),
+        "empty".into(),
+        None,
+    );
+    let empty_tail = reg.output(
+        &serde_json::from_value(serde_json::json!({
+            "id": 204,
+            "job_id": jid_empty,
+            "tail_only": true
+        }))
+        .unwrap(),
+    );
+    assert_eq!(empty_tail["output"].as_str(), Some(""));
+    assert_eq!(empty_tail["total_bytes"].as_u64(), Some(0));
+    assert_eq!(empty_tail["next_offset"].as_u64(), Some(0));
+
+    let mut corrupt_sink = crate::output_store::OutputSink::new(512, Some(&spill_dir));
+    corrupt_sink.push_chunk(&[0x80, 0xBF, 0x80]);
+    let jid_corrupt = reg.register_readonly_archive(
+        std::sync::Arc::new(std::sync::Mutex::new(corrupt_sink)),
+        Some(0),
+        None,
+        1,
+        "corrupt".into(),
+        "corrupt".into(),
+        None,
+    );
+    let corrupt_tail = reg.output(
+        &serde_json::from_value(serde_json::json!({
+            "id": 205,
+            "job_id": jid_corrupt,
+            "tail_only": true
+        }))
+        .unwrap(),
+    );
+    assert_eq!(corrupt_tail["total_bytes"].as_u64(), Some(3));
+    assert_eq!(
+        corrupt_tail["output"].as_str(),
+        Some(""),
+        "尾窗全为 1~3 字节损坏 UTF-8 续字节时应推进至末尾并安全退化为空串"
+    );
+    assert_eq!(corrupt_tail["next_offset"].as_u64(), Some(3));
+
+    // 大量非法单字节（0xFF -> U+FFFD 三字节）解码膨胀后仍严格封顶 <= 8192 UTF-8 字节
+    let mut lossy_sink = crate::output_store::OutputSink::new(512, Some(&spill_dir));
+    lossy_sink.push_chunk(&vec![0xFF; 8_193]);
+    let jid_lossy = reg.register_readonly_archive(
+        std::sync::Arc::new(std::sync::Mutex::new(lossy_sink)),
+        Some(0),
+        None,
+        1,
+        "lossy".into(),
+        "lossy".into(),
+        None,
+    );
+    let lossy_tail = reg.output(
+        &serde_json::from_value(serde_json::json!({
+            "id": 206,
+            "job_id": jid_lossy,
+            "tail_only": true
+        }))
+        .unwrap(),
+    );
+    let lossy_len = lossy_tail["output"].as_str().unwrap().len();
+    assert!(lossy_len <= 8_192 && lossy_len > 0, "U+FFFD 膨胀后仍须 <= 8192: {lossy_len}");
+
+    drop(reg);
+    let _ = std::fs::remove_dir_all(&spill_dir);
 }

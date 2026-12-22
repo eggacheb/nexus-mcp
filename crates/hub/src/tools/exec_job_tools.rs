@@ -159,6 +159,7 @@ pub(super) async fn exec_job_start(
                 &secrets,
             )
             .0,
+            output_raw_len: 0,
             output: None,
         });
     }
@@ -177,7 +178,14 @@ pub(super) async fn exec_job_output(
 ) -> (Value, Option<String>) {
     if let Err(e) = check_allowed_keys(
         args,
-        &["job_id", "offset", "wait_ms", "wait_for_exit", "target_id"],
+        &[
+            "job_id",
+            "offset",
+            "wait_ms",
+            "wait_for_exit",
+            "tail_only",
+            "target_id",
+        ],
     ) {
         return (fail_result(e), None);
     }
@@ -197,12 +205,32 @@ pub(super) async fn exec_job_output(
         Ok(v) => v.unwrap_or(false),
         Err(e) => return (fail_result(e), None),
     };
+    let tail_only = match opt_bool(args, "tail_only") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return (fail_result(e), None),
+    };
     let target_id = match opt_str(args, "target_id") {
         Ok(v) => v,
         Err(e) => return (fail_result(e), None),
     };
+    if tail_only && offset.is_some() {
+        return (
+            fail_result(
+                "参数冲突：tail_only: true 不能与 offset 同时传入；读取末尾尾窗请省略 offset，分段续读请省略 tail_only 或设为 false",
+            ),
+            None,
+        );
+    }
 
     let Some(trimmed_jid) = raw_job_id else {
+        if tail_only {
+            return (
+                fail_result(
+                    "参数错误：tail_only: true 仅在传入 job_id 读取单个后台任务时可用，省略 job_id 的任务概览列表模式不支持 tail_only",
+                ),
+                None,
+            );
+        }
         let resolved = match resolve_execution_target(env.config, env.session, target_id) {
             Ok(r) => r,
             Err(e) => return (fail_result(e), None),
@@ -315,6 +343,11 @@ pub(super) async fn exec_job_output(
     {
         obj.insert("offset".into(), json!(off));
     }
+    if tail_only
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("tail_only".into(), json!(true));
+    }
 
     let resp = match unwrap_exec_response(
         env.router
@@ -331,18 +364,23 @@ pub(super) async fn exec_job_output(
 
     let status = resp.get("status").and_then(Value::as_str).unwrap_or("exited");
     let raw_out = resp.get("output").and_then(Value::as_str).unwrap_or("");
+    let total_bytes = resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let next_offset = resp.get("next_offset").and_then(Value::as_u64).unwrap_or(0);
 
     if let Some(db) = env.history_db {
+        db.flush_sync(Duration::from_millis(40));
         let secrets = collect_effective_secrets(env.config, env.logs);
         let started_ms = resp
             .get("started_at_ms")
             .and_then(Value::as_u64)
             .filter(|&t| t > 0)
             .unwrap_or_else(now_ms);
-        let existing_key = db
+        let existing_row = db
             .get_job_with_output(None, routed_node, inner_job_id)
-            .filter(|row| row.started_at_ms.abs_diff(started_ms) <= 5_000)
-            .map(|row| row.job_key)
+            .filter(|row| row.started_at_ms.abs_diff(started_ms) <= 5_000);
+        let existing_key = existing_row
+            .as_ref()
+            .map(|row| row.job_key.clone())
             .unwrap_or_else(|| make_job_history_key(routed_node, inner_job_id, started_ms));
         let node_label = if routed_node == "local" {
             "本机主控".to_string()
@@ -374,11 +412,141 @@ pub(super) async fn exec_job_output(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(cmd_sum);
-        let capture_out = if offset.unwrap_or(0) == 0 && !raw_out.is_empty() {
+
+        let is_partial_or_tail = tail_only || offset.unwrap_or(0) > 0;
+        let needs_terminal_backfill = status == "exited"
+            && total_bytes > 0
+            && existing_row
+                .as_ref()
+                .is_none_or(|r| r.status == "running" || r.output_raw_len == 0);
+
+        let mut omitted_row = resp
+            .get("omitted_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut spill_capped_row = resp
+            .get("spill_capped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut backfill_failed = false;
+
+        let capture_out = if is_partial_or_tail {
+            if needs_terminal_backfill {
+                match env
+                    .router
+                    .exec(
+                        routed_node,
+                        json!({
+                            "op": "job_output",
+                            "job_id": inner_job_id,
+                            "offset": 0,
+                            "wait_ms": 0,
+                            "max_output_bytes": MAX_JOB_OUTPUT_STORAGE_BYTES,
+                            "scope": resolved.scope,
+                        }),
+                        Duration::from_secs(6),
+                    )
+                    .await
+                {
+                    Ok(snap)
+                        if snap.get("ok").and_then(Value::as_bool) == Some(true)
+                            && snap
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty()) =>
+                    {
+                        let full_out = snap["output"].as_str().unwrap_or("");
+                        omitted_row = snap
+                            .get("omitted_bytes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(omitted_row);
+                        spill_capped_row = snap
+                            .get("spill_capped")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(spill_capped_row);
+                        Some(
+                            sanitize_and_cap_for_storage(
+                                full_out,
+                                MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                &secrets,
+                            )
+                            .0,
+                        )
+                    }
+                    _ => {
+                        backfill_failed = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else if needs_terminal_backfill
+            && next_offset < total_bytes
+            && (env.config.max_output_bytes as usize) < MAX_JOB_OUTPUT_STORAGE_BYTES
+        {
+            match env
+                .router
+                .exec(
+                    routed_node,
+                    json!({
+                        "op": "job_output",
+                        "job_id": inner_job_id,
+                        "offset": 0,
+                        "wait_ms": 0,
+                        "max_output_bytes": MAX_JOB_OUTPUT_STORAGE_BYTES,
+                        "scope": resolved.scope,
+                    }),
+                    Duration::from_secs(6),
+                )
+                .await
+            {
+                Ok(snap)
+                    if snap.get("ok").and_then(Value::as_bool) == Some(true)
+                        && snap
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty()) =>
+                {
+                    let full_out = snap["output"].as_str().unwrap_or("");
+                    omitted_row = snap
+                        .get("omitted_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(omitted_row);
+                    spill_capped_row = snap
+                        .get("spill_capped")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(spill_capped_row);
+                    Some(
+                        sanitize_and_cap_for_storage(
+                            full_out,
+                            MAX_JOB_OUTPUT_STORAGE_BYTES,
+                            &secrets,
+                        )
+                        .0,
+                    )
+                }
+                _ if !raw_out.is_empty() => Some(
+                    sanitize_and_cap_for_storage(raw_out, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0,
+                ),
+                _ => None,
+            }
+        } else if !raw_out.is_empty() {
             Some(sanitize_and_cap_for_storage(raw_out, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0)
         } else {
             None
         };
+
+        let persisted_status = if backfill_failed
+            && existing_row
+                .as_ref()
+                .is_some_and(|r| r.status == "running" && r.output_raw_len > 0)
+        {
+            "running".to_string()
+        } else {
+            status.to_string()
+        };
+
         db.upsert_job(PersistedJobRow {
             job_key: existing_key,
             job_id: inner_job_id.to_string(),
@@ -390,7 +558,7 @@ pub(super) async fn exec_job_output(
                 .and_then(Value::as_str)
                 .unwrap_or("job_start")
                 .to_string(),
-            status: status.to_string(),
+            status: persisted_status,
             exit_code: resp.get("exit_code").and_then(Value::as_i64),
             terminated_reason: resp
                 .get("terminated_reason")
@@ -399,15 +567,9 @@ pub(super) async fn exec_job_output(
             started_at_ms: started_ms,
             updated_at_ms: now_ms(),
             elapsed_ms: resp.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
-            total_bytes: resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
-            omitted_bytes: resp
-                .get("omitted_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            spill_capped: resp
-                .get("spill_capped")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            total_bytes,
+            omitted_bytes: omitted_row,
+            spill_capped: spill_capped_row,
             cwd: resp
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -421,6 +583,7 @@ pub(super) async fn exec_job_output(
                 .map(String::from),
             command_summary: redact_with_secrets(cmd_sum, &secrets),
             command: redact_with_secrets(cmd_full, &secrets),
+            output_raw_len: capture_out.as_ref().map_or(0, String::len),
             output: capture_out,
         });
     }
@@ -445,13 +608,47 @@ pub(super) async fn exec_job_output(
     if let Some(el) = resp.get("elapsed_ms").and_then(Value::as_u64) {
         head.push(format!("elapsed: {}", format_elapsed_ms(el)));
     }
-    let total_bytes = resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0);
-    let next_offset = resp.get("next_offset").and_then(Value::as_u64).unwrap_or(0);
     if status == "exited" {
         head.push(format!("total_bytes: {total_bytes}"));
     }
     if resp.get("spill_capped").and_then(Value::as_bool) == Some(true) {
         head.push("spill_capped: 输出已达 10 MB 落盘上限，后续字节已省略".to_string());
+    }
+
+    if tail_only {
+        if wait_for_exit && status == "running" {
+            let body = format!(
+                "（任务仍在运行，当前已产出 {total_bytes} 字节；尾窗等待退出模式暂不回传中途正文，可继续调用 job_output 等待退出）"
+            );
+            return (ok_result(format!("{}\n\n{body}", head.join("\n"))), tid);
+        }
+        if total_bytes == 0 {
+            let body = if status == "running" {
+                if effective_wait == 0 {
+                    "（暂无新输出；可传 wait_ms 或 wait_for_exit: true 等待任务进展，避免高频空轮询）"
+                } else {
+                    "（暂无新输出）"
+                }
+            } else {
+                "（无输出）"
+            };
+            return (ok_result(format!("{}\n\n{body}", head.join("\n"))), tid);
+        }
+        let actual_bytes = raw_out.len() as u64;
+        let text = if total_bytes <= actual_bytes {
+            format!("{}\n\n{raw_out}", head.join("\n"))
+        } else if raw_out.is_empty() {
+            format!(
+                "{}\n\n[尾窗模式：仅展示末尾 0 / {total_bytes} 字节]",
+                head.join("\n")
+            )
+        } else {
+            format!(
+                "{}\n\n{raw_out}\n\n[尾窗模式：仅展示末尾 {actual_bytes} / {total_bytes} 字节]",
+                head.join("\n")
+            )
+        };
+        return (ok_result(text), tid);
     }
 
     let body = if raw_out.is_empty() && status == "running" {

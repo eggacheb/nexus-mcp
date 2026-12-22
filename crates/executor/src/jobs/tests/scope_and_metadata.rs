@@ -340,6 +340,7 @@ fn job_metadata_exposes_origin_pid_started_at_cwd_and_session_id() {
             offset: Some(0),
             wait_ms: Some(200),
             wait_for_exit: true,
+            tail_only: false,
             max_output_bytes: 4096,
             scope: None,
         });

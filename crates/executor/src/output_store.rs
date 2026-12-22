@@ -20,6 +20,8 @@ use crate::string::{aligned_tail, decode_lossy_stream, truncated_prefix, utf8_st
 pub const OUTPUT_DIR_ENV: &str = "NEXUS_OUTPUT_DIR";
 /// 单条任务/命令落盘硬上限（10 MB）
 pub const MAX_SPILL_BYTES: u64 = 10 * 1024 * 1024;
+/// `job_output(tail_only: true)` 单次尾窗字节预算（8 KiB）
+pub const TAIL_ONLY_BYTES: usize = 8_192;
 /// 启动清理：超过 24 小时的旧落盘文件直接删除
 pub const OUTPUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 /// 启动清理：最多保留最近 50 份落盘文件
@@ -366,6 +368,116 @@ impl OutputSink {
         }
     }
 
+    /// 仅读取任务输出元数据（不读取正文，供 `tail_only + wait_for_exit` 运行期抑制正文时零磁盘读取返回）。
+    pub fn snapshot_meta(&self) -> ReadSlice {
+        if let Some(ref spill) = self.spill {
+            let total = spill.written_bytes;
+            let omitted = spill.total_observed.saturating_sub(spill.written_bytes);
+            ReadSlice {
+                output: String::new(),
+                next_offset: total,
+                total_bytes: total,
+                omitted_bytes: omitted,
+                spill_capped: spill.cap_reached,
+            }
+        } else {
+            let total = self.preview.total_bytes() as u64;
+            let omitted = self.preview.omitted_bytes() as u64;
+            ReadSlice {
+                output: String::new(),
+                next_offset: total,
+                total_bytes: total,
+                omitted_bytes: omitted,
+                spill_capped: false,
+            }
+        }
+    }
+
+    /// 读取末尾最多 `max_bytes` 字节的合法 UTF-8 尾窗，并将 `next_offset` 固定置为 `total_bytes`。
+    pub fn read_tail(&mut self, max_bytes: usize, is_running: bool) -> ReadSlice {
+        let cap = max_bytes.max(1);
+        if let Some(ref spill) = self.spill {
+            let total = spill.written_bytes;
+            let omitted = spill.total_observed.saturating_sub(spill.written_bytes);
+            if total == 0 {
+                return ReadSlice {
+                    output: String::new(),
+                    next_offset: 0,
+                    total_bytes: 0,
+                    omitted_bytes: omitted,
+                    spill_capped: spill.cap_reached,
+                };
+            }
+            let tail_start = total.saturating_sub(cap as u64);
+            let read_len = (total - tail_start) as usize;
+            let mut window = vec![0u8; read_len];
+            let actual_read = match File::open(&spill.path).and_then(|mut f| {
+                f.seek(SeekFrom::Start(tail_start))?;
+                read_exact_or_eof(&mut f, &mut window)
+            }) {
+                Ok(n) => n,
+                Err(_) => {
+                    return ReadSlice {
+                        output: String::new(),
+                        next_offset: total,
+                        total_bytes: total,
+                        omitted_bytes: omitted,
+                        spill_capped: spill.cap_reached,
+                    };
+                }
+            };
+            window.truncate(actual_read);
+            let output = decode_tail_window(&window, cap, is_running);
+            ReadSlice {
+                output,
+                next_offset: total,
+                total_bytes: total,
+                omitted_bytes: omitted,
+                spill_capped: spill.cap_reached,
+            }
+        } else {
+            let total = self.preview.total_bytes();
+            let omitted = self.preview.omitted_bytes();
+            if total == 0 {
+                return ReadSlice {
+                    output: String::new(),
+                    next_offset: 0,
+                    total_bytes: 0,
+                    omitted_bytes: omitted as u64,
+                    spill_capped: false,
+                };
+            }
+            let output = if omitted > 0 {
+                let tail_bytes = self.preview.tail_bytes();
+                let start = tail_bytes.len().saturating_sub(cap);
+                decode_tail_window(&tail_bytes[start..], cap, is_running)
+            } else {
+                let head_len = self.preview.head_bytes().len();
+                let tail_len = self.preview.tail_bytes().len();
+                let take_len = total.min(cap);
+                let from_tail = take_len.min(tail_len);
+                let from_head = take_len - from_tail;
+                let mut window = Vec::with_capacity(take_len);
+                if from_head > 0 {
+                    let head = self.preview.head_bytes();
+                    window.extend_from_slice(&head[head_len - from_head..]);
+                }
+                if from_tail > 0 {
+                    let tail = self.preview.tail_bytes();
+                    window.extend_from_slice(&tail[tail_len - from_tail..]);
+                }
+                decode_tail_window(&window, cap, is_running)
+            };
+            ReadSlice {
+                output,
+                next_offset: total as u64,
+                total_bytes: total as u64,
+                omitted_bytes: omitted as u64,
+                spill_capped: false,
+            }
+        }
+    }
+
     fn read_slice_from_spill(&self, offset: u64, max_bytes: usize, is_running: bool) -> ReadSlice {
         let spill = self.spill.as_ref().expect("spill checked Some");
         let total = spill.written_bytes;
@@ -527,6 +639,19 @@ fn decode_utf8_window(
         }
     }
     (decoded, consumed)
+}
+
+fn decode_tail_window(window: &[u8], max_bytes: usize, is_running: bool) -> String {
+    let aligned = aligned_tail(window);
+    if aligned.is_empty() {
+        return String::new();
+    }
+    let mut decoded = decode_lossy_stream(aligned, is_running).0;
+    if decoded.len() > max_bytes {
+        let start = decoded.ceil_char_boundary(decoded.len() - max_bytes);
+        decoded.drain(..start);
+    }
+    decoded
 }
 
 fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {

@@ -4092,3 +4092,520 @@ async fn ticket02_target_bind_default_session_and_null_normalization() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_t01_job_output_tail_only_75s_wait_and_terminal_history_backfill() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-v4-t01-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 先验证 HistoryDb: output_raw_len 双 SELECT 分支查询与等长尾窗不反向覆盖头部快照
+    {
+        let hist_dir = tmp.join("unit-hist");
+        let (hdb, _) = crate::history_db::HistoryDb::open(&hist_dir, 7).unwrap();
+        let started = crate::oauth::now_ms();
+        let jkey = crate::history_db::make_job_history_key("local", "job-88", started);
+        let head_8k = format!("HEAD_SNAP_{}", "A".repeat(8_182));
+        let tail_8k = format!("TAIL_SNAP_{}", "Z".repeat(8_182));
+        assert_eq!(head_8k.len(), 8_192);
+        assert_eq!(tail_8k.len(), 8_192);
+
+        let mut base_row = crate::history_db::PersistedJobRow {
+            job_key: jkey.clone(),
+            job_id: "job-88".into(),
+            node_id: "local".into(),
+            node_label: "本机主控".into(),
+            pid: Some(100),
+            origin: "job_start".into(),
+            status: "running".into(),
+            exit_code: None,
+            terminated_reason: None,
+            started_at_ms: started,
+            updated_at_ms: started,
+            elapsed_ms: 10,
+            total_bytes: 16_384,
+            omitted_bytes: 0,
+            spill_capped: false,
+            cwd: None,
+            scope: None,
+            target_id: None,
+            target_label: None,
+            session_id: None,
+            command_summary: "echo test".into(),
+            command: "echo test".into(),
+            output_raw_len: 0,
+            output: Some(head_8k.clone()),
+        };
+        hdb.upsert_job(base_row.clone());
+
+        // 等长 8192 尾窗不得覆盖已存 8192 头部快照
+        base_row.status = "exited".into();
+        base_row.exit_code = Some(0);
+        base_row.output = Some(tail_8k);
+        hdb.upsert_job(base_row.clone());
+        hdb.flush_sync(std::time::Duration::from_millis(200));
+
+        let by_pair = hdb.get_job_with_output(None, "local", "job-88").unwrap();
+        let by_key = hdb
+            .get_job_with_output(Some(&jkey), "local", "job-88")
+            .unwrap();
+        let list_rows = hdb.query_jobs_history(false, 10);
+        assert_eq!(by_pair.output_raw_len, 8_192);
+        assert_eq!(by_key.output_raw_len, 8_192);
+        assert_eq!(list_rows[0].output_raw_len, 8_192);
+        assert_eq!(by_pair.output.as_deref(), Some(head_8k.as_str()));
+        assert_eq!(by_key.output.as_deref(), Some(head_8k.as_str()));
+
+        // 更长完整快照（> 8192）允许正常升级覆盖
+        let full_10k = format!("{head_8k}_FULL_TAIL_END");
+        base_row.output = Some(full_10k.clone());
+        hdb.upsert_job(base_row);
+        hdb.shutdown_flush(std::time::Duration::from_secs(2));
+        let (hdb2, _) = crate::history_db::HistoryDb::open(&hist_dir, 7).unwrap();
+        let upgraded = hdb2
+            .get_job_with_output(Some(&jkey), "local", "job-88")
+            .unwrap();
+        assert_eq!(upgraded.output_raw_len, full_10k.len());
+        assert_eq!(upgraded.output.as_deref(), Some(full_10k.as_str()));
+        hdb2.shutdown_flush(std::time::Duration::from_secs(2));
+    }
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    let data_dir = tmp.join("hub-data");
+    let cfg_path = tmp.join("config.json");
+    let token = "v4_t01_super_secret_mcp_token_9876543210";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": root_norm,
+            "dataDir": data_dir.to_string_lossy().replace('\\', "/"),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_port = hub.panel_port().unwrap();
+    let panel_origin = format!("{HTTP_LOCAL_TEST}{panel_port}");
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_mcp = |id: u64, name: &str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        let name = name.to_string();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. tools/list 校验 wait_ms.maximum == 75000 与 tail_only
+    let list_resp: Value = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_out_schema = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some("job_output"))
+        .expect("tools/list 应包含 job_output");
+    assert_eq!(
+        job_out_schema["inputSchema"]["properties"]["wait_ms"]["maximum"].as_u64(),
+        Some(75_000)
+    );
+    assert_eq!(
+        job_out_schema["inputSchema"]["properties"]["tail_only"]["type"].as_str(),
+        Some("boolean")
+    );
+
+    // 2. 参数互斥与概览列表校验
+    let conflict_res = call_mcp(
+        3,
+        "job_output",
+        json!({ "job_id": "job-1", "tail_only": true, "offset": 0 }),
+    )
+    .await;
+    assert_eq!(conflict_res["result"]["isError"].as_bool(), Some(true));
+
+    let overview_tail_err = call_mcp(4, "job_output", json!({ "tail_only": true })).await;
+    assert_eq!(overview_tail_err["result"]["isError"].as_bool(), Some(true));
+
+    let overview_compat_ok =
+        call_mcp(5, "job_output", json!({ "offset": 0, "wait_ms": 0 })).await;
+    assert_ne!(overview_compat_ok["result"]["isError"].as_bool(), Some(true));
+
+    let over_75s_err = call_mcp(
+        6,
+        "job_output",
+        json!({ "job_id": "job-1", "wait_ms": 75_001 }),
+    )
+    .await;
+    assert_eq!(over_75s_err["result"]["isError"].as_bool(), Some(true));
+
+    // 3. 启动长输出 + 含秘密凭据任务：运行期 tail_only + wait_for_exit 抑制正文；退出后仅吐 <=8192 UTF-8 尾窗且回填完整脱敏历史
+    let big_file = root.join("big_cn.txt");
+    let big_payload = format!(
+        "EARLY_HEAD_MARKER_{}\nSECRET_LEAK={token}\n{}\nFINAL_SUMMARY_OK\n",
+        "前序常规日志_".repeat(120),
+        "汉".repeat(3200)
+    );
+    std::fs::write(&big_file, &big_payload).unwrap();
+
+    let extract_jid = |resp: &Value| -> String {
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        txt.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .find(|w| w.starts_with("job-"))
+            .expect("job_start 应返回 job-N")
+            .to_string()
+    };
+
+    let start_tail = call_mcp(
+        7,
+        "job_start",
+        json!({ "command": "cat big_cn.txt; sleep 0.55; echo ALL_DONE_EXIT" }),
+    )
+    .await;
+    let jid_tail = extract_jid(&start_tail);
+
+    // 运行期等待超时：仅输出状态头与运行提示（含字节数），不吐正文，不含 offset= 续读提示
+    let mid_res = call_mcp(
+        8,
+        "job_output",
+        json!({
+            "job_id": jid_tail,
+            "tail_only": true,
+            "wait_for_exit": true,
+            "wait_ms": 40
+        }),
+    )
+    .await;
+    let mid_txt = mid_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mid_txt.contains("status: running"), "预期仍在运行: {mid_txt}");
+    assert!(mid_txt.contains("字节"), "运行期提示应携带当前已产出字节数: {mid_txt}");
+    assert!(
+        !mid_txt.contains("EARLY_HEAD_MARKER")
+            && !mid_txt.contains("FINAL_SUMMARY_OK")
+            && !mid_txt.contains("汉"),
+        "tail_only + wait_for_exit 运行期应抑制中途正文: {mid_txt}"
+    );
+    assert!(!mid_txt.contains("offset="), "tail_only 不得输出 offset= 续读提示: {mid_txt}");
+
+    // 等待至退出（传 wait_ms=75000 校验 75s 上限放行）：返回 <=8192 字节尾窗 + [尾窗模式...]，无 offset=
+    let done_res = call_mcp(
+        9,
+        "job_output",
+        json!({
+            "job_id": jid_tail,
+            "tail_only": true,
+            "wait_for_exit": true,
+            "wait_ms": 75_000
+        }),
+    )
+    .await;
+    assert_ne!(done_res["result"]["isError"].as_bool(), Some(true), "75s wait_ms 应成功: {done_res}");
+    let done_txt = done_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(done_txt.contains("status: exited") && done_txt.contains("exit_code: 0"));
+    assert!(done_txt.contains("FINAL_SUMMARY_OK") && done_txt.contains("ALL_DONE_EXIT"));
+    assert!(!done_txt.contains("EARLY_HEAD_MARKER"), "尾窗不应带出前序头部日志");
+    assert!(done_txt.contains("[尾窗模式：仅展示末尾 "), "超 8192 字节应附尾窗提示: {done_txt}");
+    assert!(!done_txt.contains("offset="), "tail_only 退出响应也不得含 offset= 提示: {done_txt}");
+    assert!(!done_txt.contains('\u{FFFD}'));
+
+    // 4. 短输出与空输出 tail_only：不附尾窗截断提示，不含 offset=
+    let start_short = call_mcp(10, "job_start", json!({ "command": "printf 'short-ok'" })).await;
+    let jid_short = extract_jid(&start_short);
+    let short_res = call_mcp(
+        11,
+        "job_output",
+        json!({ "job_id": jid_short, "tail_only": true, "wait_for_exit": true, "wait_ms": 5_000 }),
+    )
+    .await;
+    let short_txt = short_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(short_txt.contains("short-ok"));
+    assert!(!short_txt.contains("[尾窗模式") && !short_txt.contains("offset="));
+
+    let start_empty = call_mcp(12, "job_start", json!({ "command": "true" })).await;
+    let jid_empty = extract_jid(&start_empty);
+    let empty_res = call_mcp(
+        13,
+        "job_output",
+        json!({ "job_id": jid_empty, "tail_only": true, "wait_for_exit": true, "wait_ms": 5_000 }),
+    )
+    .await;
+    let empty_txt = empty_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(empty_txt.contains("（无输出）"));
+    assert!(!empty_txt.contains("[尾窗模式") && !empty_txt.contains("offset="));
+
+    // 5. offset > 0 分段读取含秘密凭据任务：退出时同样触发一次性完整脱敏快照回填
+    let start_seg = call_mcp(14, "job_start", json!({ "command": "cat big_cn.txt" })).await;
+    let jid_seg = extract_jid(&start_seg);
+    let seg_res = call_mcp(
+        15,
+        "job_output",
+        json!({ "job_id": jid_seg, "offset": 64, "wait_for_exit": true, "wait_ms": 10_000 }),
+    )
+    .await;
+    assert!(
+        seg_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("status: exited")
+    );
+
+    // 6. 验证 /api/jobs/:id/output?offset=32 在历史快照为空时（含此前回填失败留空）能重试补齐全文，且脱敏缩短长度后 /api/jobs 不重复回填
+    let start_panel_retry =
+        call_mcp(16, "job_start", json!({ "command": "cat big_cn.txt" })).await;
+    let jid_panel_retry = extract_jid(&start_panel_retry);
+    // 等待子进程退出但不调 offset=0，直接经面板 /api/jobs/:id/output?offset=32 观测 exited 触发回填
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let p_resp: Value = client
+            .get(format!("{panel_origin}/api/jobs/{jid_panel_retry}/output?offset=32"))
+            .header("Host", &panel_host)
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if p_resp["status"].as_str() == Some("exited") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "jid_panel_retry 未退出");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // 调一次 GET /api/jobs，并验证：若某已退出任务因回填失败导致 output_raw_len == 0，/api/jobs 会异步重试补齐；
+    // 一旦 output_raw_len > 0（即便因凭据脱敏缩短使 output_raw_len < total_bytes），后续 /api/jobs 不再重复触发回填
+    {
+        let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+        // 将 jid_seg 人为置回 status='exited', output_raw_len=0, output_blob=X'' 模拟上一次零等待回填 RPC 异常失败留空
+        conn.execute(
+            "UPDATE jobs_history SET status = 'exited', output_raw_len = 0, output_encoding = 0, output_blob = X'' WHERE job_id = ?1",
+            [&jid_seg],
+        )
+        .unwrap();
+    }
+    let jobs_snap: Value = client
+        .get(format!("{panel_origin}/api/jobs"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(jobs_snap["jobs"].as_array().unwrap().len() >= 3);
+
+    // 等待 /api/jobs 后台异步回填将 jid_seg 补齐
+    let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+        let len_now: i64 = conn
+            .query_row(
+                "SELECT output_raw_len FROM jobs_history WHERE job_id = ?1",
+                [&jid_seg],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if len_now > 9_000 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < retry_deadline,
+            "/api/jobs 未对 status=exited && output_raw_len=0 的任务重试回填，当前 len={len_now}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // 证伪重复回填：将 jid_tail 的 output_raw_len 故意调为比真实脱敏长度再大 10 字节但不超过 total_bytes，
+    // 实际上更直接：把 jid_tail 在 SQLite 中的 updated_at_ms 与哨兵 output_raw_len 记下，
+    // 把 output_raw_len 设为 100（模拟脱敏大幅缩短，100 < 真实脱敏长度 11000 < total_bytes），
+    // 若 /api/jobs 错误按 output_raw_len < total_bytes 重复触发回填，11000 > 100 会覆写掉 output_raw_len=100！
+    let real_tail_len: i64 = {
+        let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+        let len: i64 = conn
+            .query_row(
+                "SELECT output_raw_len FROM jobs_history WHERE job_id = ?1",
+                [&jid_tail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE jobs_history SET output_raw_len = 100 WHERE job_id = ?1",
+            [&jid_tail],
+        )
+        .unwrap();
+        len
+    };
+    let _jobs_snap2: Value = client
+        .get(format!("{panel_origin}/api/jobs"))
+        .header("Host", &panel_host)
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    {
+        let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+        let still_100: i64 = conn
+            .query_row(
+                "SELECT output_raw_len FROM jobs_history WHERE job_id = ?1",
+                [&jid_tail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            still_100, 100,
+            "status=exited && output_raw_len > 0（即便大幅小于 total_bytes）时，/api/jobs 绝不应重复触发回填 RPC"
+        );
+        conn.execute(
+            "UPDATE jobs_history SET output_raw_len = ?1 WHERE job_id = ?2",
+            rusqlite::params![real_tail_len, &jid_tail],
+        )
+        .unwrap();
+    }
+
+    // 7. 关闭并重启全新 HubServer（清空实时内存 JobRegistry），经 GET /api/jobs/:id/output 验证三类任务均保留完整脱敏输出且绝不泄漏 token
+    hub.shutdown(false).await;
+
+    {
+        let conn = rusqlite::Connection::open(tmp.join("history.db")).unwrap();
+        for check_jid in [&jid_tail, &jid_seg, &jid_panel_retry] {
+            let (st, raw_len, tot): (String, i64, i64) = conn
+                .query_row(
+                    "SELECT status, output_raw_len, total_bytes FROM jobs_history WHERE job_id = ?1",
+                    [check_jid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "exited");
+            assert!(
+                raw_len > 9_000 && raw_len < tot,
+                "{check_jid} 脱敏后 output_raw_len({raw_len}) 应大于 8192 尾窗且小于原始 total_bytes({tot})"
+            );
+        }
+    }
+
+    let (mcp_listener2, _, panel_listener2, _) = HubServer::bind_test_port_pair(true).await;
+    let mut hub2 = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener2,
+        Some(panel_listener2),
+    )
+    .await
+    .expect("重启 HubServer 成功");
+    let panel_port2 = hub2.panel_port().unwrap();
+    let panel_origin2 = format!("{HTTP_LOCAL_TEST}{panel_port2}");
+    let panel_host2 = format!("127.0.0.1:{panel_port2}");
+    let panel_tok2 = hub2.panel_token().to_string();
+
+    for check_jid in [&jid_tail, &jid_seg, &jid_panel_retry] {
+        let hist_out: Value = client
+            .get(format!("{panel_origin2}/api/jobs/{check_jid}/output?offset=0&maxBytes=262144"))
+            .header("Host", &panel_host2)
+            .header("X-Nexus-Panel-Token", &panel_tok2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let out_str = hist_out["output"].as_str().unwrap_or("");
+        assert!(
+            out_str.starts_with("EARLY_HEAD_MARKER_"),
+            "重启后 {check_jid} 应能从 history.db 读到完整开头而非局部切片，实际开头: {:?}",
+            &out_str[..out_str.len().min(60)]
+        );
+        assert!(out_str.contains("FINAL_SUMMARY_OK"));
+        assert!(!out_str.contains(token), "{check_jid} 历史输出必须脱敏 token");
+        assert!(out_str.contains("SECRET_LEAK=***"));
+    }
+
+    hub2.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

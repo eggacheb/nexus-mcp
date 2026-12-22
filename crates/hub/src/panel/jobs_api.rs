@@ -102,7 +102,7 @@ pub(super) async fn handle_jobs_route(
 
         let mut merged: Vec<(bool, u64, String, Value)> = Vec::new();
         let mut live_pairs: HashMap<(String, String), u64> = HashMap::new();
-        let mut need_output_backfill: Vec<(String, String, PersistedJobRow)> = Vec::new();
+        let mut need_output_backfill: Vec<(String, String, PersistedJobRow, bool)> = Vec::new();
 
         for (node_id, node_label, res) in results {
             let Ok(resp) = res else {
@@ -211,14 +211,23 @@ pub(super) async fn handle_jobs_route(
                     session_id: session_id.map(String::from),
                     command_summary: command_summary.clone(),
                     command: command_full.clone(),
+                    output_raw_len: 0,
                     output: None,
                 };
 
                 if !is_running
                     && total_bytes > 0
-                    && matched_existing.is_none_or(|r| r.status == "running")
+                    && matched_existing
+                        .is_none_or(|r| r.status == "running" || r.output_raw_len == 0)
                 {
-                    need_output_backfill.push((node_id.clone(), inner_jid.clone(), upsert_row));
+                    let had_running_head = matched_existing
+                        .is_some_and(|r| r.status == "running" && r.output_raw_len > 0);
+                    need_output_backfill.push((
+                        node_id.clone(),
+                        inner_jid.clone(),
+                        upsert_row,
+                        had_running_head,
+                    ));
                 } else {
                     deps.history_db.upsert_job(upsert_row);
                 }
@@ -257,7 +266,8 @@ pub(super) async fn handle_jobs_route(
             let db_bg = Arc::clone(&deps.history_db);
             let secrets_bg = secrets.clone();
             tokio::spawn(async move {
-                for (nid, jid, mut row) in need_output_backfill {
+                for (nid, jid, mut row, had_running_head) in need_output_backfill {
+                    let mut filled = false;
                     if let Ok(snap) = router_bg
                         .exec(
                             &nid,
@@ -266,22 +276,23 @@ pub(super) async fn handle_jobs_route(
                                 "job_id": jid,
                                 "offset": 0,
                                 "wait_ms": 0,
-                                "max_output_bytes": 262_144,
+                                "max_output_bytes": MAX_JOB_OUTPUT_STORAGE_BYTES,
                             }),
                             Duration::from_secs(4),
                         )
                         .await
                         && snap.get("ok").and_then(Value::as_bool) == Some(true)
                         && let Some(out) = snap.get("output").and_then(Value::as_str)
+                        && !out.is_empty()
                     {
-                        row.output = Some(
-                            sanitize_and_cap_for_storage(
-                                out,
-                                MAX_JOB_OUTPUT_STORAGE_BYTES,
-                                &secrets_bg,
-                            )
-                            .0,
-                        );
+                        let capped = sanitize_and_cap_for_storage(
+                            out,
+                            MAX_JOB_OUTPUT_STORAGE_BYTES,
+                            &secrets_bg,
+                        )
+                        .0;
+                        row.output_raw_len = capped.len();
+                        row.output = Some(capped);
                         row.omitted_bytes = snap
                             .get("omitted_bytes")
                             .and_then(Value::as_u64)
@@ -290,6 +301,10 @@ pub(super) async fn handle_jobs_route(
                             .get("spill_capped")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        filled = true;
+                    }
+                    if !filled && had_running_head {
+                        row.status = "running".to_string();
                     }
                     db_bg.upsert_job(row);
                 }
@@ -388,7 +403,7 @@ pub(super) async fn handle_jobs_route(
         {
             None => 65_536u64,
             Some(raw) => match raw.parse::<u64>() {
-                Ok(n) => n.clamp(1_024, 262_144),
+                Ok(n) => n.clamp(1_024, MAX_JOB_OUTPUT_STORAGE_BYTES as u64),
                 Err(_) => {
                     return panel_json(
                         StatusCode::BAD_REQUEST,
@@ -464,26 +479,195 @@ pub(super) async fn handle_jobs_route(
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
 
-                if offset == 0 {
-                    let node_label = if routed_node == "local" {
-                        "本机主控".to_string()
-                    } else {
-                        deps.config
-                            .read()
-                            .await
-                            .nodes
-                            .get(routed_node)
-                            .map(|n| n.label.clone())
-                            .unwrap_or_else(|| routed_node.to_string())
+                let status_str = resp
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exited");
+                let total_bytes_val = resp
+                    .get("total_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+
+                if offset == 0 || status_str == "exited" {
+                    let (node_label, target_id_row, target_label_row) = {
+                        let cfg = deps.config.read().await;
+                        let nl = if routed_node == "local" {
+                            "本机主控".to_string()
+                        } else {
+                            cfg.nodes
+                                .get(routed_node)
+                                .map(|n| n.label.clone())
+                                .unwrap_or_else(|| routed_node.to_string())
+                        };
+                        let (tid_r, tlbl_r) = match resp
+                            .get("scope")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|sc| cfg.targets.get(sc))
+                        {
+                            Some(t) => (Some(t.id.clone()), t.label.clone()),
+                            None => (None, None),
+                        };
+                        (nl, tid_r, tlbl_r)
                     };
-                    let existing_key = deps
+                    deps.history_db.flush_sync(Duration::from_millis(40));
+                    let existing_row = deps
                         .history_db
                         .get_job_with_output(None, routed_node, inner_job_id)
-                        .filter(|r| r.started_at_ms.abs_diff(started_ms) <= 5_000)
-                        .map(|r| r.job_key)
+                        .filter(|r| r.started_at_ms.abs_diff(started_ms) <= 5_000);
+                    let existing_key = existing_row
+                        .as_ref()
+                        .map(|r| r.job_key.clone())
                         .unwrap_or_else(|| {
                             make_job_history_key(routed_node, inner_job_id, started_ms)
                         });
+                    let needs_terminal_backfill = status_str == "exited"
+                        && total_bytes_val > 0
+                        && existing_row
+                            .as_ref()
+                            .is_none_or(|r| r.status == "running" || r.output_raw_len == 0);
+
+                    let mut omitted_row = resp
+                        .get("omitted_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let mut spill_capped_row = resp
+                        .get("spill_capped")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut backfill_failed = false;
+
+                    let capture_out = if offset > 0 {
+                        if needs_terminal_backfill {
+                            match deps
+                                .router
+                                .exec(
+                                    routed_node,
+                                    json!({
+                                        "op": "job_output",
+                                        "job_id": inner_job_id,
+                                        "offset": 0,
+                                        "wait_ms": 0,
+                                        "max_output_bytes": MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                    }),
+                                    Duration::from_secs(6),
+                                )
+                                .await
+                            {
+                                Ok(snap)
+                                    if snap.get("ok").and_then(Value::as_bool) == Some(true)
+                                        && snap
+                                            .get("output")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|s| !s.is_empty()) =>
+                                {
+                                    let full_out = snap["output"].as_str().unwrap_or("");
+                                    omitted_row = snap
+                                        .get("omitted_bytes")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(omitted_row);
+                                    spill_capped_row = snap
+                                        .get("spill_capped")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(spill_capped_row);
+                                    Some(
+                                        sanitize_and_cap_for_storage(
+                                            full_out,
+                                            MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                            &secrets,
+                                        )
+                                        .0,
+                                    )
+                                }
+                                _ => {
+                                    backfill_failed = true;
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else if needs_terminal_backfill
+                        && resp
+                            .get("next_offset")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(total_bytes_val)
+                            < total_bytes_val
+                        && (max_bytes as usize) < MAX_JOB_OUTPUT_STORAGE_BYTES
+                    {
+                        match deps
+                            .router
+                            .exec(
+                                routed_node,
+                                json!({
+                                    "op": "job_output",
+                                    "job_id": inner_job_id,
+                                    "offset": 0,
+                                    "wait_ms": 0,
+                                    "max_output_bytes": MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                }),
+                                Duration::from_secs(6),
+                            )
+                            .await
+                        {
+                            Ok(snap)
+                                if snap.get("ok").and_then(Value::as_bool) == Some(true)
+                                    && snap
+                                        .get("output")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.is_empty()) =>
+                            {
+                                let full_out = snap["output"].as_str().unwrap_or("");
+                                omitted_row = snap
+                                    .get("omitted_bytes")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(omitted_row);
+                                spill_capped_row = snap
+                                    .get("spill_capped")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(spill_capped_row);
+                                Some(
+                                    sanitize_and_cap_for_storage(
+                                        full_out,
+                                        MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                        &secrets,
+                                    )
+                                    .0,
+                                )
+                            }
+                            _ if !raw_output.is_empty() => Some(
+                                sanitize_and_cap_for_storage(
+                                    raw_output,
+                                    MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                    &secrets,
+                                )
+                                .0,
+                            ),
+                            _ => None,
+                        }
+                    } else if !raw_output.is_empty() {
+                        Some(
+                            sanitize_and_cap_for_storage(
+                                raw_output,
+                                MAX_JOB_OUTPUT_STORAGE_BYTES,
+                                &secrets,
+                            )
+                            .0,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let persisted_status = if backfill_failed
+                        && existing_row
+                            .as_ref()
+                            .is_some_and(|r| r.status == "running" && r.output_raw_len > 0)
+                    {
+                        "running".to_string()
+                    } else {
+                        status_str.to_string()
+                    };
+
                     deps.history_db.upsert_job(PersistedJobRow {
                         job_key: existing_key,
                         job_id: inner_job_id.to_string(),
@@ -495,11 +679,7 @@ pub(super) async fn handle_jobs_route(
                             .and_then(Value::as_str)
                             .unwrap_or("job_start")
                             .to_string(),
-                        status: resp
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("exited")
-                            .to_string(),
+                        status: persisted_status,
                         exit_code: resp.get("exit_code").and_then(Value::as_i64),
                         terminated_reason: resp
                             .get("terminated_reason")
@@ -508,15 +688,9 @@ pub(super) async fn handle_jobs_route(
                         started_at_ms: started_ms,
                         updated_at_ms: now_ms(),
                         elapsed_ms: resp.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
-                        total_bytes: resp.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
-                        omitted_bytes: resp
-                            .get("omitted_bytes")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        spill_capped: resp
-                            .get("spill_capped")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        total_bytes: total_bytes_val,
+                        omitted_bytes: omitted_row,
+                        spill_capped: spill_capped_row,
                         cwd: resp
                             .get("cwd")
                             .and_then(Value::as_str)
@@ -525,15 +699,16 @@ pub(super) async fn handle_jobs_route(
                             .get("scope")
                             .and_then(Value::as_str)
                             .map(String::from),
-                        target_id: None,
-                        target_label: None,
+                        target_id: target_id_row,
+                        target_label: target_label_row,
                         session_id: resp
                             .get("session_id")
                             .and_then(Value::as_str)
                             .map(String::from),
                         command_summary: safe_cmd_sum.clone(),
                         command: safe_cmd_full.clone(),
-                        output: (!safe_output.is_empty()).then(|| safe_output.clone()),
+                        output_raw_len: capture_out.as_ref().map_or(0, String::len),
+                        output: capture_out,
                     });
                 }
 

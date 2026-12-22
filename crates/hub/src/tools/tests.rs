@@ -22,6 +22,42 @@ fn display_rel_path_handles_unicode_case_folding_and_drive_inputs() {
     );
 }
 
+fn assert_no_independent_ascii_period(context: &str, text: &str) {
+    assert!(
+        !text.contains(". ") && !text.ends_with('.'),
+        "{context} 不得包含裸 ASCII 句点（. ）或句末英文句号: {text}"
+    );
+    let masked = text
+        .replace("\".\"", "")
+        .replace("*.ts", "")
+        .replace("*.rs", "");
+    assert!(
+        !masked.contains('.'),
+        "{context} 不得包含独立 ASCII 句点（.），防止云端连接器提前截断描述: {text}"
+    );
+}
+
+fn assert_schema_props_no_independent_ascii_period(
+    tool_name: &str,
+    schema: &Value,
+    forbidden: &[&str],
+) {
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_val) in props {
+            let ctx = format!("{tool_name}.{prop_name}");
+            if let Some(desc) = prop_val.get("description").and_then(Value::as_str) {
+                assert_no_independent_ascii_period(&ctx, desc);
+                for bad in forbidden {
+                    assert!(!desc.contains(bad), "{ctx} description 不得包含禁用词 {bad}: {desc}");
+                }
+            }
+            if let Some(items) = prop_val.get("items") {
+                assert_schema_props_no_independent_ascii_period(&ctx, items, forbidden);
+            }
+        }
+    }
+}
+
 #[test]
 fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations() {
     let cfg_path = std::env::temp_dir().join(format!(
@@ -31,6 +67,7 @@ fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations
     ));
     let mut cfg = load_config_from_path(&cfg_path).unwrap();
     let _ = std::fs::remove_file(&cfg_path);
+    cfg.root = "D:/workspace".to_string();
     assert_eq!(
         cfg.tool_annotation_mode,
         crate::config::ToolAnnotationMode::Balanced
@@ -54,12 +91,12 @@ fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations
         "instructions 首行长度应 <= 200 字符，实际 {}",
         first_line.chars().count()
     );
-    assert!(
-        !instructions.contains(". "),
-        "instructions 不得包含裸 ASCII 句点加空格（. ）"
-    );
+    assert_no_independent_ascii_period("MCP_SERVER_INSTRUCTIONS", instructions);
     for bad in forbidden {
         assert!(!instructions.contains(bad), "instructions 不得包含禁用词: {bad}");
+    }
+    for (sum_name, sum_desc) in crate::tools::TOOL_SUMMARY {
+        assert_no_independent_ascii_period(&format!("TOOL_SUMMARY.{sum_name}"), sum_desc);
     }
 
     for mode in [
@@ -81,10 +118,21 @@ fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations
                 desc.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
                 "{name} description must be concise Chinese"
             );
-            assert!(
-                !desc.contains(". "),
-                "{name} description 不得包含裸 ASCII 句点加空格（. ），防止 Gemini Web 截断: {desc}"
-            );
+            assert_no_independent_ascii_period(&format!("{name}.title"), title);
+            assert_no_independent_ascii_period(&format!("{name}.description"), desc);
+            assert_schema_props_no_independent_ascii_period(name, &tool["inputSchema"], &forbidden);
+            if name == "job_output" {
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["wait_ms"]["maximum"].as_u64(),
+                    Some(75_000),
+                    "job_output.wait_ms.maximum 应提升至 75000"
+                );
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["tail_only"]["type"].as_str(),
+                    Some("boolean"),
+                    "job_output 应暴露布尔属性 tail_only"
+                );
+            }
             for bad in forbidden {
                 assert!(!desc.contains(bad), "{name} description 不得包含禁用词: {bad}");
             }

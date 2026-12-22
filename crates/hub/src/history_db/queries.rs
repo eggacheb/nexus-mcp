@@ -226,21 +226,22 @@ pub fn query_jobs_history(
         "SELECT job_key, job_id, node_id, node_label, pid, origin, status, exit_code,
                 terminated_reason, started_at_ms, updated_at_ms, elapsed_ms, total_bytes,
                 omitted_bytes, spill_capped, cwd, scope, target_id, target_label, session_id,
-                command_summary, command_encoding, command_blob
+                command_summary, output_raw_len, command_encoding, command_blob
          FROM jobs_history ORDER BY started_at_ms DESC LIMIT ?1"
     } else {
         "SELECT job_key, job_id, node_id, node_label, pid, origin, status, exit_code,
                 terminated_reason, started_at_ms, updated_at_ms, elapsed_ms, total_bytes,
                 omitted_bytes, spill_capped, cwd, scope, target_id, target_label, session_id,
-                command_summary, command_encoding, command_blob
+                command_summary, output_raw_len, command_encoding, command_blob
          FROM jobs_history WHERE origin != 'output_archive' ORDER BY started_at_ms DESC LIMIT ?1"
     };
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map(params![cap as i64], |r| {
-        let cmd_enc: i64 = r.get(21)?;
-        let cmd_blob: Vec<u8> = r.get(22)?;
+        let out_raw_len = r.get::<_, i64>(21)?.max(0) as usize;
+        let cmd_enc: i64 = r.get(22)?;
+        let cmd_blob: Vec<u8> = r.get(23)?;
         Ok(PersistedJobRow {
             job_key: r.get(0)?,
             job_id: r.get(1)?,
@@ -264,6 +265,7 @@ pub fn query_jobs_history(
             session_id: r.get(19)?,
             command_summary: r.get(20)?,
             command: decode_text(cmd_enc, &cmd_blob, MAX_JOB_COMMAND_STORAGE_BYTES),
+            output_raw_len: out_raw_len,
             output: None,
         })
     }) else {
@@ -280,10 +282,11 @@ pub fn get_job_with_output(
 ) -> Option<PersistedJobRow> {
     let conn = open_read_connection(db_path).ok()?;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PersistedJobRow> {
-        let cmd_enc: i64 = r.get(21)?;
-        let cmd_blob: Vec<u8> = r.get(22)?;
-        let out_enc: i64 = r.get(23)?;
-        let out_blob: Vec<u8> = r.get(24)?;
+        let out_raw_len = r.get::<_, i64>(21)?.max(0) as usize;
+        let cmd_enc: i64 = r.get(22)?;
+        let cmd_blob: Vec<u8> = r.get(23)?;
+        let out_enc: i64 = r.get(24)?;
+        let out_blob: Vec<u8> = r.get(25)?;
         Ok(PersistedJobRow {
             job_key: r.get(0)?,
             job_id: r.get(1)?,
@@ -307,6 +310,7 @@ pub fn get_job_with_output(
             session_id: r.get(19)?,
             command_summary: r.get(20)?,
             command: decode_text(cmd_enc, &cmd_blob, MAX_JOB_COMMAND_STORAGE_BYTES),
+            output_raw_len: out_raw_len,
             output: Some(decode_text(out_enc, &out_blob, MAX_JOB_OUTPUT_STORAGE_BYTES)),
         })
     };
@@ -316,7 +320,7 @@ pub fn get_job_with_output(
             "SELECT job_key, job_id, node_id, node_label, pid, origin, status, exit_code,
                     terminated_reason, started_at_ms, updated_at_ms, elapsed_ms, total_bytes,
                     omitted_bytes, spill_capped, cwd, scope, target_id, target_label, session_id,
-                    command_summary, command_encoding, command_blob, output_encoding, output_blob
+                    command_summary, output_raw_len, command_encoding, command_blob, output_encoding, output_blob
              FROM jobs_history WHERE job_key = ?1",
             params![k],
             map_row,
@@ -327,7 +331,7 @@ pub fn get_job_with_output(
             "SELECT job_key, job_id, node_id, node_label, pid, origin, status, exit_code,
                     terminated_reason, started_at_ms, updated_at_ms, elapsed_ms, total_bytes,
                     omitted_bytes, spill_capped, cwd, scope, target_id, target_label, session_id,
-                    command_summary, command_encoding, command_blob, output_encoding, output_blob
+                    command_summary, output_raw_len, command_encoding, command_blob, output_encoding, output_blob
              FROM jobs_history WHERE node_id = ?1 AND job_id = ?2
              ORDER BY started_at_ms DESC LIMIT 1",
             params![node_id, inner_job_id],

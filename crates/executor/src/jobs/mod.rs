@@ -34,8 +34,8 @@ pub(super) const MAX_FINISHED_JOBS: usize = 50;
 /// 子进程退出后等输出泵收尾的宽限
 pub(super) const READER_GRACE_MS: u64 = 500;
 
-/// job_output 短等待上限（30 秒，安全低于云端连接器 HTTP 超时）
-pub(super) const MAX_JOB_WAIT_MS: u64 = 30_000;
+/// job_output 单次等待上限（75 秒，安全低于云端连接器 HTTP 超时）
+pub(super) const MAX_JOB_WAIT_MS: u64 = 75_000;
 /// 运行中出现新输出后的合并防抖窗口
 pub(super) const WAIT_DEBOUNCE_MS: u64 = 200;
 /// 短等待轮询步长
@@ -99,6 +99,8 @@ pub struct JobOutputRequest {
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub wait_for_exit: bool,
+    #[serde(default)]
+    pub tail_only: bool,
     #[serde(default)]
     pub scope: Option<String>,
 }

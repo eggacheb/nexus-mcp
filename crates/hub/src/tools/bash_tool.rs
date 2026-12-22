@@ -159,6 +159,8 @@ pub(super) async fn exec_bash(
                 .and_then(|t| env.config.targets.get(t))
                 .and_then(|t| t.label.clone());
             let now = now_ms();
+            let capped_out =
+                sanitize_and_cap_for_storage(output, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0;
             db.upsert_job(PersistedJobRow {
                 job_key: make_job_history_key(&resolved.node_id, inner_jid, started_approx_ms),
                 job_id: inner_jid.to_string(),
@@ -187,9 +189,8 @@ pub(super) async fn exec_bash(
                     &secrets,
                 )
                 .0,
-                output: Some(
-                    sanitize_and_cap_for_storage(output, MAX_JOB_OUTPUT_STORAGE_BYTES, &secrets).0,
-                ),
+                output_raw_len: capped_out.len(),
+                output: Some(capped_out),
             });
         }
 

@@ -125,6 +125,7 @@ pub(super) fn output_request_with_scope(
         max_output_bytes,
         wait_ms: None,
         wait_for_exit: false,
+        tail_only: false,
         scope: scope.map(String::from),
     }
 }

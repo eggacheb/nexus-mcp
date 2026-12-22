@@ -53,6 +53,7 @@ fn history_db_persists_compresses_self_heals_and_prunes_by_retention() {
         session_id: Some("sid-12345678".into()),
         command_summary: "cargo build --workspace".into(),
         command: "cargo build --workspace --all-targets --release".into(),
+        output_raw_len: big_output.len(),
         output: Some(big_output.clone()),
     });
 

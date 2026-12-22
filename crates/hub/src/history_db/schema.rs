@@ -76,6 +76,8 @@ pub struct PersistedJobRow {
     pub session_id: Option<String>,
     pub command_summary: String,
     pub command: String,
+    /// 已持久化输出快照的未压缩 UTF-8 字节长度（读库时由 `jobs_history.output_raw_len` 填充；写库时由 `exec_upsert_job` 按 `output` 实际编码长度重算）。
+    pub output_raw_len: usize,
     pub output: Option<String>,
 }
 

@@ -104,12 +104,21 @@ pub(super) fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cance
     if wait_ms == 0 {
         return;
     }
-    let requested_offset = request.offset.unwrap_or(0);
-    if !request.wait_for_exit
-        && job.sink.lock().expect("输出缓冲锁不应中毒").total_bytes() > requested_offset
-    {
-        return;
-    }
+    let baseline_offset = if request.tail_only {
+        if request.wait_for_exit {
+            0
+        } else {
+            job.sink.lock().expect("输出缓冲锁不应中毒").total_bytes()
+        }
+    } else {
+        let requested_offset = request.offset.unwrap_or(0);
+        if !request.wait_for_exit
+            && job.sink.lock().expect("输出缓冲锁不应中毒").total_bytes() > requested_offset
+        {
+            return;
+        }
+        requested_offset
+    };
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let mut debounce_until: Option<Instant> = None;
 
@@ -127,7 +136,7 @@ pub(super) fn wait_for_job_progress(job: &Job, request: &JobOutputRequest, cance
         let now = Instant::now();
         if !request.wait_for_exit {
             let total_bytes = job.sink.lock().expect("输出缓冲锁不应中毒").total_bytes();
-            if total_bytes > requested_offset {
+            if total_bytes > baseline_offset {
                 let until = *debounce_until.get_or_insert_with(|| {
                     (now + Duration::from_millis(WAIT_DEBOUNCE_MS)).min(deadline)
                 });
@@ -164,15 +173,23 @@ pub(super) fn snapshot_job_output(job: &Job, request: &JobOutputRequest, job_id_
         }
     };
 
-    let max_bytes = request
-        .max_output_bytes
-        .clamp(1, crate::shell_ops::MAX_OUTPUT_BYTES_CAP as u64) as usize;
-    let offset = request.offset.unwrap_or(0);
-    let slice = job
-        .sink
-        .lock()
-        .expect("输出缓冲锁不应中毒")
-        .read_slice(offset, max_bytes, is_running);
+    let slice = if request.tail_only {
+        let mut sink = job.sink.lock().expect("输出缓冲锁不应中毒");
+        if request.wait_for_exit && is_running {
+            sink.snapshot_meta()
+        } else {
+            sink.read_tail(crate::output_store::TAIL_ONLY_BYTES, is_running)
+        }
+    } else {
+        let max_bytes = request
+            .max_output_bytes
+            .clamp(1, crate::shell_ops::MAX_OUTPUT_BYTES_CAP as u64) as usize;
+        let offset = request.offset.unwrap_or(0);
+        job.sink
+            .lock()
+            .expect("输出缓冲锁不应中毒")
+            .read_slice(offset, max_bytes, is_running)
+    };
 
     json!({
         "id": request.id, "ok": true,
