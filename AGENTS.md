@@ -45,7 +45,7 @@
 - 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + `test:scripts` + 写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（每台机器克隆后执行一次）。`pre-commit` 拦截构建产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用词、外部残留与文档漂移，并运行 `typecheck` + `lint:rs`；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过），严禁 `--no-verify` 绕过。
 - **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
-- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(wait_for_exit: true)`。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`；调用 WSL 统一写 `wsl.exe -- bash -s << 'EOF'` 经标准输入传脚本，避开 MSYS 路径改写与引号剥离）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(wait_for_exit: true)`。
 
 ## 不能碰
 
@@ -62,7 +62,7 @@
 - 桌面**面板**状态灯只读本地信号：**命名隧道**看 `127.0.0.1:20241/ready` 的 `readyConnections`，不拿公网往返驱动颜色（详见 `docs/guides/troubleshooting.md`）。
 - 路径一律相对**沙箱根**解析，越界直接报错，不做静默裁剪；日志、错误摘要与 `history.db` 严守脱敏边界，绝不输出令牌、密码、文件正文或 `"Authorization"` 明文字样。
 - 先红后绿：新增能力或修 bug 先写失败测试确认变红，再写最小实现；票据完成后在票面 `## Comments` 逐条注明验收清单对应的测试用例。
-- **托盘宿主**侧禁止派生 `powershell.exe -WindowStyle Hidden`（防杀软拦截，快捷方式统一走 `crates/tray/src/autostart.rs` 原生 COM）；仅辅助脚本调用 `pwsh.exe` 回退 `powershell.exe` 时，必须同时处理 `NotFound` 与非零退出码。
+- **平台与桌面契约（已由 `npm run test:scripts` 自动守护）**：进程标志、Winsock2 `accept`、外链打开、自启 COM 与打包/出网脚本契约详见 `scripts/{desktop-contracts,web-external-links,release-pipeline}.test.mjs`。 NSIS `nsExec` 单条命令上限 `1024` 字符，内嵌 PowerShell 用反引号外层定界 + 单引号/哈希表 `ConvertTo-Json` 避免双引号转义。
 - 新增或调整核心匹配算法前：先读 `docs/adr/0007-command-policy-reuse-opencode-wildcard.md` 与 `docs/research/{codex,opencode}-reusable-parts.md`；本机参考仓 `cankaoproject/` 严格只读、禁止在其中执行构建。
 
 ## Agent skills

@@ -20,6 +20,8 @@ import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 
+process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1";
+
 const API_BASE = "https://codemagic.io";
 const TERMINAL_STATUSES = new Set([
   "finished",

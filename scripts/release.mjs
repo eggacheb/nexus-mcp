@@ -11,7 +11,7 @@
  */
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -142,13 +142,43 @@ export function isCheckStampFresh(root) {
   }
 }
 
-export function hasBuiltArtifacts(root) {
-  return (
-    existsSync(path.join(root, "src-tauri", "target", "release", "nexus-mcp.exe")) &&
-    existsSync(path.join(root, "crates", "target", "release", "nexus-server.exe")) &&
-    existsSync(path.join(root, "crates", "target", "release", "nexus-node.exe")) &&
-    existsSync(path.join(root, "crates", "target", "release", "nexus-executor.exe"))
-  );
+export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion = null) {
+  const serverExe = path.join(root, "crates", "target", "release", "nexus-server.exe");
+  const bins = [
+    path.join(root, "src-tauri", "target", "release", "nexus-mcp.exe"),
+    serverExe,
+    path.join(root, "crates", "target", "release", "nexus-node.exe"),
+    path.join(root, "crates", "target", "release", "nexus-executor.exe"),
+  ];
+  if (!bins.every((b) => existsSync(b))) return false;
+  const want = String(expectedVersion ?? "").trim();
+  if (!want) return true;
+
+  try {
+    if (typeof probeServerVersion !== "function") {
+      const pkgPath = path.join(root, "package.json");
+      if (existsSync(pkgPath)) {
+        const pkgMtime = statSync(pkgPath).mtimeMs;
+        if (bins.some((b) => statSync(b).mtimeMs + 50 < pkgMtime)) {
+          return false;
+        }
+      }
+    }
+    const rawOut =
+      typeof probeServerVersion === "function"
+        ? String(probeServerVersion(serverExe) ?? "")
+        : execFileSync(serverExe, ["--version"], {
+            cwd: root,
+            encoding: "utf8",
+            timeout: 5000,
+            stdio: "pipe",
+            windowsHide: true,
+          });
+    const tokens = rawOut.trim().split(/\s+/);
+    return tokens[tokens.length - 1] === want;
+  } catch {
+    return false;
+  }
 }
 
 export function syncVersion(root, nextVersion) {
@@ -305,16 +335,19 @@ function main() {
 
   if (!skipCheck) {
     const stamp = !forceCheck && !targetVersion ? isCheckStampFresh(root) : { fresh: false };
-    if (stamp.fresh && hasBuiltArtifacts(root)) {
-      step(`HEAD ${stamp.head} 已通过全量 npm run check 且构建产物齐全，跳过重复检查`);
+    if (stamp.fresh) {
+      step(`HEAD ${stamp.head} 已通过全量 npm run check，跳过重复检查`);
     } else {
       step("执行全量本地检查（npm run check）");
       execSync("npm run check", { cwd: root, stdio: "inherit" });
     }
 
-    step("打包 NSIS 安装包、桌面绿色包与无头精简包（scripts/package.mjs）");
+    const freshReleaseBins = hasBuiltArtifacts(root, version);
+    step(
+      `打包 NSIS 安装包、桌面绿色包与无头精简包（scripts/package.mjs${freshReleaseBins ? " --skip-build" : ""}）`,
+    );
     const pkgArgs = [path.join(root, "scripts", "package.mjs")];
-    if (stamp.fresh && hasBuiltArtifacts(root)) {
+    if (freshReleaseBins) {
       pkgArgs.push("--skip-build");
     }
     execFileSync(process.execPath, pkgArgs, { cwd: root, stdio: "inherit" });

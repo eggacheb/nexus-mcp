@@ -75,12 +75,22 @@ test("release.mjs syncVersion updates all 5 manifest categories and hasBuiltArti
     writeFileSync(path.join(tmp, "crates", "target", "release", "nexus-node.exe"), "bin");
     writeFileSync(path.join(tmp, "crates", "target", "release", "nexus-executor.exe"), "bin");
     assert.equal(mod.hasBuiltArtifacts(tmp), true);
+    // 传入期望版本号时，非真实匹配版本（或旧版本）的二进制必须返回 false，防止 --skip-build 误打旧包
+    assert.equal(mod.hasBuiltArtifacts(tmp, "0.8.1"), false);
+    assert.equal(
+      mod.hasBuiltArtifacts(tmp, "0.8.1", () => "nexus-server 0.7.0\n"),
+      false,
+    );
+    assert.equal(
+      mod.hasBuiltArtifacts(tmp, "0.8.1", () => "nexus-server 0.8.1\n"),
+      true,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 contracts", () => {
+test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 contracts", async () => {
   // deploy-fast.mjs removed and aliased in package.json
   assert.equal(existsSync(path.join(root, "scripts", "deploy-fast.mjs")), false);
   const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
@@ -117,6 +127,21 @@ test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 cont
   // crates/hub VERSION 必须绑定 CARGO_PKG_VERSION，防止发版升级版本后 /health 与面板仍停在旧硬编码号
   const hubTypes = readFileSync(path.join(root, "crates", "hub", "src", "config", "types.rs"), "utf8");
   assert.match(hubTypes, /pub const VERSION:\s*&str\s*=\s*env!\("CARGO_PKG_VERSION"\);/);
+
+  // 所有调用 fetch( 出网的非测试脚本必须显式启用 NODE_USE_ENV_PROXY，防止 Windows 代理环境下拉取远端产物 fetch failed
+  const scriptsDir = path.join(root, "scripts");
+  const { readdirSync } = await import("node:fs");
+  for (const entry of readdirSync(scriptsDir)) {
+    if (!entry.endsWith(".mjs") || entry.endsWith(".test.mjs")) continue;
+    const content = readFileSync(path.join(scriptsDir, entry), "utf8");
+    if (/\bfetch\s*\(/.test(content)) {
+      assert.match(
+        content,
+        /NODE_USE_ENV_PROXY/,
+        `scripts/${entry} 调用了 fetch() 出网，必须在顶部设置 process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1"`,
+      );
+    }
+  }
 });
 
 test("deploy-local blocks unsafe local worker fallback, validates CLI args, and avoids unsafe spawn-worker retries", async () => {
