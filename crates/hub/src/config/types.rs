@@ -7,7 +7,7 @@ use nexus_executor::{CommandPolicySpec, PathGrant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REMOTE_ADMIN_TOKEN_MIN_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]

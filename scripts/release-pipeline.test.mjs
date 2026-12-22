@@ -113,6 +113,10 @@ test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 cont
 
   // ADR-0003: no .github/workflows
   assert.equal(existsSync(path.join(root, ".github", "workflows")), false);
+
+  // crates/hub VERSION 必须绑定 CARGO_PKG_VERSION，防止发版升级版本后 /health 与面板仍停在旧硬编码号
+  const hubTypes = readFileSync(path.join(root, "crates", "hub", "src", "config", "types.rs"), "utf8");
+  assert.match(hubTypes, /pub const VERSION:\s*&str\s*=\s*env!\("CARGO_PKG_VERSION"\);/);
 });
 
 test("deploy-local blocks unsafe local worker fallback, validates CLI args, and avoids unsafe spawn-worker retries", async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "nexus-server"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 纯 Rust 统一主控/无头服务端/多模二进制入口"

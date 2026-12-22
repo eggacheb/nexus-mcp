@@ -1,6 +1,6 @@
 [package]
 name = "nexus-executor"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 执行器：进程内库 + stdio 单行 JSON 执行层"

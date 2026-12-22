@@ -1,6 +1,6 @@
 [package]
 name = "nexus-tray"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 桌面宿主进程监管与免断连热切换支撑库（纯跨平台逻辑，零系统原生 GUI 胶水）"

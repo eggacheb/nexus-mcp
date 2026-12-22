@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-executor"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "globset",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-hub"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-node"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-server"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "nexus-executor",
  "nexus-hub",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-tray"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "getrandom 0.2.17",
  "libc",

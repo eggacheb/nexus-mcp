@@ -1,6 +1,6 @@
 [package]
 name = "nexus-desktop"
-version = "0.7.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 基于 Tauri 2 的跨平台桌面工作台与常驻托盘宿主"
