@@ -48,7 +48,8 @@ pub use redact::{
 };
 pub use node_ops::{
     CompiledPathPolicy, PathGrant, VerifiedReadStream, VerifiedWriteStreamTarget,
-    commit_verified_write_stream, open_verified_file_for_stream, prepare_verified_write_for_stream,
+    commit_verified_write_stream, format_partial_move_failure, open_strict_move_file_for_stream,
+    open_verified_file_for_stream, prepare_verified_write_for_stream,
 };
 pub use output_store::{
     JobOutputStore, init_output_dir, startup_cleanup, sweep_expired_spill_files,
@@ -166,6 +167,18 @@ pub fn handle_value_with_policy(
                 node_ops::run_file_copy(req, cancel)
             })
         }
+        Some("file_move_precheck") => dispatch_typed::<node_ops::FileMovePrecheckRequest>(
+            parsed,
+            id,
+            "file_move_precheck",
+            node_ops::run_file_move_precheck,
+        ),
+        Some("file_unlink_verified") => dispatch_typed::<node_ops::FileUnlinkVerifiedRequest>(
+            parsed,
+            id,
+            "file_unlink_verified",
+            node_ops::run_file_unlink_verified,
+        ),
         _ => error_response(id, "未知 op 或缺少 op"),
     }
 }

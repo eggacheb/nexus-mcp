@@ -21,7 +21,7 @@ use crate::error_response;
 pub(crate) use existing::canonical_filename;
 pub(crate) use existing::{
     ReadTarget, display_rel_prefix, list_sandbox_dir_entries, open_read_target,
-    open_within_sandbox, resolve_work_dir,
+    open_within_sandbox, resolve_strict_regular_source, resolve_work_dir,
 };
 pub(crate) use write::{GrepTarget, resolve_grep_target, resolve_search_dir, resolve_write_target};
 
@@ -43,7 +43,7 @@ pub(crate) fn classify(root: &Path, target: &Path) -> Containment {
 }
 
 #[cfg(target_os = "macos")]
-fn root_is_case_insensitive(root: &Path) -> bool {
+pub(crate) fn root_is_case_insensitive(root: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = CString::new(root.as_os_str().as_bytes()) else {
@@ -54,7 +54,7 @@ fn root_is_case_insensitive(root: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn root_is_case_insensitive(_root: &Path) -> bool {
+pub(crate) fn root_is_case_insensitive(_root: &Path) -> bool {
     cfg!(windows)
 }
 

@@ -4609,3 +4609,472 @@ async fn v4_t01_job_output_tail_only_75s_wait_and_terminal_history_backfill() {
     hub2.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_t02_file_transfer_verified_move_across_five_topologies_and_guards() {
+    use nexus_executor::PathGrant;
+    use nexus_node::{NodeAgentOptions, redeem_pair_code, run_node_agent};
+    use tokio::sync::watch;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-v4-t02-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let default_root = tmp.join("default-root");
+    let local_proj = tmp.join("local-proj");
+    let local_ro_ext = tmp.join("local-ro-ext");
+    let node_a_rw1 = tmp.join("node-a-rw1");
+    let node_a_rw2 = tmp.join("node-a-rw2");
+    let node_a_ro = tmp.join("node-a-ro");
+    let node_b_rw1 = tmp.join("node-b-rw1");
+    for d in [
+        &default_root,
+        &local_proj,
+        &local_ro_ext,
+        &node_a_rw1,
+        &node_a_rw2,
+        &node_a_ro,
+        &node_b_rw1,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let (mcp_listener, test_mcp_port, panel_listener, test_panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    let cfg_path = tmp.join("config.json");
+    let token = "v4_t02_file_transfer_move_token_1234567890";
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": norm(&default_root),
+            "port": test_mcp_port,
+            "panelPort": test_panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "allowedPaths": [
+                { "path": norm(&local_ro_ext), "readonly": true, "label": "本机只读外部目录" }
+            ],
+            "targets": {
+                "prj_local": {
+                    "id": "prj_local",
+                    "nodeId": "local",
+                    "path": norm(&local_proj),
+                    "label": "本机子仓"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .expect("启动 HubServer 成功");
+
+    let mcp_port = hub.mcp_port();
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{mcp_port}/mcp");
+    let panel_port = hub.panel_port().unwrap();
+    let panel_origin = format!("{HTTP_LOCAL_TEST}{panel_port}");
+    let panel_host = format!("127.0.0.1:{panel_port}");
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 配对并启动两个受限远端工作节点（node A 含 2 个读写目录 + 1 个只读目录；node B 含 1 个读写目录）
+    let spawn_restricted_node =
+        async |label: &str, grants: Vec<PathGrant>| -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+            let pair_resp: Value = client
+                .post(format!("{panel_origin}/api/nodes/pair-code"))
+                .header("Host", &panel_host)
+                .header("Origin", &panel_origin)
+                .header("X-Nexus-Panel-Token", &panel_tok)
+                .json(&json!({
+                    "label": label,
+                    "hubUrl": format!("{HTTP_LOCAL_TEST}{mcp_port}")
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let code = pair_resp["code"].as_str().unwrap();
+            let mut creds = redeem_pair_code(code, None).await.unwrap();
+            let nid = creds.node_id.clone();
+            creds.local_grants = Some(grants);
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let out_dir = tmp.join(format!("out-{nid}"));
+            let handle = tokio::spawn(async move {
+                let _ = run_node_agent(
+                    NodeAgentOptions {
+                        credentials: creds,
+                        output_dir: Some(out_dir),
+                    },
+                    stop_rx,
+                )
+                .await;
+            });
+            for _ in 0..50 {
+                let snap: Value = client
+                    .get(format!("{panel_origin}/api/nodes"))
+                    .header("Host", &panel_host)
+                    .header("X-Nexus-Panel-Token", &panel_tok)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if snap["nodes"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|n| n["id"] == nid && n["online"] == true))
+                {
+                    return (nid, stop_tx, handle);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+            panic!("远端工作节点 {label} 未按时上线");
+        };
+
+    let (node_a_id, stop_a, handle_a) = spawn_restricted_node(
+        "Node-A",
+        vec![
+            PathGrant {
+                path: norm(&node_a_rw1),
+                readonly: false,
+                label: None,
+            },
+            PathGrant {
+                path: norm(&node_a_rw2),
+                readonly: false,
+                label: None,
+            },
+            PathGrant {
+                path: norm(&node_a_ro),
+                readonly: true,
+                label: None,
+            },
+        ],
+    )
+    .await;
+    let (node_b_id, stop_b, handle_b) = spawn_restricted_node(
+        "Node-B",
+        vec![PathGrant {
+            path: norm(&node_b_rw1),
+            readonly: false,
+            label: None,
+        }],
+    )
+    .await;
+
+    for (tid, nid, p) in [
+        ("prj_a1", node_a_id.as_str(), norm(&node_a_rw1)),
+        ("prj_a2", node_a_id.as_str(), norm(&node_a_rw2)),
+        ("prj_a_ro", node_a_id.as_str(), norm(&node_a_ro)),
+        ("prj_b1", node_b_id.as_str(), norm(&node_b_rw1)),
+    ] {
+        let r = client
+            .post(format!("{panel_origin}/api/targets"))
+            .header("Host", &panel_host)
+            .header("Origin", &panel_origin)
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .json(&json!({ "id": tid, "nodeId": nid, "path": p }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "gemini", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let call_mcp = |id: u64, name: &str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let sid = sid.clone();
+        let name = name.to_string();
+        async move {
+            client
+                .post(&mcp_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. 全 5 种拓扑校验后移动（default->local -> local->remoteA -> remoteA->remoteA -> remoteA->remoteB -> remoteB->local 覆盖）
+    let payload = b"verified-five-topology-payload-v4-ticket02!";
+    std::fs::write(default_root.join("step0.bin"), payload).unwrap();
+
+    // 拓扑 1 (本机 default -> 本机 prj_local)
+    let m1 = call_mcp(
+        10,
+        "file_transfer",
+        json!({
+            "src_target_id": "default",
+            "src_path": "step0.bin",
+            "dst_target_id": "prj_local",
+            "dst_path": "step1.bin",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_ne!(m1["result"]["isError"].as_bool(), Some(true), "本机跨目标移动应成功: {m1}");
+    assert!(m1["result"]["content"][0]["text"].as_str().unwrap().contains("已移动新建"));
+    assert!(!default_root.join("step0.bin").exists());
+    assert_eq!(std::fs::read(local_proj.join("step1.bin")).unwrap(), payload);
+
+    // 拓扑 3 (本机 prj_local -> 远端 prj_a1)
+    let m2 = call_mcp(
+        11,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_local",
+            "src_path": "step1.bin",
+            "dst_target_id": "prj_a1",
+            "dst_path": "step2.bin",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_ne!(m2["result"]["isError"].as_bool(), Some(true), "本机->远端移动应成功: {m2}");
+    assert!(!local_proj.join("step1.bin").exists());
+    assert_eq!(std::fs::read(node_a_rw1.join("step2.bin")).unwrap(), payload);
+
+    // 拓扑 2 (远端同节点 prj_a1 -> prj_a2)
+    let m3 = call_mcp(
+        12,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_a1",
+            "src_path": "step2.bin",
+            "dst_target_id": "prj_a2",
+            "dst_path": "step3.bin",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_ne!(m3["result"]["isError"].as_bool(), Some(true), "远端同节点移动应成功: {m3}");
+    assert!(!node_a_rw1.join("step2.bin").exists());
+    assert_eq!(std::fs::read(node_a_rw2.join("step3.bin")).unwrap(), payload);
+
+    // 拓扑 5 (远端 A prj_a2 -> 远端 B prj_b1)
+    let m4 = call_mcp(
+        13,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_a2",
+            "src_path": "step3.bin",
+            "dst_target_id": "prj_b1",
+            "dst_path": "step4.bin",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_ne!(m4["result"]["isError"].as_bool(), Some(true), "远端A->远端B移动应成功: {m4}");
+    assert!(!node_a_rw2.join("step3.bin").exists());
+    assert_eq!(std::fs::read(node_b_rw1.join("step4.bin")).unwrap(), payload);
+
+    // 拓扑 4 (远端 B prj_b1 -> 本机 default，且目标已存在走 overwrite: true -> "已移动覆盖")
+    std::fs::write(default_root.join("final.bin"), b"old").unwrap();
+    let m5 = call_mcp(
+        14,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_b1",
+            "src_path": "step4.bin",
+            "dst_target_id": "default",
+            "dst_path": "final.bin",
+            "overwrite": true,
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_ne!(m5["result"]["isError"].as_bool(), Some(true), "远端->本机覆盖移动应成功: {m5}");
+    assert!(m5["result"]["content"][0]["text"].as_str().unwrap().contains("已移动覆盖"));
+    assert!(!node_b_rw1.join("step4.bin").exists());
+    assert_eq!(std::fs::read(default_root.join("final.bin")).unwrap(), payload);
+
+    // 2. 前置拒绝：本机只读 allowedPaths、受限远端只读 PathGrant、模糊匹配路径、符号链接源、同物理文件硬链接
+    std::fs::write(local_ro_ext.join("ro_local.txt"), b"ro-local").unwrap();
+    let ro_local_res = call_mcp(
+        20,
+        "file_transfer",
+        json!({
+            "src_target_id": "default",
+            "src_path": norm(&local_ro_ext.join("ro_local.txt")),
+            "dst_target_id": "prj_local",
+            "dst_path": "never1.txt",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_eq!(ro_local_res["result"]["isError"].as_bool(), Some(true));
+    assert!(local_ro_ext.join("ro_local.txt").exists());
+    assert!(!local_proj.join("never1.txt").exists());
+
+    std::fs::write(node_a_ro.join("ro_remote.txt"), b"ro-remote").unwrap();
+    let ro_remote_res = call_mcp(
+        21,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_a_ro",
+            "src_path": "ro_remote.txt",
+            "dst_target_id": "prj_local",
+            "dst_path": "never2/ro_remote.txt",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_eq!(ro_remote_res["result"]["isError"].as_bool(), Some(true));
+    assert!(node_a_ro.join("ro_remote.txt").exists());
+    assert!(!local_proj.join("never2").exists(), "远端只读预检拒绝前不得在本机创建目标父目录或残留文件");
+
+    // 远端模糊匹配文件名（NBSP vs 普通空格）在 delete_source=true 时前置拒绝
+    std::fs::write(node_a_rw1.join("doc\u{00A0}1.txt"), b"fuzzy-remote").unwrap();
+    let fuzzy_remote_res = call_mcp(
+        22,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_a1",
+            "src_path": "doc 1.txt",
+            "dst_target_id": "prj_local",
+            "dst_path": "never_fuzzy.txt",
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_eq!(fuzzy_remote_res["result"]["isError"].as_bool(), Some(true));
+    assert!(node_a_rw1.join("doc\u{00A0}1.txt").exists());
+    assert!(!local_proj.join("never_fuzzy.txt").exists());
+
+    // 远端符号链接源在 delete_source=true 时前置拒绝
+    let remote_real = node_a_rw1.join("real_target.txt");
+    let remote_sym = node_a_rw1.join("link_target.txt");
+    std::fs::write(&remote_real, b"real-data").unwrap();
+    #[cfg(windows)]
+    let sym_ok = std::os::windows::fs::symlink_file(&remote_real, &remote_sym).is_ok();
+    #[cfg(unix)]
+    let sym_ok = std::os::unix::fs::symlink(&remote_real, &remote_sym).is_ok();
+    if sym_ok {
+        let sym_remote_res = call_mcp(
+            23,
+            "file_transfer",
+            json!({
+                "src_target_id": "prj_a1",
+                "src_path": "link_target.txt",
+                "dst_target_id": "prj_b1",
+                "dst_path": "never_sym.txt",
+                "delete_source": true
+            }),
+        )
+        .await;
+        assert_eq!(sym_remote_res["result"]["isError"].as_bool(), Some(true));
+        assert!(remote_sym.symlink_metadata().is_ok() && remote_real.exists());
+        assert!(!node_b_rw1.join("never_sym.txt").exists());
+    }
+
+    // 同物理文件硬链接拦截
+    let hl_a = local_proj.join("hl_orig.txt");
+    let hl_b = local_proj.join("hl_alias.txt");
+    std::fs::write(&hl_a, b"hardlink-safe").unwrap();
+    std::fs::hard_link(&hl_a, &hl_b).unwrap();
+    let hl_res = call_mcp(
+        24,
+        "file_transfer",
+        json!({
+            "src_target_id": "prj_local",
+            "src_path": "hl_orig.txt",
+            "dst_target_id": "prj_local",
+            "dst_path": "hl_alias.txt",
+            "overwrite": true,
+            "delete_source": true
+        }),
+    )
+    .await;
+    assert_eq!(hl_res["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(std::fs::read(&hl_a).unwrap(), b"hardlink-safe");
+    let _ = std::fs::remove_file(&hl_b);
+
+    // 3. 跨节点部分失败契约（local -> remoteA，本机源文件句柄占用禁删）：远端已校验文件保留，返回字节数 + SHA-256 + 删源失败原因
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001)
+            .open(&hl_a)
+            .unwrap();
+        let partial_mcp = call_mcp(
+            25,
+            "file_transfer",
+            json!({
+                "src_target_id": "prj_local",
+                "src_path": "hl_orig.txt",
+                "dst_target_id": "prj_a1",
+                "dst_path": "partial_kept.txt",
+                "delete_source": true
+            }),
+        )
+        .await;
+        drop(lock_file);
+        assert_eq!(partial_mcp["result"]["isError"].as_bool(), Some(true));
+        let err_msg = partial_mcp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_msg.contains("13 字节") && err_msg.contains("SHA-256:") && err_msg.contains("未能删除"),
+            "跨节点部分失败应给出字节数、SHA-256 与原因: {err_msg}"
+        );
+        assert_eq!(std::fs::read(node_a_rw1.join("partial_kept.txt")).unwrap(), b"hardlink-safe");
+        assert!(hl_a.exists());
+    }
+
+    let _ = stop_a.send(true);
+    let _ = stop_b.send(true);
+    let _ = handle_a.await;
+    let _ = handle_b.await;
+    hub.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

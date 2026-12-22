@@ -672,7 +672,7 @@ async fn serve_ephemeral_media(state: &MainHttpState, token: &str, is_pub: bool)
             if node_id == "local" {
                 const MAX_LOCAL_MEDIA_BYTES: u64 = 40 * 1024 * 1024;
                 let verify_res = tokio::task::spawn_blocking(move || {
-                    nexus_executor::open_verified_file_for_stream(&root, &target_path, None)
+                    nexus_executor::open_verified_file_for_stream(&root, &target_path, None, None)
                 })
                 .await;
                 let Ok(Ok(verified)) = verify_res else {
@@ -711,7 +711,7 @@ async fn serve_ephemeral_media(state: &MainHttpState, token: &str, is_pub: bool)
                     .max(64 * 1024 * 1024);
                 let Ok((size_bytes, _mime_opt, incoming, _done_rx)) = state
                     .node_hub
-                    .request_node_upload_stream(&node_id, root, target_path, Some(max_b))
+                    .request_node_upload_stream(&node_id, root, target_path, Some(max_b), None)
                     .await
                 else {
                     state.logs.warn(

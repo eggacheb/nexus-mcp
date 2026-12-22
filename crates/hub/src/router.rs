@@ -10,10 +10,11 @@ use std::time::Duration;
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use nexus_executor::wire::NodeToHubFrame;
+use nexus_executor::wire::{NodeToHubFrame, SourceFileFingerprint};
 use nexus_executor::{
-    commit_verified_write_stream, handle_value_with_cancel, is_control_value,
-    open_verified_file_for_stream, prepare_verified_write_for_stream,
+    commit_verified_write_stream, format_partial_move_failure, handle_value_with_cancel,
+    is_control_value, open_strict_move_file_for_stream, open_verified_file_for_stream,
+    prepare_verified_write_for_stream,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +34,7 @@ pub struct FileTransferSpec {
     pub dst_root: String,
     pub dst_path: String,
     pub overwrite: bool,
+    pub delete_source: bool,
 }
 
 pub struct FileTransferOutcome {
@@ -240,9 +242,84 @@ impl ExecutorRouter {
         }
     }
 
+    async fn precheck_remote_move_source(
+        &self,
+        src_node_id: &str,
+        src_root: &str,
+        src_path: &str,
+    ) -> Result<SourceFileFingerprint, String> {
+        let resp = self
+            .exec(
+                src_node_id,
+                json!({
+                    "op": "file_move_precheck",
+                    "root": src_root,
+                    "path": src_path,
+                }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("移动预检失败（远端工作节点拒绝或版本不支持 delete_source）");
+            return Err(err.to_string());
+        }
+        let fp_val = resp
+            .get("fingerprint")
+            .cloned()
+            .ok_or_else(|| "远端工作节点未返回有效的源文件指纹".to_string())?;
+        serde_json::from_value::<SourceFileFingerprint>(fp_val)
+            .map_err(|e| format!("解析远端源文件指纹失败: {e}"))
+    }
+
+    async fn unlink_verified_move_source(
+        &self,
+        src_node_id: &str,
+        src_root: &str,
+        src_path: &str,
+        fingerprint: &SourceFileFingerprint,
+        verified_bytes: u64,
+        verified_sha256: &str,
+    ) -> Result<(), String> {
+        let res = self
+            .exec(
+                src_node_id,
+                json!({
+                    "op": "file_unlink_verified",
+                    "root": src_root,
+                    "path": src_path,
+                    "fingerprint": fingerprint,
+                    "expected_bytes": verified_bytes,
+                }),
+                Duration::from_secs(30),
+            )
+            .await;
+        match res {
+            Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => Ok(()),
+            Ok(resp) => {
+                let reason = resp
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("删除源文件失败");
+                Err(format_partial_move_failure(
+                    verified_bytes,
+                    verified_sha256,
+                    reason,
+                ))
+            }
+            Err(rpc_err) => Err(format_partial_move_failure(
+                verified_bytes,
+                verified_sha256,
+                &rpc_err,
+            )),
+        }
+    }
+
     /// 执行跨节点或同节点零落盘流式文件传输，并在两侧核对 SHA-256 一致性。
     pub async fn transfer_file(&self, spec: FileTransferSpec) -> Result<FileTransferOutcome, String> {
-        // 情况 1 & 2：源与目标位于同一节点（本机或同一远端节点）→ 直接在该节点本地完成 64KiB 分块流式复制
+        // 情况 1 & 2：源与目标位于同一节点（本机或同一远端节点）→ 直接在该节点本地完成 64KiB 分块流式复制或移动
         if spec.src_node_id == spec.dst_node_id {
             let resp = self
                 .exec(
@@ -254,6 +331,7 @@ impl ExecutorRouter {
                         "dst_root": spec.dst_root,
                         "dst_path": spec.dst_path,
                         "overwrite": spec.overwrite,
+                        "delete_source": spec.delete_source,
                     }),
                     Duration::from_secs(600),
                 )
@@ -281,8 +359,15 @@ impl ExecutorRouter {
         if spec.src_node_id == "local" {
             let src_root = spec.src_root.clone();
             let src_path = spec.src_path.clone();
-            let verified = tokio::task::spawn_blocking(move || {
-                open_verified_file_for_stream(&src_root, &src_path, None)
+            let delete_source = spec.delete_source;
+            let (verified, frozen_fp) = tokio::task::spawn_blocking(move || {
+                if delete_source {
+                    open_strict_move_file_for_stream(&src_root, &src_path, None)
+                        .map(|(v, fp)| (v, Some(fp)))
+                } else {
+                    open_verified_file_for_stream(&src_root, &src_path, None, None)
+                        .map(|v| (v, None))
+                }
             })
             .await
             .map_err(|e| format!("打开本机源文件失败: {e}"))??;
@@ -344,6 +429,17 @@ impl ExecutorRouter {
                     "跨节点传输校验不一致：源 ({src_bytes} B, {src_sha256}) != 目标 ({dst_bytes} B, {dst_sha256})"
                 ));
             }
+            if let Some(ref fp) = frozen_fp {
+                self.unlink_verified_move_source(
+                    "local",
+                    &spec.src_root,
+                    &spec.src_path,
+                    fp,
+                    dst_bytes,
+                    &src_sha256,
+                )
+                .await?;
+            }
 
             return Ok(FileTransferOutcome {
                 bytes: dst_bytes,
@@ -354,6 +450,18 @@ impl ExecutorRouter {
 
         // 情况 4：远端节点 → 本机 (local)
         if spec.dst_node_id == "local" {
+            let frozen_fp = if spec.delete_source {
+                Some(
+                    self.precheck_remote_move_source(
+                        &spec.src_node_id,
+                        &spec.src_root,
+                        &spec.src_path,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             let dst_root = spec.dst_root.clone();
             let dst_path = spec.dst_path.clone();
             let overwrite = spec.overwrite;
@@ -370,7 +478,13 @@ impl ExecutorRouter {
 
             let (expected_bytes, _mime, incoming, done_rx) = self
                 .node_hub
-                .request_node_upload_stream(&spec.src_node_id, spec.src_root, spec.src_path, None)
+                .request_node_upload_stream(
+                    &spec.src_node_id,
+                    spec.src_root.clone(),
+                    spec.src_path.clone(),
+                    None,
+                    frozen_fp.clone(),
+                )
                 .await?;
 
             let mut part_file = match tokio::fs::File::create(&target.part_path).await {
@@ -457,6 +571,18 @@ impl ExecutorRouter {
                     .map_err(|e| format!("提交本机文件异常: {e}"))??;
             part_cleanup.committed = true;
 
+            if let Some(ref fp) = frozen_fp {
+                self.unlink_verified_move_source(
+                    &spec.src_node_id,
+                    &spec.src_root,
+                    &spec.src_path,
+                    fp,
+                    written,
+                    &local_sha256,
+                )
+                .await?;
+            }
+
             return Ok(FileTransferOutcome {
                 bytes: written,
                 sha256: local_sha256,
@@ -465,9 +591,27 @@ impl ExecutorRouter {
         }
 
         // 情况 5：远端节点 A → 主控内存零落盘管道 → 远端节点 B
+        let frozen_fp = if spec.delete_source {
+            Some(
+                self.precheck_remote_move_source(
+                    &spec.src_node_id,
+                    &spec.src_root,
+                    &spec.src_path,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let (expected_bytes, _mime, incoming, src_done_rx) = self
             .node_hub
-            .request_node_upload_stream(&spec.src_node_id, spec.src_root, spec.src_path, None)
+            .request_node_upload_stream(
+                &spec.src_node_id,
+                spec.src_root.clone(),
+                spec.src_path.clone(),
+                None,
+                frozen_fp.clone(),
+            )
             .await?;
 
         let relay_body = crate::node_hub::wrap_upload_body_with_ack(incoming);
@@ -512,6 +656,18 @@ impl ExecutorRouter {
             Err(_) => {
                 return Err("等待源节点流完成确认超时".to_string());
             }
+        }
+
+        if let Some(ref fp) = frozen_fp {
+            self.unlink_verified_move_source(
+                &spec.src_node_id,
+                &spec.src_root,
+                &spec.src_path,
+                fp,
+                dst_bytes,
+                &dst_sha256,
+            )
+            .await?;
         }
 
         Ok(FileTransferOutcome {

@@ -401,3 +401,92 @@ pub(crate) fn open_within_sandbox(
     let rel_path = rel_display(&root, &canonical);
     Ok((canonical, rel_path))
 }
+
+#[derive(Debug)]
+pub(crate) struct StrictRegularFileTarget {
+    /// 父目录经 canonicalize 验根、末端保持未解引用形态的精确源文件路径。
+    pub(crate) raw_leaf_path: PathBuf,
+    pub(crate) rel_path: String,
+}
+
+/// `file_transfer(delete_source: true)` 专用源路径校验：
+/// 1) 严格禁用 `try_canonical_file_recovery` 模糊匹配；
+/// 2) 对词法范围与父目录执行双道沙箱验根；
+/// 3) 对未解引用的末端路径执行 `fs::symlink_metadata` 校验，拒绝符号链接、目录与特殊节点。
+pub(crate) fn resolve_strict_regular_source(
+    root_str: &str,
+    path_str: &str,
+    id: Option<u64>,
+) -> Result<StrictRegularFileTarget, Value> {
+    if path_str.trim().is_empty() {
+        return Err(error_response(id, "path 不能为空"));
+    }
+    reject_unsafe_path_input(path_str, id)?;
+    let root = resolve_root(root_str, id)?;
+    let raw_target = Path::new(path_str);
+    let target = if raw_target.is_absolute() {
+        raw_target.to_path_buf()
+    } else {
+        root.lexical.join(raw_target)
+    };
+    let normalized = match ensure_lexically_within(&root, path_str, &target) {
+        Ok(p) => p,
+        Err(message) => return Err(error_response(id, message)),
+    };
+    if classify(&root.lexical, &normalized) == Containment::RootItself
+        || classify(&root.canonical, &normalized) == Containment::RootItself
+    {
+        return Err(error_response(
+            id,
+            "源路径不能是沙箱根目录本身: .".to_string(),
+        ));
+    }
+    let rel = rel_display(&root, &normalized);
+    let Some(parent) = normalized.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(error_response(id, format!("源路径缺少有效父目录: {rel}")));
+    };
+    let Some(file_name) = normalized.file_name().filter(|n| !n.is_empty()) else {
+        return Err(error_response(id, format!("源路径缺少有效文件名: {rel}")));
+    };
+    let parent_canonical = match fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(error_response(id, format!("文件不存在: {rel}")));
+        }
+    };
+    if classify(&root.canonical, &parent_canonical) == Containment::Outside {
+        return Err(error_response(
+            id,
+            escape_error(path_str, &parent_canonical, &root.canonical),
+        ));
+    }
+    let raw_leaf_path = parent_canonical.join(file_name);
+    let sym_meta = match fs::symlink_metadata(&raw_leaf_path) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(error_response(
+                id,
+                format!("文件不存在（delete_source 模式禁用相似文件名模糊匹配）: {rel}"),
+            ));
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(error_response(
+            id,
+            format!("源路径是符号链接，delete_source 仅允许移动常规文件: {rel}"),
+        ));
+    }
+    if sym_meta.is_dir() {
+        return Err(error_response(
+            id,
+            format!("源路径是目录而非普通文件: {rel}"),
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(error_response(id, format!("源路径不是常规文件: {rel}")));
+    }
+    Ok(StrictRegularFileTarget {
+        raw_leaf_path,
+        rel_path: rel,
+    })
+}

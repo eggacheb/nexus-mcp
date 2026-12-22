@@ -1,7 +1,7 @@
 //! 多节点扩展原语：统一路径授权策略（`CompiledPathPolicy`）、远程目录树枚举（`list_dir`）、
 //! 同节点零内存流式对拷（`file_copy`）以及数据面 HTTP 流式直通管道的双道沙箱验根句柄。
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,8 +15,10 @@ use crate::error_response;
 use crate::file_lock;
 use crate::media_ops::sniff_media_mime;
 use crate::sandbox::{
-    Containment, ReadTarget, classify, display_path, open_read_target, resolve_write_target,
+    Containment, ReadTarget, classify, display_path, open_read_target,
+    resolve_strict_regular_source, resolve_write_target, root_is_case_insensitive,
 };
+use crate::wire::SourceFileFingerprint;
 
 static STREAM_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -286,8 +288,18 @@ impl CompiledPathPolicy {
                 let src_path = parsed.get("src_path").and_then(Value::as_str);
                 let dst_root = parsed.get("dst_root").and_then(Value::as_str).unwrap_or("");
                 let dst_path = parsed.get("dst_path").and_then(Value::as_str);
-                self.verify_access(src_root, src_path, false)
+                let delete_source = parsed
+                    .get("delete_source")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.verify_access(src_root, src_path, delete_source)
                     .and_then(|()| self.verify_access(dst_root, dst_path, true))
+                    .map_err(|msg| error_response(id, msg))
+            }
+            "file_move_precheck" | "file_unlink_verified" => {
+                let root = parsed.get("root").and_then(Value::as_str).unwrap_or("");
+                let path = parsed.get("path").and_then(Value::as_str);
+                self.verify_access(root, path, true)
                     .map_err(|msg| error_response(id, msg))
             }
             other => Err(error_response(
@@ -556,26 +568,347 @@ pub(crate) struct FileCopyRequest {
     pub(crate) dst_path: String,
     #[serde(default)]
     pub(crate) overwrite: bool,
+    #[serde(default)]
+    pub(crate) delete_source: bool,
 }
 
-/// 同节点流式文件对拷（64 KiB 分块 + SHA-256 摘要 + `.part` 临时文件原子替换）。
-pub(crate) fn run_file_copy(request: &FileCopyRequest, cancel: &AtomicBool) -> Value {
-    let id = Some(request.id);
-    let src_canonical = match open_read_target(&request.src_root, &request.src_path, id) {
-        Ok(ReadTarget::File { canonical, .. }) => canonical,
-        Ok(ReadTarget::Dir { rel_path, .. }) => {
-            return error_response(id, format!("源路径是目录而非普通文件: {rel_path}"));
+#[derive(Deserialize)]
+pub(crate) struct FileMovePrecheckRequest {
+    pub(crate) id: Option<u64>,
+    pub(crate) root: String,
+    pub(crate) path: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FileUnlinkVerifiedRequest {
+    pub(crate) id: Option<u64>,
+    pub(crate) root: String,
+    pub(crate) path: String,
+    pub(crate) fingerprint: SourceFileFingerprint,
+    pub(crate) expected_bytes: u64,
+}
+
+pub fn format_partial_move_failure(bytes: u64, sha256: &str, reason: &str) -> String {
+    format!(
+        "目标文件已写入并完成校验（{bytes} 字节，SHA-256: {sha256}），但源文件未能删除（已保留有效目标文件）：{reason}"
+    )
+}
+
+fn metadata_mtime_parts(meta: &fs::Metadata) -> (Option<i64>, Option<u32>) {
+    let Ok(mtime) = meta.modified() else {
+        return (None, None);
+    };
+    match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => (Some(d.as_secs() as i64), Some(d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                (Some(-(d.as_secs() as i64)), Some(0))
+            } else {
+                (
+                    Some(-(d.as_secs() as i64) - 1),
+                    Some(1_000_000_000 - d.subsec_nanos()),
+                )
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+fn win_handle_identity_and_attrs(file: &File) -> Option<(u64, u64, u32)> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` 为当前存活的已打开文件句柄，`info.as_mut_ptr()` 为栈上对齐且已清零的可写结构体指针。
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandle` 返回非零表示内核已完整写入结构体字段。
+    let info = unsafe { info.assume_init() };
+    let dev = info.dwVolumeSerialNumber as u64;
+    let ino = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((dev, ino, info.dwFileAttributes))
+}
+
+fn open_file_os_identity(file: &File, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        win_handle_identity_and_attrs(file).map(|(dev, ino, _)| (dev, ino))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        None
+    }
+}
+
+fn query_path_os_identity(path: &Path, no_follow_reparse: bool) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = if no_follow_reparse {
+            fs::symlink_metadata(path).ok()?
+        } else {
+            fs::metadata(path).ok()?
+        };
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if no_follow_reparse {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        let handle = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        let (dev, ino, attrs) = win_handle_identity_and_attrs(&handle)?;
+        if no_follow_reparse && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        Some((dev, ino))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, no_follow_reparse);
+        None
+    }
+}
+
+fn open_no_follow_regular_file(raw_leaf_path: &Path, rel_path: &str) -> Result<(File, SourceFileFingerprint), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(raw_leaf_path)
+        .map_err(|e| format!("打开源文件失败: {rel_path} ({e})"))?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        if let Some((_, _, attrs)) = win_handle_identity_and_attrs(&file) {
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!(
+                    "源路径是符号链接或重解析点，delete_source 仅允许移动常规文件: {rel_path}"
+                ));
+            }
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return Err(format!("源路径是目录而非普通文件: {rel_path}"));
+            }
+        }
+    }
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取源文件元信息失败: {rel_path} ({e})"))?;
+    if !meta.is_file() {
+        return Err(format!("源路径不是常规文件: {rel_path}"));
+    }
+    let (os_dev, os_ino) = match open_file_os_identity(&file, &meta) {
+        Some((d, i)) => (Some(d), Some(i)),
+        None => (None, None),
+    };
+    let (mtime_sec, mtime_nanos) = metadata_mtime_parts(&meta);
+    let fp = SourceFileFingerprint {
+        bytes: meta.len(),
+        mtime_sec,
+        mtime_nanos,
+        os_dev,
+        os_ino,
+    };
+    Ok((file, fp))
+}
+
+fn is_same_physical_file_target(
+    src_path: &Path,
+    src_id: Option<(u64, u64)>,
+    dst_write_path: &Path,
+) -> bool {
+    if fs::metadata(dst_write_path).is_ok() {
+        if let (Some(s_id), Some(d_id)) = (src_id, query_path_os_identity(dst_write_path, false)) {
+            return s_id == d_id;
+        }
+        if let (Ok(s_canon), Ok(d_canon)) =
+            (fs::canonicalize(src_path), fs::canonicalize(dst_write_path))
+        {
+            return classify(&s_canon, &d_canon) == Containment::RootItself;
+        }
+        return dst_write_path == src_path;
+    }
+
+    let (Some(src_parent), Some(dst_parent)) = (src_path.parent(), dst_write_path.parent()) else {
+        return false;
+    };
+    let (Some(src_name), Some(dst_name)) = (src_path.file_name(), dst_write_path.file_name()) else {
+        return false;
+    };
+    let same_parent = match (
+        query_path_os_identity(src_parent, false),
+        query_path_os_identity(dst_parent, false),
+    ) {
+        (Some(sp), Some(dp)) => sp == dp,
+        _ => match (fs::canonicalize(src_parent), fs::canonicalize(dst_parent)) {
+            (Ok(sc), Ok(dc)) => classify(&sc, &dc) == Containment::RootItself,
+            _ => src_parent == dst_parent,
+        },
+    };
+    if !same_parent {
+        return false;
+    }
+    if root_is_case_insensitive(dst_parent) {
+        src_name.to_string_lossy().to_lowercase() == dst_name.to_string_lossy().to_lowercase()
+    } else {
+        src_name == dst_name
+    }
+}
+
+fn verify_and_unlink_regular_source(
+    raw_leaf_path: &Path,
+    expected_fp: &SourceFileFingerprint,
+    expected_bytes: u64,
+) -> Result<(), String> {
+    let sym_meta = fs::symlink_metadata(raw_leaf_path)
+        .map_err(|e| format!("复核源文件状态失败: {e}"))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err("源文件在传输期间已被替换为符号链接或非普通文件，已拒绝删除".to_string());
+    }
+    let cur_bytes = sym_meta.len();
+    let (cur_sec, cur_nanos) = metadata_mtime_parts(&sym_meta);
+    let mtime_changed = (expected_fp.mtime_sec.is_some() && cur_sec != expected_fp.mtime_sec)
+        || (expected_fp.mtime_nanos.is_some() && cur_nanos != expected_fp.mtime_nanos);
+    if cur_bytes != expected_bytes || cur_bytes != expected_fp.bytes || mtime_changed {
+        return Err("源文件在传输期间已被并发改写（大小或修改时间变更），已拒绝删除新文件".to_string());
+    }
+    if let (Some(exp_dev), Some(exp_ino)) = (expected_fp.os_dev, expected_fp.os_ino) {
+        match query_path_os_identity(raw_leaf_path, true) {
+            Some((cur_dev, cur_ino)) if cur_dev == exp_dev && cur_ino == exp_ino => {}
+            Some(_) => {
+                return Err("源文件在传输期间已被替换为其他文件（物理文件标识变更），已拒绝删除新文件".to_string());
+            }
+            None => {
+                return Err("无法复核源文件物理身份标识，已保守拒绝删除".to_string());
+            }
+        }
+    }
+    fs::remove_file(raw_leaf_path).map_err(|e| format!("删除源文件失败: {e}"))
+}
+
+pub(crate) fn run_file_move_precheck(request: &FileMovePrecheckRequest) -> Value {
+    let id = request.id;
+    let strict = match resolve_strict_regular_source(&request.root, &request.path, id) {
+        Ok(t) => t,
         Err(resp) => return resp,
     };
+    let (file, fp) = match open_no_follow_regular_file(&strict.raw_leaf_path, &strict.rel_path) {
+        Ok(pair) => pair,
+        Err(msg) => return error_response(id, msg),
+    };
+    drop(file);
+    json!({
+        "id": id,
+        "ok": true,
+        "rel_path": strict.rel_path,
+        "fingerprint": fp,
+    })
+}
+
+pub(crate) fn run_file_unlink_verified(request: &FileUnlinkVerifiedRequest) -> Value {
+    let id = request.id;
+    let strict = match resolve_strict_regular_source(&request.root, &request.path, id) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    if let Err(msg) = verify_and_unlink_regular_source(
+        &strict.raw_leaf_path,
+        &request.fingerprint,
+        request.expected_bytes,
+    ) {
+        return error_response(id, msg);
+    }
+    json!({
+        "id": id,
+        "ok": true,
+        "deleted": true,
+    })
+}
+
+/// 同节点流式文件对拷或校验后移动（64 KiB 分块 + SHA-256 摘要 + `.part` 临时文件原子替换）。
+pub(crate) fn run_file_copy(request: &FileCopyRequest, cancel: &AtomicBool) -> Value {
+    let id = Some(request.id);
+    let (src_read_path, mut opened_move_src): (PathBuf, Option<(File, SourceFileFingerprint)>) =
+        if request.delete_source {
+            let strict =
+                match resolve_strict_regular_source(&request.src_root, &request.src_path, id) {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                };
+            let (file, fp) =
+                match open_no_follow_regular_file(&strict.raw_leaf_path, &strict.rel_path) {
+                    Ok(pair) => pair,
+                    Err(msg) => return error_response(id, msg),
+                };
+            (strict.raw_leaf_path, Some((file, fp)))
+        } else {
+            let canonical = match open_read_target(&request.src_root, &request.src_path, id) {
+                Ok(ReadTarget::File { canonical, .. }) => canonical,
+                Ok(ReadTarget::Dir { rel_path, .. }) => {
+                    return error_response(id, format!("源路径是目录而非普通文件: {rel_path}"));
+                }
+                Err(resp) => return resp,
+            };
+            (canonical, None)
+        };
 
     let dst_target = match resolve_write_target(&request.dst_root, &request.dst_path, id) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
 
-    if dst_target.lock_path == src_canonical {
-        return error_response(id, "源文件与目标文件指向同一物理路径，无需复制");
+    let src_os_id = match opened_move_src.as_ref() {
+        Some((_, fp)) => fp.os_dev.zip(fp.os_ino),
+        None => query_path_os_identity(&src_read_path, false),
+    };
+    if is_same_physical_file_target(&src_read_path, src_os_id, &dst_target.write_path) {
+        return error_response(
+            id,
+            if request.delete_source {
+                "源文件与目标文件指向同一物理文件，已拒绝移动以防误删数据"
+            } else {
+                "源文件与目标文件指向同一物理路径，无需复制"
+            },
+        );
     }
 
     let _guard = file_lock::acquire(&dst_target.lock_path);
@@ -590,9 +923,12 @@ pub(crate) fn run_file_copy(request: &FileCopyRequest, cancel: &AtomicBool) -> V
         );
     }
 
-    let mut src_file = match File::open(&src_canonical) {
-        Ok(f) => f,
-        Err(err) => return error_response(id, format!("打开源文件失败: {err}")),
+    let (mut src_file, frozen_move_fp) = match opened_move_src.take() {
+        Some((f, fp)) => (f, Some(fp)),
+        None => match File::open(&src_read_path) {
+            Ok(f) => (f, None),
+            Err(err) => return error_response(id, format!("打开源文件失败: {err}")),
+        },
     };
 
     let part_path = make_part_path(&dst_target.write_path);
@@ -638,12 +974,24 @@ pub(crate) fn run_file_copy(request: &FileCopyRequest, cancel: &AtomicBool) -> V
     }
     drop(part_file);
 
+    drop(src_file);
+
     if let Err(err) = atomic_replace_file(&part_path, &dst_target.write_path) {
         let _ = fs::remove_file(&part_path);
         return error_response(id, format!("替换目标文件失败: {err}"));
     }
 
     let sha256_hex = format!("{:x}", hasher.finalize());
+    if let Some(ref fp) = frozen_move_fp
+        && let Err(unlink_reason) =
+            verify_and_unlink_regular_source(&src_read_path, fp, total_bytes)
+    {
+        return error_response(
+            id,
+            format_partial_move_failure(total_bytes, &sha256_hex, &unlink_reason),
+        );
+    }
+
     json!({
         "id": request.id,
         "ok": true,
@@ -696,11 +1044,20 @@ pub struct VerifiedReadStream {
 }
 
 /// 为数据面流式上行（远端 `/media/:token` 或跨节点 `file_transfer` 源端）打开并校验文件。
+/// 当 `strict_move_fingerprint` 为 `Some` 时，强制执行写权限校验、禁用模糊匹配、校验未解引用 `symlink_metadata` 并核对指纹一致。
 pub fn open_verified_file_for_stream(
     root: &str,
     path: &str,
     policy: Option<&CompiledPathPolicy>,
+    strict_move_fingerprint: Option<&SourceFileFingerprint>,
 ) -> Result<VerifiedReadStream, String> {
+    if let Some(expected_fp) = strict_move_fingerprint {
+        let (stream, actual_fp) = open_strict_move_file_for_stream(root, path, policy)?;
+        if &actual_fp != expected_fp {
+            return Err("源文件在预检后打开流前已被并发修改或替换（指纹不匹配），已中止移动传输".to_string());
+        }
+        return Ok(stream);
+    }
     if let Some(pol) = policy {
         pol.verify_access(root, Some(path), false)?;
     }
@@ -742,6 +1099,39 @@ pub fn open_verified_file_for_stream(
         rel_path,
         sniffed_mime: sniff_media_mime(&header[..n]),
     })
+}
+
+/// 为跨节点 `file_transfer(delete_source: true)` 源端单句柄打开常规文件并冻结 `SourceFileFingerprint`（禁用模糊匹配与符号链接跟随）。
+pub fn open_strict_move_file_for_stream(
+    root: &str,
+    path: &str,
+    policy: Option<&CompiledPathPolicy>,
+) -> Result<(VerifiedReadStream, SourceFileFingerprint), String> {
+    if let Some(pol) = policy {
+        pol.verify_access(root, Some(path), true)?;
+    }
+    let strict = resolve_strict_regular_source(root, path, None).map_err(|val| {
+        val.get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("源路径校验失败")
+            .to_string()
+    })?;
+    let (mut file, fp) = open_no_follow_regular_file(&strict.raw_leaf_path, &strict.rel_path)?;
+    let mut header = [0u8; 16];
+    let n = file
+        .read(&mut header)
+        .map_err(|e| format!("读取文件头失败: {} ({e})", strict.rel_path))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("重置文件偏移失败: {} ({e})", strict.rel_path))?;
+    Ok((
+        VerifiedReadStream {
+            file,
+            bytes: fp.bytes,
+            rel_path: strict.rel_path,
+            sniffed_mime: sniff_media_mime(&header[..n]),
+        },
+        fp,
+    ))
 }
 
 /// 经双道沙箱验根的流式写入目标描述（先写 `part_path`，校验完成后调用 `commit_stream_write` 原子落盘）。
@@ -871,6 +1261,7 @@ mod tests {
                 dst_root: root_str.clone(),
                 dst_path: dst.to_string_lossy().into_owned(),
                 overwrite: false,
+                delete_source: false,
             },
             &AtomicBool::new(false),
         );
@@ -888,10 +1279,292 @@ mod tests {
                 dst_root: root_str,
                 dst_path: dst.to_string_lossy().into_owned(),
                 overwrite: false,
+                delete_source: false,
             },
             &AtomicBool::new(false),
         );
         assert_eq!(res_no_ow["ok"], json!(false));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verified_move_enforces_exact_regular_file_same_inode_guard_and_toctou_fingerprint() {
+        let base = std::env::temp_dir().join(format!(
+            "nexus-nodeops-move-{}-{}",
+            std::process::id(),
+            crate::jobs::now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ro_dir = base.join("ro");
+        let rw_src = base.join("rw_src");
+        let rw_dst = base.join("rw_dst");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&rw_src).unwrap();
+        fs::create_dir_all(&rw_dst).unwrap();
+
+        let ro_str = ro_dir.to_string_lossy().into_owned();
+        let src_root = rw_src.to_string_lossy().into_owned();
+        let dst_root = rw_dst.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+
+        let policy = CompiledPathPolicy::restricted(&[
+            PathGrant {
+                path: ro_str.clone(),
+                readonly: true,
+                label: None,
+            },
+            PathGrant {
+                path: src_root.clone(),
+                readonly: false,
+                label: None,
+            },
+            PathGrant {
+                path: dst_root.clone(),
+                readonly: false,
+                label: None,
+            },
+        ]);
+
+        // 1) 受限节点只读源目录：file_copy(delete_source=true) 与 file_move_precheck 均前置拒绝且无残留
+        fs::write(ro_dir.join("ro.txt"), b"readonly-data").unwrap();
+        let ro_copy = crate::handle_value_with_policy(
+            json!({
+                "id": 1,
+                "op": "file_copy",
+                "src_root": ro_str,
+                "src_path": ro_dir.join("ro.txt").to_string_lossy(),
+                "dst_root": dst_root,
+                "dst_path": rw_dst.join("from_ro.txt").to_string_lossy(),
+                "overwrite": true,
+                "delete_source": true
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(ro_copy["ok"], json!(false), "只读源目录必须拒绝 delete_source: {ro_copy}");
+        assert!(ro_copy["error"].as_str().unwrap_or("").contains("只读"));
+        assert!(ro_dir.join("ro.txt").exists());
+        assert!(!rw_dst.join("from_ro.txt").exists());
+
+        let ro_pre = crate::handle_value_with_policy(
+            json!({
+                "id": 2,
+                "op": "file_move_precheck",
+                "root": ro_str,
+                "path": ro_dir.join("ro.txt").to_string_lossy()
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(ro_pre["ok"], json!(false));
+
+        // 2) 禁用相似文件名模糊匹配（例如 NBSP vs 普通空格）：普通 read 会自动恢复，delete_source=true 必须拒绝
+        fs::write(rw_src.join("report\u{00A0}v1.txt"), b"fuzzy-content").unwrap();
+        let fuzzy_move = crate::handle_value_with_policy(
+            json!({
+                "id": 3,
+                "op": "file_copy",
+                "src_root": src_root,
+                "src_path": rw_src.join("report v1.txt").to_string_lossy(),
+                "dst_root": dst_root,
+                "dst_path": rw_dst.join("fuzzy_out.txt").to_string_lossy(),
+                "delete_source": true
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(fuzzy_move["ok"], json!(false), "delete_source 必须禁用模糊匹配: {fuzzy_move}");
+        assert!(rw_src.join("report\u{00A0}v1.txt").exists());
+        assert!(!rw_dst.join("fuzzy_out.txt").exists());
+
+        // 3) 同一物理文件拦截：硬链接别名（及 Windows/macOS 大小写变体）在写入前立即拒绝，原文件完好保留
+        let orig = rw_src.join("Alpha.bin");
+        let hard_alias = rw_src.join("alpha_hardlink.bin");
+        fs::write(&orig, b"important-bytes").unwrap();
+        fs::hard_link(&orig, &hard_alias).unwrap();
+
+        let hard_self_move = crate::handle_value_with_policy(
+            json!({
+                "id": 4,
+                "op": "file_copy",
+                "src_root": src_root,
+                "src_path": orig.to_string_lossy(),
+                "dst_root": src_root,
+                "dst_path": hard_alias.to_string_lossy(),
+                "overwrite": true,
+                "delete_source": true
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(
+            hard_self_move["ok"],
+            json!(false),
+            "源与目标指向同一硬链接物理文件时必须拒绝: {hard_self_move}"
+        );
+        assert_eq!(fs::read(&orig).unwrap(), b"important-bytes");
+        let _ = fs::remove_file(&hard_alias);
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let case_self_move = crate::handle_value_with_policy(
+                json!({
+                    "id": 5,
+                    "op": "file_copy",
+                    "src_root": src_root,
+                    "src_path": orig.to_string_lossy(),
+                    "dst_root": src_root,
+                    "dst_path": rw_src.join("alpha.BIN").to_string_lossy(),
+                    "overwrite": true,
+                    "delete_source": true
+                }),
+                &cancel,
+                Some(&policy),
+            );
+            assert_eq!(case_self_move["ok"], json!(false));
+            assert_eq!(fs::read(&orig).unwrap(), b"important-bytes");
+        }
+
+        // 4) 符号链接源路径拦截（未解引用 symlink_metadata 拒绝删除或读取符号链接本体）
+        let sym_path = rw_src.join("sym_to_orig.bin");
+        #[cfg(windows)]
+        let sym_created = std::os::windows::fs::symlink_file(&orig, &sym_path).is_ok();
+        #[cfg(unix)]
+        let sym_created = std::os::unix::fs::symlink(&orig, &sym_path).is_ok();
+        if sym_created {
+            let sym_move = crate::handle_value_with_policy(
+                json!({
+                    "id": 6,
+                    "op": "file_copy",
+                    "src_root": src_root,
+                    "src_path": sym_path.to_string_lossy(),
+                    "dst_root": dst_root,
+                    "dst_path": rw_dst.join("sym_dst.bin").to_string_lossy(),
+                    "delete_source": true
+                }),
+                &cancel,
+                Some(&policy),
+            );
+            assert_eq!(sym_move["ok"], json!(false), "符号链接源必须拒绝: {sym_move}");
+            assert!(sym_path.symlink_metadata().is_ok());
+            assert!(orig.exists());
+            assert!(!rw_dst.join("sym_dst.bin").exists());
+
+            let sym_pre = crate::handle_value_with_policy(
+                json!({
+                    "id": 7,
+                    "op": "file_move_precheck",
+                    "root": src_root,
+                    "path": sym_path.to_string_lossy()
+                }),
+                &cancel,
+                Some(&policy),
+            );
+            assert_eq!(sym_pre["ok"], json!(false));
+        }
+
+        // 5) 跨节点原语闭环：file_move_precheck -> 并发改写源文件 -> file_unlink_verified 识别 TOCTOU 指纹不匹配并拒绝删新文件
+        let pre_ok = crate::handle_value_with_policy(
+            json!({
+                "id": 8,
+                "op": "file_move_precheck",
+                "root": src_root,
+                "path": orig.to_string_lossy()
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(pre_ok["ok"], json!(true), "常规文件预检应通过: {pre_ok}");
+        let frozen_fp = pre_ok["fingerprint"].clone();
+
+        // 模拟传输期间外部进程改写了 Alpha.bin（同步验证带旧指纹的流打开入口直接拒绝）
+        fs::write(&orig, b"modified-after-precheck-payload!").unwrap();
+        let frozen_fp_typed: SourceFileFingerprint =
+            serde_json::from_value(frozen_fp.clone()).unwrap();
+        let stream_toctou = open_verified_file_for_stream(
+            &src_root,
+            &orig.to_string_lossy(),
+            Some(&policy),
+            Some(&frozen_fp_typed),
+        );
+        assert!(stream_toctou.is_err(), "预检后开流前源文件已被修改时应拒绝开流");
+
+        let unlink_mismatch = crate::handle_value_with_policy(
+            json!({
+                "id": 9,
+                "op": "file_unlink_verified",
+                "root": src_root,
+                "path": orig.to_string_lossy(),
+                "fingerprint": frozen_fp,
+                "expected_bytes": 15
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(unlink_mismatch["ok"], json!(false), "指纹变更必须拒绝删源: {unlink_mismatch}");
+        assert_eq!(fs::read(&orig).unwrap(), b"modified-after-precheck-payload!");
+
+        // 6) Windows 句柄占用部分失败诊断：目标写入与 SHA-256 校验完成并保留目标文件，返回含字节数、SHA-256 与删源失败原因的错误
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_holder = OpenOptions::new()
+                .read(true)
+                .share_mode(0x0000_0001) // FILE_SHARE_READ only, blocks DELETE
+                .open(&orig)
+                .unwrap();
+            let partial_dst = rw_dst.join("locked_partial/Alpha.bin");
+            let partial_res = crate::handle_value_with_policy(
+                json!({
+                    "id": 99,
+                    "op": "file_copy",
+                    "src_root": src_root,
+                    "src_path": orig.to_string_lossy(),
+                    "dst_root": dst_root,
+                    "dst_path": partial_dst.to_string_lossy(),
+                    "overwrite": true,
+                    "delete_source": true
+                }),
+                &cancel,
+                Some(&policy),
+            );
+            drop(locked_holder);
+            assert_eq!(partial_res["ok"], json!(false));
+            let err_txt = partial_res["error"].as_str().unwrap();
+            assert!(
+                err_txt.contains("32 字节") && err_txt.contains("SHA-256:") && err_txt.contains("删除源文件失败"),
+                "部分失败诊断应携带目标字节数、SHA-256 与未删除原因: {err_txt}"
+            );
+            assert_eq!(
+                fs::read(&partial_dst).unwrap(),
+                b"modified-after-precheck-payload!",
+                "部分失败时必须保留已校验的目标文件"
+            );
+            assert!(orig.exists());
+        }
+
+        // 重新预检并在未变更情况下执行同节点移动成功：目标落盘且源文件已删除
+        let move_ok = crate::handle_value_with_policy(
+            json!({
+                "id": 10,
+                "op": "file_copy",
+                "src_root": src_root,
+                "src_path": orig.to_string_lossy(),
+                "dst_root": dst_root,
+                "dst_path": rw_dst.join("moved/Alpha.bin").to_string_lossy(),
+                "overwrite": false,
+                "delete_source": true
+            }),
+            &cancel,
+            Some(&policy),
+        );
+        assert_eq!(move_ok["ok"], json!(true), "同节点校验后移动应成功: {move_ok}");
+        assert!(!orig.exists(), "移动成功后源文件应删除");
+        assert_eq!(
+            fs::read(rw_dst.join("moved/Alpha.bin")).unwrap(),
+            b"modified-after-precheck-payload!"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

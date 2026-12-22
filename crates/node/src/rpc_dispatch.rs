@@ -111,6 +111,7 @@ pub(super) fn dispatch_stream_open_frame(
     path: String,
     overwrite: bool,
     max_bytes: Option<u64>,
+    strict_move_fingerprint: Option<nexus_executor::wire::SourceFileFingerprint>,
 ) {
     let st = Arc::clone(state);
     let tx = out_tx.clone();
@@ -127,6 +128,7 @@ pub(super) fn dispatch_stream_open_frame(
             path,
             overwrite,
             max_bytes,
+            strict_move_fingerprint,
         )
         .await;
     });

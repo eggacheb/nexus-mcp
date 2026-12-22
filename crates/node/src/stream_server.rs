@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use nexus_executor::wire::{NodeToHubFrame, StreamDirection};
+use nexus_executor::wire::{NodeToHubFrame, SourceFileFingerprint, StreamDirection};
 use nexus_executor::{
     commit_verified_write_stream, open_verified_file_for_stream, prepare_verified_write_for_stream,
 };
@@ -34,6 +34,7 @@ pub(super) async fn handle_stream_open(
     path: String,
     overwrite: bool,
     max_bytes: Option<u64>,
+    strict_move_fingerprint: Option<SourceFileFingerprint>,
 ) {
     if !is_valid_stream_ticket(&ticket) {
         let err =
@@ -68,7 +69,12 @@ pub(super) async fn handle_stream_open(
     match direction {
         StreamDirection::Upload => {
             let verified = tokio::task::spawn_blocking(move || {
-                open_verified_file_for_stream(&root, &path, pol.as_ref())
+                open_verified_file_for_stream(
+                    &root,
+                    &path,
+                    pol.as_ref(),
+                    strict_move_fingerprint.as_ref(),
+                )
             })
             .await;
 

@@ -56,6 +56,7 @@ impl NodeHub {
         root: String,
         path: String,
         max_bytes: Option<u64>,
+        strict_move_fingerprint: Option<nexus_executor::wire::SourceFileFingerprint>,
     ) -> Result<
         (
             u64,
@@ -132,6 +133,7 @@ impl NodeHub {
                 path,
                 overwrite: false,
                 max_bytes,
+                strict_move_fingerprint,
             })
             .is_err()
         {
@@ -249,6 +251,7 @@ impl NodeHub {
                 path,
                 overwrite,
                 max_bytes: None,
+                strict_move_fingerprint: None,
             })
             .is_err()
         {
@@ -556,9 +559,17 @@ pub(crate) fn wrap_active_stream_body(
 pub fn wrap_upload_body_with_ack(incoming: IncomingUploadStream) -> Body {
     struct AckOnDrop {
         tx: Option<oneshot::Sender<Result<(), String>>>,
+        expected_len: Option<u64>,
+        delivered: u64,
         eof_reached: bool,
     }
     impl AckOnDrop {
+        fn record_chunk(&mut self, len: usize) {
+            self.delivered = self.delivered.saturating_add(len as u64);
+            if self.expected_len.is_some_and(|exp| self.delivered >= exp) {
+                self.eof_reached = true;
+            }
+        }
         fn complete_ok(&mut self) {
             self.eof_reached = true;
             if let Some(tx) = self.tx.take() {
@@ -566,6 +577,7 @@ pub fn wrap_upload_body_with_ack(incoming: IncomingUploadStream) -> Body {
             }
         }
         fn fail(&mut self, err: String) {
+            self.eof_reached = false;
             if let Some(tx) = self.tx.take() {
                 let _ = tx.send(Err(err));
             }
@@ -584,13 +596,18 @@ pub fn wrap_upload_body_with_ack(incoming: IncomingUploadStream) -> Body {
     }
     let guard = AckOnDrop {
         tx: Some(incoming.done_ack),
-        eof_reached: false,
+        expected_len: incoming.content_length,
+        delivered: 0,
+        eof_reached: incoming.content_length == Some(0),
     };
     let stream = futures_util::stream::unfold(
         (incoming.body.into_data_stream(), guard),
         |(mut s, mut g)| async move {
             match s.next().await {
-                Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), (s, g))),
+                Some(Ok(chunk)) => {
+                    g.record_chunk(chunk.len());
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (s, g)))
+                }
                 Some(Err(err)) => {
                     let msg = err.to_string();
                     g.fail(msg.clone());

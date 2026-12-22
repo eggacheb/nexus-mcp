@@ -24,7 +24,7 @@ pub const TOOL_SUMMARY: &[(&str, &str)] = &[
     ("job_output", "读后台任务输出"),
     ("job_kill", "树杀后台任务"),
     ("target_bind", "查看、切换或清除当前会话的工作目标"),
-    ("file_transfer", "跨机传输或跨工作目标流式复制文件并校验 SHA-256"),
+    ("file_transfer", "跨机传输或跨工作目标流式复制或移动文件并校验 SHA-256"),
 ];
 
 fn tool_annotations(
@@ -480,9 +480,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         }),
         json!({
             "name": "file_transfer",
-            "title": "跨机传输或跨工作目标复制文件",
-            "description": "在同机不同工作目标或不同工作节点之间经主控零落盘流式跨机传输文件，并端到端校验 SHA-256 完整性",
-            "annotations": tool_annotations("跨机传输或跨工作目标复制文件", ro_for(false, false), true, true, false),
+            "title": "跨机传输或跨工作目标复制或移动文件",
+            "description": "在同机不同工作目标或不同工作节点之间经主控零落盘流式跨机传输（复制或校验后移动）常规文件，并端到端校验 SHA-256 完整性",
+            "annotations": tool_annotations("跨机传输或跨工作目标复制或移动文件", ro_for(false, false), true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -507,6 +507,10 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     "overwrite": {
                         "type": "boolean",
                         "description": "目标文件已存在时是否允许覆盖（默认 false）"
+                    },
+                    "delete_source": {
+                        "type": "boolean",
+                        "description": "为 true 时在目标写入完成且端到端 SHA-256 校验通过后自动删除源文件（仅支持精确命中的常规文件，拒绝符号链接、目录、只读源与同一物理文件；省略默认 false）"
                     }
                 }
             }

@@ -143,6 +143,21 @@ pub enum StreamDirection {
     Download,
 }
 
+/// 校验后移动（`file_transfer(delete_source: true)`）冻结的源文件身份指纹，用于防 TOCTOU 并发改写或替换。
+/// 注意：使用 `i64 + u32` 拆分秒与纳秒，避免 `serde_json` 内部标签枚举 `#[serde(tag = "type")]` 不支持 `i128` 反序列化。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFileFingerprint {
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_sec: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_ino: Option<u64>,
+}
+
 /// 主控 → 子节点 WebSocket 控制帧（纯 UTF-8 JSON，零大体积二进制帧）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -176,6 +191,8 @@ pub enum HubToNodeFrame {
         overwrite: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict_move_fingerprint: Option<SourceFileFingerprint>,
     },
     GrantsSync {
         restricted: bool,

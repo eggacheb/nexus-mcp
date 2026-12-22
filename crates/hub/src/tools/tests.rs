@@ -133,6 +133,17 @@ fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations
                     "job_output 应暴露布尔属性 tail_only"
                 );
             }
+            if name == "file_transfer" {
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["delete_source"]["type"].as_str(),
+                    Some("boolean"),
+                    "file_transfer 应暴露布尔属性 delete_source"
+                );
+                assert!(
+                    title.contains("移动") && desc.contains("移动"),
+                    "file_transfer title 与 description 应涵盖移动语义: title={title}, desc={desc}"
+                );
+            }
             for bad in forbidden {
                 assert!(!desc.contains(bad), "{name} description 不得包含禁用词: {bad}");
             }

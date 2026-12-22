@@ -387,6 +387,7 @@ async fn run_single_ws_session(
                                 path,
                                 overwrite,
                                 max_bytes,
+                                strict_move_fingerprint,
                             } => {
                                 dispatch_stream_open_frame(
                                     &state,
@@ -397,6 +398,7 @@ async fn run_single_ws_session(
                                     path,
                                     overwrite,
                                     max_bytes,
+                                    strict_move_fingerprint,
                                 );
                             }
                         }

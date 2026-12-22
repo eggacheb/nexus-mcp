@@ -21,6 +21,7 @@ pub(super) async fn exec_file_transfer(
             "src_target_id",
             "dst_target_id",
             "overwrite",
+            "delete_source",
         ],
     ) {
         return (fail_result(e), None);
@@ -45,6 +46,10 @@ pub(super) async fn exec_file_transfer(
         Ok(v) => v.unwrap_or(false),
         Err(e) => return (fail_result(e), None),
     };
+    let delete_source = match opt_bool(args, "delete_source") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return (fail_result(e), None),
+    };
 
     let src_resolved =
         match resolve_execution_target_required(env.config, env.session, src_tid, "src_target_id") {
@@ -65,7 +70,7 @@ pub(super) async fn exec_file_transfer(
         &src_abs,
         &src_resolved.node_id,
         &env.config.allowed_paths,
-        false,
+        delete_source,
     ) {
         Ok(r) => r,
         Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
@@ -91,6 +96,7 @@ pub(super) async fn exec_file_transfer(
             dst_root: dst_eff_root,
             dst_path: dst_abs.clone(),
             overwrite,
+            delete_source,
         })
         .await
     {
@@ -98,7 +104,12 @@ pub(super) async fn exec_file_transfer(
         Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
 
-    let action = if outcome.created { "已传输新建" } else { "已传输覆盖" };
+    let action = match (delete_source, outcome.created) {
+        (true, true) => "已移动新建",
+        (true, false) => "已移动覆盖",
+        (false, true) => "已传输新建",
+        (false, false) => "已传输覆盖",
+    };
     let src_rel = display_rel_path(&src_resolved.root, &src_abs);
     let dst_rel = display_rel_path(&dst_resolved.root, &dst_abs);
     let size_label = format_binary_bytes(outcome.bytes);
