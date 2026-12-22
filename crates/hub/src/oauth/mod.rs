@@ -1,4 +1,4 @@
-//! OAuth 2.1 授权服务器（RFC 9728 / RFC 8414 / RFC 7591 / RFC 7636 PKCE S256 + 30s 并发续期宽限期）。
+//! OAuth 2.1 授权服务器（RFC 9728 / RFC 8414 / RFC 7591 / RFC 7636 PKCE S256 + 10m 持久化并发续期宽限期）。
 //! 100% 兼容既有 `oauth-store.json` 磁盘结构，热切换至纯 Rust 后既有 Gemini / ChatGPT / Claude 连接器免重连无缝续跑。
 
 mod authorize_page;

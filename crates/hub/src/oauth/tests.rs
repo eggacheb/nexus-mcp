@@ -204,3 +204,195 @@ fn lock_pairing_locks_gate_even_with_zero_authorized_clients() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn refresh_token_grace_survives_75s_multi_worker_skew_and_hotswap_reload_until_revoked_or_expired() {
+    use axum::body::to_bytes;
+    use axum::http::{Method, StatusCode};
+    use crate::config::LogLevel;
+    use crate::ingress::{GoogleCidrMatcher, IngressGuard};
+    use crate::log_store::LogStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-oauth-grace-test-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let store_path = dir.join("oauth-store.json");
+
+    let now = now_ms();
+    let initial_rt = "nexus_rt_initial_worker_snapshot_token";
+    let seed = json!({
+        "clients": {
+            "c_gemini": {
+                "client_id": "c_gemini",
+                "token_endpoint_auth_method": "none",
+                "redirect_uris": ["https://gemini.google.com/callback"],
+                "client_name": "Gemini",
+                "created_at": now - 3_600_000,
+                "authorized_at": now - 3_500_000
+            },
+            "c_other": {
+                "client_id": "c_other",
+                "token_endpoint_auth_method": "none",
+                "redirect_uris": ["https://chatgpt.com/callback"],
+                "client_name": "Other",
+                "created_at": now - 3_600_000,
+                "authorized_at": now - 3_500_000
+            }
+        },
+        "accessTokens": {},
+        "refreshTokens": {
+            (sha256_hex(initial_rt)): {
+                "client_id": "c_gemini",
+                "exp": now + 86_400_000
+            }
+        }
+    });
+    fs::write(&store_path, serde_json::to_string(&seed).unwrap()).unwrap();
+
+    let cidr = GoogleCidrMatcher::new(dir.join("google-cidr.json"), None);
+    let ingress = IngressGuard::new(cidr);
+    let logs = LogStore::new(LogLevel::Info, None, vec![]);
+
+    let post_refresh = |provider: &OAuthProvider, cid: &str, rt: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let body = serde_json::to_vec(&json!({
+            "grant_type": "refresh_token",
+            "client_id": cid,
+            "refresh_token": rt,
+        }))
+        .unwrap();
+        provider.handle_request(
+            &Method::POST,
+            "/oauth/token",
+            None,
+            &headers,
+            &body,
+            "127.0.0.1",
+            "local_mcp_secret",
+            "https://nexus.example.test",
+            &ingress,
+            &logs,
+        )
+    };
+
+    let provider1 = OAuthProvider::new(store_path.clone());
+
+    // 1. 节点 A 首次刷新轮换旧 refresh_token -> 200 OK
+    let resp_a = post_refresh(&provider1, "c_gemini", initial_rt);
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let json_a: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp_a.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let at_a = json_a["access_token"].as_str().unwrap().to_string();
+    let rt_a = json_a["refresh_token"].as_str().unwrap().to_string();
+    assert!(provider1.validate_access_token("local_mcp_secret", &at_a));
+
+    // 同进程内节点 B 重放旧 refresh_token -> 复用内存缓存的同一对令牌
+    let resp_b_mem = post_refresh(&provider1, "c_gemini", initial_rt);
+    assert_eq!(resp_b_mem.status(), StatusCode::OK);
+    let json_b_mem: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp_b_mem.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(json_b_mem["access_token"].as_str().unwrap(), at_a);
+    assert_eq!(json_b_mem["refresh_token"].as_str().unwrap(), rt_a);
+
+    // 2. 磁盘 oauth-store.json 严禁落盘任何明文令牌，且宽限窗口须覆盖 >= 10 分钟（远大于 71.1s 跨节点偏斜）
+    let disk_raw = fs::read_to_string(&store_path).unwrap();
+    assert!(!disk_raw.contains(initial_rt), "严禁落盘旧明文 refresh_token");
+    assert!(!disk_raw.contains(&at_a), "严禁落盘新明文 access_token");
+    assert!(!disk_raw.contains(&rt_a), "严禁落盘新明文 refresh_token");
+
+    // 3. 模拟经过 75 秒后且发生进程热切换重载：全部时间戳整体回拨 75_000 ms（原 30s 宽限期与纯内存宽限表在此处必红）
+    let mut disk_val: serde_json::Value = serde_json::from_str(&disk_raw).unwrap();
+    let grace_map = disk_val
+        .get_mut("refreshGrace")
+        .and_then(|v| v.as_object_mut())
+        .expect("oauth-store.json 须持久化哈希化 refreshGrace 宽限表");
+    for entry in grace_map.values_mut() {
+        let exp = entry["exp"].as_u64().unwrap();
+        assert!(
+            exp >= now + 595_000,
+            "持久化宽限期应覆盖 10 分钟窗口，实际 exp={exp}, now={now}"
+        );
+        entry["exp"] = json!(exp.saturating_sub(75_000));
+    }
+    fs::write(&store_path, serde_json::to_string(&disk_val).unwrap()).unwrap();
+
+    let provider2 = OAuthProvider::new(store_path.clone());
+
+    // 跨客户端冒用旧 refresh_token 必须拒绝
+    let resp_wrong_client = post_refresh(&provider2, "c_other", initial_rt);
+    assert_eq!(resp_wrong_client.status(), StatusCode::BAD_REQUEST);
+
+    // 75s 后节点 B 在热切换后的新实例重放旧 refresh_token -> 200 OK，且不破坏节点 A 已持有的令牌
+    let resp_b_reloaded = post_refresh(&provider2, "c_gemini", initial_rt);
+    assert_eq!(
+        resp_b_reloaded.status(),
+        StatusCode::OK,
+        "75s 跨节点刷新 + 热切换重载后旧 refresh_token 仍应在宽限期内放行"
+    );
+    let json_b_reloaded: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp_b_reloaded.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    let at_b = json_b_reloaded["access_token"].as_str().unwrap().to_string();
+    let rt_b = json_b_reloaded["refresh_token"].as_str().unwrap().to_string();
+    assert!(provider2.validate_access_token("local_mcp_secret", &at_a), "节点 A 的 access_token 仍须有效");
+    assert!(provider2.validate_access_token("local_mcp_secret", &at_b), "节点 B 新领的 access_token 须有效");
+
+    // 新实例内节点 C 再次重放 -> 复用刚补建的内存缓存，不再重复签发第 3 对令牌
+    let resp_c_reloaded = post_refresh(&provider2, "c_gemini", initial_rt);
+    assert_eq!(resp_c_reloaded.status(), StatusCode::OK);
+    let json_c_reloaded: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp_c_reloaded.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(json_c_reloaded["access_token"].as_str().unwrap(), at_b);
+    assert_eq!(json_c_reloaded["refresh_token"].as_str().unwrap(), rt_b);
+
+    // 4. 模拟超出 10 分钟宽限上限（回拨 601_000 ms）-> 必须按 invalid_grant 拒绝
+    let mut disk_expired: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+    if let Some(grace_map) = disk_expired
+        .get_mut("refreshGrace")
+        .and_then(|v| v.as_object_mut())
+    {
+        for entry in grace_map.values_mut() {
+            let exp = entry["exp"].as_u64().unwrap();
+            entry["exp"] = json!(exp.saturating_sub(601_000));
+        }
+    }
+    fs::write(&store_path, serde_json::to_string(&disk_expired).unwrap()).unwrap();
+    let provider_exp = OAuthProvider::new(store_path.clone());
+    assert_eq!(
+        post_refresh(&provider_exp, "c_gemini", initial_rt).status(),
+        StatusCode::BAD_REQUEST,
+        "超过 10 分钟宽限窗口后必须拒绝旧 refresh_token"
+    );
+
+    // 5. 吊销客户端后（含重载后），即使尚在宽限期内也必须立即失效，且磁盘 refreshGrace 同步清净
+    let resp_rot2 = post_refresh(&provider2, "c_gemini", &rt_b);
+    assert_eq!(resp_rot2.status(), StatusCode::OK);
+    assert!(provider2.revoke_client("c_gemini"));
+    let disk_after_revoke: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert!(
+        disk_after_revoke.get("refreshGrace").is_none(),
+        "吊销客户端后磁盘不应残留该客户端的 refreshGrace 条目"
+    );
+    assert_eq!(
+        post_refresh(&provider2, "c_gemini", &rt_b).status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let provider3 = OAuthProvider::new(store_path);
+    assert_eq!(
+        post_refresh(&provider3, "c_gemini", &rt_b).status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

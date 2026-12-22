@@ -54,6 +54,8 @@ pub(super) struct OAuthStore {
     pub(super) access_tokens: BTreeMap<String, StoredToken>,
     #[serde(default)]
     pub(super) refresh_tokens: BTreeMap<String, StoredToken>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) refresh_grace: BTreeMap<String, StoredToken>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) pairing_locked: bool,
 }
@@ -216,6 +218,7 @@ impl OAuthProvider {
         }
         state.store.access_tokens.retain(|_, v| v.exp > now);
         state.store.refresh_tokens.retain(|_, v| v.exp > now);
+        state.store.refresh_grace.retain(|_, v| v.exp > now);
         state.codes.retain(|_, v| v.exp > now);
         state.refresh_grace.retain(|_, v| v.expires_at > now);
 

@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 use crate::ingress::IngressGuard;
 use crate::log_store::LogStore;
 
-use super::types_store::{OAuthClient, OAuthProvider, RefreshGraceEntry};
+use super::types_store::{OAuthClient, OAuthProvider, RefreshGraceEntry, StoredToken};
 use super::{
     authenticate_client, extract_candidate_client_id, header_str, is_allowed_redirect_uri, now_ms,
     oauth_error_response, oauth_json_response, parse_form_or_json, random_hex_16,
     random_token_b64url, safe_equal, sha256_hex, stealth_404_response,
 };
 
-const REFRESH_GRACE_WINDOW_MS: u64 = 30 * 1000;
+const REFRESH_GRACE_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REGISTER_RATE_WINDOW_MS: u64 = 60_000;
 const REGISTER_RATE_LIMIT: usize = 10;
 const MAX_REDIRECT_URIS: usize = 10;
@@ -449,6 +449,7 @@ impl OAuthProvider {
 
         if grant_type == "refresh_token" {
             state.refresh_grace.retain(|_, v| v.expires_at > now);
+            state.store.refresh_grace.retain(|_, v| v.exp > now);
             let rt_raw = body.get("refresh_token").and_then(Value::as_str).unwrap_or("");
             let key = sha256_hex(rt_raw);
 
@@ -475,6 +476,34 @@ impl OAuthProvider {
                         ],
                     );
                     return oauth_json_response(StatusCode::OK, &grace_resp, &[]);
+                }
+                if let Some(persisted_exp) = state
+                    .store
+                    .refresh_grace
+                    .get(&key)
+                    .filter(|g| g.exp > now && g.client_id == client_id)
+                    .map(|g| g.exp)
+                {
+                    let tokens = self.issue_tokens_locked(&mut state, &client_id, now);
+                    state.refresh_grace.insert(
+                        key,
+                        RefreshGraceEntry {
+                            client_id: client_id.clone(),
+                            expires_at: persisted_exp,
+                            response: tokens.clone(),
+                        },
+                    );
+                    self.persist_locked(&mut state, now);
+                    logs.info(
+                        "oauth.token.issue",
+                        &[
+                            ("client_id", json!(client_id)),
+                            ("grant", json!("refresh_token")),
+                            ("grace", json!(true)),
+                            ("rehydrated", json!(true)),
+                        ],
+                    );
+                    return oauth_json_response(StatusCode::OK, &tokens, &[]);
                 }
                 self.record_client_error_locked(
                     &mut state,
@@ -507,11 +536,19 @@ impl OAuthProvider {
 
             state.store.refresh_tokens.remove(&key);
             let tokens = self.issue_tokens_locked(&mut state, &client_id, now);
+            let grace_exp = now + REFRESH_GRACE_WINDOW_MS;
+            state.store.refresh_grace.insert(
+                key.clone(),
+                StoredToken {
+                    client_id: client_id.clone(),
+                    exp: grace_exp,
+                },
+            );
             state.refresh_grace.insert(
                 key,
                 RefreshGraceEntry {
                     client_id: client_id.clone(),
-                    expires_at: now + REFRESH_GRACE_WINDOW_MS,
+                    expires_at: grace_exp,
                     response: tokens.clone(),
                 },
             );

@@ -252,6 +252,10 @@ impl OAuthProvider {
             .refresh_tokens
             .retain(|_, v| !removed_set.contains(v.client_id.as_str()));
         state
+            .store
+            .refresh_grace
+            .retain(|_, v| !removed_set.contains(v.client_id.as_str()));
+        state
             .codes
             .retain(|_, v| !removed_set.contains(v.client_id.as_str()));
         state
@@ -280,6 +284,10 @@ impl OAuthProvider {
         state
             .store
             .refresh_tokens
+            .retain(|_, v| v.client_id != trimmed);
+        state
+            .store
+            .refresh_grace
             .retain(|_, v| v.client_id != trimmed);
         state.codes.retain(|_, v| v.client_id != trimmed);
         state.refresh_grace.retain(|_, v| v.client_id != trimmed);
