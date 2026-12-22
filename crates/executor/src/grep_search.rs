@@ -33,6 +33,8 @@ const DEFAULT_GREP_TIMEOUT_MS: u64 = 30_000;
 const MAX_GREP_TIMEOUT_MS: u64 = 300_000;
 /// 单条 `rg --json` 输出行的最大读取字节数（4 MiB），防止超长单行触发内存 DoS
 const MAX_RG_JSON_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// grep 单次请求允许的最大前后上下文行数（主控 schema 与执行层共用单一真源）
+pub const MAX_GREP_CONTEXT: u64 = 50;
 
 fn default_grep_hidden() -> bool {
     true
@@ -81,7 +83,7 @@ fn run_grep_inner(request: &GrepRequest, force_immediate_timeout: bool) -> Value
         return error_response(id, "pattern 不能为空");
     }
     let max_results = request.max_results.clamp(1, 1000);
-    let context = request.context.min(10);
+    let context = request.context.min(MAX_GREP_CONTEXT);
     let (root_canonical, target) =
         match resolve_grep_target(&request.root, request.path.as_deref(), id) {
             Ok(pair) => pair,

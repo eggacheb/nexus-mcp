@@ -121,6 +121,20 @@ fn builtin_tool_schemas_enforce_chinese_contract_no_bare_periods_and_annotations
             assert_no_independent_ascii_period(&format!("{name}.title"), title);
             assert_no_independent_ascii_period(&format!("{name}.description"), desc);
             assert_schema_props_no_independent_ascii_period(name, &tool["inputSchema"], &forbidden);
+            if name == "grep" {
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["context"]["maximum"].as_u64(),
+                    Some(50),
+                    "grep.context.maximum 应提升至 50"
+                );
+                let ctx_desc = tool["inputSchema"]["properties"]["context"]["description"]
+                    .as_str()
+                    .unwrap_or("");
+                assert!(
+                    ctx_desc.contains("0-50"),
+                    "grep.context.description 应写明 0-50: {ctx_desc}"
+                );
+            }
             if name == "job_output" {
                 assert_eq!(
                     tool["inputSchema"]["properties"]["wait_ms"]["maximum"].as_u64(),
@@ -239,33 +253,102 @@ fn recoverable_errors_append_actionable_self_correction_hints() {
     let err = check_allowed_keys(bad_args.as_object().unwrap(), &["path", "limit"]).unwrap_err();
     assert!(err.contains("bogus_flag") && err.contains("Allowed parameters: path, limit"));
 
-    let edit_err = unwrap_exec_response(Ok(json!({
-        "ok": false,
-        "error": "未在文件中找到匹配的 old_string"
-    })))
+    let edit_err = unwrap_exec_response(
+        "edit",
+        Ok(json!({
+            "ok": false,
+            "error": "未在文件中找到匹配的 old_string"
+        })),
+    )
     .unwrap_err();
     assert!(edit_err.contains("Hint: Call `read`"));
 
     // 多段 edits 区间重叠与 edits[i] 失败优先命中多段专属提示，不被单段 old_string 分支抢占
-    let overlap_err = unwrap_exec_response(Ok(json!({
-        "ok": false,
-        "error": "edits[0] 与 edits[1] 匹配的字节区间重叠（第 2 行与第 3 行），整批编辑已取消且未修改文件。"
-    })))
+    let overlap_err = unwrap_exec_response(
+        "edit",
+        Ok(json!({
+            "ok": false,
+            "error": "edits[0] 与 edits[1] 匹配的字节区间重叠（第 2 行与第 3 行），整批编辑已取消且未修改文件。"
+        })),
+    )
     .unwrap_err();
     assert!(
         overlap_err.contains("Merge overlapping `edits` hunks"),
         "区间重叠应命中专属提示: {overlap_err}"
     );
 
-    let hunk_err = unwrap_exec_response(Ok(json!({
-        "ok": false,
-        "error": "edits[1] 在 a.rs 中找不到 old_string，可能是缩进或空白差异"
-    })))
+    let hunk_err = unwrap_exec_response(
+        "edit",
+        Ok(json!({
+            "ok": false,
+            "error": "edits[1] 在 a.rs 中找不到 old_string，可能是缩进或空白差异"
+        })),
+    )
     .unwrap_err();
     assert!(
         hunk_err.contains("failing `edits[i]` hunk"),
         "edits[i] 错误即使包含 old_string 也应优先命中多段提示: {hunk_err}"
     );
+
+    // 真实执行层沙箱越界文案（"路径越界" / "超出根目录"）必须稳定附带 target_bind / target_id 切换提示
+    for (tool, err_text) in [
+        (
+            "read",
+            "路径越界，拒绝访问: D:/other/a.rs（实际指向 D:\\other\\a.rs，超出根目录 D:\\repo）",
+        ),
+        ("edit", "路径超出根目录 D:/repo"),
+        ("read", "节点本地路径白名单拒绝访问目标路径: /etc/passwd"),
+    ] {
+        let escape_err = unwrap_exec_response(
+            tool,
+            Ok(json!({
+                "ok": false,
+                "error": err_text
+            })),
+        )
+        .unwrap_err();
+        assert!(
+            escape_err.contains("switch targets using `target_bind`"),
+            "{tool} 执行层真实越界报错应附带 target_bind 切换提示: {escape_err}"
+        );
+    }
+
+    // read / grep / edit / bash 访问含 "job" 子串的缺失路径（如 crates/executor/src/jobs.rs）时，绝不能误触发 job_output 提示
+    for (tool, err_text) in [
+        ("read", "文件或目录不存在: crates/executor/src/jobs.rs"),
+        ("edit", "文件不存在: crates/executor/src/jobs.rs"),
+        ("grep", "搜索起点不存在: crates/executor/src/jobs.rs"),
+        ("bash", "执行目录不存在或不是目录: crates/executor/src/jobs"),
+    ] {
+        let jobs_path_err = unwrap_exec_response(
+            tool,
+            Ok(json!({
+                "ok": false,
+                "error": err_text
+            })),
+        )
+        .unwrap_err();
+        assert!(
+            !jobs_path_err.contains("Call `job_output`") && jobs_path_err.contains("Use `glob`"),
+            "{tool} 访问含 job 子串的文件路径报错不得误触发后台任务提示: {jobs_path_err}"
+        );
+    }
+
+    // 真正的 job_output / job_kill 缺失任务仍正常触发无参 job_output 提示
+    for tool in ["job_output", "job_kill"] {
+        let missing_job_err = unwrap_exec_response(
+            tool,
+            Ok(json!({
+                "ok": false,
+                "error": "后台任务不存在: job-999"
+            })),
+        )
+        .unwrap_err();
+        assert!(
+            missing_job_err.contains("Call `job_output` without `job_id`"),
+            "{tool} 任务不存在应附带无参 job_output 提示: {missing_job_err}"
+        );
+    }
 }
 
 #[test]
@@ -627,4 +710,88 @@ fn v4_t05_scoped_target_handle_parser_enforces_anchors_control_chars_and_dual_ft
         .is_err(),
         "双端父锚点不一致必须拒绝"
     );
+}
+
+#[test]
+fn named_targets_disambiguate_default_root_and_forbid_repeating_target_dir_prefix() {
+    let cfg_path = std::env::temp_dir().join(format!(
+        "nexus-tools-relprefix-schema-{}-{}.json",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let mut cfg = load_config_from_path(&cfg_path).unwrap();
+    let _ = std::fs::remove_file(&cfg_path);
+    cfg.root = "D:/code/Nexus".to_string();
+
+    let tool_desc_of = |tools: &[Value], tool_name: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["description"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let prop_desc_of = |tools: &[Value], tool_name: &str, prop: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["inputSchema"]["properties"][prop]["description"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. targets 为空时保持单根极简提示
+    cfg.targets.clear();
+    let empty_tools = builtin_tool_definitions(&cfg);
+    for name in ["read", "bash", "job_start"] {
+        let desc = tool_desc_of(&empty_tools, name);
+        assert!(desc.contains("（沙箱根：D:/code/Nexus｜"), "{name}: {desc}");
+        assert!(!desc.contains("勿重复拼接目标目录名"), "{name}: {desc}");
+    }
+    assert!(
+        !prop_desc_of(&empty_tools, "read", "path").contains("勿重复拼接目标目录名"),
+        "targets 为空时 read.path 不应出现多目标防重前缀提示"
+    );
+
+    // 2. targets 非空时明确区分默认工作区沙箱根与命名 target_id 自身沙箱根，且无独立裸 ASCII 句点
+    cfg.targets.insert(
+        "prj_l7nbzmpk".to_string(),
+        crate::config::TargetConfig {
+            id: "prj_l7nbzmpk".to_string(),
+            node_id: "local".to_string(),
+            path: "D:/code/Nexus/nexus-mcp-pr1".to_string(),
+            label: Some("nexus-mcp-pr1".to_string()),
+        },
+    );
+    for strict in [false, true] {
+        cfg.require_target_binding = Some(strict);
+        let tools = builtin_tool_definitions(&cfg);
+        for name in ["read", "bash", "job_start"] {
+            let desc = tool_desc_of(&tools, name);
+            assert!(
+                desc.contains("默认工作区沙箱根：D:/code/Nexus")
+                    && desc.contains("传入命名 target_id 时按该工作目标自身沙箱根解析相对路径，勿重复拼接目标目录名"),
+                "strict={strict} 时 {name} description 应写清默认工作区沙箱根与命名目标相对路径规则: {desc}"
+            );
+            assert_no_independent_ascii_period(&format!("{name}.description"), &desc);
+        }
+        for (name, prop) in [
+            ("read", "path"),
+            ("write", "path"),
+            ("edit", "path"),
+            ("glob", "path"),
+            ("grep", "path"),
+            ("bash", "cwd"),
+            ("job_start", "cwd"),
+            ("file_transfer", "src_path"),
+            ("file_transfer", "dst_path"),
+        ] {
+            let pdesc = prop_desc_of(&tools, name, prop);
+            assert!(
+                pdesc.contains("勿重复拼接目标目录名"),
+                "strict={strict} 时 {name}.{prop} 应提醒勿重复拼接目标目录名: {pdesc}"
+            );
+            assert_no_independent_ascii_period(&format!("{name}.{prop}"), &pdesc);
+        }
+    }
 }

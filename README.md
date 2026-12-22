@@ -89,7 +89,7 @@ Gemini 网页版（尤其是支持后台子代理与持久记忆的 Task 模式�
 | `write` | 整文件写入或覆盖，自动创建沙箱内缺失父目录，保留原文件换行风格与 UTF-8 BOM |
 | `edit` | 支持单段替换与 `edits` 多段原子批量替换，内置三级匹配回退（精确 → Unicode 排版归一化 → 行尾空白容错），保留原 CRLF/LF 行尾 |
 | `glob` | 并行遍历文件路径（遵循 `.gitignore` 并剪枝越界软链），按修改时间倒序返回 |
-| `grep` | 基于 `ripgrep` 的正则或字面量检索（缺失时自动下载 SHA-256 校验版），支持 `content` / `files_with_matches` / `count` 输出模式 |
+| `grep` | 基于 `ripgrep` 的正则或字面量检索（缺失时自动下载 SHA-256 校验版），支持 `content`（0–50 行上下文）/ `files_with_matches` / `count` 输出模式 |
 | `bash` | 执行 Shell 命令，默认 120 秒超时自动转入**后台任务**并返回 `job_id`，超长输出自动写入本地缓存供分段回查 |
 | `job_start` | 在后台启动长耗时构建、测试或监听进程，纳入操作系统原生进程树/进程组托管 |
 | `job_output` | 按字节偏移增量读取或以 `tail_only` 截取末尾 8 KiB **后台任务**输出，支持最长 75 秒 `wait_ms` 与 `wait_for_exit`（终态自动补齐历史库快照），省略 `job_id` 返回任务概览 |

@@ -5,9 +5,9 @@ use crate::sessions::parse_file_transfer_target_handles;
 
 use super::BuiltinToolsEnv;
 use super::formatting::{
-    check_allowed_keys, display_rel_path, fail_result, format_binary_bytes,
-    lexical_resolve_cross_os, ok_result, opt_bool, opt_str, req_str, resolve_access_root,
-    resolve_execution_target_required, validate_tool_path_input,
+    append_recoverable_hint, check_allowed_keys, display_rel_path, fail_result,
+    format_binary_bytes, lexical_resolve_cross_os, ok_result, opt_bool, opt_str, req_str,
+    resolve_access_root, resolve_execution_target_required, validate_tool_path_input,
 };
 
 pub(super) async fn exec_file_transfer(
@@ -109,7 +109,12 @@ pub(super) async fn exec_file_transfer(
         .await
     {
         Ok(o) => o,
-        Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
+        Err(e) => {
+            return (
+                fail_result(append_recoverable_hint("file_transfer", &e)),
+                dst_resolved.target_id.or(src_resolved.target_id),
+            );
+        }
     };
 
     let action = match (delete_source, outcome.created) {

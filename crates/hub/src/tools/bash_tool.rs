@@ -100,6 +100,7 @@ pub(super) async fn exec_bash(
     let started_approx_ms = now_ms();
     let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(15_000));
     let resp = match unwrap_exec_response(
+        "bash",
         env.router
             .exec(
                 &resolved.node_id,

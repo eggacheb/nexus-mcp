@@ -86,6 +86,7 @@ pub(super) async fn exec_job_start(
 
     let started_approx_ms = now_ms();
     let resp = match unwrap_exec_response(
+        "job_start",
         env.router
             .exec(
                 &resolved.node_id,
@@ -237,6 +238,7 @@ pub(super) async fn exec_job_output(
         };
         let tid = resolved.target_id.clone();
         let resp = match unwrap_exec_response(
+            "job_output",
             env.router
                 .exec(
                     &resolved.node_id,
@@ -350,6 +352,7 @@ pub(super) async fn exec_job_output(
     }
 
     let resp = match unwrap_exec_response(
+        "job_output",
         env.router
             .exec(
                 routed_node,
@@ -728,6 +731,7 @@ pub(super) async fn exec_job_kill(
     });
 
     let resp = match unwrap_exec_response(
+        "job_kill",
         env.router
             .exec(routed_node, payload, Duration::from_secs(15))
             .await,

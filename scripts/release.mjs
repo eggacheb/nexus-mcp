@@ -185,22 +185,24 @@ export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion
   }
 }
 
+const MANIFEST_JSON_RELS = [
+  "package.json",
+  path.join("web", "package.json"),
+  path.join("src-tauri", "tauri.conf.json"),
+];
+
+const MANIFEST_CARGO_RELS = [
+  path.join("src-tauri", "Cargo.toml"),
+  path.join("crates", "executor", "Cargo.toml"),
+  path.join("crates", "hub", "Cargo.toml"),
+  path.join("crates", "node", "Cargo.toml"),
+  path.join("crates", "server", "Cargo.toml"),
+  path.join("crates", "tray", "Cargo.toml"),
+];
+
 export function checkManifestVersionSync(root, expectedVersion) {
-  const jsonRels = [
-    "package.json",
-    path.join("web", "package.json"),
-    path.join("src-tauri", "tauri.conf.json"),
-  ];
-  const cargoRels = [
-    path.join("src-tauri", "Cargo.toml"),
-    path.join("crates", "executor", "Cargo.toml"),
-    path.join("crates", "hub", "Cargo.toml"),
-    path.join("crates", "node", "Cargo.toml"),
-    path.join("crates", "server", "Cargo.toml"),
-    path.join("crates", "tray", "Cargo.toml"),
-  ];
   const mismatched = [];
-  for (const rel of jsonRels) {
+  for (const rel of MANIFEST_JSON_RELS) {
     const p = path.join(root, rel);
     if (!existsSync(p)) {
       mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<missing>" });
@@ -213,7 +215,7 @@ export function checkManifestVersionSync(root, expectedVersion) {
       mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<parse_error>" });
     }
   }
-  for (const rel of cargoRels) {
+  for (const rel of MANIFEST_CARGO_RELS) {
     const p = path.join(root, rel);
     if (!existsSync(p)) {
       mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<missing>" });
@@ -233,11 +235,7 @@ export function syncVersion(root, nextVersion) {
   }
 
   // 1. package.json & 2. web/package.json & 4. src-tauri/tauri.conf.json
-  for (const rel of [
-    "package.json",
-    path.join("web", "package.json"),
-    path.join("src-tauri", "tauri.conf.json"),
-  ]) {
+  for (const rel of MANIFEST_JSON_RELS) {
     const jsonPath = path.join(root, rel);
     if (!existsSync(jsonPath)) continue;
     const parsed = JSON.parse(readFileSync(jsonPath, "utf8"));
@@ -246,14 +244,7 @@ export function syncVersion(root, nextVersion) {
   }
 
   // 3. src-tauri/Cargo.toml & 5. crates/{executor,hub,node,server,tray}/Cargo.toml
-  for (const rel of [
-    path.join("src-tauri", "Cargo.toml"),
-    path.join("crates", "executor", "Cargo.toml"),
-    path.join("crates", "hub", "Cargo.toml"),
-    path.join("crates", "node", "Cargo.toml"),
-    path.join("crates", "server", "Cargo.toml"),
-    path.join("crates", "tray", "Cargo.toml"),
-  ]) {
+  for (const rel of MANIFEST_CARGO_RELS) {
     const cargoPath = path.join(root, rel);
     if (!existsSync(cargoPath)) continue;
     const raw = readFileSync(cargoPath, "utf8");
@@ -349,10 +340,13 @@ function runReleaseDryRun({
   isPrerelease,
   publish,
   updateDraft,
+  skipCheck,
+  forceCheck,
 }) {
   const tag = `v${version}`;
   const manifestCheck = checkManifestVersionSync(root, version);
-  const stamp = isCheckStampFresh(root);
+  const stamp = !forceCheck && !targetVersion ? isCheckStampFresh(root) : { fresh: false };
+  const willRunCheck = !skipCheck && !stamp.fresh;
   const builtWinBinariesFresh = hasBuiltArtifacts(root, version);
   const releaseDir = path.join(root, "release");
 
@@ -378,8 +372,8 @@ function runReleaseDryRun({
       `清单版本号尚未同步至 ${version}: ${manifestCheck.mismatched.map((m) => `${m.file}=${m.actual}`).join(", ")}`,
     );
   }
-  if (!stamp.fresh) {
-    warnings.push("当前工作区未命中最新 .git/last-check-ok 印章，正式打包前将触发全量 npm run check");
+  if (willRunCheck) {
+    warnings.push("当前工作区未命中最新 .git/last-check-ok 印章（或指定了新版本号 / --force-check），正式打包前将触发全量 npm run check");
   }
 
   const localArtifacts = specs.map((sp) => {
@@ -475,6 +469,7 @@ function runReleaseDryRun({
         manifestSyncOk: manifestCheck.ok,
         mismatchedManifests: manifestCheck.mismatched,
         checkStamp: stamp,
+        willRunCheck,
         builtWinBinariesFresh,
         localArtifacts: localArtifacts.map(({ mtimeMs: _m, ...rest }) => rest),
         remoteRelease,
@@ -540,6 +535,8 @@ function main() {
       isPrerelease,
       publish,
       updateDraft,
+      skipCheck,
+      forceCheck,
     });
     return;
   }

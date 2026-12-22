@@ -517,3 +517,74 @@ fn ticket04_edit_multi_hunk_atomic_crlf_overlap_and_validation() {
 
     cleanup(&root);
 }
+
+#[test]
+fn edit_multimatch_preview_includes_preceding_context_outer_fn_and_head_tail_sampling() {
+    let root = temp_root("edit-multimatch-headtail");
+    let file = root.join("suite_tests.rs");
+    let mut blocks = Vec::new();
+    for i in 1..=7 {
+        blocks.push(format!(
+            "#[test]\nfn test_case_{i}() {{\n    let setup = {i};\n    let marker = \"case_tag_{i}\";\n\n    assert_eq!(setup, {i});\n    cleanup(&root);\n}}\n"
+        ));
+    }
+    fs::write(&file, blocks.join("\n")).unwrap();
+
+    // 单段模式命中 7 处（> 5）：应展示前 3 处 + 最后 2 处，且每处携带上方非空前置上下文与最近外层函数签名
+    let single_resp = handle_request(&edit_request_line(
+        &root,
+        &file,
+        "    cleanup(&root);",
+        "    cleanup_after(&root);",
+        false,
+    ));
+    assert_eq!(single_resp["ok"], json!(false));
+    let single_err = single_resp["error"].as_str().unwrap();
+    assert!(single_err.contains("匹配到 7 处"), "实际: {single_err}");
+    for expected in [
+        "fn test_case_1()",
+        "case_tag_1",
+        "fn test_case_2()",
+        "case_tag_2",
+        "fn test_case_3()",
+        "case_tag_3",
+        "fn test_case_6()",
+        "case_tag_6",
+        "fn test_case_7()",
+        "case_tag_7",
+    ] {
+        assert!(
+            single_err.contains(expected),
+            "单段多匹配预览应包含头 3 尾 2 的函数签名与非空前置上下文 ({expected}):\n{single_err}"
+        );
+    }
+    assert!(
+        !single_err.contains("case_tag_4") && !single_err.contains("case_tag_5"),
+        "超过 5 处时中间第 4、5 处应被头尾采样折叠:\n{single_err}"
+    );
+
+    // 多段 edits[i] 模式共享同一套头尾采样与前置上下文预览
+    let multi_resp = handle_request(
+        &json!({
+            "id": 2,
+            "op": "edit",
+            "root": root.to_string_lossy(),
+            "path": file.to_string_lossy(),
+            "edits": [
+                { "old_string": "    cleanup(&root);", "new_string": "    cleanup_after(&root);" }
+            ]
+        })
+        .to_string(),
+    );
+    assert_eq!(multi_resp["ok"], json!(false));
+    let multi_err = multi_resp["error"].as_str().unwrap();
+    assert!(
+        multi_err.contains("fn test_case_1()")
+            && multi_err.contains("fn test_case_7()")
+            && multi_err.contains("case_tag_7")
+            && !multi_err.contains("case_tag_4"),
+        "多段 edits 多匹配预览也应包含头 3 尾 2 与外层函数签名:\n{multi_err}"
+    );
+
+    cleanup(&root);
+}

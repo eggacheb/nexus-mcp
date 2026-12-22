@@ -639,3 +639,46 @@ fn read_op_extracts_bitmap_dimensions_in_phase_a_with_budget_and_omits_on_corrup
 
     cleanup(&root);
 }
+
+#[test]
+fn grep_op_supports_context_up_to_50_lines_without_clamping_to_10() {
+    let root = temp_root("grep-context-50");
+    let mut lines = Vec::with_capacity(121);
+    for i in 1..=121 {
+        if i == 61 {
+            lines.push("TARGET_STRUCT_ANCHOR".to_string());
+        } else {
+            lines.push(format!("ctx_line_{i}"));
+        }
+    }
+    fs::write(root.join("big_struct.rs"), lines.join("\n")).unwrap();
+
+    for (req_ctx, expected_total, expected_first, expected_last) in [
+        (25u64, 51usize, 36u64, 86u64),
+        (50u64, 101usize, 11u64, 111u64),
+        (60u64, 101usize, 11u64, 111u64),
+    ] {
+        let resp = handle_request(
+            &json!({
+                "id": req_ctx,
+                "op": "grep",
+                "root": root.to_string_lossy(),
+                "pattern": "TARGET_STRUCT_ANCHOR",
+                "context": req_ctx
+            })
+            .to_string(),
+        );
+        assert_eq!(resp["ok"], json!(true), "context={req_ctx} grep 响应: {resp}");
+        let matches = resp["matches"].as_array().expect("matches 数组");
+        assert_eq!(
+            matches.len(),
+            expected_total,
+            "context={req_ctx} 期望返回 {expected_total} 行，实际: {}",
+            matches.len()
+        );
+        assert_eq!(matches.first().unwrap()["line"], json!(expected_first));
+        assert_eq!(matches.last().unwrap()["line"], json!(expected_last));
+    }
+
+    cleanup(&root);
+}

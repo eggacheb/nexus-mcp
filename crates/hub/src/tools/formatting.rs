@@ -616,7 +616,7 @@ pub(super) fn opt_u64_range(
     }
 }
 
-fn append_recoverable_hint(err: &str) -> String {
+pub(super) fn append_recoverable_hint(tool_name: &str, err: &str) -> String {
     if err.contains("区间重叠") {
         format!(
             "{err}\nHint: Merge overlapping `edits` hunks or adjust `old_string` context so each hunk targets a disjoint byte range."
@@ -629,15 +629,30 @@ fn append_recoverable_hint(err: &str) -> String {
         format!(
             "{err}\nHint: Call `read` on the target lines first, exclude line-number prefixes, or pass `replace_all: true` if replacing multiple occurrences."
         )
-    } else if err.contains("越出沙箱") || err.contains("不在沙箱") || err.contains("超出允许") {
+    } else if err.contains("路径越界")
+        || err.contains("超出根目录")
+        || err.contains("越出沙箱")
+        || err.contains("不在沙箱")
+        || err.contains("超出允许")
+        || err.contains("超出节点授权范围")
+        || err.contains("路径白名单拒绝访问")
+    {
         format!(
             "{err}\nHint: Verify the workspace root or switch targets using `target_bind` (or pass an authorized `target_id`)."
         )
-    } else if (err.contains("后台任务") || err.contains("job")) && err.contains("不存在") {
+    } else if matches!(tool_name, "job_output" | "job_kill")
+        && (err.contains("后台任务") || err.contains("job"))
+        && err.contains("不存在")
+    {
         format!(
             "{err}\nHint: Call `job_output` without `job_id` to inspect active and recent job IDs."
         )
-    } else if (err.contains("文件") || err.contains("路径") || err.contains("目录")) && err.contains("不存在") {
+    } else if (err.contains("文件")
+        || err.contains("路径")
+        || err.contains("目录")
+        || err.contains("搜索起点"))
+        && err.contains("不存在")
+    {
         format!(
             "{err}\nHint: Use `glob` to locate the exact path inside the workspace before reading or editing."
         )
@@ -646,8 +661,8 @@ fn append_recoverable_hint(err: &str) -> String {
     }
 }
 
-pub(super) fn unwrap_exec_response(res: Result<Value, String>) -> Result<Value, String> {
-    let val = res.map_err(|e| append_recoverable_hint(&e))?;
+pub(super) fn unwrap_exec_response(tool_name: &str, res: Result<Value, String>) -> Result<Value, String> {
+    let val = res.map_err(|e| append_recoverable_hint(tool_name, &e))?;
     if val.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(val)
     } else {
@@ -655,6 +670,6 @@ pub(super) fn unwrap_exec_response(res: Result<Value, String>) -> Result<Value, 
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("执行器返回未知错误");
-        Err(append_recoverable_hint(raw_err))
+        Err(append_recoverable_hint(tool_name, raw_err))
     }
 }

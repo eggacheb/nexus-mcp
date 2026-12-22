@@ -401,7 +401,7 @@ impl SessionRegistry {
 
             if !pinned
                 && !has_meaningful_identity(&meta, &target_id, tool_call_count)
-                && (rec.status == "ended" || now.saturating_sub(last_seen) > 10_000)
+                && (rec.status == "ended" || now.saturating_sub(created_at) > 10_000)
             {
                 continue;
             }
@@ -438,7 +438,7 @@ impl SessionRegistry {
         for (sid, act) in &guard.active {
             if !act.pinned
                 && !has_meaningful_identity(&act.meta, &act.target_id, act.tool_call_count)
-                && now.saturating_sub(act.last_seen) > 10_000
+                && now.saturating_sub(act.created_at) > 10_000
             {
                 continue;
             }

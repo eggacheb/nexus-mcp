@@ -54,6 +54,7 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     };
 
     let resp = match unwrap_exec_response(
+        "read",
         env.router
             .exec(
                 &resolved.node_id,
@@ -304,6 +305,7 @@ pub(super) async fn exec_write(env: &BuiltinToolsEnv<'_>, args: &Map<String, Val
     };
 
     let resp = match unwrap_exec_response(
+        "write",
         env.router
             .exec(
                 &resolved.node_id,
@@ -457,6 +459,7 @@ pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     };
 
     let resp = match unwrap_exec_response(
+        "edit",
         env.router
             .exec(&resolved.node_id, exec_req, Duration::from_secs(60))
             .await,

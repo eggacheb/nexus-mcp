@@ -511,15 +511,34 @@ mod tests {
             "10 秒宽限窗口内应可见刚建立的会话"
         );
 
-        // 超过 10 秒仍为 0 次调用且无任何身份元数据的 Gemini 活跃连接应自动从面板会话列表隐藏
+        // 模拟空握手探针在建连 12 秒后继续发 ping / tools/list 刷新 last_seen（仍为 0 次工具调用且无身份）
+        {
+            let mut guard = reg.lock_inner();
+            if let Some(act) = guard.active.get_mut(&gemini_probe) {
+                act.last_seen = base_now + 12_000;
+            }
+            if let Some(rec) = guard.persisted.get_mut(&gemini_probe) {
+                rec.last_seen = base_now + 12_000;
+            }
+        }
+
+        // 超过建连 10 秒仍为 0 次调用且无任何身份元数据的 Gemini 活跃会话（即使心跳刷新了 last_seen）应从面板会话列表隐藏
         let after_grace = reg.list_sessions_at(base_now + 15_000);
         assert!(
             !after_grace.iter().any(|s| s.session_id == gemini_probe),
-            "超过 10 秒仍无任何调用与身份的 Gemini 空探针不得继续暴露为无标题活跃会话"
+            "超过建连 10 秒仍无任何调用与身份的 Gemini 空探针即使刷新 last_seen 也不得暴露"
         );
         assert!(
             after_grace.iter().any(|s| s.session_id == gemini_real),
             "已发生真实工具调用的 Gemini 会话必须保留"
+        );
+
+        // 一旦后续发起真实工具调用，立即恢复可见
+        reg.increment_tool_calls(&gemini_probe);
+        let after_first_call = reg.list_sessions_at(base_now + 16_000);
+        assert!(
+            after_first_call.iter().any(|s| s.session_id == gemini_probe),
+            "空连接发起首次真实工具调用后应立即恢复可见"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

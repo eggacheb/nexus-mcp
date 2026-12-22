@@ -600,7 +600,17 @@ test("release.mjs --dry-run 与 deploy-local.mjs --dry-run 零副作用只读预
     wslRepo: "/mnt/d/repo",
     targetDir: "/tmp/t",
   });
-  assert.match(wslScript, /GLIBC_/);
+  assert.match(wslScript, /GLIBC_2\.39/);
+  const readmeText = readFileSync(path.join(root, "README.md"), "utf8");
+  assert.match(readmeText, /glibc\s*>=\s*2\.39/i, "README.md 应与 release notes / WSL 打包守卫一致声明 glibc >= 2.39");
+
+  // 校验 NOTICE 中列出的所有本地源码相对路径均真实存在（防模块拆目录后路径漂移）
+  const noticeText = readFileSync(path.join(root, "NOTICE"), "utf8");
+  const noticePaths = [...noticeText.matchAll(/^-\s+(crates\/[^\s(]+)/gm)].map((m) => m[1]);
+  assert.ok(noticePaths.length >= 4, "NOTICE 应列出至少 4 条 crates/ 派生路径");
+  for (const rel of noticePaths) {
+    assert.equal(existsSync(path.join(root, rel)), true, `NOTICE 引用的路径不存在: ${rel}`);
+  }
 
   // 2) release.mjs --dry-run：不改写任何清单或 SHA256SUMS.txt，不调用 gh release create/upload/edit，且检出跨平台 Draft 产物滞后警告
   const tmpRel = mkdtempSync(path.join(os.tmpdir(), "nexus-release-dryrun-"));
@@ -627,6 +637,12 @@ test("release.mjs --dry-run 与 deploy-local.mjs --dry-run 零副作用只读预
     );
     execFileSync("git", ["add", "."], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
+    const tmpHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: tmpRel,
+      env: cleanGitEnv,
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(path.join(tmpRel, ".git", "last-check-ok"), `${tmpHead}\n`, "utf8");
 
     const relDir = path.join(tmpRel, "release");
     mkdirSync(relDir, { recursive: true });
@@ -677,7 +693,31 @@ test("release.mjs --dry-run 与 deploy-local.mjs --dry-run 零副作用只读预
     );
     const report = JSON.parse(out.trim());
     assert.equal(report.dryRun, true);
+    assert.equal(
+      report.checkStamp?.fresh,
+      false,
+      "传入新 targetVersion 时 syncVersion 会改写清单，即使当前干净 HEAD 有印章也不得在 --dry-run 误报 checkStamp.fresh=true",
+    );
+    assert.equal(report.willRunCheck, true, "传入新 targetVersion 且未传 --skip-check 时 willRunCheck 应为 true");
     assert.equal(report.manifestSyncOk, false, "预演指定新版本号或缺失清单时应报告清单尚未同步");
+
+    const skipCheckOut = execFileSync(
+      process.execPath,
+      [path.join(root, "scripts", "release.mjs"), "--force-check", "--skip-check", "--dry-run"],
+      {
+        cwd: tmpRel,
+        env: { ...process.env, NEXUS_RELEASE_ROOT: tmpRel, NEXUS_GH_STUB: stubPath },
+        encoding: "utf8",
+        stdio: "pipe",
+      },
+    );
+    const skipReport = JSON.parse(skipCheckOut.trim());
+    assert.equal(skipReport.willRunCheck, false, "--skip-check 时 willRunCheck 必须为 false");
+    assert.equal(
+      skipReport.warnings.some((w) => w.includes("触发全量 npm run check")),
+      false,
+      "--skip-check 时不得误告警将触发全量 npm run check",
+    );
     assert.ok(
       report.mismatchedManifests.some((m) => m.actual === "<missing>"),
       "缺失 Cargo.toml / tauri.conf.json 时不得静默跳过，应标记为 <missing>",

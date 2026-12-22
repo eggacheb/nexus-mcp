@@ -103,10 +103,46 @@ pub(super) fn assert_denied(command: &str, needle: &str) {
         message.contains(needle),
         "拒绝话术缺少「{needle}」: {message}"
     );
+    let reason_pos = message
+        .find("命中规则:")
+        .or_else(|| message.find("原因:"))
+        .unwrap_or_else(|| panic!("拒绝话术缺少前置原因或命中规则: {message}"));
+    let echo_pos = message
+        .find("命令摘要")
+        .unwrap_or_else(|| panic!("拒绝话术缺少命令摘要行: {message}"));
     assert!(
-        message.contains(command),
-        "拒绝话术应包含被拦命令原文: {message}"
+        reason_pos < echo_pos && !message[echo_pos..].contains('\n'),
+        "拒绝话术必须将原因前置且命令摘要保持单行: {message}"
     );
+
+    let line_count = command.lines().count().max(1);
+    let redacted = crate::redact::redact_command(command);
+    let single_line = if line_count > 1 || redacted.contains(['\r', '\n']) {
+        redacted
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ↵ ")
+    } else {
+        redacted
+    };
+    let mut chars = single_line.chars();
+    let mut expected_excerpt: String = chars.by_ref().take(200).collect();
+    let is_truncated = chars.next().is_some();
+    if is_truncated {
+        expected_excerpt.push_str("...");
+    }
+    assert!(
+        message[echo_pos..].contains(&expected_excerpt),
+        "拒绝话术命令摘要与 200 字符脱敏单行预期不一致，期望包含「{expected_excerpt}」，实际: {message}"
+    );
+    if line_count > 1 {
+        assert!(
+            message[echo_pos..].contains(&format!("共 {line_count} 行")),
+            "多行拒绝话术应标注总行数 {line_count}: {message}"
+        );
+    }
 }
 
 pub(super) fn assert_asked(command: &str, shell: &str, needle: &str) {

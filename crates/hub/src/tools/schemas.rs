@@ -1,3 +1,4 @@
+pub(super) use nexus_executor::MAX_GREP_CONTEXT;
 use serde_json::{Value, json};
 
 use crate::config::{AppConfig, ToolAnnotationMode, configured_shell_label, host_os_label};
@@ -7,7 +8,6 @@ pub(super) const DEFAULT_READ_DIR_LIMIT: u64 = 200;
 pub(super) const MAX_READ_LIMIT: u64 = 2_000;
 pub(super) const MIN_BASH_TIMEOUT_MS: u64 = 1_000;
 pub(super) const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
-pub(super) const MAX_GREP_CONTEXT: u64 = 10;
 pub(super) const DEFAULT_SEARCH_LIMIT: u64 = 100;
 pub(super) const MAX_SEARCH_LIMIT: u64 = 1_000;
 pub(super) const MAX_JOB_WAIT_MS: u64 = 75_000;
@@ -47,13 +47,57 @@ fn tool_annotations(
 pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
     let shell_label = configured_shell_label(&config.shell);
     let os_label = host_os_label();
-    let env_suffix = format!(
-        "（沙箱根：{}｜系统：{os_label}｜Shell：{shell_label}）",
-        config.root
-    );
-    let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
     let targets_non_empty = !config.targets.is_empty();
+    let named_rel_rule = "传入命名 target_id 时按该工作目标自身沙箱根解析相对路径，勿重复拼接目标目录名";
+    let env_suffix = if targets_non_empty {
+        format!(
+            "（默认工作区沙箱根：{}；{named_rel_rule}｜系统：{os_label}｜Shell：{shell_label}）",
+            config.root
+        )
+    } else {
+        format!(
+            "（沙箱根：{}｜系统：{os_label}｜Shell：{shell_label}）",
+            config.root
+        )
+    };
+    let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
     let allow_default_target = config.require_target_binding != Some(true);
+    let read_path_desc = if targets_non_empty {
+        format!("文件或目录路径，可传相对沙箱根路径或已授权绝对路径（{named_rel_rule}；列沙箱根传 \".\"）")
+    } else {
+        "文件或目录路径，可传相对沙箱根路径或已授权绝对路径（列沙箱根传 \".\"）".to_string()
+    };
+    let file_path_desc = if targets_non_empty {
+        format!("文件路径，可传相对沙箱根路径或已授权绝对路径（{named_rel_rule}）")
+    } else {
+        "文件路径，可传相对沙箱根路径或已授权绝对路径".to_string()
+    };
+    let cwd_desc = if targets_non_empty {
+        format!("执行目录（省略则使用所选工作目标沙箱根；{named_rel_rule}）")
+    } else {
+        "执行目录（省略则使用当前沙箱根）".to_string()
+    };
+    let glob_path_desc = if targets_non_empty {
+        format!("搜索起点目录（省略则使用所选工作目标沙箱根；{named_rel_rule}）")
+    } else {
+        "搜索起点目录（省略则使用当前沙箱根）".to_string()
+    };
+    let grep_path_desc = if targets_non_empty {
+        format!("搜索起点目录或单文件（省略则使用所选工作目标沙箱根；{named_rel_rule}）")
+    } else {
+        "搜索起点目录或单文件（省略则使用当前沙箱根）".to_string()
+    };
+    let (ft_src_path_desc, ft_dst_path_desc) = if targets_non_empty {
+        (
+            "源文件路径（相对 src_target_id 工作目标自身沙箱根或已授权绝对路径，勿重复拼接目标目录名）",
+            "目标文件路径（相对 dst_target_id 工作目标自身沙箱根或已授权绝对路径，勿重复拼接目标目录名，自动创建缺失父目录）",
+        )
+    } else {
+        (
+            "源文件路径（相对 src_target_id 沙箱根或已授权绝对路径）",
+            "目标文件路径（相对 dst_target_id 沙箱根或已授权绝对路径，自动创建缺失父目录）",
+        )
+    };
     let ann_mode = config.tool_annotation_mode;
     let ro_for = |base_read_only: bool, balanced_read_only: bool| -> bool {
         match ann_mode {
@@ -126,7 +170,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "文件或目录路径，可传相对沙箱根路径或已授权绝对路径（列沙箱根传 \".\"）"
+                        "description": read_path_desc
                     },
                     "offset": {
                         "type": "integer",
@@ -156,7 +200,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "文件路径，可传相对沙箱根路径或已授权绝对路径"
+                        "description": file_path_desc
                     },
                     "content": {
                         "type": "string",
@@ -178,7 +222,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "文件路径，可传相对沙箱根路径或已授权绝对路径"
+                        "description": file_path_desc
                     },
                     "old_string": {
                         "type": "string",
@@ -238,7 +282,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "执行目录（省略则默认沙箱根）"
+                        "description": cwd_desc
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -273,7 +317,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "path": {
                         "type": "string",
-                        "description": "搜索起点目录（省略则默认沙箱根）"
+                        "description": glob_path_desc
                     },
                     "hidden": {
                         "type": "boolean",
@@ -307,7 +351,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "path": {
                         "type": "string",
-                        "description": "搜索起点目录或单文件（省略则默认沙箱根）"
+                        "description": grep_path_desc
                     },
                     "glob": {
                         "type": "string",
@@ -366,7 +410,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "执行目录（省略则默认沙箱根）"
+                        "description": cwd_desc
                     },
                     "target_id": routed_target_id_prop
                 }
@@ -490,11 +534,11 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                 "properties": {
                     "src_path": {
                         "type": "string",
-                        "description": "源文件路径（相对 src_target_id 沙箱根或已授权绝对路径）"
+                        "description": ft_src_path_desc
                     },
                     "dst_path": {
                         "type": "string",
-                        "description": "目标文件路径（相对 dst_target_id 沙箱根或已授权绝对路径，自动创建缺失父目录）"
+                        "description": ft_dst_path_desc
                     },
                     "src_target_id": {
                         "type": "string",

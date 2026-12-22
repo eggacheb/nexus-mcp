@@ -39,6 +39,7 @@ pub use command_policy::{
     evaluate_for_platform as evaluate_command_for_platform,
     evaluate_for_platform_with_scripts as evaluate_command_for_platform_with_scripts,
 };
+pub use grep_search::MAX_GREP_CONTEXT;
 pub use jobs::{
     ExecutorInstanceLease, kill_all_running_jobs, kill_running_jobs_matching_scopes,
     running_job_session_ids, seed_job_sequence,

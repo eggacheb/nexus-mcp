@@ -514,48 +514,86 @@ pub fn gate_with_scripts(
 
 // ── 话术 ─────────────────────────────────────────────────────────────────────
 
+const GATE_COMMAND_ECHO_MAX_CHARS: usize = 200;
+
+fn format_gate_command_echo(command: &str) -> String {
+    let line_count = command.lines().count().max(1);
+    let safe_full = crate::redact::redact_command(command);
+    let single_line = if line_count > 1 || safe_full.contains(['\r', '\n']) {
+        safe_full
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ↵ ")
+    } else {
+        safe_full
+    };
+    let mut chars = single_line.chars();
+    let mut excerpt: String = chars.by_ref().take(GATE_COMMAND_ECHO_MAX_CHARS).collect();
+    let truncated = chars.next().is_some();
+    if truncated {
+        excerpt.push_str("...");
+    }
+    match (line_count > 1, truncated) {
+        (true, true) => format!(
+            "命令摘要（共 {line_count} 行，前 {GATE_COMMAND_ECHO_MAX_CHARS} 字符）: {excerpt}"
+        ),
+        (true, false) => format!("命令摘要（共 {line_count} 行）: {excerpt}"),
+        (false, true) => {
+            format!("命令摘要（前 {GATE_COMMAND_ECHO_MAX_CHARS} 字符）: {excerpt}")
+        }
+        (false, false) => format!("命令摘要: {excerpt}"),
+    }
+}
+
 fn fail_closed_message(command: &str, reason: &str) -> String {
-    let safe_cmd = crate::redact::redact_command(command);
+    let cmd_echo = format_gate_command_echo(command);
     let safe_reason = crate::redact::redact_command(reason);
     format!(
-        "命令被命令策略拒绝: {safe_cmd}\n\
+        "命令被命令策略拒绝\n\
          原因: 命令无法解析（{safe_reason}）。闸门按 fail-closed 原则拒绝执行无法判定的命令。\n\
-         替代方案: 请改写为直白命令——检查引号、括号与反引号是否配对，避免复杂引号嵌套、未知包装开关或动态变量拼接命令名。"
+         替代方案: 请改写为直白命令——检查引号、括号与反引号是否配对，避免复杂引号嵌套、未知包装开关或动态变量拼接命令名。\n\
+         {cmd_echo}"
     )
 }
 
 fn danger_message(command: &str, rule: &str, why: &str, alternative: &str) -> String {
-    let safe_cmd = crate::redact::redact_command(command);
+    let cmd_echo = format_gate_command_echo(command);
     format!(
-        "命令被命令策略拦截: {safe_cmd}\n\
+        "命令被命令策略拦截\n\
          命中规则: {rule}（内置危险命令硬拦截，不依赖用户配置）\n\
          原因: {why}\n\
-         替代方案: {alternative}"
+         替代方案: {alternative}\n\
+         {cmd_echo}"
     )
 }
 
 fn ask_unapproved_message(command: &str, rule: &str, reason: &str) -> String {
-    let safe_cmd = crate::redact::redact_command(command);
+    let cmd_echo = format_gate_command_echo(command);
     let safe_reason = crate::redact::redact_command(reason);
     format!(
-        "命令需客户端授权确认但未获批准: {safe_cmd}\n\
+        "命令需客户端授权确认但未获批准\n\
          命中规则: {rule}\n\
          原因: {safe_reason}\n\
-         提示: 请通过 Nexus MCP 桌面端审批小窗确认放行，或改用非破坏性替代方案。"
+         替代方案: 请通过 Nexus MCP 桌面端审批小窗确认放行，或改用非破坏性替代方案。\n\
+         {cmd_echo}"
     )
 }
 
 fn deny_message(command: &str, pattern: &str) -> String {
-    let safe_cmd = crate::redact::redact_command(command);
+    let cmd_echo = format_gate_command_echo(command);
     format!(
-        "命令被命令策略拦截: {safe_cmd}\n\
+        "命令被命令策略拦截\n\
          命中规则: 黑名单模式 \"{pattern}\"（config.json 的 commandPolicy.deny）\n\
-         替代方案: 如认为该命令应当放行，请让用户在系统设置中从 commandPolicy.deny 移除该模式。"
+         原因: 命令命中用户配置的黑名单规则。\n\
+         替代方案: 如认为该命令应当放行，请让用户在系统设置中从 commandPolicy.deny 移除该模式。\n\
+         {cmd_echo}"
     )
 }
 
 fn unmatched_message(command: &str, target: &str, allow: &[String]) -> String {
-    let safe_cmd = crate::redact::redact_command(command);
+    let cmd_echo = format_gate_command_echo(command);
     let safe_target = crate::redact::redact_command(target);
     let shown = allow.len().min(MAX_ALLOW_PATTERNS_SHOWN);
     let listed = allow[..shown].join("、");
@@ -566,10 +604,12 @@ fn unmatched_message(command: &str, target: &str, allow: &[String]) -> String {
     };
     let first_word = safe_target.split(' ').next().unwrap_or(&safe_target);
     format!(
-        "命令被命令策略拦截: {safe_cmd}\n\
+        "命令被命令策略拦截\n\
+         命中规则: 白名单未命中（onUnmatched=deny）\n\
          原因: 子命令 \"{safe_target}\" 未命中白名单（config.json 的 commandPolicy.allow），按 onUnmatched=deny 拒绝。\n\
          可用白名单前缀: {listed}{more}\n\
-         替代方案: 请让用户在 commandPolicy.allow 里加入对应前缀（例如 \"{first_word} *\"），或把 onUnmatched 改为 \"allow\"。"
+         替代方案: 请让用户在 commandPolicy.allow 里加入对应前缀（例如 \"{first_word} *\"），或把 onUnmatched 改为 \"allow\"。\n\
+         {cmd_echo}"
     )
 }
 
@@ -651,6 +691,96 @@ mod ticket05_gate_tests {
                 );
             }
             other => panic!("未知短开关必须 fail-closed 拒绝，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gate_messages_frontload_reason_and_truncate_multiline_command_echo_with_line_count() {
+        let mut body_lines = Vec::with_capacity(120);
+        body_lines.push("TOKEN=\"heredoc secret 999\" sk-proj-1234567890abcdefghij".to_string());
+        for i in 2..=119 {
+            body_lines.push(format!("print('heredoc payload line {i:03} padding text')"));
+        }
+        body_lines.push("HEREDOC_TAIL_LINE_120".to_string());
+        let body = body_lines.join("\n");
+
+        // 1) fail-closed（未闭合 heredoc，共 121 行）
+        let unclosed_cmd = format!("cat << 'EOF'\n{body}");
+        let Decision::Deny(fail_closed_msg) =
+            evaluate(&CommandPolicySpec::default(), &unclosed_cmd, "git-bash")
+        else {
+            panic!("未闭合长 heredoc 应 fail-closed 拒绝");
+        };
+
+        // 2) 内置危险表硬拦截
+        let danger_cmd = format!("format c: && cat << 'EOF'\n{body}\nEOF");
+        let Decision::Deny(danger_msg) =
+            evaluate(&CommandPolicySpec::default(), &danger_cmd, "git-bash")
+        else {
+            panic!("format c: 应命中内置危险表");
+        };
+
+        // 3) 待审未获批（gate approved_by_user=false）
+        let ask_cmd = format!("sh << 'EOF'\n{body}\nEOF");
+        let ask_resp = gate(None, &ask_cmd, "git-bash", Some(1), false).expect("sh << 'EOF' 应待审拦截");
+        let ask_msg = ask_resp["error"].as_str().unwrap().to_string();
+
+        // 4) 黑名单拦截
+        let mut deny_spec = CommandPolicySpec::default();
+        deny_spec.deny.push("python3 *".to_string());
+        let py_cmd = format!("python3 - << 'EOF'\n{body}\nEOF");
+        let Decision::Deny(blacklist_msg) = evaluate(&deny_spec, &py_cmd, "git-bash") else {
+            panic!("python3 应命中黑名单");
+        };
+
+        // 5) 白名单未命中拦截
+        let mut allow_spec = CommandPolicySpec::default();
+        allow_spec.allow.push("git *".to_string());
+        let Decision::Deny(unmatched_msg) = evaluate(&allow_spec, &py_cmd, "git-bash") else {
+            panic!("python3 应因未命中白名单被拦");
+        };
+
+        for (label, msg, expected_lines) in [
+            ("fail_closed", &fail_closed_msg, 121usize),
+            ("danger", &danger_msg, 122usize),
+            ("ask_unapproved", &ask_msg, 122usize),
+            ("blacklist", &blacklist_msg, 122usize),
+            ("unmatched", &unmatched_msg, 122usize),
+        ] {
+            let reason_or_rule_pos = msg
+                .find("命中规则:")
+                .or_else(|| msg.find("原因:"))
+                .unwrap_or_else(|| panic!("{label} 缺少原因或命中规则:\n{msg}"));
+            let alt_pos = msg
+                .find("替代方案:")
+                .unwrap_or_else(|| panic!("{label} 缺少替代方案:\n{msg}"));
+            let echo_pos = msg
+                .find("命令摘要")
+                .unwrap_or_else(|| panic!("{label} 缺少单行命令摘要字段:\n{msg}"));
+
+            assert!(
+                reason_or_rule_pos < echo_pos && alt_pos < echo_pos,
+                "{label} 必须把原因/命中规则与替代方案置于命令回显之前:\n{msg}"
+            );
+            assert!(
+                msg.contains(&format!("共 {expected_lines} 行")),
+                "{label} 多行脚本摘要应标注总行数 {expected_lines}:\n{msg}"
+            );
+            assert!(
+                !msg.contains("HEREDOC_TAIL_LINE_120") && msg.len() < 1_000,
+                "{label} 长 heredoc 回显应单行截断，不得原样刷屏 (len={}):\n{msg}",
+                msg.len()
+            );
+            assert!(
+                !msg.contains("heredoc secret 999")
+                    && !msg.contains("sk-proj-1234567890abcdefghij"),
+                "{label} 命令摘要必须先完整脱敏再截断:\n{msg}"
+            );
+            // 命令摘要所在行本身必须是单行（其后不再有换行）
+            assert!(
+                !msg[echo_pos..].contains('\n'),
+                "{label} 命令摘要必须是单行:\n{msg}"
+            );
         }
     }
 }

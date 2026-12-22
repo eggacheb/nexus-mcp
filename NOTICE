@@ -14,6 +14,6 @@ Copied or adapted portions (see file headers for details):
   apps/bridge/src/oauth.ts at commit c8c18a7 of the Nexus bridge)
 - crates/executor/src/head_tail_buffer.rs  (from codex-rs/utils/head-tail-buffer)
 - crates/executor/src/string.rs            (take_bytes_at_char_boundary from codex-rs/utils/string)
-- crates/executor/src/command_policy.rs    (wildcard_match from opencode util/wildcard.ts;
+- crates/executor/src/command_policy/      (wildcard_match from opencode util/wildcard.ts;
   executable_lookup_key shape, rm/cmd/PowerShell deletion rules from codex-rs/shell-command
   command_safety; format/diskpart/reg-delete rules written for this project)

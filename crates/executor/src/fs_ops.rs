@@ -41,8 +41,12 @@ const EDIT_MISS_HINT_MAX_BYTES: usize = 1_048_576;
 const EDIT_SNIPPET_CONTEXT_LINES: u64 = 2;
 /// edit 成功片段单行最大字符数（按 UTF-8 字符边界截断防刷屏）
 const EDIT_SNIPPET_MAX_LINE_CHARS: usize = 200;
-/// edit 多匹配失败时附带预览的最多处数与单行最大字符数
+/// edit 多匹配失败时附带预览的最多处数（超限时取前 3 处 + 最后 2 处头尾采样）与单行最大字符数
 const EDIT_MULTIMATCH_PREVIEW_LIMIT: usize = 5;
+const EDIT_MULTIMATCH_HEAD_COUNT: usize = 3;
+const EDIT_MULTIMATCH_TAIL_COUNT: usize = 2;
+const EDIT_MULTIMATCH_PRE_CONTEXT_LINES: usize = 2;
+const EDIT_MULTIMATCH_OUTER_SCAN_LIMIT: usize = 240;
 const EDIT_MULTIMATCH_PREVIEW_CHARS: usize = 120;
 
 /// read 请求体。path 由协议层解析成根目录内的绝对路径，root 是沙箱根；
@@ -520,13 +524,200 @@ fn truncate_line_chars(line: &str, max_chars: usize) -> String {
     }
 }
 
-/// 提取 `source` 中字节偏移 `offset` 所在整行（不含行尾 `\r`/`\n`）。
-fn line_slice_at(source: &str, offset: usize) -> &str {
-    let start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let end = source[offset..]
-        .find('\n')
-        .map_or(source.len(), |i| offset + i);
-    source[start..end].trim_end_matches('\r')
+fn leading_indent_cols(line: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4,
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn strip_visibility_and_qualifiers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub(")
+            && let Some(close_idx) = rest.find(')')
+        {
+            s = &rest[close_idx + 1..];
+            continue;
+        }
+        let mut stripped_any = false;
+        for kw in [
+            "pub ",
+            "export ",
+            "default ",
+            "async ",
+            "unsafe ",
+            "const ",
+            "static ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(kw) {
+                s = rest;
+                stripped_any = true;
+                break;
+            }
+        }
+        if stripped_any {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("extern ") {
+            let after_ext = rest.trim_start();
+            if let Some(q_rest) = after_ext.strip_prefix('"')
+                && let Some(end_q) = q_rest.find('"')
+            {
+                s = &q_rest[end_q + 1..];
+                continue;
+            }
+            s = after_ext;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn looks_like_outer_signature(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+    {
+        return false;
+    }
+    let core = strip_visibility_and_qualifiers(trimmed);
+    [
+        "fn ",
+        "impl ",
+        "impl<",
+        "mod ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "function ",
+        "function*",
+        "class ",
+        "def ",
+        "func ",
+        "describe(",
+        "it(",
+        "test(",
+    ]
+    .iter()
+    .any(|prefix| core.starts_with(prefix))
+}
+
+fn format_single_match_preview_block(lines: &[&str], match_line_no: u64) -> String {
+    let idx = (match_line_no.saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
+    let match_line = lines.get(idx).copied().unwrap_or("");
+    let match_indent = leading_indent_cols(match_line);
+
+    let mut pre_ctx: Vec<(usize, &str)> = Vec::with_capacity(EDIT_MULTIMATCH_PRE_CONTEXT_LINES);
+    let mut cursor = idx;
+    while cursor > 0 && pre_ctx.len() < EDIT_MULTIMATCH_PRE_CONTEXT_LINES {
+        cursor -= 1;
+        if !lines[cursor].trim().is_empty() {
+            pre_ctx.push((cursor + 1, lines[cursor]));
+        }
+    }
+    pre_ctx.reverse();
+
+    let min_scan = idx.saturating_sub(EDIT_MULTIMATCH_OUTER_SCAN_LIMIT);
+    let mut outer_sig: Option<(usize, &str)> = None;
+    for scan in (min_scan..idx).rev() {
+        let cand = lines[scan];
+        let trimmed = cand.trim();
+        if !looks_like_outer_signature(trimmed) {
+            continue;
+        }
+        let cand_indent = leading_indent_cols(cand);
+        if (match_indent > 0 && cand_indent < match_indent)
+            || (match_indent == 0 && cand_indent == 0)
+        {
+            outer_sig = Some((scan + 1, trimmed));
+            break;
+        }
+    }
+
+    let mut block_lines: Vec<String> = Vec::with_capacity(4);
+    if let Some((sig_no, sig_text)) = outer_sig
+        && !pre_ctx.iter().any(|(ln, _)| *ln == sig_no)
+    {
+        let sig_preview = truncate_line_chars(sig_text, EDIT_MULTIMATCH_PREVIEW_CHARS);
+        block_lines.push(format!("  [第 {match_line_no} 行 · 外层 {sig_no}: {sig_preview}]"));
+    }
+    for (ctx_no, ctx_line) in pre_ctx {
+        let ctx_preview = truncate_line_chars(ctx_line, EDIT_MULTIMATCH_PREVIEW_CHARS);
+        block_lines.push(format!("    {ctx_no}| {ctx_preview}"));
+    }
+    let match_preview = truncate_line_chars(match_line, EDIT_MULTIMATCH_PREVIEW_CHARS);
+    block_lines.push(format!("  > {match_line_no}: {match_preview}"));
+    block_lines.join("\n")
+}
+
+/// 生成单段与多段 `edit` 共用的多匹配行号摘要与「前置非空上下文 + 外层签名 + 头3尾2采样」预览段。
+fn build_multimatch_preview_report(source: &str, matches: &[Match]) -> (String, String) {
+    let total = matches.len();
+    let line_summary = if total <= 10 {
+        let shown: Vec<String> = matches
+            .iter()
+            .map(|m| line_number_at(source, m.start).to_string())
+            .collect();
+        format!("第 {} 行", shown.join("、"))
+    } else {
+        let head: Vec<String> = matches[..8]
+            .iter()
+            .map(|m| line_number_at(source, m.start).to_string())
+            .collect();
+        let tail: Vec<String> = matches[total - 2..]
+            .iter()
+            .map(|m| line_number_at(source, m.start).to_string())
+            .collect();
+        format!("第 {} … {} 行", head.join("、"), tail.join("、"))
+    };
+
+    let lines: Vec<&str> = source
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+
+    let preview_section = if total <= EDIT_MULTIMATCH_PREVIEW_LIMIT {
+        let blocks: Vec<String> = matches
+            .iter()
+            .map(|m| {
+                let ln = line_number_at(source, m.start);
+                format_single_match_preview_block(&lines, ln)
+            })
+            .collect();
+        format!(
+            "全部 {total} 处匹配行及前置上下文预览：\n{}",
+            blocks.join("\n")
+        )
+    } else {
+        let mut blocks: Vec<String> =
+            Vec::with_capacity(EDIT_MULTIMATCH_PREVIEW_LIMIT + 1);
+        for m in &matches[..EDIT_MULTIMATCH_HEAD_COUNT] {
+            let ln = line_number_at(source, m.start);
+            blocks.push(format_single_match_preview_block(&lines, ln));
+        }
+        blocks.push(format!(
+            "  ...（中间省略 {} 处匹配）...",
+            total - EDIT_MULTIMATCH_PREVIEW_LIMIT
+        ));
+        for m in &matches[total - EDIT_MULTIMATCH_TAIL_COUNT..] {
+            let ln = line_number_at(source, m.start);
+            blocks.push(format_single_match_preview_block(&lines, ln));
+        }
+        format!(
+            "匹配行及前置上下文预览（共 {total} 处，展示前 {EDIT_MULTIMATCH_HEAD_COUNT} 处 + 最后 {EDIT_MULTIMATCH_TAIL_COUNT} 处）：\n{}",
+            blocks.join("\n")
+        )
+    };
+
+    (line_summary, preview_section)
 }
 
 /// 渲染单处 `edit` 改动区间及前后各 2 行的带新行号紧凑片段（与 `read` 行号风格一致）。
@@ -635,29 +826,11 @@ fn run_edit_single(
         return error_response(id, message);
     }
     if replacements > 1 && !replace_all {
-        let shown: Vec<String> = matches
-            .iter()
-            .take(10)
-            .map(|m| line_number_at(source, m.start).to_string())
-            .collect();
-        let suffix = if replacements > 10 { " 等" } else { "" };
-        let previews: Vec<String> = matches
-            .iter()
-            .take(EDIT_MULTIMATCH_PREVIEW_LIMIT)
-            .map(|m| {
-                let line_no = line_number_at(source, m.start);
-                let preview =
-                    truncate_line_chars(line_slice_at(source, m.start), EDIT_MULTIMATCH_PREVIEW_CHARS);
-                format!("  {line_no}: {preview}")
-            })
-            .collect();
+        let (line_summary, preview_section) = build_multimatch_preview_report(source, &matches);
         return error_response(
             id,
             format!(
-                "old_string 匹配到 {replacements} 处（第 {} 行{suffix}），要求唯一。请补充上下文让它只匹配一处，或把 replace_all 设为 true 替换全部。\n\n前 {} 处匹配行预览：\n{}",
-                shown.join("、"),
-                previews.len(),
-                previews.join("\n")
+                "old_string 匹配到 {replacements} 处（{line_summary}），要求唯一。请补充上下文让它只匹配一处，或把 replace_all 设为 true 替换全部。\n\n{preview_section}"
             ),
         );
     }
@@ -806,32 +979,12 @@ fn run_edit_multi(request: &EditRequest, edits: &[EditHunk]) -> Value {
             return error_response(id, message);
         }
         if matches.len() > 1 && !hunk.replace_all {
-            let shown: Vec<String> = matches
-                .iter()
-                .take(10)
-                .map(|m| line_number_at(source, m.start).to_string())
-                .collect();
-            let suffix = if matches.len() > 10 { " 等" } else { "" };
-            let previews: Vec<String> = matches
-                .iter()
-                .take(EDIT_MULTIMATCH_PREVIEW_LIMIT)
-                .map(|m| {
-                    let line_no = line_number_at(source, m.start);
-                    let preview = truncate_line_chars(
-                        line_slice_at(source, m.start),
-                        EDIT_MULTIMATCH_PREVIEW_CHARS,
-                    );
-                    format!("  {line_no}: {preview}")
-                })
-                .collect();
+            let (line_summary, preview_section) = build_multimatch_preview_report(source, &matches);
             return error_response(
                 id,
                 format!(
-                    "edits[{idx}] 的 old_string 匹配到 {} 处（第 {} 行{suffix}），要求唯一（整批编辑已取消且未修改文件）。请补充上下文或在 edits[{idx}] 中把 replace_all 设为 true。\n\n前 {} 处匹配行预览：\n{}",
-                    matches.len(),
-                    shown.join("、"),
-                    previews.len(),
-                    previews.join("\n")
+                    "edits[{idx}] 的 old_string 匹配到 {} 处（{line_summary}），要求唯一（整批编辑已取消且未修改文件）。请补充上下文或在 edits[{idx}] 中把 replace_all 设为 true。\n\n{preview_section}",
+                    matches.len()
                 ),
             );
         }

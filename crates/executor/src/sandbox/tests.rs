@@ -205,3 +205,153 @@ fn canonical_filename_and_unique_read_recovery_enforce_nfc_and_uniqueness() {
     let _ = fs::remove_dir_all(&outside);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn missing_path_with_duplicated_root_dir_prefix_errors_and_prioritizes_stripped_path() {
+    let parent = std::env::temp_dir().join(format!("nexus-sb-dup-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&parent);
+    let base = parent.join("nexus-mcp-pr1");
+    fs::create_dir_all(base.join("crates").join("hub")).unwrap();
+    fs::write(base.join("AGENTS.md"), "# agents").unwrap();
+    fs::write(base.join("crates").join("hub").join("Cargo.toml"), "[package]").unwrap();
+    // 放入同名近似干扰项，确认去前缀精确路径稳居 Did you mean 第一条
+    fs::write(base.join("nexus-mcp-pr1-notes.md"), "distractor").unwrap();
+    let root_str = base.to_string_lossy().into_owned();
+
+    // 1. read / edit 传入重复目标目录名前缀（含主控拼接后的绝对路径形态）：严禁静默裁剪，必须报错且首条推荐去前缀精确路径
+    for input in [
+        "nexus-mcp-pr1/AGENTS.md".to_string(),
+        base.join("nexus-mcp-pr1").join("AGENTS.md").to_string_lossy().into_owned(),
+    ] {
+        let read_err = open_read_target(&root_str, &input, Some(1))
+            .expect_err("不得静默裁剪重复根目录前缀")["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            read_err.contains("当前工作目标沙箱根已是 nexus-mcp-pr1"),
+            "应注明当前工作目标沙箱根已是该目录: {read_err}"
+        );
+        assert!(
+            read_err.contains("Did you mean:\n- AGENTS.md"),
+            "去前缀后的精确相对路径必须排在 Did you mean 第一条: {read_err}"
+        );
+
+        let edit_err = open_within_sandbox(&root_str, &input, Some(2))
+            .expect_err("edit 不得静默裁剪重复根目录前缀")["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            edit_err.contains("Did you mean:\n- AGENTS.md"),
+            "edit 也应把去前缀路径排在第一条: {edit_err}"
+        );
+    }
+
+    // 2. 目录参数（resolve_work_dir / resolve_search_dir）命中真实子目录时带末尾 `/` 排第一；指向普通文件时不误推为执行目录
+    let cwd_err = resolve_work_dir(&root_str, "nexus-mcp-pr1/crates/hub", Some(3))
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cwd_err.contains("当前工作目标沙箱根已是 nexus-mcp-pr1")
+            && cwd_err.contains("Did you mean:\n- crates/hub/"),
+        "目录去前缀建议应带 `/` 排第一: {cwd_err}"
+    );
+    let cwd_file_err = resolve_work_dir(&root_str, "nexus-mcp-pr1/AGENTS.md", Some(4))
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !cwd_file_err.contains("- AGENTS.md"),
+        "执行目录报错不应把普通文件推荐为目录: {cwd_file_err}"
+    );
+
+    // 3. Windows / macOS 忽略首段大小写；去前缀后目标不存在时不虚构建议
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let upper_err = open_read_target(&root_str, "NEXUS-MCP-PR1/crates/hub/Cargo.toml", Some(5))
+            .unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            upper_err.contains("Did you mean:\n- crates/hub/Cargo.toml"),
+            "大小写不敏感平台应识别大写首段重复前缀: {upper_err}"
+        );
+    }
+    let ghost_err = open_read_target(&root_str, "nexus-mcp-pr1/does-not-exist.rs", Some(6))
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !ghost_err.contains("- does-not-exist.rs") && !ghost_err.contains("当前工作目标沙箱根已是"),
+        "去前缀后仍不存在的路径绝不能塞进 Did you mean: {ghost_err}"
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn missing_rs_or_ts_file_with_module_directory_suggests_both_entry_file_and_dir() {
+    let base = std::env::temp_dir().join(format!("nexus-sb-moddir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src").join("sandbox")).unwrap();
+    fs::write(base.join("src").join("sandbox").join("mod.rs"), "// mod").unwrap();
+    // 放入多个同前缀干扰文件，确认不会把 mod.rs 与 sandbox/ 挤出前 3 条建议
+    fs::write(base.join("src").join("sandbox_a.rs"), "").unwrap();
+    fs::write(base.join("src").join("sandbox_b.rs"), "").unwrap();
+    fs::write(base.join("src").join("sandbox_c.rs"), "").unwrap();
+
+    fs::create_dir_all(base.join("web").join("panel")).unwrap();
+    fs::write(base.join("web").join("panel").join("index.tsx"), "export {}").unwrap();
+
+    fs::create_dir_all(base.join("src").join("no_entry")).unwrap();
+    fs::write(base.join("src").join("no_entry").join("helper.rs"), "").unwrap();
+
+    let root_str = base.to_string_lossy().into_owned();
+
+    // 1. 缺失 src/sandbox.rs 而 src/sandbox/mod.rs 存在：read 与 edit 均同时列出 src/sandbox/mod.rs 与 src/sandbox/
+    for err in [
+        open_read_target(&root_str, "src/sandbox.rs", Some(1)).unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        open_within_sandbox(&root_str, "src/sandbox.rs", Some(2)).unwrap_err()["error"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ] {
+        assert!(
+            err.contains("- src/sandbox/mod.rs") && err.contains("- src/sandbox/"),
+            "拆目录后的 .rs 模块应同时提示 mod.rs 与目录:\n{err}"
+        );
+    }
+
+    // 2. 缺失 web/panel.ts 而 web/panel/index.tsx 存在：同时列出 web/panel/index.tsx 与 web/panel/
+    let ts_err = open_read_target(&root_str, "web/panel.ts", Some(3))
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        ts_err.contains("- web/panel/index.tsx") && ts_err.contains("- web/panel/"),
+        "拆目录后的 .ts 模块应同时提示 index.{{ts,tsx,mjs,js}} 与目录:\n{ts_err}"
+    );
+
+    // 3. 同名目录存在但内部无 mod.rs 时，仅提示目录，不虚构 mod.rs
+    let plain_dir_err = open_read_target(&root_str, "src/no_entry.rs", Some(4))
+        .unwrap_err()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        plain_dir_err.contains("- src/no_entry/") && !plain_dir_err.contains("no_entry/mod.rs"),
+        "无 mod.rs 时不得虚构入口文件:\n{plain_dir_err}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

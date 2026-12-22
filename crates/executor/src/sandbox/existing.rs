@@ -63,6 +63,7 @@ fn suggest_for_missing(
     root: &SandboxRoot,
     input: &str,
     normalized: &Path,
+    allow_file_entry_suggestions: bool,
 ) -> Result<MissingPathHint, String> {
     let empty = || MissingPathHint {
         suggestions: Vec::new(),
@@ -148,7 +149,32 @@ fn suggest_for_missing(
     };
 
     let rel_prefix = display_rel_prefix(&root.canonical, &ancestor_canonical);
-    let suggestions = crate::suggest::rank_similar(&target_name_str, &candidates, &rel_prefix);
+    let ranked = crate::suggest::rank_similar(&target_name_str, &candidates, &rel_prefix);
+    let suggestions = if !ascended_parent && allow_file_entry_suggestions {
+        let fold_case = super::root_is_case_insensitive(&root.canonical);
+        let mod_entries = crate::suggest::module_dir_entry_suggestions(
+            &target_name_str,
+            &candidates,
+            &rel_prefix,
+            fold_case,
+            |dir_name| {
+                let Ok(sub_canon) = fs::canonicalize(ancestor_canonical.join(dir_name)) else {
+                    return Vec::new();
+                };
+                if classify(&root.canonical, &sub_canon) == Containment::Outside {
+                    return Vec::new();
+                }
+                list_sandbox_dir_entries(&root.canonical, &sub_canon)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(name, is_dir)| (!is_dir).then_some(name))
+                    .collect()
+            },
+        );
+        crate::suggest::merge_priority_suggestions(mod_entries, ranked)
+    } else {
+        ranked
+    };
     Ok(MissingPathHint {
         suggestions,
         missing_parent,
@@ -210,6 +236,70 @@ fn try_canonical_file_recovery(root: &SandboxRoot, normalized: &Path) -> Option<
     Some(real)
 }
 
+/// 检测缺失路径是否误把当前沙箱根末尾目录名重复拼在首段（如沙箱根已是 `.../nexus-mcp-pr1` 却传了 `nexus-mcp-pr1/AGENTS.md`）。
+/// 仅当去前缀后的目标在沙箱根内真实存在且不越界时，返回 `(沙箱根末尾目录名, 去前缀精确相对路径)`。
+fn detect_duplicated_root_suggestion(
+    root: &SandboxRoot,
+    rel: &str,
+    expected: &SandboxEntryKind,
+) -> Option<(String, String)> {
+    let fold_case =
+        cfg!(any(windows, target_os = "macos")) || super::root_is_case_insensitive(&root.canonical);
+    let mut root_names: Vec<String> = Vec::with_capacity(2);
+    for p in [&root.lexical, &root.canonical] {
+        if let Some(name) = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            && !root_names.contains(&name)
+        {
+            root_names.push(name);
+        }
+    }
+
+    for root_name in root_names {
+        let Some(stripped_rel) =
+            crate::suggest::strip_duplicated_root_prefix(rel, &root_name, fold_case)
+        else {
+            continue;
+        };
+        let candidate = if stripped_rel == "." {
+            root.canonical.clone()
+        } else {
+            root.canonical.join(stripped_rel)
+        };
+        let Ok(cand_canon) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if classify(&root.canonical, &cand_canon) == Containment::Outside {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&cand_canon) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if matches!(expected, SandboxEntryKind::File) && stripped_rel == "." {
+                continue;
+            }
+            let exact_rel = rel_display(root, &cand_canon);
+            let display = if exact_rel == "." {
+                ".".to_string()
+            } else {
+                format!("{}/", exact_rel.trim_end_matches('/'))
+            };
+            return Some((root_name, display));
+        }
+        if meta.is_file() {
+            if matches!(expected, SandboxEntryKind::Directory { .. }) {
+                continue;
+            }
+            let exact_rel = rel_display(root, &cand_canon);
+            return Some((root_name, exact_rel));
+        }
+    }
+    None
+}
+
 /// 已存在路径的统一沙箱双道校验（词法越界检查 + metadata 类型核对 + canonicalize 真实路径验根）。
 /// `allow_canonical_file_recovery` 仅由 `read` 开启，命中唯一同级形态文件时返回 `(canonical, true)`。
 pub(super) fn resolve_existing_within_sandbox(
@@ -244,16 +334,29 @@ pub(super) fn resolve_existing_within_sandbox(
                 SandboxEntryKind::Directory { missing_prefix, .. }
                 | SandboxEntryKind::FileOrDirectory { missing_prefix, .. } => missing_prefix,
             };
-            match suggest_for_missing(root, input, &normalized) {
+            let allow_file_entries = !matches!(expected, SandboxEntryKind::Directory { .. });
+            match suggest_for_missing(root, input, &normalized, allow_file_entries) {
                 Err(escape_msg) => return Err(error_response(id, escape_msg)),
                 Ok(hint) => {
+                    let dup_root = detect_duplicated_root_suggestion(root, &rel, &expected);
                     let mut msg = format!("{prefix}: {rel}");
                     if let Some((first_missing, nearest_parent)) = hint.missing_parent {
                         msg.push_str(&format!(
                             "\n首个缺失目录：{first_missing}；最近存在父目录：{nearest_parent}"
                         ));
                     }
-                    if let Some(dym) = crate::suggest::format_did_you_mean(&hint.suggestions) {
+                    let merged_suggestions = if let Some((ref root_dir, ref stripped_path)) = dup_root {
+                        msg.push_str(&format!(
+                            "\n当前工作目标沙箱根已是 {root_dir}，相对路径请勿重复拼接该目录名"
+                        ));
+                        crate::suggest::merge_priority_suggestions(
+                            std::iter::once(stripped_path.clone()),
+                            hint.suggestions,
+                        )
+                    } else {
+                        hint.suggestions
+                    };
+                    if let Some(dym) = crate::suggest::format_did_you_mean(&merged_suggestions) {
                         msg.push_str(&dym);
                     }
                     return Err(error_response(id, msg));

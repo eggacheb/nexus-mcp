@@ -84,6 +84,7 @@ pub(super) async fn exec_glob(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     }
 
     let resp = match unwrap_exec_response(
+        "glob",
         env.router
             .exec(&resolved.node_id, payload, Duration::from_secs(30))
             .await,
@@ -242,6 +243,7 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     }
 
     let resp = match unwrap_exec_response(
+        "grep",
         env.router
             .exec(&resolved.node_id, payload, Duration::from_secs(30))
             .await,

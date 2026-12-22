@@ -137,6 +137,136 @@ pub(crate) fn rank_similar(
         .collect()
 }
 
+/// 当缺失相对路径的首段目录名与当前沙箱根末尾目录名相同时，剥离该重复首段返回剩余相对路径（若仅传入目录名本身则返回 `"."`）。
+pub(crate) fn strip_duplicated_root_prefix<'a>(
+    rel_path: &'a str,
+    root_dir_name: &str,
+    fold_case: bool,
+) -> Option<&'a str> {
+    let clean_rel = rel_path.trim().trim_matches('/');
+    let clean_root = root_dir_name.trim().trim_matches(['/', '\\']);
+    if clean_rel.is_empty() || clean_rel == "." || clean_root.is_empty() {
+        return None;
+    }
+    let (first_seg, rest) = match clean_rel.split_once('/') {
+        Some((first, tail)) => {
+            let trimmed_tail = tail.trim_matches('/');
+            (
+                first,
+                if trimmed_tail.is_empty() {
+                    "."
+                } else {
+                    trimmed_tail
+                },
+            )
+        }
+        None => (clean_rel, "."),
+    };
+    let same = if fold_case {
+        first_seg.to_lowercase() == clean_root.to_lowercase()
+    } else {
+        first_seg == clean_root
+    };
+    same.then_some(rest)
+}
+
+/// 当访问缺失的 `<stem>.rs` 或 `<stem>.ts`（含 `.tsx`）而同级目录 `<stem>/` 存在时，
+/// 检查 `<stem>/` 内是否存在模块入口文件（`mod.rs` 或 `index.{ts,tsx,mjs,js}`）；
+/// 命中时依次返回 `[入口文件相对路径, "<stem>/" 目录相对路径]`，确保二者同时进入 `Did you mean:`。
+pub(crate) fn module_dir_entry_suggestions(
+    target_name: &str,
+    candidates: &[(String, bool)],
+    rel_prefix: &str,
+    fold_case: bool,
+    list_subdir_files: impl FnOnce(&str) -> Vec<String>,
+) -> Vec<String> {
+    let target_path = Path::new(target_name);
+    let Some(stem) = target_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let Some(ext_lower) = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+    else {
+        return Vec::new();
+    };
+    let expected_entries: &[&str] = match ext_lower.as_str() {
+        "rs" => &["mod.rs"],
+        "ts" | "tsx" => &["index.ts", "index.tsx", "index.mjs", "index.js"],
+        _ => return Vec::new(),
+    };
+
+    let matched_dir = candidates
+        .iter()
+        .find(|(name, is_dir)| *is_dir && name == stem)
+        .or_else(|| {
+            if !fold_case {
+                return None;
+            }
+            let stem_lower = stem.to_lowercase();
+            candidates
+                .iter()
+                .find(|(name, is_dir)| *is_dir && name.to_lowercase() == stem_lower)
+        });
+    let Some((dir_name, _)) = matched_dir else {
+        return Vec::new();
+    };
+
+    let sub_files = list_subdir_files(dir_name);
+    let mut matched_entry: Option<&str> = None;
+    for expected in expected_entries {
+        if let Some(exact) = sub_files.iter().find(|f| f.as_str() == *expected) {
+            matched_entry = Some(exact.as_str());
+            break;
+        }
+        if fold_case
+            && let Some(ci) = sub_files
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(expected))
+        {
+            matched_entry = Some(ci.as_str());
+            break;
+        }
+    }
+
+    let Some(entry_name) = matched_entry else {
+        return Vec::new();
+    };
+
+    let (entry_display, dir_display) = if rel_prefix.is_empty() {
+        (format!("{dir_name}/{entry_name}"), format!("{dir_name}/"))
+    } else {
+        (
+            format!("{rel_prefix}/{dir_name}/{entry_name}"),
+            format!("{rel_prefix}/{dir_name}/"),
+        )
+    };
+    vec![entry_display, dir_display]
+}
+
+/// 将高优先级直达建议排在 `rank_similar` 模糊结果之前，去重并限制最多 `MAX_SUGGESTIONS` 条。
+pub(crate) fn merge_priority_suggestions(
+    priority: impl IntoIterator<Item = String>,
+    ranked: Vec<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(MAX_SUGGESTIONS);
+    for item in priority.into_iter().chain(ranked) {
+        if item.is_empty() || out.contains(&item) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn format_did_you_mean(suggestions: &[String]) -> Option<String> {
     if suggestions.is_empty() {
         return None;
@@ -152,6 +282,40 @@ pub(crate) fn format_did_you_mean(suggestions: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicated_root_prefix_and_priority_merge_respect_case_and_cap() {
+        assert_eq!(
+            strip_duplicated_root_prefix("nexus-mcp-pr1/AGENTS.md", "nexus-mcp-pr1", false),
+            Some("AGENTS.md")
+        );
+        assert_eq!(
+            strip_duplicated_root_prefix("NEXUS-MCP-PR1/src/lib.rs", "nexus-mcp-pr1", true),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            strip_duplicated_root_prefix("NEXUS-MCP-PR1/src/lib.rs", "nexus-mcp-pr1", false),
+            None
+        );
+        assert_eq!(
+            strip_duplicated_root_prefix("nexus-mcp-pr1", "nexus-mcp-pr1", true),
+            Some(".")
+        );
+
+        let merged = merge_priority_suggestions(
+            vec!["AGENTS.md".to_string()],
+            vec![
+                "nexus-mcp-pr1-notes.md".to_string(),
+                "AGENTS.md".to_string(),
+                "Cargo.toml".to_string(),
+                "README.md".to_string(),
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec!["AGENTS.md", "nexus-mcp-pr1-notes.md", "Cargo.toml"]
+        );
+    }
 
     #[test]
     fn four_tiers_and_cap_of_three_work_in_priority_order() {
