@@ -13,7 +13,7 @@
 目标运行机器不需要任何运行时环境；开发机与打包机需要：
 
 - **Rust 工具链**（由根目录 `rust-toolchain.toml` 锁定版本，含 `clippy` 与 `aarch64-apple-darwin` 交叉检查目标）
-- **Node.js >= 22.6** 与 **pnpm**（仅用于 `web/` React 19 + Vite 前端构建及 `scripts/` 打包/发布脚本；Rust 后端不依赖 Node 运行时）
+- **Node.js >= 22.13** 与 **pnpm**（仅用于 `web/` React 19 + Vite 前端构建及 `scripts/` 打包/发布/诊断脚本；Rust 后端不依赖 Node 运行时）
 - **Windows**：安装 [Git for Windows](https://git-scm.com/download/win)（提供 `git-bash`）；发布 GitHub Release 需安装并登录 `gh`（GitHub CLI）；打包 Linux 无头包可选启用 WSL
 - **macOS 远端打包**：需配置 GitLab 镜像远端（`gitlab`）与 Codemagic 个人 API 令牌（详见第五节）
 

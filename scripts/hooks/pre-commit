@@ -26,7 +26,7 @@ fi
 
 # 隐私信息护栏（仅扫描本次暂存新增行，排除钩子自身；支持本机 .git/private-patterns 扩展）
 git_dir="$(git rev-parse --git-dir)"
-privacy_builtin=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' | grep -E '^\+[^+]' | grep -Ein 'C:[/\\]Users[/\\]Administrator|\.cloudflared[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json|CODEMAGIC_API_TOKEN[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9_-]{24,}' || true)
+privacy_builtin=$(git diff --cached -U0 -- . ':(exclude)scripts/hooks/pre-commit' | grep -E '^\+[^+]' | grep -Ein 'C:[/\\]Users[/\\]Administrator|\.cloudflared[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json|CODEMAGIC_API_TOKEN["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9_-]{24,}' || true)
 if [ -n "$privacy_builtin" ]; then
   echo "pre-commit: 暂存新增行命中本机隐私路径、隧道凭据路径或 Codemagic API Token 字面量，请脱敏后再提交：" >&2
   printf '%s\n' "$privacy_builtin" | sed 's/^/  /' >&2
@@ -71,8 +71,8 @@ if [ -n "$brand_backflow_hits" ]; then
   exit 1
 fi
 
-# 文档与代码/术语一致性检查（扫描公开文档暂存新增行，防止 v0.7 浏览器面板、Node SEA、旧协议层路径、已删除记忆文件或 ADR-0021 前强制先 target_bind 旧表述回流）
-docs_consistency_hits=$(git diff --cached -U0 -- README.md AGENTS.md docs/guides | grep -E '^\+[^+]' | grep -Ev 'http://127\.0\.0\.1:8788/api/' | grep -Ein 'http://127\.0\.0\.1:8788([^/]|$)|Node[[:space:]]+SEA|dist/index\.js|src/config\.ts|NODE_USE_ENV_PROXY|docs/PROJECT_MEMORY\.md|协议层|调用文件/命令工具前先通过[[:space:]]*`target_bind`[[:space:]]*绑定' || true)
+# 文档与代码/术语一致性检查（仅剥离合法 :8788/api/... 子串而不整行豁免，防止同行夹带禁词或 localhost:8788/ 网页地址回流）
+docs_consistency_hits=$(git diff --cached -U0 -- README.md AGENTS.md docs/guides | grep -E '^\+[^+]' | sed -E 's#http://(127\.0\.0\.1|localhost):8788/api/[A-Za-z0-9_./?*=-]*##g' | grep -Ein 'http://(127\.0\.0\.1|localhost):8788([^0-9]|$)|Node[[:space:]]+SEA|dist/index\.js|src/config\.ts|NODE_USE_ENV_PROXY|docs/PROJECT_MEMORY\.md|协议层|调用文件/命令工具前先通过[[:space:]]*`target_bind`[[:space:]]*绑定' || true)
 if [ -n "$docs_consistency_hits" ]; then
   echo "pre-commit: 公开文档暂存新增行命中已废弃表述（:8788 网页地址 / Node SEA / dist/index.js / src/config.ts / docs/PROJECT_MEMORY.md / 协议层 / requireTargetBinding 旧版强制先 target_bind——按 ADR-0021/0023 应写为禁止回退访问默认工作区）：" >&2
   printf '%s\n' "$docs_consistency_hits" | sed 's/^/  /' >&2

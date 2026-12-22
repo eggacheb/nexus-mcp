@@ -9,9 +9,9 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 | 平台与运行方式 | `config.json` 位置 | 默认沙箱根（未配 `root` 时） |
 |---|---|---|
 | Windows 安装版 | `%LOCALAPPDATA%\Programs\nexus-mcp\config.json` | 同目录下的 `workspace/` |
-| Windows 绿色便携版 / 无头包 | 解压目录下的 `config.json` | 同目录下的 `workspace/` |
-| macOS 打包版 | `~/Library/Application Support/nexus-mcp/config.json` | 同目录下的 `workspace/` |
-| Linux 无头包 | `~/.config/nexus-mcp/config.json` | 同目录下的 `workspace/` |
+| Windows 绿色便携版 / 无头包 | 解压目录下的 `config.json`（或由 `--config` / `NEXUS_MCP_CONFIG` 指定） | 同目录下的 `workspace/` |
+| macOS 打包版（`.app`） | `~/Library/Application Support/nexus-mcp/config.json` | 同目录下的 `workspace/` |
+| Linux 无头包 | 解压目录下的 `config.json`（或由 `--config` / `NEXUS_MCP_CONFIG` 指定） | 同目录下的 `workspace/` |
 | 源码隔离试跑 | 由 `npm run dev:isolated` 生成的临时目录 | 同临时目录下的 `workspace/` |
 
 > 桌面端**面板**中的设置保存后会原子写回 `config.json`；如果你手动编辑了 `config.json`（例如修改 `token`、`remoteAdminToken`、`port` 或 `tunnel` 段），点击桌面端**面板**的 **「重载配置」** 生效（修改 `panelPort` 需彻底退出并重新启动程序）。
@@ -60,7 +60,7 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 | `tunnelUrl` | — | Cloudflare **命名隧道**固定公网地址（切换其他渠道时不覆盖） |
 | `tailscaleUrl` | — | Tailscale Funnel 固定公网地址（由**面板**开启时自动写入） |
 | `tunnel` | — | Cloudflare **命名隧道**托管段，配置该对象后才启用启停与**隧道守护** |
-| `commandPolicy` | 空 | **命令闸门**配置（**白名单** / **黑名单** / 未命中策略） |
+| `commandPolicy` | 空 | **命令闸门**配置（**白名单** / **黑名单** / 自定义 `ask` / 未命中策略与内置审批开关） |
 | `upstreams` | `{}` | Streamable HTTP **上游 MCP** 映射表（键为可读 `upstreamId`，详见 [上游 MCP 指南](./upstream-mcp.md)） |
 | `upstreamMedia` | `{ maxImageMb: 20, maxTotalMb: 128, maxTextKb: 64 }` | **上游 MCP** 返回图片转内存型**临时媒体链**（`Buffer` 池 64 条上限，与 `File` 池 128 条独立隔离）的单张与总内存上限（MiB），以及原始文本截断上限（KiB） |
 
@@ -109,12 +109,14 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 
 `bash` 与 `job_start` 的每条命令在创建进程前都会经过**命令闸门**（`crates/executor/src/command_policy/`）。复合命令、嵌套 Shell 包装（`sh -c`、`bash -lc`、`cmd /c`、`pwsh -Command`）、PowerShell 7 常规标量变量赋值（`$dir = ...`、`${dir} = ...`）、`@(...)` 数组子表达式及无调用运算符的插值回显会递归静态拆解，POSIX heredoc（`<< 'EOF'` / `<<EOF` / `<<-EOF`）会区分字面量与未引用展开内容分别检查；**任一子命令被拒则整条命令拒绝**，动态命令名或不可解析的复杂嵌套默认拒绝（fail-closed）。
 
-判定顺序固定：
+判定顺序固定为六层（全命令段扫描，遵循 `Deny > Ask > Allow`，不会在首条审批项处短路漏检后续拒绝项）：
 
 1. **内置危险表**（无条件生效，无法关闭）：直接拦截 `format`、`diskpart`、`reg delete`、混淆动态调用（如 `& $cmd`、`` i`e`x ``）等高破坏性操作。
-2. **黑名单** `commandPolicy.deny`：通配模式数组，任一子命令命中即拒绝。
-3. **内置审批表**（触发置顶**审批小窗**）：**沙箱根**内精确字面量单常规文件删除直接放行；递归或通配批量删除（如 `rm -rf`、`Remove-Item -Recurse`）、越界删除、PowerShell 未加引号 `.NET` 静态成员访问（`[Type]::Member`）以及可执行搜索路径环境变量改写（`$env:PATH` / `PATHEXT` / `PSModulePath`）会自动挂起并弹出置顶**审批小窗**（待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回提示）。
-4. **白名单** `commandPolicy.allow`：通配模式数组，非空时启用白名单模式（PowerShell 纯字面量与已过审内嵌子表达式的变量回显直接兼容放行）；未命中的命令按 `onUnmatched` 处理（默认 `"deny"`）。
+2. **黑名单** `commandPolicy.deny`：通配模式数组，任一子命令命中即硬拒绝。
+3. **白名单** `commandPolicy.allow`：通配模式数组；非空且 `onUnmatched` 为 `"deny"`（默认）时，未命中的子命令在进入任何审批前直接硬拒绝（PowerShell 纯字面量与已过审内嵌子表达式的变量回显直接兼容放行）。
+4. **自定义审批规则** `commandPolicy.ask`：通配模式数组，命中的子命令挂起并触发置顶**审批小窗**确认。
+5. **不可静态审计强制审批项与内置审批表**：嵌套动态 Shell、PowerShell 未加引号 `.NET` 静态成员访问（`[Type]::Member`）以及可执行搜索路径环境变量改写（`$env:PATH` / `PATHEXT` / `PSModulePath`）始终强制触发置顶**审批小窗**（不受 `builtinAskEnabled` 开关关闭影响）；**内置审批表**（`builtinAskEnabled` 默认 `true`）对递归或通配批量删除（如 `rm -rf`、`Remove-Item -Recurse`）、越界删除、`git reset --hard`、`git push --force` 等触发**审批小窗**（**沙箱根**内精确字面量单常规文件删除直接放行；待审队列上限 **20 条**，满队时第 21 条直接拒绝并返回提示）。
+6. **其余放行**。
 
 ### 示例：仅允许常用开发命令，同时禁止强推
 

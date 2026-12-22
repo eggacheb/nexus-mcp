@@ -22,7 +22,7 @@
 ### Gemini 网页版深度调优与确认卡策略
 
 - **一键注入协作记忆（推荐）**：配对完成后，直接复制仓库首页 **[README 第 4 步](../../README.md#第-4-步推荐一键写入-gemini-网页版长期记忆)** 的提示词发给 Gemini，让其调用 `memory_save` 一次性记住延迟工具展开、主会话 `target_bind` 网页直达链接、后台子代理 `target_id: "<目标ID>#c_<16hex>/<角色名>"` 零回合跨连接归属、`file_transfer(delete_source: true)` 单次校验移动以及 `job_output(tail_only: true)` 尾窗读取习惯。
-- **三档工具注解模式（`toolAnnotationMode`）**：云端客户端依据工具的 `readOnlyHint` 决定是否在网页前端弹出每次点击的确认卡片。可在桌面端**面板**或 `config.json` 按需切换（切换后点击 **`Sync schema`** 生效）：
+- **三档工具注解模式（`toolAnnotationMode`）**：云端 AI 平台依据工具的 `readOnlyHint` 决定是否在网页前端弹出每次点击的确认卡片。可在桌面端**面板**或 `config.json` 按需切换（切换后点击 **`Sync schema`** 生效）：
 
 | 模式 | 免点网页确认卡的内置工具 | 适用场景 |
 |---|---|---|

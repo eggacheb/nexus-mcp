@@ -28,6 +28,6 @@
     "check": "npm run build:web && npm run lint:rs && npm run lint:rs:macos && npm run test:rs && npm run test:scripts && node scripts/record-check-ok.mjs"
   },
   "engines": {
-    "node": ">=22.6"
+    "node": ">=22.13"
   }
 }

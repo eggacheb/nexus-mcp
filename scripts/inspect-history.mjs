@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 只读核查本机或指定路径的 SQLite WAL history.db（不读取 config.json，自动排除 *_blob 二进制列并脱敏 session_id）。
-// 用法：node scripts/inspect-history.mjs [--db <history.db>] [--chat <c_16hex>] [--job <job-N>] [--limit <N>]
+// 用法：node scripts/inspect-history.mjs [--db <history.db>] [--chat <c_16hex>] [--job <job-N>] [--limit <1..200>]
 
 import fs from "node:fs";
 import os from "node:os";
@@ -16,27 +16,74 @@ export function maskSessionId(value) {
   return s.length > 14 ? `${s.slice(0, 8)}...${s.slice(-4)}` : s;
 }
 
-export function resolveDefaultHistoryDbPath() {
-  if (process.platform === "win32") {
-    const localAppData =
-      process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "Programs", "nexus-mcp", "history.db");
+export function resolveDefaultHistoryDbPath({
+  env = process.env,
+  platform = process.platform,
+  cwd = process.cwd(),
+  homedir = os.homedir(),
+} = {}) {
+  const cfgOverride =
+    typeof env.NEXUS_MCP_CONFIG === "string" ? env.NEXUS_MCP_CONFIG.trim() : "";
+  if (cfgOverride) {
+    return path.join(path.dirname(path.resolve(cwd, cfgOverride)), "history.db");
   }
-  if (process.platform === "darwin") {
-    return path.join(
-      os.homedir(),
+
+  const cwdDb = path.resolve(cwd, "history.db");
+  if (platform === "win32") {
+    const localAppData =
+      env.LOCALAPPDATA || path.join(homedir, "AppData", "Local");
+    const installed = path.join(
+      localAppData,
+      "Programs",
+      "nexus-mcp",
+      "history.db",
+    );
+    return !fs.existsSync(installed) && fs.existsSync(cwdDb)
+      ? cwdDb
+      : installed;
+  }
+  if (platform === "darwin") {
+    const appBundleDb = path.join(
+      homedir,
       "Library",
       "Application Support",
       "nexus-mcp",
       "history.db",
     );
+    return !fs.existsSync(appBundleDb) && fs.existsSync(cwdDb)
+      ? cwdDb
+      : appBundleDb;
   }
-  const xdgData =
-    process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
-  return path.join(xdgData, "nexus-mcp", "history.db");
+  return cwdDb;
 }
 
-function sanitizeSessionRow(row, mainRawSid = null) {
+function validateLimit(rawLimit) {
+  if (
+    typeof rawLimit !== "number" ||
+    !Number.isInteger(rawLimit) ||
+    rawLimit < 1 ||
+    rawLimit > 200
+  ) {
+    throw new RangeError(
+      `无效的 limit 参数（须为 1..200 的整数）: ${String(rawLimit)}`,
+    );
+  }
+  return rawLimit;
+}
+
+function openQueryOnlyDatabase(resolvedPath) {
+  try {
+    const db = new DatabaseSync(resolvedPath, { open: true });
+    db.exec("PRAGMA query_only = ON;");
+    return db;
+  } catch {
+    const db = new DatabaseSync(resolvedPath, { open: true, readOnly: true });
+    db.exec("PRAGMA query_only = ON;");
+    return db;
+  }
+}
+
+function sanitizeSessionRow(row, mainSidSet = null) {
   const rawSid = row.session_id ?? null;
   const rawParent = row.parent_session_id ?? null;
   const out = {
@@ -55,10 +102,37 @@ function sanitizeSessionRow(row, mainRawSid = null) {
     is_subagent: row.is_subagent ?? null,
     parent_session_id: maskSessionId(rawParent),
   };
-  if (mainRawSid) {
-    out.parent_matches_main = rawParent === mainRawSid;
+  if (mainSidSet && mainSidSet.size > 0) {
+    out.parent_matches_main = rawParent !== null && mainSidSet.has(rawParent);
   }
   return out;
+}
+
+function formatToolCallRow(row, mainSidSet, subRoleBySid) {
+  const rawSid = row.session_id;
+  let actor = null;
+  if (mainSidSet.has(rawSid)) {
+    actor = "MAIN";
+  } else if (subRoleBySid.has(rawSid)) {
+    actor = subRoleBySid.get(rawSid);
+  }
+  return {
+    id: row.id,
+    seq: row.seq,
+    session_id: maskSessionId(rawSid),
+    ...(actor ? { actor } : {}),
+    tool: row.tool,
+    ...(row.source ? { source: row.source } : {}),
+    ...(row.upstream_id ? { upstream_id: row.upstream_id } : {}),
+    target_id: row.target_id ?? null,
+    status: row.status,
+    started_at: row.started_at,
+    ended_at: row.ended_at ?? null,
+    duration_ms: row.duration_ms ?? null,
+    args_raw_len: row.args_raw_len ?? 0,
+    result_raw_len: row.result_raw_len ?? 0,
+    is_error: row.is_error ?? 0,
+  };
 }
 
 export function inspectHistoryDb({
@@ -67,17 +141,16 @@ export function inspectHistoryDb({
   jobId = null,
   limit = 15,
 } = {}) {
+  const safeLimit = validateLimit(limit);
   const resolvedPath = path.resolve(dbPath);
   if (!fs.existsSync(resolvedPath)) {
-    throw new Error(`history.db 不存在: ${resolvedPath}`);
+    throw new Error(
+      `history.db 不存在: ${resolvedPath}（请通过 --db <数据目录>/history.db 或环境变量 NEXUS_MCP_CONFIG 指定）`,
+    );
   }
-  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 15));
 
-  // 使用普通连接配合 PRAGMA query_only = ON，既兼容在线服务持有的 WAL -shm 实时未刷盘帧，又在引擎层阻断任何写操作
-  const db = new DatabaseSync(resolvedPath, { open: true });
+  const db = openQueryOnlyDatabase(resolvedPath);
   try {
-    db.exec("PRAGMA query_only = ON;");
-
     const sessionsWithHash =
       db
         .prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id LIKE '%#%'")
@@ -88,46 +161,83 @@ export function inspectHistoryDb({
         .get()?.cnt ?? 0;
 
     let chatCluster = null;
+    const mainSidSet = new Set();
+    const subSidSet = new Set();
     const subRoleBySid = new Map();
-    let mainRawSid = null;
 
     if (chatId && String(chatId).trim()) {
       const cleanHex = String(chatId).trim().replace(/^c_/i, "").toLowerCase();
-      const mainRow = db
+      const mainRows = db
         .prepare(
           `SELECT session_id, created_at, last_seen, status, tool_call_count, target_id, client_name,
                   web_provider, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id
            FROM sessions
-           WHERE LOWER(REPLACE(COALESCE(web_chat_id, ''), 'c_', '')) = ?
-           ORDER BY last_seen DESC
-           LIMIT 1`,
+           WHERE COALESCE(is_subagent, 0) = 0
+             AND parent_session_id IS NULL
+             AND (
+               CASE
+                 WHEN LOWER(TRIM(COALESCE(web_chat_id, ''))) LIKE 'c\\_%' ESCAPE '\\'
+                   THEN SUBSTR(LOWER(TRIM(web_chat_id)), 3)
+                 ELSE LOWER(TRIM(COALESCE(web_chat_id, '')))
+               END
+             ) = ?
+           ORDER BY last_seen DESC`,
         )
-        .get(cleanHex);
+        .all(cleanHex);
 
-      if (mainRow) {
-        mainRawSid = mainRow.session_id;
+      if (mainRows.length > 0) {
+        for (const r of mainRows) {
+          if (r.session_id) mainSidSet.add(r.session_id);
+        }
+        const mainIds = [...mainSidSet];
+        const mainPh = mainIds.map(() => "?").join(", ");
         const subRows = db
           .prepare(
             `SELECT session_id, created_at, last_seen, status, tool_call_count, target_id, client_name,
                     web_provider, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id
              FROM sessions
-             WHERE parent_session_id = ?
+             WHERE parent_session_id IN (${mainPh})
              ORDER BY created_at ASC`,
           )
-          .all(mainRawSid);
+          .all(...mainIds);
 
         for (const r of subRows) {
-          if (r.session_id && r.agent_role) {
-            subRoleBySid.set(r.session_id, r.agent_role);
+          if (r.session_id) {
+            subSidSet.add(r.session_id);
+            if (r.agent_role) {
+              subRoleBySid.set(r.session_id, r.agent_role);
+            }
           }
         }
 
+        const clusterIds = [...mainSidSet, ...subSidSet];
+        const clusterPh = clusterIds.map(() => "?").join(", ");
+        const clusterToolCalls = db
+          .prepare(
+            `SELECT id, seq, session_id, tool, source, upstream_id, target_id, status,
+                    started_at, ended_at, duration_ms, args_raw_len, args_truncated,
+                    result_raw_len, result_truncated, is_error
+             FROM tool_calls
+             WHERE session_id IN (${clusterPh})
+             ORDER BY seq DESC
+             LIMIT ?`,
+          )
+          .all(...clusterIds, safeLimit)
+          .map((r) => formatToolCallRow(r, mainSidSet, subRoleBySid));
+
         chatCluster = {
-          mainSession: sanitizeSessionRow(mainRow),
-          subagents: subRows.map((r) => sanitizeSessionRow(r, mainRawSid)),
+          mainSession: sanitizeSessionRow(mainRows[0]),
+          mainSessions: mainRows.map((r) => sanitizeSessionRow(r)),
+          subagents: subRows.map((r) => sanitizeSessionRow(r, mainSidSet)),
+          clusterToolCalls,
         };
       } else {
-        chatCluster = { mainSession: null, subagents: [] };
+        chatCluster = {
+          mainSession: null,
+          mainSessions: [],
+          subagents: [],
+          clusterToolCalls: [],
+        };
       }
     }
 
@@ -140,7 +250,7 @@ export function inspectHistoryDb({
          LIMIT ?`,
       )
       .all(safeLimit)
-      .map((r) => sanitizeSessionRow(r, mainRawSid));
+      .map((r) => sanitizeSessionRow(r, mainSidSet));
 
     const recentToolCalls = db
       .prepare(
@@ -152,32 +262,7 @@ export function inspectHistoryDb({
          LIMIT ?`,
       )
       .all(safeLimit)
-      .map((r) => {
-        const rawSid = r.session_id;
-        let actor = null;
-        if (mainRawSid && rawSid === mainRawSid) {
-          actor = "MAIN";
-        } else if (subRoleBySid.has(rawSid)) {
-          actor = subRoleBySid.get(rawSid);
-        }
-        return {
-          id: r.id,
-          seq: r.seq,
-          session_id: maskSessionId(rawSid),
-          ...(actor ? { actor } : {}),
-          tool: r.tool,
-          ...(r.source ? { source: r.source } : {}),
-          ...(r.upstream_id ? { upstream_id: r.upstream_id } : {}),
-          target_id: r.target_id ?? null,
-          status: r.status,
-          started_at: r.started_at,
-          ended_at: r.ended_at ?? null,
-          duration_ms: r.duration_ms ?? null,
-          args_raw_len: r.args_raw_len ?? 0,
-          result_raw_len: r.result_raw_len ?? 0,
-          is_error: r.is_error ?? 0,
-        };
-      });
+      .map((r) => formatToolCallRow(r, mainSidSet, subRoleBySid));
 
     const jobStmt = jobId
       ? db.prepare(
@@ -248,7 +333,11 @@ function parseCliArgs(argv) {
     } else if (arg === "--job" && i + 1 < argv.length) {
       opts.jobId = argv[++i];
     } else if (arg === "--limit" && i + 1 < argv.length) {
-      opts.limit = Number(argv[++i]);
+      const raw = argv[++i];
+      if (!/^\d+$/.test(raw)) {
+        throw new RangeError(`无效的 --limit 参数（须为 1..200 的整数）: ${raw}`);
+      }
+      opts.limit = validateLimit(Number(raw));
     } else {
       throw new Error(`未知或缺少值的参数: ${arg}`);
     }
@@ -264,7 +353,7 @@ if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      "用法: node scripts/inspect-history.mjs [--db <history.db>] [--chat <c_16hex>] [--job <job-N>] [--limit <N>]",
+      "用法: node scripts/inspect-history.mjs [--db <history.db>] [--chat <c_16hex>] [--job <job-N>] [--limit <1..200>]",
     );
     process.exit(0);
   }

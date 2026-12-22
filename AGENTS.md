@@ -45,7 +45,7 @@
 - 本地完整 CI：`npm run check`（`build:web` + `lint:rs` + `lint:rs:macos` + `test:rs` + `test:scripts` + 写入 `.git/last-check-ok`）
 - 提交钩子：`git config core.hooksPath scripts/hooks`（每台机器克隆后执行一次）。`pre-commit` 拦截构建产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用词、外部残留与文档漂移，并运行 `typecheck` + `lint:rs`；`pre-push` 跑全量 `npm run check`（工作区干净且 `HEAD` 命中 `.git/last-check-ok` 时自动跳过），严禁 `--no-verify` 绕过。
 - **本机运行指纹与只读诊断接口**：`GET http://127.0.0.1:8787/health` 返回 `{ version, buildId, startedAt, pid }`；只读核查在线 `history.db` 统一运行 `node scripts/inspect-history.mjs [--chat c_<16hex>] [--job job-N]`（自动脱敏 `session_id`、按整型 `seq` 倒序并排除二进制列）；本地纯 JSON 管理 API（`http://127.0.0.1:8788/api/status`、`/api/logs`、`/api/hotswap`）须携带**本地面板令牌**，不提供浏览器网页。
-- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`；调用 WSL 统一写 `wsl.exe -- bash -s << 'EOF'` 经标准输入传脚本，避开 MSYS 路径改写与引号剥离）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(tail_only: true, wait_for_exit: true, wait_ms: 75000)`。
+- **通过本服务自举执行时**：跨盘符 `npm`/`npx`/`pnpm` 可直接运行（向 Windows 原生工具传 `/flag` 时写 `//flag` 或前缀 `MSYS_NO_PATHCONV=1`；调用 WSL 统一写 `wsl.exe -- bash -s << 'EOF'` 经标准输入传脚本，避开 MSYS 路径改写与引号剥离）；耗时构建、全量检查与未命中 `.git/last-check-ok` 的 `git push` 走 `job_start` + `job_output(tail_only: true, wait_for_exit: true, wait_ms: 50000)`（服务端上限 75000，Gemini 网页端**连接器**单次请求受约 60 秒宿主超时限制取 50000 轮询至退出）。
 
 ## 不能碰
 
