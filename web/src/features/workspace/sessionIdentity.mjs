@@ -26,6 +26,25 @@ export function hasSessionIdentity(s, customTitle, isPinned) {
   );
 }
 
+/**
+ * 识别尚未发起任何真实工具调用、且不具备任何身份元数据/工作目标/置顶/归档状态的传输握手空连接（如 initialize + tools/list 探测）。
+ */
+export function isEmptyTransportProbe(s) {
+  if (!s || isExplicitSubagentItem(s) || s.status === "archived" || Boolean(s.pinned)) {
+    return false;
+  }
+  if (
+    s.webUrl?.trim() ||
+    s.webChatId?.trim() ||
+    s.webTitle?.trim() ||
+    (typeof s.targetId === "string" ? s.targetId.trim() : s.targetId)
+  ) {
+    return false;
+  }
+  const exactCalls = Math.max(s.toolCallCount ?? 0, s.exactToolCallCount ?? 0);
+  return exactCalls === 0 && (s.runningCalls ?? 0) === 0;
+}
+
 export function pickClusterMetaSources(nonExplicitMainSessions) {
   const reversedMain = [...nonExplicitMainSessions].reverse();
   const linkSource = reversedMain.find((c) => Boolean(c.webUrl?.trim() || c.webChatId?.trim()));

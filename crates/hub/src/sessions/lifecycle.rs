@@ -363,7 +363,10 @@ impl SessionRegistry {
 
     /// 列出工作区会话（严格过滤 `status == "archived"`，按 `pinned DESC, active DESC, last_seen DESC` 排序）。
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let now = now_ms();
+        self.list_sessions_at(now_ms())
+    }
+
+    pub fn list_sessions_at(&self, now: u64) -> Vec<SessionSummary> {
         let guard = self.lock_inner();
         let ttl_ms = guard.ttl_ms;
         let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
@@ -396,17 +399,11 @@ impl SessionRegistry {
                 .or_else(|| rec.client_name.clone());
             let meta = act.map(|a| a.meta.clone()).unwrap_or_else(|| rec.meta.clone());
 
-            if !pinned && !has_meaningful_identity(&meta, &target_id, tool_call_count) {
-                let is_probe_client = client_name
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("mcp"));
-                let probe_seen = last_seen.max(eff_seen);
-                if rec.status == "ended"
-                    || (is_probe_client && now.saturating_sub(created_at) > 10_000)
-                    || (act.is_none() && now.saturating_sub(probe_seen) > 30_000)
-                {
-                    continue;
-                }
+            if !pinned
+                && !has_meaningful_identity(&meta, &target_id, tool_call_count)
+                && (rec.status == "ended" || now.saturating_sub(last_seen) > 10_000)
+            {
+                continue;
             }
 
             let is_live = act.is_some()
@@ -441,11 +438,7 @@ impl SessionRegistry {
         for (sid, act) in &guard.active {
             if !act.pinned
                 && !has_meaningful_identity(&act.meta, &act.target_id, act.tool_call_count)
-                && act
-                    .client_name
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("mcp"))
-                && now.saturating_sub(act.created_at) > 10_000
+                && now.saturating_sub(act.last_seen) > 10_000
             {
                 continue;
             }

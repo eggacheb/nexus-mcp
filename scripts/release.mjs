@@ -1,6 +1,6 @@
 /**
  * 本地一键发布脚本（遵守 ADR-0003：不启用 GitHub Actions）：
- *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check]
+ *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check] [--dry-run]
  *
  * 流程：
  *   1. 若传入 <semver>，校验并同步更新 5 类版本号（package.json、web/package.json、src-tauri/Cargo.toml、src-tauri/tauri.conf.json、crates/{executor,hub,node,server,tray}/Cargo.toml）；
@@ -36,6 +36,7 @@ function parseArgs(argv) {
   let updateDraft = false;
   let skipCheck = false;
   let forceCheck = false;
+  let dryRun = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--publish") {
@@ -48,6 +49,8 @@ function parseArgs(argv) {
       skipCheck = true;
     } else if (arg === "--force-check") {
       forceCheck = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
     } else if (arg === "--target") {
       if (i + 1 >= argv.length) fail("参数 --target 缺少取值");
       targetRef = argv[++i].trim();
@@ -76,6 +79,7 @@ function parseArgs(argv) {
     updateDraft,
     skipCheck,
     forceCheck,
+    dryRun,
   };
 }
 
@@ -181,6 +185,48 @@ export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion
   }
 }
 
+export function checkManifestVersionSync(root, expectedVersion) {
+  const jsonRels = [
+    "package.json",
+    path.join("web", "package.json"),
+    path.join("src-tauri", "tauri.conf.json"),
+  ];
+  const cargoRels = [
+    path.join("src-tauri", "Cargo.toml"),
+    path.join("crates", "executor", "Cargo.toml"),
+    path.join("crates", "hub", "Cargo.toml"),
+    path.join("crates", "node", "Cargo.toml"),
+    path.join("crates", "server", "Cargo.toml"),
+    path.join("crates", "tray", "Cargo.toml"),
+  ];
+  const mismatched = [];
+  for (const rel of jsonRels) {
+    const p = path.join(root, rel);
+    if (!existsSync(p)) {
+      mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<missing>" });
+      continue;
+    }
+    try {
+      const ver = String(JSON.parse(readFileSync(p, "utf8"))?.version ?? "").trim();
+      if (ver !== expectedVersion) mismatched.push({ file: rel.replace(/\\/g, "/"), actual: ver });
+    } catch {
+      mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<parse_error>" });
+    }
+  }
+  for (const rel of cargoRels) {
+    const p = path.join(root, rel);
+    if (!existsSync(p)) {
+      mismatched.push({ file: rel.replace(/\\/g, "/"), actual: "<missing>" });
+      continue;
+    }
+    const raw = readFileSync(p, "utf8");
+    const m = /^version\s*=\s*"([^"]+)"/m.exec(raw);
+    const ver = m ? m[1].trim() : "";
+    if (ver !== expectedVersion) mismatched.push({ file: rel.replace(/\\/g, "/"), actual: ver });
+  }
+  return { ok: mismatched.length === 0, mismatched };
+}
+
 export function syncVersion(root, nextVersion) {
   if (!SEMVER_RE.test(nextVersion)) {
     fail(`版本号格式不合法（需为语义化版本如 0.8.0）：${nextVersion}`);
@@ -280,9 +326,164 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
     "  ```",
     "",
     "### Linux (x64 无头服务端 / 工作节点)",
-    `- **无头精简包**：\`nexus-mcp-headless-${version}-linux-x64.tar.gz\`（含 \`nexus-server\` + \`nexus-node\`，校验和见 \`SHA256SUMS-linux-x64.txt\`）`,
+    `- **无头精简包**：\`nexus-mcp-headless-${version}-linux-x64.tar.gz\`（含 \`nexus-server\` + \`nexus-node\`，需 \`glibc >= 2.39\` 如 Ubuntu 24.04+ / Debian 13+，较早发行版可从源码编译；校验和见 \`SHA256SUMS-linux-x64.txt\`）`,
   );
   return lines.join("\n");
+}
+
+function parseChecksumMap(sumsPath) {
+  const map = new Map();
+  if (!existsSync(sumsPath)) return map;
+  for (const line of readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line.trim());
+    if (m) map.set(m[2].trim(), m[1].toLowerCase());
+  }
+  return map;
+}
+
+function runReleaseDryRun({
+  root,
+  version,
+  targetVersion,
+  resolvedTarget,
+  isPrerelease,
+  publish,
+  updateDraft,
+}) {
+  const tag = `v${version}`;
+  const manifestCheck = checkManifestVersionSync(root, version);
+  const stamp = isCheckStampFresh(root);
+  const builtWinBinariesFresh = hasBuiltArtifacts(root, version);
+  const releaseDir = path.join(root, "release");
+
+  const specs = [
+    { platform: "win64", name: `nexus-mcp_${version}_x64-setup.exe`, sums: "SHA256SUMS.txt" },
+    { platform: "win64", name: `nexus-mcp-${version}-win64.zip`, sums: "SHA256SUMS.txt" },
+    { platform: "win64", name: `nexus-mcp-headless-${version}-win64.zip`, sums: "SHA256SUMS.txt" },
+    { platform: "darwin-arm64", name: `nexus-mcp-${version}-darwin-arm64.zip`, sums: "SHA256SUMS-darwin-arm64.txt" },
+    { platform: "darwin-arm64", name: `nexus-mcp-headless-${version}-darwin-arm64.zip`, sums: "SHA256SUMS-darwin-arm64.txt" },
+    { platform: "linux-x64", name: `nexus-mcp-headless-${version}-linux-x64.tar.gz`, sums: "SHA256SUMS-linux-x64.txt" },
+  ];
+  const sumsCache = new Map();
+  const getSums = (sName) => {
+    if (!sumsCache.has(sName)) {
+      sumsCache.set(sName, parseChecksumMap(path.join(releaseDir, sName)));
+    }
+    return sumsCache.get(sName);
+  };
+
+  const warnings = [];
+  if (!manifestCheck.ok) {
+    warnings.push(
+      `清单版本号尚未同步至 ${version}: ${manifestCheck.mismatched.map((m) => `${m.file}=${m.actual}`).join(", ")}`,
+    );
+  }
+  if (!stamp.fresh) {
+    warnings.push("当前工作区未命中最新 .git/last-check-ok 印章，正式打包前将触发全量 npm run check");
+  }
+
+  const localArtifacts = specs.map((sp) => {
+    const full = path.join(releaseDir, sp.name);
+    if (!existsSync(full)) {
+      warnings.push(`本地 release/ 缺少产物 (${sp.platform}): ${sp.name}`);
+      return { platform: sp.platform, name: sp.name, exists: false };
+    }
+    const st = statSync(full);
+    const sha256 = sha256File(full);
+    const recorded = getSums(sp.sums).get(sp.name) ?? null;
+    const checksumMatches = recorded === sha256;
+    if (!checksumMatches) {
+      warnings.push(`本地校验和文件 ${sp.sums} 未记录或与 ${sp.name} 实际 SHA-256 不一致`);
+    }
+    return {
+      platform: sp.platform,
+      name: sp.name,
+      exists: true,
+      size: st.size,
+      mtime: new Date(st.mtimeMs).toISOString(),
+      mtimeMs: st.mtimeMs,
+      sha256,
+      checksumFile: sp.sums,
+      checksumMatches,
+    };
+  });
+
+  let remoteRelease = null;
+  const ghReady = isGhReady(root);
+  if (ghReady) {
+    try {
+      const rawView = runGh(
+        [
+          "release",
+          "view",
+          tag,
+          "--json",
+          "tagName,isDraft,isPrerelease,targetCommitish,assets",
+        ],
+        root,
+      ).trim();
+      if (rawView.startsWith("{")) {
+        remoteRelease = JSON.parse(rawView);
+      } else if (rawView === "true" || rawView === "false") {
+        remoteRelease = { tagName: tag, isDraft: rawView === "true", assets: [] };
+      }
+    } catch {
+      remoteRelease = null;
+    }
+  }
+
+  if (updateDraft) {
+    warnings.push(
+      "--update-draft 仅重编并覆盖上传 Windows 产物与 SHA256SUMS.txt；若包含跨平台代码变更，请确认同步重编并上传 darwin-arm64 与 linux-x64 产物",
+    );
+    if (remoteRelease && remoteRelease.isDraft === false) {
+      warnings.push(`远端 Release ${tag} 已处于正式发布态 (isDraft=false)，--update-draft 将拒绝覆盖`);
+    }
+  }
+
+  if (Array.isArray(remoteRelease?.assets) && remoteRelease.assets.length > 0) {
+    const times = remoteRelease.assets
+      .map((a) => Date.parse(a.updatedAt ?? a.createdAt ?? ""))
+      .filter((t) => Number.isFinite(t));
+    if (times.length >= 2 && Math.max(...times) - Math.min(...times) > 10 * 60 * 1000) {
+      warnings.push(
+        `远端 Release ${tag} 现有资产更新时间跨度超过 10 分钟，可能存在跨平台产物代码基线不一致`,
+      );
+    }
+  }
+
+  const action = updateDraft
+    ? publish
+      ? "update-draft-and-publish"
+      : "update-draft"
+    : publish
+      ? "create-published"
+      : "create-draft";
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        dryRun: true,
+        action,
+        version,
+        requestedVersion: targetVersion || null,
+        tag,
+        target: resolvedTarget,
+        isPrerelease,
+        ghReady,
+        manifestSyncOk: manifestCheck.ok,
+        mismatchedManifests: manifestCheck.mismatched,
+        checkStamp: stamp,
+        builtWinBinariesFresh,
+        localArtifacts: localArtifacts.map(({ mtimeMs: _m, ...rest }) => rest),
+        remoteRelease,
+        warnings,
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 function main() {
@@ -307,6 +508,7 @@ function main() {
     updateDraft,
     skipCheck,
     forceCheck,
+    dryRun,
   } = parseArgs(process.argv.slice(2));
 
   let highlights = "";
@@ -318,6 +520,28 @@ function main() {
       fail(`找不到更新亮点文件：${resolvedHighlights}`);
     }
     highlights = readFileSync(resolvedHighlights, "utf8").trim();
+  }
+
+  if (dryRun) {
+    const pkgPath = path.join(root, "package.json");
+    if (!existsSync(pkgPath)) fail(`找不到 ${pkgPath}`);
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const effectiveVer = targetVersion || String(pkg.version ?? "").trim();
+    if (!SEMVER_RE.test(effectiveVer)) {
+      fail(`版本号格式不合法：${effectiveVer}`);
+    }
+    const resolvedTarget = resolveGitTarget(root, explicitTarget);
+    const isPrerelease = prerelease || effectiveVer.includes("-");
+    runReleaseDryRun({
+      root,
+      version: effectiveVer,
+      targetVersion,
+      resolvedTarget,
+      isPrerelease,
+      publish,
+      updateDraft,
+    });
+    return;
   }
 
   if (targetVersion) {

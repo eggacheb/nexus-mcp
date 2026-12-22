@@ -4,7 +4,7 @@
  *
  * 用法：
  *   node scripts/deploy-local.mjs
- *   node scripts/deploy-local.mjs --target <dir> --stage-dir <dir> [--skip-build] [--skip-smoke] [--reuse-stage] [--allow-unsafe-local-worker]
+ *   node scripts/deploy-local.mjs --target <dir> --stage-dir <dir> [--skip-build] [--skip-smoke] [--reuse-stage] [--dry-run] [--allow-unsafe-local-worker]
  */
 import { execFileSync, execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -56,7 +56,7 @@ function defaultTargetDir(platform = process.platform) {
 
 function defaultDataDirFor(targetDir, platform = process.platform) {
   if (platform === "darwin") {
-    // 若指向 .app/Contents/MacOS，运行期数据与控制文件统一收口至 Application Support
+    // 若指向 .app/Contents/MacOS，运行期数据与控制文件统一存放于 Application Support
     if (targetDir.endsWith(path.join("Nexus MCP.app", "Contents", "MacOS"))) {
       return path.join(os.homedir(), "Library", "Application Support", "nexus-mcp");
     }
@@ -145,6 +145,7 @@ function parseNonNegativeMs(flag, raw) {
 export function parseArgs(argv) {
   const opts = {
     worker: false,
+    dryRun: false,
     skipBuild: false,
     skipSmoke: false,
     allowUnsafeLocalWorker: false,
@@ -158,6 +159,7 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--worker") opts.worker = true;
+    else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--allow-unsafe-local-worker") opts.allowUnsafeLocalWorker = true;
     else if (arg === "--reuse-stage") {
       opts.skipBuild = true;
@@ -541,6 +543,63 @@ async function runWorker(opts) {
 }
 
 async function runMain(opts) {
+  if (opts.dryRun) {
+    const binaries = [TRAY_EXE, SERVER_EXE, NODE_EXE, EXECUTOR_EXE].map((name) => {
+      const stagePath = path.join(opts.stageDir, name);
+      const targetPath = path.join(opts.targetDir, name);
+      const stageSha256 = sha256File(stagePath);
+      const targetSha256 = sha256File(targetPath);
+      return {
+        name,
+        stageExists: Boolean(stageSha256),
+        targetExists: Boolean(targetSha256),
+        stageSha256,
+        targetSha256,
+        changed: Boolean(stageSha256) && stageSha256 !== targetSha256,
+      };
+    });
+    const stageTrayHash = binaries[0].stageSha256;
+    const targetTrayHash = binaries[0].targetSha256;
+    const stageReady = [binaries[0], binaries[1], binaries[3]].every((b) => b.stageExists);
+    const ctrl = readControlInfo(opts.dataDir);
+    const anyChanged = binaries.some((b) => b.changed);
+    const plannedMode = !stageReady
+      ? "needs-stage-build"
+      : !anyChanged
+        ? "noop"
+        : ctrl && stageTrayHash && stageTrayHash === targetTrayHash
+          ? "in-place"
+          : "detached-worker";
+    const blockedInExecutor = shouldBlockUnsafeLocalWorkerFallback({
+      platform: process.platform,
+      env: process.env,
+      targetDir: opts.targetDir,
+      dataDir: opts.dataDir,
+      allowUnsafeLocalWorker: opts.allowUnsafeLocalWorker,
+    });
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: true,
+          stageReady,
+          plannedMode,
+          targetDir: opts.targetDir,
+          dataDir: opts.dataDir,
+          stageDir: opts.stageDir,
+          hasTrayControl: Boolean(ctrl),
+          controlPort: ctrl?.port ?? null,
+          controlPid: typeof ctrl?.pid === "number" ? ctrl.pid : null,
+          blockedInExecutor,
+          binaries,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
   if (!opts.skipBuild) {
     execSync("npm run package:stage", { cwd: rootDir, stdio: "inherit" });
   }

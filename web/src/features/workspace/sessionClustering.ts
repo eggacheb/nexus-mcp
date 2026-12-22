@@ -8,14 +8,14 @@ import {
 } from "./workspaceTypes";
 import { shortSid } from "./workspaceUtils";
 import {
-  hasExplicitWebTitle,
   hasSessionIdentity,
+  isEmptyTransportProbe,
   isExplicitSubagentItem,
   pickClusterMetaSources,
 } from "./sessionIdentity.mjs";
 
 export * from "./subagentLanes";
-export { isExplicitSubagentItem };
+export { isEmptyTransportProbe, isExplicitSubagentItem };
 
 export interface SessionClusteringOptions {
   preserveHistoricalTargets?: boolean;
@@ -25,14 +25,6 @@ const isItemArchived = (s: SessionItem): boolean => s.status === "archived";
 const isClusterArchived = (cl: SessionItem[]): boolean => cl.some(isItemArchived);
 const itemExactCalls = (s: SessionItem): number =>
   Math.max(s.toolCallCount ?? 0, s.exactToolCallCount ?? 0);
-
-function isEmptyTransportProbe(s: SessionItem): boolean {
-  if (isExplicitSubagentItem(s) || isItemArchived(s) || s.pinned) return false;
-  if (s.webUrl?.trim() || s.webChatId?.trim() || hasExplicitWebTitle(s) || s.targetId) {
-    return false;
-  }
-  return (s.clientName ?? "").trim().toLowerCase() === "mcp" && itemExactCalls(s) === 0;
-}
 
 export function buildLogicalSessions(
   rawSessions: SessionItem[],

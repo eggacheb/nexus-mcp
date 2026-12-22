@@ -167,23 +167,25 @@ export function inspectHistoryDb({
 
     if (chatId && String(chatId).trim()) {
       const cleanHex = String(chatId).trim().replace(/^c_/i, "").toLowerCase();
-      const mainRows = db
-        .prepare(
-          `SELECT session_id, created_at, last_seen, status, tool_call_count, target_id, client_name,
-                  web_provider, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id
-           FROM sessions
-           WHERE COALESCE(is_subagent, 0) = 0
-             AND parent_session_id IS NULL
-             AND (
-               CASE
-                 WHEN LOWER(TRIM(COALESCE(web_chat_id, ''))) LIKE 'c\\_%' ESCAPE '\\'
-                   THEN SUBSTR(LOWER(TRIM(web_chat_id)), 3)
-                 ELSE LOWER(TRIM(COALESCE(web_chat_id, '')))
-               END
-             ) = ?
-           ORDER BY last_seen DESC`,
-        )
-        .all(cleanHex);
+      const mainRows = cleanHex
+        ? db
+            .prepare(
+              `SELECT session_id, created_at, last_seen, status, tool_call_count, target_id, client_name,
+                      web_provider, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id
+               FROM sessions
+               WHERE COALESCE(is_subagent, 0) = 0
+                 AND parent_session_id IS NULL
+                 AND (
+                   CASE
+                     WHEN LOWER(TRIM(COALESCE(web_chat_id, ''))) LIKE 'c\\_%' ESCAPE '\\'
+                       THEN SUBSTR(LOWER(TRIM(web_chat_id)), 3)
+                     ELSE LOWER(TRIM(COALESCE(web_chat_id, '')))
+                   END
+                 ) = ?
+               ORDER BY last_seen DESC`,
+            )
+            .all(cleanHex)
+        : [];
 
       if (mainRows.length > 0) {
         for (const r of mainRows) {
@@ -225,10 +227,58 @@ export function inspectHistoryDb({
           .all(...clusterIds, safeLimit)
           .map((r) => formatToolCallRow(r, mainSidSet, subRoleBySid));
 
+        const minMainCreated = Math.min(
+          ...mainRows.map((r) => Number(r.created_at ?? 0)),
+        );
+        const namedTargets = [
+          ...new Set(
+            mainRows
+              .map((r) => (typeof r.target_id === "string" ? r.target_id.trim() : ""))
+              .filter(Boolean),
+          ),
+        ];
+        const hasDefaultTarget = mainRows.some(
+          (r) => !r.target_id || !String(r.target_id).trim(),
+        );
+        const targetClauses = [];
+        const targetArgs = [];
+        if (namedTargets.length > 0) {
+          targetClauses.push(
+            `target_id IN (${namedTargets.map(() => "?").join(", ")})`,
+          );
+          targetArgs.push(...namedTargets);
+        }
+        if (hasDefaultTarget) {
+          targetClauses.push("(target_id IS NULL OR TRIM(target_id) = '')");
+        }
+        const unlinkedTargetSessions =
+          targetClauses.length > 0
+            ? db
+                .prepare(
+                  `SELECT session_id, created_at, last_seen, status, tool_call_count, target_id, client_name,
+                          web_provider, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id
+                   FROM sessions
+                   WHERE archived_at IS NULL
+                     AND session_id NOT IN (${mainPh})
+                     AND COALESCE(is_subagent, 0) = 0
+                     AND parent_session_id IS NULL
+                     AND (agent_role IS NULL OR TRIM(agent_role) = '')
+                     AND COALESCE(tool_call_count, 0) > 0
+                     AND (web_chat_id IS NULL OR TRIM(web_chat_id) = '')
+                     AND last_seen >= ?
+                     AND (${targetClauses.join(" OR ")})
+                   ORDER BY last_seen DESC
+                   LIMIT ?`,
+                )
+                .all(...mainIds, minMainCreated, ...targetArgs, safeLimit)
+                .map((r) => sanitizeSessionRow(r))
+            : [];
+
         chatCluster = {
           mainSession: sanitizeSessionRow(mainRows[0]),
           mainSessions: mainRows.map((r) => sanitizeSessionRow(r)),
           subagents: subRows.map((r) => sanitizeSessionRow(r, mainSidSet)),
+          unlinkedTargetSessions,
           clusterToolCalls,
         };
       } else {
@@ -236,6 +286,7 @@ export function inspectHistoryDb({
           mainSession: null,
           mainSessions: [],
           subagents: [],
+          unlinkedTargetSessions: [],
           clusterToolCalls: [],
         };
       }

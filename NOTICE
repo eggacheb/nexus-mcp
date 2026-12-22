@@ -10,8 +10,8 @@ This project includes code derived from OpenCode (https://github.com/anomalyco/o
 licensed under the MIT License. Copyright (c) 2025 opencode.
 
 Copied or adapted portions (see file headers for details):
-- src/oauth.ts                             (adapted from apps/bridge/src/oauth.ts at commit c8c18a7
-  of the Nexus bridge; adaptation list recorded in .scratch/nexus-mcp/issues/09-oauth.md)
+- crates/hub/src/oauth/                    (ported from src/oauth.ts, originally adapted from
+  apps/bridge/src/oauth.ts at commit c8c18a7 of the Nexus bridge)
 - crates/executor/src/head_tail_buffer.rs  (from codex-rs/utils/head-tail-buffer)
 - crates/executor/src/string.rs            (take_bytes_at_char_boundary from codex-rs/utils/string)
 - crates/executor/src/command_policy.rs    (wildcard_match from opencode util/wildcard.ts;

@@ -96,7 +96,7 @@ test("maskSessionId 脱敏长会话 ID 并保留短标识原样", () => {
   assert.equal(maskSessionId(null), null);
 });
 
-test("resolveDefaultHistoryDbPath 对齐 Rust io.rs：优先 NEXUS_MCP_CONFIG 父目录，Linux 默认取当前目录 history.db", () => {
+test("resolveDefaultHistoryDbPath 与 Rust io.rs 一致：优先 NEXUS_MCP_CONFIG 父目录，Linux 默认取当前目录 history.db", () => {
   const customCfg = path.resolve("/tmp/nexus-custom-dir/config.json");
   assert.equal(
     resolveDefaultHistoryDbPath({
@@ -154,6 +154,7 @@ test("inspectHistoryDb 在 WAL 未刷盘下只读查询：支持大写 C_ 前缀
     const mainSid = "818cffbd-aaaa-bbbb-cccc-00000000256a";
     const subASid = "298a26bc-dddd-eeee-ffff-00000000118d";
     const subBSid = "0e154b38-dddd-eeee-ffff-00000000a5e7";
+    const splitMainSid = "2bfe62dc-aaaa-bbbb-cccc-000000009ace";
     const noiseSid = "99999999-0000-0000-0000-000000009999";
 
     // 旧主会话（携带大写 C_ 前缀）及其子代理 A
@@ -186,6 +187,14 @@ test("inspectHistoryDb 在 WAL 未刷盘下只读查询：支持大写 C_ 前缀
          VALUES (?, 1500, 3000, 'active', 1, 'prj_demo', 'Gemini', '8c42985ceab46fe8', 'Smoke-Scout-B', 1, ?)`,
       )
       .run(subBSid, mainSid);
+
+    // 同工作目标下因超 30 分钟空闲重连漏调 target_bind 而分裂出的无 web_chat_id 主连接（仅含自动标题）
+    writer
+      .prepare(
+        `INSERT INTO sessions (session_id, created_at, last_seen, status, tool_call_count, target_id, client_name, web_chat_id, web_title, web_title_auto, agent_role, is_subagent, parent_session_id)
+         VALUES (?, 2200, 3500, 'active', 5, 'prj_demo', 'Gemini', NULL, '查看 README.md', 1, NULL, NULL, NULL)`,
+      )
+      .run(splitMainSid);
 
     writer
       .prepare(
@@ -240,7 +249,7 @@ test("inspectHistoryDb 在 WAL 未刷盘下只读查询：支持大写 C_ 前缀
     });
 
     const serialized = JSON.stringify(report);
-    for (const raw of [oldMainSid, mainSid, subASid, subBSid, noiseSid]) {
+    for (const raw of [oldMainSid, mainSid, subASid, subBSid, splitMainSid, noiseSid]) {
       assert.ok(!serialized.includes(raw), `不得暴露完整原始 sid: ${raw}`);
     }
 
@@ -261,6 +270,20 @@ test("inspectHistoryDb 在 WAL 未刷盘下只读查询：支持大写 C_ 前缀
     );
     assert.ok(
       report.chatCluster?.subagents.every((s) => s.parent_matches_main),
+    );
+    assert.equal(
+      report.chatCluster?.unlinkedTargetSessions?.length,
+      1,
+      "应检出同工作目标下未关联 web_chat_id 的分裂活跃主连接",
+    );
+    assert.equal(
+      report.chatCluster?.unlinkedTargetSessions?.[0]?.session_id,
+      "2bfe62dc...9ace",
+    );
+    assert.equal(
+      inspectHistoryDb({ dbPath, chatId: "c_" }).chatCluster?.mainSession,
+      null,
+      "空 hex 的 --chat c_ 不得误匹配无 web_chat_id 的会话行",
     );
 
     // 全局 recentToolCalls (limit=2) 是噪声 tc-1002/1001，但 clusterToolCalls 精准返回本簇的 tc-1000 与 tc-999

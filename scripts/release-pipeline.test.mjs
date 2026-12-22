@@ -575,3 +575,183 @@ test("NSIS StopRunningApp macro sends valid JSON POST /quit and waits for runnin
     rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test("release.mjs --dry-run 与 deploy-local.mjs --dry-run 零副作用只读预演，并报告跨平台产物基线偏斜与 glibc 要求", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const releaseMod = await import("./release.mjs");
+  const wslMod = await import("./package-linux-wsl.mjs");
+  const deployMod = await import("./deploy-local.mjs");
+
+  // 1) 发布说明与 WSL 打包脚本包含 Linux glibc 下限声明与自动符号核查，且真实仓库 9 份清单版本完全一致
+  const realPkgVer = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version;
+  assert.deepEqual(releaseMod.checkManifestVersionSync(root, realPkgVer), {
+    ok: true,
+    mismatched: [],
+  });
+  const notes = releaseMod.buildReleaseNotes(
+    "2.0.0-alpha.1",
+    "nexus-mcp_2.0.0-alpha.1_x64-setup.exe",
+    "nexus-mcp-2.0.0-alpha.1-win64.zip",
+  );
+  assert.match(notes, /glibc\s*>=\s*2\.39/i);
+  const wslScript = wslMod.buildWslHeadlessScript({
+    version: "2.0.0-alpha.1",
+    wslRepo: "/mnt/d/repo",
+    targetDir: "/tmp/t",
+  });
+  assert.match(wslScript, /GLIBC_/);
+
+  // 2) release.mjs --dry-run：不改写任何清单或 SHA256SUMS.txt，不调用 gh release create/upload/edit，且检出跨平台 Draft 产物滞后警告
+  const tmpRel = mkdtempSync(path.join(os.tmpdir(), "nexus-release-dryrun-"));
+  try {
+    const cleanGitEnv = { ...process.env };
+    delete cleanGitEnv.GIT_DIR;
+    delete cleanGitEnv.GIT_WORK_TREE;
+    delete cleanGitEnv.GIT_INDEX_FILE;
+
+    execFileSync("git", ["init", "-b", "v2-desktop"], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@users.noreply.github.com"], {
+      cwd: tmpRel,
+      env: cleanGitEnv,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "test"], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
+    const pkgRaw = `${JSON.stringify({ name: "nexus-mcp", version: "2.0.0-alpha.1" }, null, 2)}\n`;
+    writeFileSync(path.join(tmpRel, "package.json"), pkgRaw, "utf8");
+    mkdirSync(path.join(tmpRel, "web"), { recursive: true });
+    writeFileSync(
+      path.join(tmpRel, "web", "package.json"),
+      `${JSON.stringify({ name: "nexus-mcp-web", version: "2.0.0-alpha.1" }, null, 2)}\n`,
+      "utf8",
+    );
+    execFileSync("git", ["add", "."], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRel, env: cleanGitEnv, stdio: "ignore" });
+
+    const relDir = path.join(tmpRel, "release");
+    mkdirSync(relDir, { recursive: true });
+    const setupBuf = Buffer.from("win-setup-v2");
+    const winZipBuf = Buffer.from("win-zip-v2");
+    const winHeadlessBuf = Buffer.from("win-headless-v2");
+    writeFileSync(path.join(relDir, "nexus-mcp_2.0.0-alpha.1_x64-setup.exe"), setupBuf);
+    writeFileSync(path.join(relDir, "nexus-mcp-2.0.0-alpha.1-win64.zip"), winZipBuf);
+    writeFileSync(path.join(relDir, "nexus-mcp-headless-2.0.0-alpha.1-win64.zip"), winHeadlessBuf);
+    const sha = (b) => createHash("sha256").update(b).digest("hex");
+    const sumsOriginal = [
+      `${sha(setupBuf)}  nexus-mcp_2.0.0-alpha.1_x64-setup.exe`,
+      `${sha(winZipBuf)}  nexus-mcp-2.0.0-alpha.1-win64.zip`,
+      `${sha(winHeadlessBuf)}  nexus-mcp-headless-2.0.0-alpha.1-win64.zip`,
+    ].join("\n") + "\n";
+    writeFileSync(path.join(relDir, "SHA256SUMS.txt"), sumsOriginal, "utf8");
+
+    const ghLog = path.join(tmpRel, "gh-dry.jsonl");
+    const stubPath = path.join(tmpRel, "gh-dry-stub.mjs");
+    writeFileSync(
+      stubPath,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        `appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + "\\n", "utf8");`,
+        'if (args[0] === "release" && args[1] === "view") {',
+        '  process.stdout.write(JSON.stringify({',
+        '    tagName: "v2.0.0-alpha.1", isDraft: true, isPrerelease: true, targetCommitish: "v2-desktop",',
+        '    assets: [',
+        '      { name: "nexus-mcp_2.0.0-alpha.1_x64-setup.exe", size: 10, updatedAt: "2026-12-22T06:40:14Z" },',
+        '      { name: "nexus-mcp-2.0.0-alpha.1-darwin-arm64.zip", size: 20, updatedAt: "2026-12-22T06:17:11Z" }',
+        '    ]',
+        '  }));',
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const out = execFileSync(
+      process.execPath,
+      [path.join(root, "scripts", "release.mjs"), "2.0.0-alpha.2", "--update-draft", "--publish", "--dry-run"],
+      {
+        cwd: tmpRel,
+        env: { ...process.env, NEXUS_RELEASE_ROOT: tmpRel, NEXUS_GH_STUB: stubPath },
+        encoding: "utf8",
+        stdio: "pipe",
+      },
+    );
+    const report = JSON.parse(out.trim());
+    assert.equal(report.dryRun, true);
+    assert.equal(report.manifestSyncOk, false, "预演指定新版本号或缺失清单时应报告清单尚未同步");
+    assert.ok(
+      report.mismatchedManifests.some((m) => m.actual === "<missing>"),
+      "缺失 Cargo.toml / tauri.conf.json 时不得静默跳过，应标记为 <missing>",
+    );
+    assert.equal(readFileSync(path.join(tmpRel, "package.json"), "utf8"), pkgRaw, "--dry-run 严禁改写 package.json");
+    assert.equal(readFileSync(path.join(relDir, "SHA256SUMS.txt"), "utf8"), sumsOriginal, "--dry-run 严禁改写 SHA256SUMS.txt");
+
+    const ghCalls = readFileSync(ghLog, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    assert.equal(
+      ghCalls.some((a) => a[0] === "release" && ["create", "upload", "edit"].includes(a[1])),
+      false,
+      "--dry-run 严禁触发 gh release create/upload/edit 写操作",
+    );
+    assert.ok(
+      Array.isArray(report.warnings) && report.warnings.length > 0,
+      "存在缺失或跨平台不一致产物时应输出 warnings",
+    );
+  } finally {
+    rmSync(tmpRel, { recursive: true, force: true });
+  }
+
+  // 3) deploy-local.mjs --dry-run：只读计算二进制哈希差异与切换模式，不泄露托盘控制 token，不写文件也不发切换请求
+  const tmpDep = mkdtempSync(path.join(os.tmpdir(), "nexus-deploy-dryrun-"));
+  try {
+    const stageDir = path.join(tmpDep, "stage");
+    const targetDir = path.join(tmpDep, "target");
+    mkdirSync(stageDir, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    const trayName = deployMod.binName("nexus-mcp");
+    const srvName = deployMod.binName("nexus-server");
+    const nodeName = deployMod.binName("nexus-node");
+    const execName = deployMod.binName("nexus-executor");
+    writeFileSync(path.join(stageDir, trayName), "tray-same");
+    writeFileSync(path.join(targetDir, trayName), "tray-same");
+    writeFileSync(path.join(stageDir, srvName), "server-new");
+    writeFileSync(path.join(targetDir, srvName), "server-old");
+    writeFileSync(path.join(stageDir, nodeName), "node-new");
+    writeFileSync(path.join(stageDir, execName), "exec-same");
+    writeFileSync(path.join(targetDir, execName), "exec-same");
+    writeFileSync(
+      path.join(targetDir, ".tray-control.json"),
+      JSON.stringify({ port: 54321, pid: 999999, token: "SUPER_SECRET_TRAY_TOKEN_DO_NOT_PRINT" }),
+      "utf8",
+    );
+
+    const parsed = deployMod.parseArgs(["--dry-run", "--target", targetDir, "--stage-dir", stageDir]);
+    assert.equal(parsed.dryRun, true);
+
+    const depOut = execFileSync(
+      process.execPath,
+      [path.join(root, "scripts", "deploy-local.mjs"), "--dry-run", "--target", targetDir, "--stage-dir", stageDir],
+      { cwd: root, encoding: "utf8", stdio: "pipe" },
+    );
+    assert.ok(!depOut.includes("SUPER_SECRET_TRAY_TOKEN_DO_NOT_PRINT"), "--dry-run 输出严禁泄露控制令牌");
+    const depReport = JSON.parse(depOut.trim());
+    assert.equal(depReport.dryRun, true);
+    assert.equal(depReport.stageReady, true);
+    assert.equal(depReport.plannedMode, "in-place");
+    assert.equal(readFileSync(path.join(targetDir, srvName), "utf8"), "server-old", "--dry-run 严禁覆盖目标二进制");
+
+    const emptyStage = path.join(tmpDep, "empty-stage");
+    mkdirSync(emptyStage, { recursive: true });
+    const unbuiltOut = execFileSync(
+      process.execPath,
+      [path.join(root, "scripts", "deploy-local.mjs"), "--dry-run", "--target", targetDir, "--stage-dir", emptyStage],
+      { cwd: root, encoding: "utf8", stdio: "pipe" },
+    );
+    const unbuiltReport = JSON.parse(unbuiltOut.trim());
+    assert.equal(unbuiltReport.stageReady, false);
+    assert.equal(unbuiltReport.plannedMode, "needs-stage-build", "未构建暂存目录时不得误报 noop");
+  } finally {
+    rmSync(tmpDep, { recursive: true, force: true });
+  }
+});

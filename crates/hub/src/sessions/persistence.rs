@@ -487,4 +487,41 @@ mod tests {
         db.shutdown_flush(Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn session_registry_hides_stale_zero_call_probes_across_clients() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-sessions-probe-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store_path = tmp.join("sessions-store.json");
+        let reg = SessionRegistry::new(store_path);
+
+        let base_now = now_ms();
+        let gemini_probe = reg.open_session(Some("Gemini".to_string()));
+        let gemini_real = reg.open_session(Some("Gemini".to_string()));
+        reg.increment_tool_calls(&gemini_real);
+
+        // 握手 10 秒宽限窗口内保留（兼容初始化瞬态 runningCalls == 0 观测）
+        let within_grace = reg.list_sessions_at(base_now + 5_000);
+        assert!(
+            within_grace.iter().any(|s| s.session_id == gemini_probe),
+            "10 秒宽限窗口内应可见刚建立的会话"
+        );
+
+        // 超过 10 秒仍为 0 次调用且无任何身份元数据的 Gemini 活跃连接应自动从面板会话列表隐藏
+        let after_grace = reg.list_sessions_at(base_now + 15_000);
+        assert!(
+            !after_grace.iter().any(|s| s.session_id == gemini_probe),
+            "超过 10 秒仍无任何调用与身份的 Gemini 空探针不得继续暴露为无标题活跃会话"
+        );
+        assert!(
+            after_grace.iter().any(|s| s.session_id == gemini_real),
+            "已发生真实工具调用的 Gemini 会话必须保留"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
