@@ -20,18 +20,18 @@ use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
 use crate::router::ExecutorRouter;
 use crate::sessions::{
-    SessionRegistry, SessionWebMeta, WebSessionPatch, extract_rpc_meta_web_patch,
-    merge_web_session_meta, synthesize_auto_web_title,
+    ScopedTargetUpdate, SessionRegistry, SessionWebMeta, SubagentTargetScope, WebSessionPatch,
+    extract_rpc_meta_web_patch, merge_web_session_meta, synthesize_auto_web_title,
 };
 use crate::tool_calls::{ToolCallSource, ToolCallStore};
 use crate::tools::{
     BuiltinToolsEnv, SessionBindingContext, builtin_tool_definitions, call_builtin_tool,
-    is_builtin_tool,
+    is_builtin_tool, prevalidate_builtin_tool_targets,
 };
 use crate::upstreams::UpstreamManager;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
-pub const MCP_SERVER_INSTRUCTIONS: &str = "提供已授权沙箱根内的本机与多工作节点文件、命令、后台任务与跨机传输工具，高危命令会经审批小窗确认\n主会话若环境含 /working_dir/c_<hex>，首次调用 target_bind 时请传 web_chat_id 与简短 web_title 自动关联网页直达链接；后台子代理首次调用须传 is_subagent: true 与 agent_role（勿传 web_chat_id 或 web_url）";
+pub const MCP_SERVER_INSTRUCTIONS: &str = "提供已授权沙箱根内的本机与多工作节点文件、命令、后台任务与跨机传输工具，高危命令会经审批小窗确认\n主会话若环境含 /working_dir/c_<hex>，首次调用 target_bind 时请传 web_chat_id 与简短 web_title 自动关联网页直达链接；后台子代理可直接传 target_id: \"<targetId>#<角色名>\"（或 \"<targetId>#c_<hex>/<角色名>\"）免首轮 target_bind 自动归属并聚合并发会话（若调 target_bind 须传 is_subagent: true 与 agent_role，勿传 web_chat_id 或 web_url）";
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const RPC_PARSE_ERROR: i64 = -32700;
@@ -72,6 +72,20 @@ impl SessionBindingContext for HttpSessionBinding<'_> {
 
     fn set_meta(&self, patch: Option<&WebSessionPatch>) -> Result<(), String> {
         self.registry.set_session_meta(&self.sid, patch).map(|_| ())
+    }
+
+    fn attribute_scoped_subagent(
+        &self,
+        target_update: ScopedTargetUpdate<'_>,
+        match_target_hint: Option<&str>,
+        scope: &SubagentTargetScope,
+    ) {
+        self.registry.attribute_scoped_subagent_on_touch(
+            &self.sid,
+            target_update,
+            match_target_hint,
+            scope,
+        );
     }
 }
 
@@ -132,6 +146,56 @@ impl SessionBindingContext for StdioSessionBinding {
         let mut g = self.state.lock().map_err(|_| "stdio 会话锁异常".to_string())?;
         g.meta = merge_web_session_meta(&g.meta, patch)?;
         Ok(())
+    }
+
+    fn attribute_scoped_subagent(
+        &self,
+        target_update: ScopedTargetUpdate<'_>,
+        _match_target_hint: Option<&str>,
+        scope: &SubagentTargetScope,
+    ) {
+        let Ok(mut g) = self.state.lock() else {
+            return;
+        };
+        let is_explicit_main = g.meta.is_subagent == Some(false)
+            || g.meta
+                .web_chat_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || crate::history_db::has_explicit_web_title(&g.meta);
+        match target_update {
+            ScopedTargetUpdate::BindIfUnbound(opt_tid) => {
+                if is_explicit_main {
+                    return;
+                }
+                if g.target_id.is_none()
+                    && !g.default_target_bound
+                    && let Some(tid) = opt_tid.map(str::trim).filter(|s| {
+                        !s.is_empty() && !crate::config::is_reserved_default_target_id(s)
+                    })
+                {
+                    g.target_id = Some(tid.to_string());
+                }
+            }
+            ScopedTargetUpdate::ForceBindNamed(tid) => {
+                g.target_id = Some(tid.trim().to_string());
+                g.default_target_bound = false;
+            }
+            ScopedTargetUpdate::ForceBindDefault => {
+                g.target_id = None;
+                g.default_target_bound = true;
+            }
+        }
+        if !is_explicit_main {
+            g.meta.is_subagent = Some(true);
+            let force_role = matches!(
+                target_update,
+                ScopedTargetUpdate::ForceBindNamed(_) | ScopedTargetUpdate::ForceBindDefault
+            );
+            if force_role || g.meta.agent_role.is_none() {
+                g.meta.agent_role = Some(scope.agent_role.clone());
+            }
+        }
     }
 }
 
@@ -627,33 +691,25 @@ async fn process_single_rpc(
             }
 
             if is_builtin_tool(tool_name) {
-                let resolve_initial_tid = |key: &str| -> Option<String> {
-                    match arguments
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(tid) if crate::config::is_reserved_default_target_id(tid) => None,
-                        Some(tid) => Some(tid.to_string()),
-                        None => session.get_target(),
-                    }
-                };
-                let initial_tid = if tool_name == "file_transfer" {
-                    resolve_initial_tid("dst_target_id")
-                        .or_else(|| resolve_initial_tid("src_target_id"))
-                } else {
-                    resolve_initial_tid("target_id")
-                };
+                let prevalidated =
+                    prevalidate_builtin_tool_targets(cfg, session, tool_name, &arguments);
                 let call_id = tool_calls.start_call(
                     session.session_id().as_deref(),
                     tool_name,
                     ToolCallSource::Builtin,
                     None,
-                    initial_tid,
+                    prevalidated.initial_tid,
                     &arguments,
                     &secrets,
                 );
+
+                if let Some((ref preferred_tid, ref scope)) = prevalidated.immediate_scoped_attr {
+                    session.attribute_scoped_subagent(
+                        ScopedTargetUpdate::BindIfUnbound(preferred_tid.as_deref()),
+                        preferred_tid.as_deref(),
+                        scope,
+                    );
+                }
 
                 let expected_binding_gen = if tool_name != "target_bind" {
                     registry_opt
@@ -695,8 +751,8 @@ async fn process_single_rpc(
                     reg.set_session_target_if_unbound(&sid, expected_gen, tid);
                 }
 
-                // 活通道 A：首条真实工具调用且无显式标题时，生成脱敏摘要标题落库
-                if tool_name != "target_bind" {
+                // 活通道 A：首条真实工具调用且无显式标题时，生成脱敏摘要标题落库（目标句柄语法或目标路由前置拒绝时不修改会话状态）
+                if tool_name != "target_bind" && !prevalidated.routing_rejected {
                     let cur_meta = session.get_meta();
                     let is_sub = cur_meta.is_subagent == Some(true)
                         || cur_meta.parent_session_id.is_some()

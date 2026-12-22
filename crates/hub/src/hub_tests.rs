@@ -5316,3 +5316,634 @@ async fn v4_t04_read_bitmap_dimensions_across_tunnel_and_non_tunnel_modes() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn v4_t05_scoped_target_id_subagent_attribution_and_cold_replay() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-v4-t05-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root_def = tmp.join("default_ws");
+    let root_alpha = tmp.join("alpha_repo");
+    let root_beta = tmp.join("beta_repo");
+    std::fs::create_dir_all(&root_def).unwrap();
+    std::fs::create_dir_all(&root_alpha).unwrap();
+    std::fs::create_dir_all(&root_beta).unwrap();
+    std::fs::write(root_def.join("def.txt"), "default workspace\n").unwrap();
+    std::fs::write(root_alpha.join("alpha.rs"), "pub fn alpha_entry() {}\n").unwrap();
+    std::fs::write(root_beta.join("beta.rs"), "pub fn beta_entry() {}\n").unwrap();
+
+    let norm_def = root_def.to_string_lossy().replace('\\', "/");
+    let norm_alpha = root_alpha.to_string_lossy().replace('\\', "/");
+    let norm_beta = root_beta.to_string_lossy().replace('\\', "/");
+    let token = "tok-v4-t05-scoped-subagent-123456";
+    let cfg_path = tmp.join("config.json");
+
+    let (mcp_listener, mcp_port, panel_listener, panel_port) =
+        HubServer::bind_test_port_pair(true).await;
+
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": norm_def,
+            "port": mcp_port,
+            "panelPort": panel_port,
+            "token": token,
+            "ingressMode": "any",
+            "targets": {
+                "prj_alpha": {
+                    "id": "prj_alpha",
+                    "nodeId": "local",
+                    "path": norm_alpha,
+                    "label": "Alpha Repo"
+                },
+                "prj_beta": {
+                    "id": "prj_beta",
+                    "nodeId": "local",
+                    "path": norm_beta,
+                    "label": "Beta Repo"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        Some(panel_listener),
+    )
+    .await
+    .unwrap();
+
+    let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+    let panel_base = format!("{HTTP_LOCAL_TEST}{}", hub.panel_port().unwrap());
+    let panel_tok = hub.panel_token().to_string();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let open_mcp_sid = |name: &'static str| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            let resp = client
+                .post(&mcp_url)
+                .bearer_auth(token)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": name, "version": "1.0" }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            resp.headers()
+                .get("mcp-session-id")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let call_tool = |sid: String, tool: &'static str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            client
+                .post(&mcp_url)
+                .bearer_auth(token)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. 建立主会话 A（绑定 prj_alpha 与 web_chat_id: c_aecfecb752a0dc56）及主会话 B（绑定 prj_beta）
+    let main_sid = open_mcp_sid("gemini-main-a").await;
+    let main_bind = call_tool(
+        main_sid.clone(),
+        "target_bind",
+        json!({
+            "target_id": "prj_alpha",
+            "web_chat_id": "c_aecfecb752a0dc56",
+            "web_title": "主控编排会话"
+        }),
+    )
+    .await;
+    assert_ne!(main_bind["result"]["isError"].as_bool(), Some(true));
+
+    let other_main_sid = open_mcp_sid("gemini-main-b").await;
+    let other_bind = call_tool(
+        other_main_sid.clone(),
+        "target_bind",
+        json!({
+            "target_id": "prj_beta",
+            "web_title": "另一主会话 B",
+            "is_subagent": false
+        }),
+    )
+    .await;
+    assert_ne!(other_bind["result"]["isError"].as_bool(), Some(true));
+
+    // target_bind 显式绑定子代理时回执应包含 #<角色名> 并发引导
+    let explicit_sub_sid = open_mcp_sid("gemini-explicit-sub").await;
+    let explicit_sub_bind = call_tool(
+        explicit_sub_sid.clone(),
+        "target_bind",
+        json!({
+            "target_id": "prj_alpha",
+            "is_subagent": true,
+            "agent_role": "Legacy-Sub"
+        }),
+    )
+    .await;
+    let explicit_sub_txt = explicit_sub_bind["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        explicit_sub_txt.contains("prj_alpha#Legacy-Sub"),
+        "target_bind 子代理绑定回执应补充 <targetId>#<角色名> 引导: {explicit_sub_txt}"
+    );
+
+    // 2. 2 个并行子代理各自跨越 3 条未调过 target_bind 的新 Mcp-Session-Id 直接并发调用 read/glob/grep（含 1 次失败读取）
+    let mut sub1_sids = Vec::new();
+    let mut sub2_sids = Vec::new();
+    for _ in 0..3 {
+        sub1_sids.push(open_mcp_sid("gemini-pool").await);
+        sub2_sids.push(open_mcp_sid("gemini-pool").await);
+    }
+
+    let (r1_0, r1_1, r1_2, r2_0, r2_1, r2_2) = tokio::join!(
+        call_tool(
+            sub1_sids[0].clone(),
+            "read",
+            json!({ "path": "alpha.rs", "target_id": "prj_alpha#Spec-1" })
+        ),
+        call_tool(
+            sub1_sids[1].clone(),
+            "glob",
+            json!({ "pattern": "*.rs", "target_id": "prj_alpha#Spec-1" })
+        ),
+        // 业务错误（读取不存在文件）不应阻断子代理首触打标，且不应生成自动标题
+        call_tool(
+            sub1_sids[2].clone(),
+            "read",
+            json!({ "path": "missing_file.rs", "target_id": "prj_alpha#Spec-1" })
+        ),
+        call_tool(
+            sub2_sids[0].clone(),
+            "grep",
+            json!({ "pattern": "alpha_entry", "target_id": "prj_alpha#c_aecfecb752a0dc56/UI/UX Reviewer" })
+        ),
+        call_tool(
+            sub2_sids[1].clone(),
+            "read",
+            json!({ "path": "alpha.rs", "target_id": "prj_alpha#c_aecfecb752a0dc56/UI/UX Reviewer" })
+        ),
+        // 跨目标显式父锚点：访问 prj_beta 但显式锚定 prj_alpha 上的 c_aecfecb752a0dc56 主会话（不应误绑到 prj_beta 的 other_main_sid）
+        call_tool(
+            sub2_sids[2].clone(),
+            "read",
+            json!({ "path": "beta.rs", "target_id": "prj_beta#c_aecfecb752a0dc56/UI/UX Reviewer" })
+        ),
+    );
+    assert_ne!(r1_0["result"]["isError"].as_bool(), Some(true));
+    assert_ne!(r1_1["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(r1_2["result"]["isError"].as_bool(), Some(true));
+    assert_ne!(r2_0["result"]["isError"].as_bool(), Some(true));
+    assert_ne!(r2_1["result"]["isError"].as_bool(), Some(true));
+    assert_ne!(r2_2["result"]["isError"].as_bool(), Some(true));
+
+    // 3. 测试 sid:<prefix>/<Role>、"default#Spec-1"、合法 file_transfer 带 # 以及主会话免疫
+    let sid_prefix: String = other_main_sid.chars().take(12).collect();
+    let sid_anchor_sub = open_mcp_sid("gemini-sid-sub").await;
+    let r_sid_anchor = call_tool(
+        sid_anchor_sub.clone(),
+        "glob",
+        json!({
+            "pattern": "*.rs",
+            "target_id": format!("prj_alpha#sid:{sid_prefix}/Sid-Anchored")
+        }),
+    )
+    .await;
+    assert_ne!(r_sid_anchor["result"]["isError"].as_bool(), Some(true));
+
+    let def_sub_sid = open_mcp_sid("gemini-def-sub").await;
+    let r_def_sub = call_tool(
+        def_sub_sid.clone(),
+        "read",
+        json!({ "path": "def.txt", "target_id": "default#Default-Scout" }),
+    )
+    .await;
+    assert_ne!(r_def_sub["result"]["isError"].as_bool(), Some(true));
+
+    let ft_sub_sid = open_mcp_sid("gemini-ft-sub").await;
+    let r_ft_ok = call_tool(
+        ft_sub_sid.clone(),
+        "file_transfer",
+        json!({
+            "src_path": "def.txt",
+            "dst_path": "copied_from_def.txt",
+            "src_target_id": "default",
+            "dst_target_id": "prj_beta#Transfer-Agent"
+        }),
+    )
+    .await;
+    assert_ne!(r_ft_ok["result"]["isError"].as_bool(), Some(true));
+
+    // 主会话免疫：已声明 web_chat_id 的 main_sid 与已声明 is_subagent:false 的 other_main_sid 即使调用带 # 也不被篡改为子代理
+    let r_main_immune1 = call_tool(
+        main_sid.clone(),
+        "read",
+        json!({ "path": "alpha.rs", "target_id": "prj_alpha#ShouldNotOverrideMain" }),
+    )
+    .await;
+    assert_ne!(r_main_immune1["result"]["isError"].as_bool(), Some(true));
+    let r_main_immune2 = call_tool(
+        other_main_sid.clone(),
+        "read",
+        json!({ "path": "beta.rs", "target_id": "prj_beta#ShouldNotOverrideMain2" }),
+    )
+    .await;
+    assert_ne!(r_main_immune2["result"]["isError"].as_bool(), Some(true));
+
+    // 4. 畸形句柄、控制字符、未知目标带 #、以及 file_transfer 双端冲突 # 必须返回 isError: true 且零状态污染、零 # 落库
+    let bad_sid = open_mcp_sid("gemini-bad-inputs").await;
+    for bad_tid in [
+        "#Spec-1",
+        "prj_alpha#",
+        "prj_alpha#   ",
+        "prj_alpha#c_aecfecb752a0dc56/",
+        "prj_alpha#sid:12345678/",
+        "prj_alpha#Spec\n1",
+        "unknown_ghost#Spec-1",
+    ] {
+        let bad_res = call_tool(
+            bad_sid.clone(),
+            "read",
+            json!({ "path": "alpha.rs", "target_id": bad_tid }),
+        )
+        .await;
+        assert_eq!(
+            bad_res["result"]["isError"].as_bool(),
+            Some(true),
+            "非法句柄 {bad_tid:?} 必须返回 isError: true"
+        );
+    }
+    let bad_ft = call_tool(
+        bad_sid.clone(),
+        "file_transfer",
+        json!({
+            "src_path": "alpha.rs",
+            "dst_path": "conflict.rs",
+            "src_target_id": "prj_alpha#Spec-1",
+            "dst_target_id": "prj_beta#Spec-2"
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_ft["result"]["isError"].as_bool(),
+        Some(true),
+        "file_transfer 双端冲突 # 必须返回 isError: true"
+    );
+
+    // 5. 校验 GET /api/sessions 与 GET /api/tool-calls?includeAttribution=true
+    let sess_snap: Value = client
+        .get(format!("{panel_base}/api/sessions"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions_arr = sess_snap["sessions"].as_array().unwrap();
+    let find_sess = |sid: &str| -> &Value {
+        sessions_arr
+            .iter()
+            .find(|s| s["sessionId"].as_str() == Some(sid))
+            .unwrap_or_else(|| panic!("GET /api/sessions 未找到会话 {sid}: {sess_snap}"))
+    };
+
+    for sid in &sub1_sids {
+        let s = find_sess(sid);
+        assert_eq!(s["isSubagent"].as_bool(), Some(true), "sub1 {sid}: {s}");
+        assert_eq!(s["agentRole"].as_str(), Some("Spec-1"), "sub1 {sid}: {s}");
+        assert_eq!(s["targetId"].as_str(), Some("prj_alpha"), "sub1 {sid}: {s}");
+        assert_eq!(
+            s["parentSessionId"].as_str(),
+            Some(main_sid.as_str()),
+            "sub1 {sid} 应自动关联同目标主会话: {s}"
+        );
+        assert!(s.get("webTitle").is_none(), "子代理严禁合成自动标题: {s}");
+        assert!(s.get("webUrl").is_none(), "子代理严禁合成顶层直达链接: {s}");
+    }
+    for (idx, sid) in sub2_sids.iter().enumerate() {
+        let s = find_sess(sid);
+        let expected_tid = if idx == 2 { "prj_beta" } else { "prj_alpha" };
+        assert_eq!(s["isSubagent"].as_bool(), Some(true), "sub2 {sid}: {s}");
+        assert_eq!(s["agentRole"].as_str(), Some("UI/UX Reviewer"), "sub2 {sid}: {s}");
+        assert_eq!(s["targetId"].as_str(), Some(expected_tid), "sub2 {sid}: {s}");
+        assert_eq!(
+            s["parentSessionId"].as_str(),
+            Some(main_sid.as_str()),
+            "sub2 {sid}（含跨目标 idx={idx}）应优先匹配 c_aecfecb752a0dc56 父会话: {s}"
+        );
+        assert!(s.get("webTitle").is_none(), "子代理严禁合成自动标题: {s}");
+    }
+
+    let s_sid_anc = find_sess(&sid_anchor_sub);
+    assert_eq!(s_sid_anc["isSubagent"].as_bool(), Some(true));
+    assert_eq!(s_sid_anc["agentRole"].as_str(), Some("Sid-Anchored"));
+    assert_eq!(
+        s_sid_anc["parentSessionId"].as_str(),
+        Some(other_main_sid.as_str()),
+        "sid:<prefix> 显式父锚点应跨目标命中 other_main_sid: {s_sid_anc}"
+    );
+
+    let s_def = find_sess(&def_sub_sid);
+    assert_eq!(s_def["isSubagent"].as_bool(), Some(true));
+    assert_eq!(s_def["agentRole"].as_str(), Some("Default-Scout"));
+    assert!(s_def.get("targetId").is_none() || s_def["targetId"].is_null());
+
+    let s_ft = find_sess(&ft_sub_sid);
+    assert_eq!(s_ft["isSubagent"].as_bool(), Some(true));
+    assert_eq!(s_ft["agentRole"].as_str(), Some("Transfer-Agent"));
+    assert_eq!(s_ft["targetId"].as_str(), Some("prj_beta"));
+
+    let s_main = find_sess(&main_sid);
+    assert_ne!(s_main["isSubagent"].as_bool(), Some(true));
+    assert_eq!(s_main["webTitle"].as_str(), Some("主控编排会话"));
+    let s_other_main = find_sess(&other_main_sid);
+    assert_eq!(s_other_main["isSubagent"].as_bool(), Some(false));
+    assert_eq!(s_other_main["webTitle"].as_str(), Some("另一主会话 B"));
+
+    let s_bad = find_sess(&bad_sid);
+    assert!(
+        s_bad.get("isSubagent").is_none()
+            && s_bad.get("agentRole").is_none()
+            && s_bad.get("targetId").is_none()
+            && s_bad.get("webTitle").is_none(),
+        "仅发送非法复合句柄或双端冲突 file_transfer 的会话不得被污染状态（含自动标题）: {s_bad}"
+    );
+
+    let calls_snap: Value = client
+        .get(format!("{panel_base}/api/tool-calls?includeAttribution=true&limit=200"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let calls_arr = calls_snap["calls"].as_array().unwrap();
+    for c in calls_arr {
+        if let Some(tid) = c.get("targetId").and_then(Value::as_str) {
+            assert!(
+                !tid.contains('#') && tid != "unknown_ghost",
+                "tool_calls.targetId 绝不能残留 # 或未知目标名: {c}"
+            );
+        }
+        let csid = c["sessionId"].as_str().unwrap_or("");
+        if sub1_sids.iter().any(|s| s == csid) {
+            assert_eq!(c["attribution"]["isSubagent"].as_bool(), Some(true), "{c}");
+            assert_eq!(c["attribution"]["agentRole"].as_str(), Some("Spec-1"), "{c}");
+        } else if sub2_sids.iter().any(|s| s == csid) {
+            assert_eq!(c["attribution"]["isSubagent"].as_bool(), Some(true), "{c}");
+            assert_eq!(c["attribution"]["agentRole"].as_str(), Some("UI/UX Reviewer"), "{c}");
+        } else if csid == bad_sid {
+            assert!(
+                c.get("targetId").is_none() || c["targetId"].is_null(),
+                "bad_sid 的报错调用（含双端冲突 file_transfer）不得残留非空 targetId: {c}"
+            );
+        }
+    }
+
+    hub.shutdown(false).await;
+
+    // 6. 检查 history.db 落库纯净性，并删除全部 sessions 行验证冷路径孤儿重放 + 开启 requireTargetBinding 拦截 "default#..."
+    let db_file = tmp.join("history.db");
+    {
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let dirty_sess: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE target_id LIKE '%#%' OR target_id = 'unknown_ghost' OR LOWER(COALESCE(target_id, '')) = 'default'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dirty_sess, 0, "sessions.target_id 必须保持纯净无 # 残留");
+        let dirty_calls: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE target_id LIKE '%#%' OR target_id = 'unknown_ghost' OR LOWER(COALESCE(target_id, '')) = 'default'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dirty_calls, 0, "tool_calls.target_id 必须保持纯净无 # 残留");
+
+        conn.execute("DELETE FROM sessions", []).unwrap();
+    }
+
+    // 重启并开启 requireTargetBinding: true，同时验证冷路径孤儿回填与 "default#..." 强制绑定拒绝
+    let (mcp_listener2, mcp_port2, panel_listener2, panel_port2) =
+        HubServer::bind_test_port_pair(true).await;
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": norm_def,
+            "port": mcp_port2,
+            "panelPort": panel_port2,
+            "token": token,
+            "ingressMode": "any",
+            "requireTargetBinding": true,
+            "targets": {
+                "prj_alpha": {
+                    "id": "prj_alpha",
+                    "nodeId": "local",
+                    "path": norm_alpha,
+                    "label": "Alpha Repo"
+                },
+                "prj_beta": {
+                    "id": "prj_beta",
+                    "nodeId": "local",
+                    "path": norm_beta,
+                    "label": "Beta Repo"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut hub2 = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path.clone(),
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener2,
+        Some(panel_listener2),
+    )
+    .await
+    .unwrap();
+
+    let mcp_url2 = format!("{HTTP_LOCAL_TEST}{}/mcp", hub2.mcp_port());
+    let panel_base2 = format!("{HTTP_LOCAL_TEST}{}", hub2.panel_port().unwrap());
+    let panel_tok2 = hub2.panel_token().to_string();
+
+    // requireTargetBinding: true 下必须拒绝 "default#Spec-1" 且不污染新会话
+    let init_strict = client
+        .post(&mcp_url2)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "strict-def-check", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let strict_sid = init_strict
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let strict_def_res: Value = client
+        .post(&mcp_url2)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &strict_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": { "path": "def.txt", "target_id": "default#Spec-1" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(strict_def_res["result"]["isError"].as_bool(), Some(true));
+
+    let live_snap2: Value = client
+        .get(format!("{panel_base2}/api/sessions"))
+        .header("X-Nexus-Panel-Token", &panel_tok2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    if let Some(s_strict) = live_snap2["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(strict_sid.as_str()))
+    {
+        assert!(
+            s_strict.get("isSubagent").is_none()
+                && s_strict.get("agentRole").is_none()
+                && s_strict.get("webTitle").is_none(),
+            "requireTargetBinding 拒绝 default#Spec-1 时不得修改会话状态（含自动标题）: {s_strict}"
+        );
+    }
+
+    // 冷路径孤儿救援后 GET /api/history/sessions 与 GET /api/tool-calls?includeAttribution=true 仍完整保留子代理角色与父会话
+    let hist_snap: Value = client
+        .get(format!("{panel_base2}/api/history/sessions?state=all&limit=100"))
+        .header("X-Nexus-Panel-Token", &panel_tok2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hist_arr = hist_snap["sessions"].as_array().unwrap();
+    let find_hist = |sid: &str| -> &Value {
+        hist_arr
+            .iter()
+            .find(|s| s["sessionId"].as_str() == Some(sid))
+            .unwrap_or_else(|| panic!("冷路径回填后 /api/history/sessions 未找到 {sid}: {hist_snap}"))
+    };
+    for sid in &sub1_sids {
+        let hs = find_hist(sid);
+        assert_eq!(hs["isSubagent"].as_bool(), Some(true), "cold sub1 {sid}: {hs}");
+        assert_eq!(hs["agentRole"].as_str(), Some("Spec-1"), "cold sub1 {sid}: {hs}");
+        assert_eq!(hs["targetId"].as_str(), Some("prj_alpha"), "cold sub1 {sid}: {hs}");
+    }
+    for sid in &sub2_sids {
+        let hs = find_hist(sid);
+        assert_eq!(hs["isSubagent"].as_bool(), Some(true), "cold sub2 {sid}: {hs}");
+        assert_eq!(hs["agentRole"].as_str(), Some("UI/UX Reviewer"), "cold sub2 {sid}: {hs}");
+        assert_eq!(
+            hs["parentSessionId"].as_str(),
+            Some(main_sid.as_str()),
+            "冷路径孤儿重放应从 c_aecfecb752a0dc56 显式父锚点恢复 parentSessionId: {hs}"
+        );
+    }
+
+    let calls_snap2: Value = client
+        .get(format!("{panel_base2}/api/tool-calls?includeAttribution=true&limit=200"))
+        .header("X-Nexus-Panel-Token", &panel_tok2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for c in calls_snap2["calls"].as_array().unwrap() {
+        let csid = c["sessionId"].as_str().unwrap_or("");
+        if sub1_sids.iter().any(|s| s == csid) {
+            assert_eq!(c["attribution"]["isSubagent"].as_bool(), Some(true), "cold call: {c}");
+            assert_eq!(c["attribution"]["agentRole"].as_str(), Some("Spec-1"), "cold call: {c}");
+        } else if sub2_sids.iter().any(|s| s == csid) {
+            assert_eq!(c["attribution"]["isSubagent"].as_bool(), Some(true), "cold call: {c}");
+            assert_eq!(
+                c["attribution"]["agentRole"].as_str(),
+                Some("UI/UX Reviewer"),
+                "cold call: {c}"
+            );
+        }
+    }
+
+    hub2.shutdown(false).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

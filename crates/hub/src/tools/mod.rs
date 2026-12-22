@@ -22,12 +22,13 @@ use crate::history_db::HistoryDb;
 use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
 use crate::router::ExecutorRouter;
-use crate::sessions::{SessionWebMeta, WebSessionPatch};
+use crate::sessions::{ScopedTargetUpdate, SessionWebMeta, SubagentTargetScope, WebSessionPatch};
 
 use self::bash_tool::exec_bash;
 use self::exec_job_tools::{exec_job_kill, exec_job_output, exec_job_start};
 use self::file_transfer::exec_file_transfer;
 use self::formatting::fail_result;
+pub use self::formatting::{PrevalidatedBuiltinTargets, prevalidate_builtin_tool_targets};
 use self::fs_tools::{exec_edit, exec_read, exec_write};
 use self::search_tools::{exec_glob, exec_grep};
 use self::target_bind::exec_target_bind;
@@ -42,6 +43,12 @@ pub trait SessionBindingContext: Send + Sync {
     fn bind_default_target(&self);
     fn get_meta(&self) -> SessionWebMeta;
     fn set_meta(&self, patch: Option<&WebSessionPatch>) -> Result<(), String>;
+    fn attribute_scoped_subagent(
+        &self,
+        target_update: ScopedTargetUpdate<'_>,
+        match_target_hint: Option<&str>,
+        scope: &SubagentTargetScope,
+    );
 }
 
 pub struct BuiltinToolsEnv<'a> {

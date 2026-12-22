@@ -828,3 +828,325 @@ fn apply_target_bind_call_normalizes_default_and_blocks_backfill_override() {
     db.shutdown_flush(Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v4_t05_cold_path_replays_scoped_subagent_handles_orthogonally() {
+    use std::collections::HashSet;
+    use super::GlobalToolCallsQuery;
+
+    let dir = temp_db_dir("v4-t05-scoped-cold-replay");
+    let db_path = dir.join("history.db");
+    let t0 = now_ms().saturating_sub(300_000) as i64;
+    {
+        let conn = schema::open_write_connection(&db_path, t0 as u64).unwrap();
+        let insert_sess = |sid: &str,
+                           tid: Option<&str>,
+                           chat_id: Option<&str>,
+                           title: Option<&str>,
+                           title_auto: Option<i64>,
+                           is_sub: Option<i64>| {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, created_at, last_seen, status, resumable, tool_call_count,
+                    target_id, web_chat_id, web_title, web_title_auto, is_subagent, pinned
+                 ) VALUES (?1, ?2, ?3, 'dormant', 1, 1, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![sid, t0, t0 + 10_000, tid, chat_id, title, title_auto, is_sub],
+            )
+            .unwrap();
+        };
+        let insert_tc = |id: &str,
+                         seq: i64,
+                         sid: &str,
+                         tool: &str,
+                         tid: Option<&str>,
+                         st: &str,
+                         is_err: i64,
+                         args_val: serde_json::Value| {
+            let s = args_val.to_string();
+            let (enc, blob, raw_len) = encode_text(&s);
+            conn.execute(
+                "INSERT INTO tool_calls (
+                    id, seq, session_id, sid, tool, source, target_id, status,
+                    started_at, ended_at, args_raw_len, args_encoding, args_blob, is_error
+                 ) VALUES (?1, ?2, ?3, 'shortid', ?4, 'builtin', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id,
+                    seq,
+                    sid,
+                    tool,
+                    tid,
+                    st,
+                    t0 + seq * 100,
+                    t0 + seq * 100 + 20,
+                    raw_len as i64,
+                    enc,
+                    blob,
+                    is_err
+                ],
+            )
+            .unwrap();
+        };
+
+        // 1. 已有非空 target_id 且曾被旧版写入自动标题的子代理会话 -> 应回填 is_subagent=1, agent_role 并清理自动标题
+        insert_sess(
+            "existing-bound-sub",
+            Some("prj_l7nbzmpk"),
+            None,
+            Some("查看 lib.rs"),
+            Some(1),
+            None,
+        );
+        insert_tc(
+            "s1",
+            1,
+            "existing-bound-sub",
+            "read",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "path": "src/lib.rs", "target_id": "prj_l7nbzmpk#Spec-1" }),
+        );
+
+        // 2. 仅有业务报错（is_error=1）但 target_id 已通过路由校验写入的子代理调用 -> 照常恢复子代理角色
+        insert_sess("failed-business-sub", Some("prj_l7nbzmpk"), None, None, None, None);
+        insert_tc(
+            "s2",
+            2,
+            "failed-business-sub",
+            "read",
+            Some("prj_l7nbzmpk"),
+            "error",
+            1,
+            json!({ "path": "missing.rs", "target_id": "prj_l7nbzmpk#c_aecfecb752a0dc56/UI/UX Reviewer" }),
+        );
+
+        // 3. target_id IS NULL 且 is_error=1 的 "default#..." 或未知目标报错 -> 冷路径按既定 SQL 条件保守跳过
+        insert_sess("failed-default-sub", None, None, None, None, None);
+        insert_tc(
+            "s3",
+            3,
+            "failed-default-sub",
+            "read",
+            None,
+            "error",
+            1,
+            json!({ "path": "missing.rs", "target_id": "default#Denied-Default" }),
+        );
+        insert_tc(
+            "s4",
+            4,
+            "failed-default-sub",
+            "read",
+            None,
+            "error",
+            1,
+            json!({ "path": "missing.rs", "target_id": "unknown_prj#Ghost" }),
+        );
+
+        // 4. 成功的 "default#..." 调用（target_id IS NULL, is_error=0）-> 应恢复角色且保持 target_id 为 None
+        insert_sess("ok-default-sub", None, None, None, None, None);
+        insert_tc(
+            "s5",
+            5,
+            "ok-default-sub",
+            "glob",
+            None,
+            "ok",
+            0,
+            json!({ "pattern": "*.rs", "target_id": "default#Standards-1" }),
+        );
+
+        // 5. file_transfer 双端 # 冲突应被共用校验器跳过，合法单端/双端同范围 # 应正常恢复
+        insert_sess("conflict-ft-sess", None, None, None, None, None);
+        insert_tc(
+            "s6",
+            6,
+            "conflict-ft-sess",
+            "file_transfer",
+            Some("prj_b"),
+            "error",
+            1,
+            json!({
+                "src_path": "a.txt",
+                "dst_path": "b.txt",
+                "src_target_id": "prj_a#Spec-1",
+                "dst_target_id": "prj_b#Spec-2"
+            }),
+        );
+
+        insert_sess("ok-ft-sess", Some("prj_b"), None, None, None, None);
+        insert_tc(
+            "s7",
+            7,
+            "ok-ft-sess",
+            "file_transfer",
+            Some("prj_b"),
+            "ok",
+            0,
+            json!({
+                "src_path": "a.txt",
+                "dst_path": "b.txt",
+                "src_target_id": "default",
+                "dst_target_id": "prj_b#Transfer-Worker"
+            }),
+        );
+
+        // 6. 主会话免疫：携带 web_chat_id、显式非自动 web_title 或 is_subagent=0 的会话不被改写为子代理
+        insert_sess(
+            "main-with-chat",
+            Some("prj_l7nbzmpk"),
+            Some("aecfecb752a0dc56"),
+            None,
+            None,
+            None,
+        );
+        insert_tc(
+            "s8",
+            8,
+            "main-with-chat",
+            "read",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "path": "a.rs", "target_id": "prj_l7nbzmpk#Accidental" }),
+        );
+
+        insert_sess(
+            "main-explicit-title",
+            Some("prj_l7nbzmpk"),
+            None,
+            Some("显式主会话标题"),
+            None,
+            None,
+        );
+        insert_tc(
+            "s9",
+            9,
+            "main-explicit-title",
+            "read",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "path": "a.rs", "target_id": "prj_l7nbzmpk#Accidental" }),
+        );
+
+        insert_sess(
+            "main-explicit-false",
+            Some("prj_l7nbzmpk"),
+            None,
+            None,
+            None,
+            Some(0),
+        );
+        insert_tc(
+            "s10",
+            10,
+            "main-explicit-false",
+            "read",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "path": "a.rs", "target_id": "prj_l7nbzmpk#Accidental" }),
+        );
+
+        // 7. 孤儿会话（无 sessions 行）：常规工具带 # 与 target_bind 带 # 均应恢复纯净 target_id 与子代理角色
+        insert_tc(
+            "o1",
+            11,
+            "orphan-scoped-grep",
+            "grep",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "pattern": "fn main", "target_id": "prj_l7nbzmpk#Orphan-Scout" }),
+        );
+        insert_tc(
+            "o2",
+            12,
+            "orphan-scoped-bind",
+            "target_bind",
+            Some("prj_l7nbzmpk"),
+            "ok",
+            0,
+            json!({ "target_id": "prj_l7nbzmpk#Bind-Scout" }),
+        );
+    }
+
+    let (db, _) = HistoryDb::open(&dir, 7).expect("reopen and backfill scoped subagent sessions");
+
+    let s_bound = db.get_session_by_id("existing-bound-sub").unwrap();
+    assert_eq!(s_bound.target_id.as_deref(), Some("prj_l7nbzmpk"));
+    assert_eq!(s_bound.meta.is_subagent, Some(true));
+    assert_eq!(s_bound.meta.agent_role.as_deref(), Some("Spec-1"));
+    assert_eq!(s_bound.meta.web_title, None, "回填为子代理时应清理残留自动摘要标题");
+
+    let s_failed_biz = db.get_session_by_id("failed-business-sub").unwrap();
+    assert_eq!(s_failed_biz.meta.is_subagent, Some(true));
+    assert_eq!(
+        s_failed_biz.meta.agent_role.as_deref(),
+        Some("UI/UX Reviewer"),
+        "剥离 c_<hex>/ 显式父锚点后应保留含 / 的完整角色名"
+    );
+
+    let s_failed_def = db.get_session_by_id("failed-default-sub").unwrap();
+    assert_eq!(s_failed_def.meta.is_subagent, None);
+    assert_eq!(s_failed_def.meta.agent_role, None);
+
+    let s_ok_def = db.get_session_by_id("ok-default-sub").unwrap();
+    assert_eq!(s_ok_def.target_id, None);
+    assert_eq!(s_ok_def.meta.is_subagent, Some(true));
+    assert_eq!(s_ok_def.meta.agent_role.as_deref(), Some("Standards-1"));
+
+    let s_conflict_ft = db.get_session_by_id("conflict-ft-sess").unwrap();
+    assert_eq!(s_conflict_ft.meta.is_subagent, None);
+    assert_eq!(s_conflict_ft.meta.agent_role, None);
+
+    let s_ok_ft = db.get_session_by_id("ok-ft-sess").unwrap();
+    assert_eq!(s_ok_ft.meta.is_subagent, Some(true));
+    assert_eq!(s_ok_ft.meta.agent_role.as_deref(), Some("Transfer-Worker"));
+
+    assert_eq!(
+        db.get_session_by_id("main-with-chat").unwrap().meta.is_subagent,
+        None
+    );
+    assert_eq!(
+        db.get_session_by_id("main-explicit-title").unwrap().meta.is_subagent,
+        None
+    );
+    assert_eq!(
+        db.get_session_by_id("main-explicit-false").unwrap().meta.is_subagent,
+        Some(false)
+    );
+
+    let o_grep = db.get_session_by_id("orphan-scoped-grep").unwrap();
+    assert_eq!(o_grep.target_id.as_deref(), Some("prj_l7nbzmpk"));
+    assert_eq!(o_grep.meta.is_subagent, Some(true));
+    assert_eq!(o_grep.meta.agent_role.as_deref(), Some("Orphan-Scout"));
+
+    let o_bind = db.get_session_by_id("orphan-scoped-bind").unwrap();
+    assert_eq!(
+        o_bind.target_id.as_deref(),
+        Some("prj_l7nbzmpk"),
+        "apply_target_bind_call 必须剥离 # 后缀保持纯净 target_id"
+    );
+    assert_eq!(o_bind.meta.is_subagent, Some(true));
+    assert_eq!(o_bind.meta.agent_role.as_deref(), Some("Bind-Scout"));
+
+    // 删除 sessions 行后，直接走 query_global_tool_calls 的 extract_target_bind_metadata 仍能恢复子代理归属
+    db.delete_session("orphan-scoped-grep");
+    db.flush_sync(Duration::from_secs(2));
+    let page = db.query_global_tool_calls(&GlobalToolCallsQuery {
+        sids: vec!["orphan-scoped-grep".into()],
+        limit: 10,
+        include_attribution: true,
+        live_active_sids: HashSet::new(),
+        ..Default::default()
+    });
+    assert_eq!(page.calls.len(), 1);
+    let attr = page.calls[0].attribution.as_ref().expect("应附带调用归属");
+    assert!(attr.is_subagent);
+    assert_eq!(attr.agent_role.as_deref(), Some("Orphan-Scout"));
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -65,13 +65,13 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
 
     let optional_target_id_prop = json!({
         "type": "string",
-        "description": "可选工作目标 ID（来自 target_bind，省略则沿用当前会话绑定或默认沙箱根）"
+        "description": "可选工作目标 ID（来自 target_bind，省略则沿用当前会话绑定或默认工作区；子代理可传 \"<targetId>#<角色名>\" 自动归属）"
     });
     let routed_target_id_prop = if targets_non_empty {
         let desc = if allow_default_target {
-            "必填工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）"
+            "必填工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入；子代理可传 \"<targetId>#<角色名>\" 免 target_bind 自动归属）"
         } else {
-            "必填工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）"
+            "必填工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入；子代理可传 \"<targetId>#<角色名>\" 免 target_bind 自动归属）"
         };
         json!({
             "type": "string",
@@ -95,19 +95,19 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
     let (src_target_id_desc, dst_target_id_desc) = if targets_non_empty {
         if allow_default_target {
             (
-                "必填：源文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）",
-                "必填：目标文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入）",
+                "必填：源文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入；子代理可附 \"#<角色名>\" 自动归属）",
+                "必填：目标文件所在工作目标 ID（来自 target_bind，传 \"default\" 访问默认工作区，跨轮/并发调用须显式传入；子代理可附 \"#<角色名>\" 自动归属）",
             )
         } else {
             (
-                "必填：源文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
-                "必填：目标文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入）",
+                "必填：源文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入；子代理可附 \"#<角色名>\" 自动归属）",
+                "必填：目标文件所在工作目标 ID（来自 target_bind，跨轮/并发调用须显式传入；子代理可附 \"#<角色名>\" 自动归属）",
             )
         }
     } else {
         (
-            "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
-            "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认沙箱根）",
+            "可选：源文件所在工作目标 ID（省略则沿用当前会话绑定或默认工作区；子代理可附 \"#<角色名>\" 自动归属）",
+            "可选：目标文件所在工作目标 ID（省略则沿用当前会话绑定或默认工作区；子代理可附 \"#<角色名>\" 自动归属）",
         )
     };
 
@@ -433,7 +433,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         json!({
             "name": "target_bind",
             "title": "查看或切换工作目标",
-            "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标或传 clear: true 清除绑定；主会话可传 web_title 与 web_chat_id 同步面板标题及直达链接，后台子代理首次调用须传 is_subagent: true 与 agent_role",
+            "description": "查看当前会话绑定与全部可用工作目标（无参调用）、将当前会话绑定到指定工作目标或传 clear: true 清除绑定；主会话可传 web_title 与 web_chat_id 同步面板标题及直达链接，后台子代理可在任意工具直接传 \"<targetId>#<角色名>\" 自动归属，或首次调用本工具传 is_subagent: true 与 agent_role",
             "annotations": tool_annotations("查看或切换工作目标", ro_for(false, true), false, true, false),
             "inputSchema": {
                 "type": "object",
@@ -442,9 +442,9 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
                     "target_id": {
                         "type": "string",
                         "description": if allow_default_target {
-                            "要绑定的工作目标 ID（传 \"default\" 绑定默认工作区；省略则查看当前绑定状态与可用工作目标列表）"
+                            "要绑定的工作目标 ID（传 \"default\" 绑定默认工作区，子代理可附 \"#<角色名>\"；省略则查看当前绑定状态与可用工作目标列表）"
                         } else {
-                            "要绑定的工作目标 ID（省略则查看当前绑定状态与可用工作目标列表）"
+                            "要绑定的工作目标 ID（子代理可附 \"#<角色名>\"；省略则查看当前绑定状态与可用工作目标列表）"
                         }
                     },
                     "clear": {

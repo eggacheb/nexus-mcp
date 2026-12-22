@@ -4,7 +4,11 @@ use crate::config::{
     AppConfig, configured_shell_label, get_runtime_identity, host_os_label,
     is_reserved_default_target_id,
 };
-use crate::sessions::{SessionWebMeta, WebSessionPatch, merge_web_session_meta};
+use crate::history_db::is_subagent_meta;
+use crate::sessions::{
+    ScopedTargetUpdate, SessionWebMeta, WebSessionPatch, merge_web_session_meta,
+    parse_optional_target_arg,
+};
 
 use super::BuiltinToolsEnv;
 use super::formatting::{
@@ -36,7 +40,7 @@ fn format_targets_list(config: &AppConfig) -> String {
     format!("可用目标（共 {} 个）：\n{}", lines.len(), lines.join("\n"))
 }
 
-fn format_web_meta_lines(meta: &SessionWebMeta) -> Vec<String> {
+fn format_web_meta_lines(meta: &SessionWebMeta, bound_target_hint: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
     if meta.agent_role.is_some() || meta.is_subagent == Some(true) {
         let role = meta.agent_role.as_deref().unwrap_or("子代理");
@@ -63,6 +67,13 @@ fn format_web_meta_lines(meta: &SessionWebMeta) -> Vec<String> {
     if let Some(ref u) = meta.web_url {
         lines.push(format!("直达链接：{u}"));
     }
+    if is_subagent_meta(meta) {
+        let tid_hint = bound_target_hint.unwrap_or("<targetId>");
+        let role_hint = meta.agent_role.as_deref().unwrap_or("<角色名>");
+        lines.push(format!(
+            "并发提示：后续并发调用工具请传 target_id: \"{tid_hint}#{role_hint}\"，确保并发新建会话自动归属当前子代理"
+        ));
+    }
     lines
 }
 
@@ -85,8 +96,8 @@ pub(super) async fn exec_target_bind(
     ) {
         return (fail_result(e), None);
     }
-    let target_id = match opt_str(args, "target_id") {
-        Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
+    let target_id_raw = match opt_str(args, "target_id") {
+        Ok(v) => v,
         Err(e) => return (fail_result(e), None),
     };
     let clear = match opt_bool(args, "clear") {
@@ -118,9 +129,13 @@ pub(super) async fn exec_target_bind(
         Err(e) => return (fail_result(e), None),
     };
 
-    if clear && target_id.is_some() {
+    if clear && target_id_raw.is_some_and(|s| !s.trim().is_empty()) {
         return (fail_result("不能同时传入 target_id 与 clear: true"), None);
     }
+    let parsed_target = match parse_optional_target_arg(target_id_raw) {
+        Ok(v) => v,
+        Err(e) => return (fail_result(e), None),
+    };
 
     let has_web_patch = web_url.is_some()
         || web_chat_id.is_some()
@@ -164,7 +179,7 @@ pub(super) async fn exec_target_bind(
         } else {
             format!("后续将默认使用沙箱根：{}", env.config.root)
         };
-        let web_lines = format_web_meta_lines(&env.session.get_meta());
+        let web_lines = format_web_meta_lines(&env.session.get_meta(), None);
         let extra_web = if web_lines.is_empty() {
             String::new()
         } else {
@@ -196,7 +211,11 @@ pub(super) async fn exec_target_bind(
         (n_os, n_sh)
     };
 
-    if let Some(tid) = target_id {
+    let explicit_main_in_args =
+        is_subagent == Some(false) || web_chat_id.is_some() || web_title.is_some();
+
+    if let Some(parsed) = parsed_target {
+        let tid = parsed.base_target.as_str();
         if is_reserved_default_target_id(tid) {
             if env.config.require_target_binding == Some(true) {
                 let avail_text = format_available_targets(env.config);
@@ -207,13 +226,23 @@ pub(super) async fn exec_target_bind(
                     None,
                 );
             }
-            env.session.bind_default_target();
+            if let Some(ref scope) = parsed.subagent_scope
+                && !explicit_main_in_args
+            {
+                env.session.attribute_scoped_subagent(
+                    ScopedTargetUpdate::ForceBindDefault,
+                    None,
+                    scope,
+                );
+            } else {
+                env.session.bind_default_target();
+            }
             if let Some(ref p) = patch
                 && let Err(e) = env.session.set_meta(Some(p))
             {
                 return (fail_result(e), None);
             }
-            let web_lines = format_web_meta_lines(&env.session.get_meta());
+            let web_lines = format_web_meta_lines(&env.session.get_meta(), Some("default"));
             let extra_web = if web_lines.is_empty() {
                 String::new()
             } else {
@@ -231,7 +260,17 @@ pub(super) async fn exec_target_bind(
             let avail_text = format_available_targets(env.config);
             return (fail_result(format!("工作目标 \"{tid}\" 不存在。{avail_text}")), None);
         };
-        env.session.set_target(Some(target.id.clone()));
+        if let Some(ref scope) = parsed.subagent_scope
+            && !explicit_main_in_args
+        {
+            env.session.attribute_scoped_subagent(
+                ScopedTargetUpdate::ForceBindNamed(&target.id),
+                Some(&target.id),
+                scope,
+            );
+        } else {
+            env.session.set_target(Some(target.id.clone()));
+        }
         if let Some(ref p) = patch
             && let Err(e) = env.session.set_meta(Some(p))
         {
@@ -245,7 +284,7 @@ pub(super) async fn exec_target_bind(
             .as_ref()
             .map(|l| format!("（{l}）"))
             .unwrap_or_default();
-        let web_lines = format_web_meta_lines(&env.session.get_meta());
+        let web_lines = format_web_meta_lines(&env.session.get_meta(), Some(&target.id));
         let extra_web = if web_lines.is_empty() {
             String::new()
         } else {
@@ -322,7 +361,10 @@ pub(super) async fn exec_target_bind(
         ]
     };
 
-    status_lines.extend(format_web_meta_lines(&env.session.get_meta()));
+    let bound_hint = current_id
+        .as_deref()
+        .or_else(|| default_bound.then_some("default"));
+    status_lines.extend(format_web_meta_lines(&env.session.get_meta(), bound_hint));
     let id_info = get_runtime_identity();
     status_lines.push(format!(
         "服务版本：v{} · 指纹：{} · 启动：{}",

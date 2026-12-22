@@ -462,6 +462,65 @@ pub fn kill_all_running_jobs() {
     }
 }
 
+pub fn kill_running_jobs_matching_scopes(scopes: &[String]) {
+    let norm_scopes: Vec<&str> = scopes
+        .iter()
+        .filter_map(|s| normalize_scope(Some(s)))
+        .collect();
+    if norm_scopes.is_empty() {
+        return;
+    }
+    let running: Vec<Arc<Job>> = registry()
+        .lock()
+        .expect("任务注册表锁不应中毒")
+        .snapshot_running_jobs()
+        .into_iter()
+        .filter(|job| {
+            job.scope
+                .as_deref()
+                .is_some_and(|js| norm_scopes.contains(&js))
+        })
+        .collect();
+    for job in running {
+        job.terminate_tree();
+    }
+}
+
+static ACTIVE_EXECUTOR_LEASES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 进程内执行器实例租约：单实例生产环境下退出即清理全部后台任务；
+/// 同进程并发运行多个 `HubServer` / `run_node_agent`（如多线程集成测试）时仅按各自 `scope` 隔离清理，最后一个实例释放时兜底全清。
+pub struct ExecutorInstanceLease {
+    released: bool,
+}
+
+impl ExecutorInstanceLease {
+    pub fn acquire() -> Self {
+        ACTIVE_EXECUTOR_LEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { released: false }
+    }
+
+    pub fn release_with_scopes(&mut self, owned_scopes: &[String]) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let prev = ACTIVE_EXECUTOR_LEASES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev <= 1 {
+            kill_all_running_jobs();
+        } else {
+            kill_running_jobs_matching_scopes(owned_scopes);
+        }
+    }
+}
+
+impl Drop for ExecutorInstanceLease {
+    fn drop(&mut self) {
+        self.release_with_scopes(&[]);
+    }
+}
+
 pub fn active_spill_paths() -> HashSet<PathBuf> {
     let Ok(reg) = registry().lock() else {
         return HashSet::new();

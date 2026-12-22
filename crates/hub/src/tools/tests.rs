@@ -430,3 +430,201 @@ fn builtin_tool_schemas_advertise_default_target_unless_require_target_binding()
         "requireTargetBinding=true 时 target_bind.target_id 不应展示 default: {tb_strict_desc}"
     );
 }
+
+#[test]
+fn v4_t05_schemas_and_instructions_advertise_scoped_target_handle_without_ascii_periods() {
+    let cfg_path = std::env::temp_dir().join(format!(
+        "nexus-tools-v4-t05-schema-{}-{}.json",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let mut cfg = load_config_from_path(&cfg_path).unwrap();
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let instructions = crate::mcp::MCP_SERVER_INSTRUCTIONS;
+    assert_no_independent_ascii_period("MCP_SERVER_INSTRUCTIONS", instructions);
+    assert!(
+        instructions.contains("#<角色名>"),
+        "MCP_SERVER_INSTRUCTIONS 应引导子代理使用 #<角色名> 复合目标句柄: {instructions}"
+    );
+
+    let prop_desc_of = |tools: &[Value], tool_name: &str, prop: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["inputSchema"]["properties"][prop]["description"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. targets 为空模式
+    cfg.targets.clear();
+    let empty_tools = builtin_tool_definitions(&cfg);
+    for name in [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "job_start",
+        "job_output",
+        "job_kill",
+        "target_bind",
+    ] {
+        let desc = prop_desc_of(&empty_tools, name, "target_id");
+        assert!(
+            desc.contains("#<角色名>"),
+            "targets 为空时 {name}.target_id 描述应补充 #<角色名> 用法: {desc}"
+        );
+    }
+    for prop in ["src_target_id", "dst_target_id"] {
+        let desc = prop_desc_of(&empty_tools, "file_transfer", prop);
+        assert!(
+            desc.contains("#<角色名>"),
+            "targets 为空时 file_transfer.{prop} 描述应补充 #<角色名> 用法: {desc}"
+        );
+    }
+
+    // 2. targets 非空且测试 requireTargetBinding = false / true 两种分支
+    cfg.targets.insert(
+        "prj_demo".to_string(),
+        crate::config::TargetConfig {
+            id: "prj_demo".to_string(),
+            node_id: "local".to_string(),
+            path: cfg.root.clone(),
+            label: Some("演示仓库".to_string()),
+        },
+    );
+    for strict in [false, true] {
+        cfg.require_target_binding = Some(strict);
+        let tools = builtin_tool_definitions(&cfg);
+        for name in [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "job_start",
+            "job_output",
+            "job_kill",
+            "target_bind",
+        ] {
+            let desc = prop_desc_of(&tools, name, "target_id");
+            assert!(
+                desc.contains("#<角色名>"),
+                "strict={strict} 时 {name}.target_id 描述应补充 #<角色名> 用法: {desc}"
+            );
+        }
+        for prop in ["src_target_id", "dst_target_id"] {
+            let desc = prop_desc_of(&tools, "file_transfer", prop);
+            assert!(
+                desc.contains("#<角色名>"),
+                "strict={strict} 时 file_transfer.{prop} 描述应补充 #<角色名> 用法: {desc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v4_t05_scoped_target_handle_parser_enforces_anchors_control_chars_and_dual_ft_consistency() {
+    use crate::sessions::{
+        ExplicitParentAnchor, MAX_AGENT_ROLE_CHARS, parse_file_transfer_target_handles,
+        parse_optional_target_arg,
+    };
+
+    assert_eq!(parse_optional_target_arg(None).unwrap(), None);
+    assert_eq!(parse_optional_target_arg(Some("")).unwrap(), None);
+    assert_eq!(parse_optional_target_arg(Some("   ")).unwrap(), None);
+
+    // 标准形态、含斜杠或额外 # 的角色名、超长截断
+    let p1 = parse_optional_target_arg(Some("prj_l7nbzmpk#UI/UX Reviewer #2"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p1.base_target, "prj_l7nbzmpk");
+    let sc1 = p1.subagent_scope.unwrap();
+    assert_eq!(sc1.parent_anchor, None);
+    assert_eq!(sc1.agent_role, "UI/UX Reviewer #2");
+
+    let long_role = "审".repeat(MAX_AGENT_ROLE_CHARS + 25);
+    let p_long = parse_optional_target_arg(Some(&format!("default#{long_role}")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_long.base_target, "default");
+    assert_eq!(
+        p_long.subagent_scope.unwrap().agent_role.chars().count(),
+        MAX_AGENT_ROLE_CHARS
+    );
+
+    // 显式父锚点：c_<16..32 lower hex>/<role> 与 sid:<8..64 non-space>/<role>
+    let p_chat =
+        parse_optional_target_arg(Some("prj_l7nbzmpk#c_aecfecb752a0dc56/UI/UX Reviewer"))
+            .unwrap()
+            .unwrap();
+    let sc_chat = p_chat.subagent_scope.unwrap();
+    assert_eq!(
+        sc_chat.parent_anchor,
+        Some(ExplicitParentAnchor::WebChatHex(
+            "aecfecb752a0dc56".to_string()
+        ))
+    );
+    assert_eq!(sc_chat.agent_role, "UI/UX Reviewer");
+
+    let p_sid = parse_optional_target_arg(Some("prj_l7nbzmpk#sid:12345678-abcd/Standards-2"))
+        .unwrap()
+        .unwrap();
+    let sc_sid = p_sid.subagent_scope.unwrap();
+    assert_eq!(
+        sc_sid.parent_anchor,
+        Some(ExplicitParentAnchor::SessionIdPrefix(
+            "12345678-abcd".to_string()
+        ))
+    );
+    assert_eq!(sc_sid.agent_role, "Standards-2");
+
+    // 畸形输入与控制字符拒绝
+    for bad in [
+        "#Spec-1",
+        "   #Spec-1",
+        "prj_l7nbzmpk#",
+        "prj_l7nbzmpk#   ",
+        "prj_l7nbzmpk#c_aecfecb752a0dc56/",
+        "prj_l7nbzmpk#c_aecfecb752a0dc56/   ",
+        "prj_l7nbzmpk#sid:12345678/",
+        "prj_l7nbzmpk#sid:12345678/   ",
+        "prj_l7nbzmpk\n#Spec-1",
+        "prj_l7nbzmpk#Spec\t1",
+        "prj_l7nbzmpk#Spec\r1",
+        "prj_l7nbzmpk\0",
+    ] {
+        assert!(
+            parse_optional_target_arg(Some(bad)).is_err(),
+            "畸形句柄 {bad:?} 必须报错拒绝"
+        );
+    }
+
+    // file_transfer 双端一致性校验
+    let ft_same = parse_file_transfer_target_handles(
+        Some("prj_a#c_aecfecb752a0dc56/Worker"),
+        Some("prj_b#c_aecfecb752a0dc56/Worker"),
+    )
+    .unwrap();
+    assert_eq!(
+        ft_same.subagent_scope.unwrap().agent_role,
+        "Worker"
+    );
+
+    assert!(
+        parse_file_transfer_target_handles(Some("prj_a#Spec-1"), Some("prj_b#Spec-2")).is_err(),
+        "双端角色不一致必须拒绝"
+    );
+    assert!(
+        parse_file_transfer_target_handles(
+            Some("prj_a#c_aecfecb752a0dc56/Spec-1"),
+            Some("prj_b#Spec-1"),
+        )
+        .is_err(),
+        "双端父锚点不一致必须拒绝"
+    );
+}

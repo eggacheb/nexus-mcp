@@ -20,11 +20,14 @@ use crate::history_db::{HistoryDb, PersistedSessionRow};
 use crate::oauth::now_ms;
 
 use self::persistence::load_persisted_json;
+use self::web_meta::GEMINI_APP_PREFIX;
 pub use web_meta::{
-    MAX_AGENT_ROLE_CHARS, MAX_PARENT_SID_CHARS, MAX_WEB_CHAT_ID_CHARS, MAX_WEB_TITLE_CHARS,
-    MAX_WEB_URL_CHARS, SessionWebMeta, WebSessionPatch, detect_provider_and_chat_id,
+    ExplicitParentAnchor, MAX_AGENT_ROLE_CHARS, MAX_PARENT_SID_CHARS, MAX_WEB_CHAT_ID_CHARS,
+    MAX_WEB_TITLE_CHARS, MAX_WEB_URL_CHARS, ParsedFileTransferTargets, ParsedTargetHandle,
+    SessionWebMeta, SubagentTargetScope, WebSessionPatch, detect_provider_and_chat_id,
     extract_gemini_chat_hex, extract_rpc_meta_web_patch, merge_web_session_meta,
-    sanitize_persisted_web_url, synthesize_auto_web_title,
+    parse_file_transfer_target_handles, parse_optional_target_arg, sanitize_persisted_web_url,
+    synthesize_auto_web_title,
 };
 
 pub(super) const IDLE_SESSION_MS: u64 = 30 * 60 * 1000;
@@ -34,6 +37,16 @@ pub(super) const MAX_ACTIVE_SESSIONS: usize = 256;
 pub(super) const MAX_PERSISTED_SESSIONS: usize = 800;
 pub(super) const SESSION_TOUCH_PERSIST_MS: u64 = 30_000;
 pub(super) const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScopedTargetUpdate<'a> {
+    /// 普通工具调用：仅当会话当前未绑定（`target_id.is_none() && !default_target_bound`）时写入非 `default` 的 `<base_target>`。
+    BindIfUnbound(Option<&'a str>),
+    /// `target_bind` 显式绑定命名工作目标。
+    ForceBindNamed(&'a str),
+    /// `target_bind` 显式绑定保留目标 `"default"`。
+    ForceBindDefault,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -653,5 +666,169 @@ impl SessionRegistry {
         guard.persisted.insert(trimmed.to_string(), rec.clone());
         self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
         Ok(true)
+    }
+
+    /// 复合目标句柄 `<base_target>#<subagent_scope>` 单锁原子首触打标与父会话绑定（ADR-0024）：
+    /// 在单次 `lock_inner()` 临界区内原子完成工作目标绑定、`is_subagent = true`、`agent_role` 写入、
+    /// 残留顶层直达链接/自动标题清理以及「显式父锚点优先 -> `auto_crystallize_parent_locked` 回退」父会话绑定。
+    pub fn attribute_scoped_subagent_on_touch(
+        &self,
+        sid: &str,
+        target_update: ScopedTargetUpdate<'_>,
+        match_target_hint: Option<&str>,
+        scope: &SubagentTargetScope,
+    ) -> bool {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        let mut guard = self.lock_inner();
+        let ttl_ms = guard.ttl_ms;
+
+        let (current_meta, current_target, current_default_bound) =
+            if let Some(act) = guard.active.get(trimmed) {
+                (
+                    act.meta.clone(),
+                    act.target_id.clone(),
+                    act.default_target_bound,
+                )
+            } else if let Some(rec) = guard.persisted.get(trimmed) {
+                let eff_seen = guard.effective_retention_ts(trimmed, rec.last_seen);
+                if rec.status == "archived"
+                    || (!rec.pinned && now.saturating_sub(eff_seen) > ttl_ms)
+                {
+                    return false;
+                }
+                (rec.meta.clone(), rec.target_id.clone(), false)
+            } else {
+                return false;
+            };
+
+        let is_explicit_main = current_meta.is_subagent == Some(false)
+            || current_meta
+                .web_chat_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || crate::history_db::has_explicit_web_title(&current_meta);
+
+        let (next_target, next_default_bound, target_changed) = match target_update {
+            ScopedTargetUpdate::BindIfUnbound(opt_tid) => {
+                if is_explicit_main {
+                    return false;
+                }
+                if current_target.is_none() && !current_default_bound {
+                    if let Some(tid) = opt_tid.map(str::trim).filter(|s| {
+                        !s.is_empty() && !crate::config::is_reserved_default_target_id(s)
+                    }) {
+                        (Some(tid.to_string()), false, true)
+                    } else {
+                        (None, false, false)
+                    }
+                } else {
+                    (current_target.clone(), current_default_bound, false)
+                }
+            }
+            ScopedTargetUpdate::ForceBindNamed(tid) => {
+                let norm = tid.trim().to_string();
+                let changed = current_target.as_deref() != Some(norm.as_str())
+                    || current_default_bound;
+                (Some(norm), false, changed)
+            }
+            ScopedTargetUpdate::ForceBindDefault => {
+                let changed = current_target.is_some() || !current_default_bound;
+                (None, true, changed)
+            }
+        };
+
+        let next_meta = if is_explicit_main {
+            current_meta.clone()
+        } else {
+            let mut m = current_meta.clone();
+            m.is_subagent = Some(true);
+            let force_role = matches!(
+                target_update,
+                ScopedTargetUpdate::ForceBindNamed(_) | ScopedTargetUpdate::ForceBindDefault
+            );
+            if force_role || m.agent_role.is_none() {
+                m.agent_role = Some(scope.agent_role.clone());
+            }
+            if m.web_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with(GEMINI_APP_PREFIX))
+            {
+                m.web_url = None;
+            }
+            if m.web_title_auto == Some(true) {
+                m.web_title = None;
+                m.web_title_auto = None;
+            }
+            if m.parent_session_id.is_none() {
+                let parent_match_tid = match_target_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !crate::config::is_reserved_default_target_id(s))
+                    .map(String::from)
+                    .or_else(|| next_target.clone());
+                if let Some(ref anchor) = scope.parent_anchor {
+                    m.parent_session_id = Self::resolve_explicit_parent_anchor_locked(
+                        &guard,
+                        trimmed,
+                        &parent_match_tid,
+                        anchor,
+                    );
+                }
+                if m.parent_session_id.is_none() {
+                    Self::auto_crystallize_parent_locked(
+                        &guard,
+                        trimmed,
+                        &parent_match_tid,
+                        &mut m,
+                    );
+                }
+            }
+            m
+        };
+
+        let meta_changed = next_meta != current_meta;
+        if !target_changed && !meta_changed {
+            return true;
+        }
+
+        let rec = if let Some(act) = guard.active.get_mut(trimmed) {
+            act.target_id = next_target.clone();
+            act.default_target_bound = next_default_bound;
+            act.meta = next_meta.clone();
+            PersistedSessionRecord {
+                created_at: Some(act.created_at),
+                last_seen: act.last_seen,
+                status: "active".to_string(),
+                resumable: true,
+                tool_call_count: act.tool_call_count,
+                pinned: act.pinned,
+                archived_at: None,
+                target_id: next_target,
+                client_name: act.client_name.clone(),
+                meta: next_meta,
+            }
+        } else if let Some(existing) = guard.persisted.get(trimmed) {
+            PersistedSessionRecord {
+                created_at: Some(existing.created_at.unwrap_or(existing.last_seen)),
+                target_id: next_target,
+                meta: next_meta,
+                ..existing.clone()
+            }
+        } else {
+            return false;
+        };
+
+        if target_changed {
+            let cur_gen = guard.target_binding_gen.get(trimmed).copied().unwrap_or(0);
+            guard
+                .target_binding_gen
+                .insert(trimmed.to_string(), cur_gen.saturating_add(1));
+        }
+        guard.persisted.insert(trimmed.to_string(), rec.clone());
+        self.sync_single_record_locked(&mut guard, trimmed, &rec, true);
+        true
     }
 }

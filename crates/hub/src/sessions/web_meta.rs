@@ -9,7 +9,7 @@ pub const MAX_WEB_TITLE_CHARS: usize = 200;
 pub const MAX_AGENT_ROLE_CHARS: usize = 80;
 pub const MAX_PARENT_SID_CHARS: usize = 64;
 
-const GEMINI_APP_PREFIX: &str = concat!("https:", "//gemini.google.com/app/");
+pub(crate) const GEMINI_APP_PREFIX: &str = concat!("https:", "//gemini.google.com/app/");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -501,6 +501,152 @@ pub fn sanitize_persisted_web_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+pub(crate) fn normalize_stored_gemini_hex(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("c_").unwrap_or(&lower);
+    is_lower_hex_id(stripped).then_some(stripped.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitParentAnchor {
+    /// 匹配主会话 `web_chat_id` 的 16..=32 位小写十六进制 ID（已剥离 `c_` 前缀）。
+    WebChatHex(String),
+    /// 匹配主会话 `session_id` 前缀的 8..=64 位非空白标识（已剥离 `sid:` 前缀）。
+    SessionIdPrefix(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentTargetScope {
+    pub parent_anchor: Option<ExplicitParentAnchor>,
+    pub agent_role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTargetHandle {
+    pub base_target: String,
+    pub subagent_scope: Option<SubagentTargetScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFileTransferTargets {
+    pub src: Option<ParsedTargetHandle>,
+    pub dst: Option<ParsedTargetHandle>,
+    pub subagent_scope: Option<SubagentTargetScope>,
+}
+
+fn parse_subagent_scope_rhs(rhs: &str) -> Result<SubagentTargetScope, String> {
+    if rhs.chars().any(char::is_control) {
+        return Err("复合工作目标句柄的子代理范围包含非法控制字符".to_string());
+    }
+    let (parent_anchor, role_raw) = if let Some((prefix_part, after_slash)) = rhs.split_once('/') {
+        if let Some(hex) = prefix_part.strip_prefix("c_")
+            && is_lower_hex_id(hex)
+        {
+            (
+                Some(ExplicitParentAnchor::WebChatHex(hex.to_string())),
+                after_slash,
+            )
+        } else if let Some(sid_pfx) = prefix_part.strip_prefix("sid:")
+            && (8..=MAX_PARENT_SID_CHARS).contains(&sid_pfx.chars().count())
+            && !sid_pfx.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            (
+                Some(ExplicitParentAnchor::SessionIdPrefix(sid_pfx.to_string())),
+                after_slash,
+            )
+        } else {
+            (None, rhs)
+        }
+    } else {
+        (None, rhs)
+    };
+
+    let trimmed_role = role_raw.trim();
+    if trimmed_role.is_empty() {
+        return Err(
+            "复合工作目标句柄的 # 后子代理角色名不能为空（格式应为 <target_id>#<角色名>）"
+                .to_string(),
+        );
+    }
+    let cleaned_role: String = trimmed_role
+        .chars()
+        .take(MAX_AGENT_ROLE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    Ok(SubagentTargetScope {
+        parent_anchor,
+        agent_role: cleaned_role,
+    })
+}
+
+/// 解析可选的目标参数（支持普通 `<target_id>` 或 `<base_target>#<subagent_scope>`）：
+/// - `None` 或不含 `#` 且不含控制字符的纯空白串返回 `Ok(None)`（由调用方回退会话绑定）；
+/// - 含任何控制字符（`\r`/`\n`/`\t` 等）、`#` 左侧基础目标为空或 `#` 右侧角色名为空时返回 `Err`。
+pub fn parse_optional_target_arg(
+    raw_opt: Option<&str>,
+) -> Result<Option<ParsedTargetHandle>, String> {
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err("工作目标参数包含非法控制字符".to_string());
+    }
+    if let Some((lhs, rhs)) = raw.split_once('#') {
+        let base = lhs.trim();
+        if base.is_empty() {
+            return Err(
+                "复合工作目标句柄缺少基础 target_id（格式应为 <target_id>#<角色名>）".to_string(),
+            );
+        }
+        let scope = parse_subagent_scope_rhs(rhs)?;
+        return Ok(Some(ParsedTargetHandle {
+            base_target: base.to_string(),
+            subagent_scope: Some(scope),
+        }));
+    }
+    let base = raw.trim();
+    if base.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ParsedTargetHandle {
+        base_target: base.to_string(),
+        subagent_scope: None,
+    }))
+}
+
+/// `file_transfer` 双端（`src_target_id` / `dst_target_id`）复合句柄解析与一致性校验共用入口：
+/// 当两端同时携带 `#<subagent_scope>` 且 `(parent_anchor, agent_role)` 不一致时统一返回 `Err`，
+/// 供 `mcp.rs` `initial_tid`、`exec_file_transfer` 与 `history_db` 冷路径共用以防状态残留或误扫。
+pub fn parse_file_transfer_target_handles(
+    src_raw: Option<&str>,
+    dst_raw: Option<&str>,
+) -> Result<ParsedFileTransferTargets, String> {
+    let src = parse_optional_target_arg(src_raw)?;
+    let dst = parse_optional_target_arg(dst_raw)?;
+    let src_scope = src.as_ref().and_then(|h| h.subagent_scope.as_ref());
+    let dst_scope = dst.as_ref().and_then(|h| h.subagent_scope.as_ref());
+    let subagent_scope = match (src_scope, dst_scope) {
+        (Some(s), Some(d)) => {
+            if s != d {
+                return Err(
+                    "file_transfer 的 src_target_id 与 dst_target_id 携带了不一致的子代理范围后缀（#<角色名>），请保持一致或仅在一端携带"
+                        .to_string(),
+                );
+            }
+            Some(d.clone())
+        }
+        (None, Some(d)) => Some(d.clone()),
+        (Some(s), None) => Some(s.clone()),
+        (None, None) => None,
+    };
+    Ok(ParsedFileTransferTargets {
+        src,
+        dst,
+        subagent_scope,
+    })
 }
 
 #[cfg(test)]

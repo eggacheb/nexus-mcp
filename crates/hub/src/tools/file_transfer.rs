@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 use crate::router::FileTransferSpec;
+use crate::sessions::parse_file_transfer_target_handles;
 
 use super::BuiltinToolsEnv;
 use super::formatting::{
@@ -51,15 +52,22 @@ pub(super) async fn exec_file_transfer(
         Err(e) => return (fail_result(e), None),
     };
 
+    let parsed_ft = match parse_file_transfer_target_handles(src_tid, dst_tid) {
+        Ok(p) => p,
+        Err(e) => return (fail_result(e), None),
+    };
+    let src_base = parsed_ft.src.as_ref().map(|h| h.base_target.as_str());
+    let dst_base = parsed_ft.dst.as_ref().map(|h| h.base_target.as_str());
+
     let src_resolved =
-        match resolve_execution_target_required(env.config, env.session, src_tid, "src_target_id") {
+        match resolve_execution_target_required(env.config, env.session, src_base, "src_target_id") {
             Ok(r) => r,
             Err(e) => return (fail_result(e), None),
         };
     let dst_resolved =
-        match resolve_execution_target_required(env.config, env.session, dst_tid, "dst_target_id") {
+        match resolve_execution_target_required(env.config, env.session, dst_base, "dst_target_id") {
             Ok(r) => r,
-            Err(e) => return (fail_result(e), src_resolved.target_id),
+            Err(e) => return (fail_result(e), None),
         };
 
     let src_abs = lexical_resolve_cross_os(&src_resolved.root, &src_path_raw);

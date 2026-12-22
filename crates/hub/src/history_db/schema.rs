@@ -9,9 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::log_maintenance::DiskLogStats;
-use crate::sessions::{SessionWebMeta, WebSessionPatch, merge_web_session_meta};
+use crate::sessions::web_meta::{GEMINI_APP_PREFIX, normalize_stored_gemini_hex};
+use crate::sessions::{
+    ExplicitParentAnchor, SessionWebMeta, SubagentTargetScope, WebSessionPatch,
+    merge_web_session_meta, parse_file_transfer_target_handles, parse_optional_target_arg,
+};
 use crate::tool_calls::{ToolCallSource, ToolCallStatus};
 
+use super::archive_queries::{has_explicit_web_title, is_subagent_meta};
 use super::codec::{MAX_TOOL_ARGS_STORAGE_BYTES, decode_text};
 
 pub const SCHEMA_VERSION: i64 = 2;
@@ -302,6 +307,7 @@ pub fn init_schema(conn: &Connection, now_ms: u64) -> Result<(), String> {
 
     backfill_orphan_sessions_in_tx(&tx)?;
     backfill_unbound_session_targets_in_tx(&tx)?;
+    backfill_scoped_subagent_sessions_in_tx(&tx)?;
 
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, val) VALUES ('schema_version', ?1)",
@@ -363,13 +369,19 @@ fn apply_target_bind_call(
         *bind_target_id = None;
         *saw_bind_op = true;
     }
-    if let Some(tid) = get_str("target_id", "targetId") {
-        if crate::config::is_reserved_default_target_id(&tid) {
+    let raw_tid_opt = obj
+        .get("target_id")
+        .or_else(|| obj.get("targetId"))
+        .and_then(Value::as_str);
+    let mut scoped_from_tid: Option<SubagentTargetScope> = None;
+    if let Ok(Some(parsed_tid)) = parse_optional_target_arg(raw_tid_opt) {
+        if crate::config::is_reserved_default_target_id(&parsed_tid.base_target) {
             *bind_target_id = None;
         } else {
-            *bind_target_id = Some(tid);
+            *bind_target_id = Some(parsed_tid.base_target);
         }
         *saw_bind_op = true;
+        scoped_from_tid = parsed_tid.subagent_scope;
     }
 
     let mut patch = WebSessionPatch::default();
@@ -400,6 +412,25 @@ fn apply_target_bind_call(
     }
     if let Some(title) = get_str("web_title", "webTitle") {
         patch.web_title = Some(Some(title));
+        has_patch = true;
+    }
+    if let Some(scope) = scoped_from_tid
+        && patch.is_subagent != Some(Some(false))
+        && patch.web_chat_id.is_none()
+        && patch.web_title.is_none()
+        && meta.is_subagent != Some(false)
+        && meta
+            .web_chat_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && !has_explicit_web_title(meta)
+    {
+        if patch.is_subagent.is_none() {
+            patch.is_subagent = Some(Some(true));
+        }
+        if patch.agent_role.is_none() {
+            patch.agent_role = Some(Some(scope.agent_role));
+        }
         has_patch = true;
     }
 
@@ -439,7 +470,66 @@ fn apply_target_bind_call(
     }
 }
 
-/// 从 `tool_calls` 的成功 `target_bind` 调用链中解压解析 `args_blob`，提取最终绑定的目标与网页会话/子代理元数据。
+fn extract_scoped_subagent_from_tool_args(
+    tool: &str,
+    enc: i64,
+    blob: &[u8],
+) -> Option<SubagentTargetScope> {
+    if tool == "target_bind" {
+        return None;
+    }
+    let raw_json = decode_text(enc, blob, MAX_TOOL_ARGS_STORAGE_BYTES);
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_json) else {
+        return None;
+    };
+    let read_opt_str_strict = |k1: &str, k2: &str| -> Result<Option<&str>, ()> {
+        match obj.get(k1).or_else(|| obj.get(k2)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(()),
+        }
+    };
+    if tool == "file_transfer" {
+        let src_raw = read_opt_str_strict("src_target_id", "srcTargetId").ok()?;
+        let dst_raw = read_opt_str_strict("dst_target_id", "dstTargetId").ok()?;
+        return parse_file_transfer_target_handles(src_raw, dst_raw)
+            .ok()
+            .and_then(|ft| ft.subagent_scope);
+    }
+    let tid_raw = read_opt_str_strict("target_id", "targetId").ok()?;
+    parse_optional_target_arg(tid_raw)
+        .ok()
+        .flatten()
+        .and_then(|h| h.subagent_scope)
+}
+
+fn is_eligible_for_scoped_subagent_backfill(meta: &SessionWebMeta) -> bool {
+    meta.is_subagent.is_none()
+        && meta.agent_role.is_none()
+        && meta
+            .web_chat_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && !has_explicit_web_title(meta)
+}
+
+fn apply_scoped_subagent_to_meta(meta: &mut SessionWebMeta, scope: SubagentTargetScope) {
+    meta.is_subagent = Some(true);
+    meta.agent_role = Some(scope.agent_role);
+    if meta
+        .web_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with(GEMINI_APP_PREFIX))
+    {
+        meta.web_url = None;
+    }
+    if meta.web_title_auto == Some(true) {
+        meta.web_title = None;
+        meta.web_title_auto = None;
+    }
+}
+
+/// 从 `tool_calls` 的成功 `target_bind` 调用链（及常规工具的 `<base_target>#<Role>` 复合句柄）中解压解析 `args_blob`，提取最终绑定的目标与网页会话/子代理元数据。
 pub(super) fn extract_target_bind_metadata(
     conn: &Connection,
     session_id: &str,
@@ -448,19 +538,43 @@ pub(super) fn extract_target_bind_metadata(
     let mut saw_bind_op = false;
     let mut meta = SessionWebMeta::default();
 
-    let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = conn.prepare(
         "SELECT args_encoding, args_blob FROM tool_calls
          WHERE session_id = ?1 AND tool = 'target_bind' AND is_error = 0 AND status != 'error'
          ORDER BY started_at ASC, seq ASC",
-    ) else {
-        return (None, meta);
-    };
-    let Ok(rows) = stmt.query_map(params![session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) else {
-        return (None, meta);
-    };
-    for (enc, blob) in rows.flatten() {
-        apply_target_bind_call(enc, &blob, &mut bind_target_id, &mut saw_bind_op, &mut meta);
+    ) && let Ok(rows) =
+        stmt.query_map(params![session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+    {
+        for (enc, blob) in rows.flatten() {
+            apply_target_bind_call(enc, &blob, &mut bind_target_id, &mut saw_bind_op, &mut meta);
+        }
     }
+
+    if is_eligible_for_scoped_subagent_backfill(&meta)
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT tool, args_encoding, args_blob FROM tool_calls
+             WHERE session_id = ?1
+               AND tool != 'target_bind'
+               AND ((is_error = 0 AND status != 'error')
+                    OR (target_id IS NOT NULL AND TRIM(target_id) != ''))
+             ORDER BY started_at ASC, seq ASC",
+        )
+        && let Ok(rows) = stmt.query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+    {
+        for (tool, enc, blob) in rows.flatten() {
+            if let Some(scope) = extract_scoped_subagent_from_tool_args(&tool, enc, &blob) {
+                apply_scoped_subagent_to_meta(&mut meta, scope);
+                break;
+            }
+        }
+    }
+
     (bind_target_id, meta)
 }
 
@@ -527,6 +641,7 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
     let mut replayed: HashMap<String, (Option<String>, bool, SessionWebMeta)> =
         HashMap::with_capacity(orphans.len());
     let mut unbound_sids: HashSet<String> = HashSet::new();
+    let mut need_scoped_sids: HashSet<String> = HashSet::new();
     for (sid, _, _, _) in &orphans {
         let mut bind_target_id = None;
         let mut saw_bind_op = false;
@@ -540,9 +655,54 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
         if !saw_bind_op {
             unbound_sids.insert(sid.clone());
         }
+        if is_eligible_for_scoped_subagent_backfill(&meta) {
+            need_scoped_sids.insert(sid.clone());
+        }
         replayed.insert(sid.clone(), (bind_target_id, saw_bind_op, meta));
     }
     drop(orphan_sids);
+
+    let mut pending_anchors: HashMap<String, ExplicitParentAnchor> = HashMap::new();
+    if !need_scoped_sids.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, tool, args_encoding, args_blob FROM tool_calls
+                 WHERE tool != 'target_bind'
+                   AND ((is_error = 0 AND status != 'error')
+                        OR (target_id IS NOT NULL AND TRIM(target_id) != ''))
+                 ORDER BY started_at ASC, seq ASC",
+            )
+            .map_err(|e| format!("准备孤儿复合句柄子代理扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| format!("执行孤儿复合句柄子代理扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, tool, enc, blob) =
+                row.map_err(|e| format!("读取孤儿复合句柄子代理扫描行失败: {e}"))?;
+            if !need_scoped_sids.contains(&sid) {
+                continue;
+            }
+            if let Some(scope) = extract_scoped_subagent_from_tool_args(&tool, enc, &blob) {
+                if let Some(ref anchor) = scope.parent_anchor {
+                    pending_anchors.insert(sid.clone(), anchor.clone());
+                }
+                if let Some((_, _, meta)) = replayed.get_mut(&sid) {
+                    apply_scoped_subagent_to_meta(meta, scope);
+                }
+                need_scoped_sids.remove(&sid);
+                if need_scoped_sids.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
 
     let mut fallback_targets: HashMap<String, ((i64, i64), String)> = HashMap::new();
     if !unbound_sids.is_empty() {
@@ -556,8 +716,16 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))
             .map_err(|e| format!("执行孤儿 target_id 回退扫描失败: {e}"))?;
         for row in rows {
-            let (sid, started_at, seq, tid) = row.map_err(|e| format!("读取孤儿 target_id 回退行失败: {e}"))?;
+            let (sid, started_at, seq, raw_tid) = row.map_err(|e| format!("读取孤儿 target_id 回退行失败: {e}"))?;
             if unbound_sids.contains(&sid) {
+                let tid = parse_optional_target_arg(Some(&raw_tid))
+                    .ok()
+                    .flatten()
+                    .map(|h| h.base_target)
+                    .unwrap_or(raw_tid);
+                if crate::config::is_reserved_default_target_id(&tid) || tid.trim().is_empty() {
+                    continue;
+                }
                 let key = (started_at, seq);
                 match fallback_targets.get_mut(&sid) {
                     Some((best_key, best_tid)) if key >= *best_key => {
@@ -569,6 +737,92 @@ fn backfill_orphan_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    if !pending_anchors.is_empty() {
+        let mut main_cands: Vec<(String, Option<String>, Option<String>, i64)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT session_id, target_id, web_chat_id, last_seen, is_subagent, agent_role, parent_session_id, web_title, web_title_auto
+             FROM sessions",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ))
+        }) {
+            for (csid, ctid, cchat, cseen, csub, crole, cpid, ctitle, cauto) in rows.flatten() {
+                let cm = SessionWebMeta {
+                    web_chat_id: cchat.clone(),
+                    web_title: ctitle,
+                    web_title_auto: cauto.map(|v| v != 0),
+                    agent_role: crole,
+                    is_subagent: csub.map(|v| v != 0),
+                    parent_session_id: cpid,
+                    ..Default::default()
+                };
+                if !is_subagent_meta(&cm) && cm.agent_role.is_none() && cm.parent_session_id.is_none() {
+                    main_cands.push((csid, ctid, cchat, cseen));
+                }
+            }
+        }
+        for (osid, _, oseen, _) in &orphans {
+            if let Some((btid, saw_bind, ometa)) = replayed.get(osid)
+                && !is_subagent_meta(ometa)
+                && ometa.agent_role.is_none()
+                && ometa.parent_session_id.is_none()
+            {
+                let otid = if *saw_bind {
+                    btid.clone()
+                } else {
+                    fallback_targets.get(osid).map(|(_, t)| t.clone())
+                };
+                main_cands.push((osid.clone(), otid, ometa.web_chat_id.clone(), *oseen));
+            }
+        }
+        for (child_sid, anchor) in pending_anchors {
+            let child_tid = replayed.get(&child_sid).and_then(|(btid, saw_bind, _)| {
+                if *saw_bind {
+                    btid.clone()
+                } else {
+                    fallback_targets.get(&child_sid).map(|(_, t)| t.clone())
+                }
+            });
+            let mut best: Option<(bool, i64, String)> = None;
+            for (csid, ctid, cchat, cseen) in &main_cands {
+                if csid == &child_sid {
+                    continue;
+                }
+                let matched = match &anchor {
+                    ExplicitParentAnchor::WebChatHex(hex) => cchat
+                        .as_deref()
+                        .and_then(normalize_stored_gemini_hex)
+                        .as_deref()
+                        == Some(hex.as_str()),
+                    ExplicitParentAnchor::SessionIdPrefix(pfx) => csid.starts_with(pfx.as_str()),
+                };
+                if !matched {
+                    continue;
+                }
+                let same_tid = ctid.as_deref() == child_tid.as_deref();
+                let score = (same_tid, *cseen);
+                if best.as_ref().is_none_or(|(bs, bt, _)| score > (*bs, *bt)) {
+                    best = Some((same_tid, *cseen, csid.clone()));
+                }
+            }
+            if let Some((_, _, pid)) = best
+                && let Some((_, _, meta)) = replayed.get_mut(&child_sid)
+                && meta.parent_session_id.is_none()
+            {
+                meta.parent_session_id = Some(pid);
             }
         }
     }
@@ -747,6 +1001,117 @@ fn backfill_unbound_session_targets_in_tx(conn: &Connection) -> Result<usize, St
         updated += upd
             .execute(params![sid, tid])
             .map_err(|e| format!("回填历史会话 target_id 失败 ({sid}): {e}"))?;
+    }
+    Ok(updated)
+}
+
+/// 复合目标句柄子代理历史回填（ADR-0024）：
+/// 不限定 `sessions.target_id IS NULL`，筛选 `is_subagent IS NULL AND agent_role IS NULL`、
+/// 无主窗口 `web_chat_id` 且无显式非自动 `web_title` 的会话，按时间序从非 `target_bind` 工具调用
+/// （`is_error = 0` 或 `target_id IS NOT NULL`）的 `args_blob` 提取有效 `#<subagent_scope>` 恢复子代理角色。
+fn backfill_scoped_subagent_sessions_in_tx(conn: &Connection) -> Result<usize, String> {
+    let mut candidate_sids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.session_id
+                 FROM sessions s
+                 WHERE s.is_subagent IS NULL
+                   AND (s.agent_role IS NULL OR TRIM(s.agent_role) = '')
+                   AND (s.web_chat_id IS NULL OR TRIM(s.web_chat_id) = '')
+                   AND (s.web_title IS NULL OR TRIM(s.web_title) = '' OR COALESCE(s.web_title_auto, 0) != 0)
+                   AND s.session_id != '' AND s.session_id != 'stdio'
+                   AND EXISTS (
+                       SELECT 1 FROM tool_calls tc
+                       WHERE tc.session_id = s.session_id
+                         AND tc.tool != 'target_bind'
+                         AND ((tc.is_error = 0 AND tc.status != 'error')
+                              OR (tc.target_id IS NOT NULL AND TRIM(tc.target_id) != ''))
+                   )",
+            )
+            .map_err(|e| format!("准备复合句柄子代理候选会话查询失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("执行复合句柄子代理候选会话查询失败: {e}"))?;
+        for row in rows {
+            candidate_sids.insert(row.map_err(|e| format!("读取复合句柄候选会话 ID 失败: {e}"))?);
+        }
+    }
+    if candidate_sids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut resolved_roles: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, tool, args_encoding, args_blob
+                 FROM tool_calls
+                 WHERE tool != 'target_bind'
+                   AND ((is_error = 0 AND status != 'error')
+                        OR (target_id IS NOT NULL AND TRIM(target_id) != ''))
+                 ORDER BY started_at ASC, seq ASC",
+            )
+            .map_err(|e| format!("准备复合句柄子代理 args_blob 扫描失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| format!("执行复合句柄子代理 args_blob 扫描失败: {e}"))?;
+        for row in rows {
+            let (sid, tool, enc, blob) =
+                row.map_err(|e| format!("读取复合句柄子代理 args_blob 行失败: {e}"))?;
+            if !candidate_sids.contains(&sid) {
+                continue;
+            }
+            if let Some(scope) = extract_scoped_subagent_from_tool_args(&tool, enc, &blob) {
+                let safe_role = nexus_executor::redact_command_summary(&scope.agent_role);
+                if !safe_role.trim().is_empty() {
+                    resolved_roles.insert(sid.clone(), safe_role);
+                    candidate_sids.remove(&sid);
+                    if candidate_sids.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if resolved_roles.is_empty() {
+        return Ok(0);
+    }
+
+    let mut upd = conn
+        .prepare(
+            "UPDATE sessions
+             SET is_subagent = 1,
+                 agent_role = ?2,
+                 web_url = CASE
+                     WHEN web_url LIKE 'https://gemini.google.com/app/%' THEN NULL
+                     ELSE web_url
+                 END,
+                 web_title = CASE
+                     WHEN COALESCE(web_title_auto, 0) != 0 THEN NULL
+                     ELSE web_title
+                 END,
+                 web_title_auto = CASE
+                     WHEN COALESCE(web_title_auto, 0) != 0 THEN NULL
+                     ELSE web_title_auto
+                 END
+             WHERE session_id = ?1
+               AND is_subagent IS NULL
+               AND (agent_role IS NULL OR TRIM(agent_role) = '')",
+        )
+        .map_err(|e| format!("准备复合句柄子代理会话 UPDATE 失败: {e}"))?;
+    let mut updated = 0usize;
+    for (sid, role) in resolved_roles {
+        updated += upd
+            .execute(params![sid, role])
+            .map_err(|e| format!("回填复合句柄子代理会话失败 ({sid}): {e}"))?;
     }
     Ok(updated)
 }

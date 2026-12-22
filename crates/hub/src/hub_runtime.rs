@@ -347,6 +347,7 @@ pub struct HubServer {
     discovery_stop_tx: watch::Sender<bool>,
     lan_discovery_active: bool,
     shutdown_rx: watch::Receiver<Option<bool>>,
+    executor_lease: nexus_executor::ExecutorInstanceLease,
 }
 
 pub type HubRuntime = HubServer;
@@ -647,6 +648,7 @@ impl HubServer {
             discovery_stop_tx,
             lan_discovery_active,
             shutdown_rx,
+            executor_lease: nexus_executor::ExecutorInstanceLease::acquire(),
         })
     }
 
@@ -696,7 +698,14 @@ impl HubServer {
         let _ = self.discovery_stop_tx.send(true);
         self.sweeper_task.abort();
         self.sessions.flush_and_release_active();
-        nexus_executor::kill_all_running_jobs();
+        let owned_scopes = {
+            let cfg = self.controller.http_state.config.read().await;
+            let mut scopes = Vec::with_capacity(cfg.targets.len() + 1);
+            scopes.push(cfg.root.clone());
+            scopes.extend(cfg.targets.keys().cloned());
+            scopes
+        };
+        self.executor_lease.release_with_scopes(&owned_scopes);
 
         let tun_fut = self.tunnels.shutdown_fast(include_tunnel);
         let mcp_fut = self.controller.stop_mcp_fast();
@@ -715,6 +724,19 @@ impl Drop for HubServer {
     fn drop(&mut self) {
         let _ = self.discovery_stop_tx.send(true);
         self.sweeper_task.abort();
+        let drop_scopes = self
+            .controller
+            .http_state
+            .config
+            .try_read()
+            .map(|cfg| {
+                let mut scopes = Vec::with_capacity(cfg.targets.len() + 1);
+                scopes.push(cfg.root.clone());
+                scopes.extend(cfg.targets.keys().cloned());
+                scopes
+            })
+            .unwrap_or_default();
+        self.executor_lease.release_with_scopes(&drop_scopes);
         if let Ok(mut guard) = self.controller.listener_slot.try_lock()
             && let Some(run) = guard.take()
         {

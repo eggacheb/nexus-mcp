@@ -40,7 +40,8 @@ pub use command_policy::{
     evaluate_for_platform_with_scripts as evaluate_command_for_platform_with_scripts,
 };
 pub use jobs::{
-    kill_all_running_jobs, running_job_session_ids, seed_job_sequence,
+    ExecutorInstanceLease, kill_all_running_jobs, kill_running_jobs_matching_scopes,
+    running_job_session_ids, seed_job_sequence,
 };
 pub use redact::{
     redact_command, redact_command_summary, redact_text_with_secrets,

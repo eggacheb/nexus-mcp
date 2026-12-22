@@ -135,6 +135,7 @@ pub(super) struct NodeRuntimeState {
     pub(super) local_hard_policy: Option<CompiledPathPolicy>,
     pub(super) local_hard_grants: Option<Vec<PathGrant>>,
     pub(super) synced_policy: RwLock<SyncedPolicyState>,
+    pub(super) seen_scopes: std::sync::Mutex< std::collections::HashSet<String>>,
     pub(super) control_sem: Arc<Semaphore>,
     pub(super) ordinary_sem: Arc<Semaphore>,
     pub(super) stream_sem: Arc<Semaphore>,
@@ -211,11 +212,13 @@ pub async fn run_node_agent(
         .as_ref()
         .map(|g| CompiledPathPolicy::restricted(g));
 
+    let mut executor_lease = nexus_executor::ExecutorInstanceLease::acquire();
     let state = Arc::new(NodeRuntimeState {
         local_hard_policy,
         local_hard_grants,
         // 在收到主控 HelloAck 之前默认拒绝一切路径访问，防止握手前越权。
         synced_policy: RwLock::new(SyncedPolicyState::deny_all()),
+        seen_scopes: std::sync::Mutex::new(std::collections::HashSet::new()),
         control_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
         ordinary_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
         stream_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
@@ -224,16 +227,23 @@ pub async fn run_node_agent(
         creds: options.credentials,
     });
 
+    let take_scopes = |st: &NodeRuntimeState| -> Vec<String> {
+        st.seen_scopes
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    };
+
     let mut backoff_ms = 1_000u64;
     loop {
         if *shutdown.borrow() {
-            nexus_executor::kill_all_running_jobs();
+            executor_lease.release_with_scopes(&take_scopes(&state));
             return Ok(());
         }
 
         let connected_healthy = run_single_ws_session(Arc::clone(&state), &mut shutdown).await;
         if *shutdown.borrow() {
-            nexus_executor::kill_all_running_jobs();
+            executor_lease.release_with_scopes(&take_scopes(&state));
             return Ok(());
         }
 
@@ -245,7 +255,7 @@ pub async fn run_node_agent(
             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    nexus_executor::kill_all_running_jobs();
+                    executor_lease.release_with_scopes(&take_scopes(&state));
                     return Ok(());
                 }
             }
@@ -372,6 +382,12 @@ async fn run_single_ws_session(
                                 );
                             }
                             HubToNodeFrame::Exec { req_id, payload } => {
+                                if let Some(sc) = payload.get("scope").and_then(serde_json::Value::as_str)
+                                    && !sc.trim().is_empty()
+                                    && let Ok(mut g) = state.seen_scopes.lock()
+                                {
+                                    g.insert(sc.trim().to_string());
+                                }
                                 dispatch_exec_frame(
                                     &state,
                                     &out_tx,
@@ -446,6 +462,7 @@ mod tests {
             local_hard_policy,
             local_hard_grants: local_grants,
             synced_policy: RwLock::new(SyncedPolicyState::deny_all()),
+            seen_scopes: std::sync::Mutex::new(std::collections::HashSet::new()),
             control_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
             ordinary_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),
             stream_sem: Arc::new(Semaphore::new(LANE_CONCURRENCY)),

@@ -2,6 +2,9 @@ use nexus_executor::{PathGrant, truncate_middle_utf8};
 use serde_json::{Map, Value, json};
 
 use crate::config::AppConfig;
+use crate::sessions::{
+    SubagentTargetScope, parse_file_transfer_target_handles, parse_optional_target_arg,
+};
 
 use super::{ResolvedTarget, SessionBindingContext};
 
@@ -303,6 +306,150 @@ pub(super) fn format_available_targets(config: &AppConfig) -> String {
     format!("当前可用工作目标：{}", formatted.join("、"))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PrevalidatedBuiltinTargets {
+    pub initial_tid: Option<String>,
+    pub immediate_scoped_attr: Option<(Option<String>, SubagentTargetScope)>,
+    pub routing_rejected: bool,
+}
+
+impl PrevalidatedBuiltinTargets {
+    fn rejected() -> Self {
+        Self {
+            initial_tid: None,
+            immediate_scoped_attr: None,
+            routing_rejected: true,
+        }
+    }
+}
+
+/// 在 `mcp.rs` 记录 `start_call` 与派发工具前统一做复合句柄校验与目标路由预检：
+/// - `initial_tid` 仅在句柄语法合法且 `<base_target>` 命中已配置 `config.targets`（或未传/空串回退 `session.get_target()`）时返回规范目标 ID；
+/// - `file_transfer` 与 `exec_file_transfer`、`history_db` 共用 `parse_file_transfer_target_handles`，双端 `#` 冲突或任一端非法时统一返回 `None`；
+/// - 非 `target_bind` 工具携带有效 `#<subagent_scope>` 且目标路由校验通过时返回 `immediate_scoped_attr` 供单锁原子首触打标。
+pub fn prevalidate_builtin_tool_targets(
+    config: &AppConfig,
+    session: &dyn SessionBindingContext,
+    tool_name: &str,
+    arguments: &Value,
+) -> PrevalidatedBuiltinTargets {
+    let Some(args) = arguments.as_object() else {
+        return PrevalidatedBuiltinTargets::rejected();
+    };
+    let strict_opt_str = |key: &str| -> Result<Option<&str>, ()> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(()),
+        }
+    };
+
+    if tool_name == "file_transfer" {
+        let (Ok(src_raw), Ok(dst_raw)) = (
+            strict_opt_str("src_target_id"),
+            strict_opt_str("dst_target_id"),
+        ) else {
+            return PrevalidatedBuiltinTargets::rejected();
+        };
+        let Ok(ft) = parse_file_transfer_target_handles(src_raw, dst_raw) else {
+            return PrevalidatedBuiltinTargets::rejected();
+        };
+        let resolve_endpoint_initial =
+            |parsed_opt: Option<&crate::sessions::ParsedTargetHandle>| -> Option<String> {
+                match parsed_opt {
+                    None => session.get_target(),
+                    Some(parsed) => {
+                        if crate::config::is_reserved_default_target_id(&parsed.base_target) {
+                            None
+                        } else {
+                            config
+                                .targets
+                                .get(&parsed.base_target)
+                                .map(|t| t.id.clone())
+                        }
+                    }
+                }
+            };
+        let src_base = ft.src.as_ref().map(|h| h.base_target.as_str());
+        let dst_base = ft.dst.as_ref().map(|h| h.base_target.as_str());
+        let both_routed = match (
+            resolve_execution_target_required(config, session, src_base, "src_target_id"),
+            resolve_execution_target_required(config, session, dst_base, "dst_target_id"),
+        ) {
+            (Ok(src_res), Ok(dst_res)) => Some(dst_res.target_id.or(src_res.target_id)),
+            _ => None,
+        };
+        if let Some(scope) = ft.subagent_scope {
+            let Some(preferred_tid) = both_routed else {
+                return PrevalidatedBuiltinTargets::rejected();
+            };
+            return PrevalidatedBuiltinTargets {
+                initial_tid: preferred_tid.clone(),
+                immediate_scoped_attr: Some((preferred_tid, scope)),
+                routing_rejected: false,
+            };
+        }
+        let routing_rejected = both_routed.is_none();
+        let initial_tid = both_routed.unwrap_or_else(|| {
+            resolve_endpoint_initial(ft.dst.as_ref())
+                .or_else(|| resolve_endpoint_initial(ft.src.as_ref()))
+        });
+        return PrevalidatedBuiltinTargets {
+            initial_tid,
+            immediate_scoped_attr: None,
+            routing_rejected,
+        };
+    }
+
+    let Ok(tid_raw) = strict_opt_str("target_id") else {
+        return PrevalidatedBuiltinTargets::rejected();
+    };
+    let Ok(parsed_opt) = parse_optional_target_arg(tid_raw) else {
+        return PrevalidatedBuiltinTargets::rejected();
+    };
+
+    if tool_name == "target_bind" {
+        if args.get("clear").and_then(Value::as_bool) == Some(true) {
+            return PrevalidatedBuiltinTargets::default();
+        }
+        let initial_tid = match parsed_opt {
+            None => session.get_target(),
+            Some(parsed) => {
+                if crate::config::is_reserved_default_target_id(&parsed.base_target) {
+                    None
+                } else {
+                    config
+                        .targets
+                        .get(&parsed.base_target)
+                        .map(|t| t.id.clone())
+                }
+            }
+        };
+        return PrevalidatedBuiltinTargets {
+            initial_tid,
+            immediate_scoped_attr: None,
+            routing_rejected: false,
+        };
+    }
+
+    let resolved = if matches!(tool_name, "job_output" | "job_kill") {
+        resolve_execution_target(config, session, tid_raw)
+    } else {
+        resolve_execution_target_required(config, session, tid_raw, "target_id")
+    };
+    let Ok(res) = resolved else {
+        return PrevalidatedBuiltinTargets::rejected();
+    };
+    let immediate_scoped_attr = parsed_opt
+        .and_then(|p| p.subagent_scope)
+        .map(|sc| (res.target_id.clone(), sc));
+    PrevalidatedBuiltinTargets {
+        initial_tid: res.target_id,
+        immediate_scoped_attr,
+        routing_rejected: false,
+    }
+}
+
 pub(super) fn resolve_execution_target(
     config: &AppConfig,
     session: &dyn SessionBindingContext,
@@ -327,7 +474,8 @@ fn resolve_execution_target_inner(
     param_name: &str,
     enforce_when_targets_non_empty: bool,
 ) -> Result<ResolvedTarget, String> {
-    let explicit = explicit_target_id.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_explicit = parse_optional_target_arg(explicit_target_id)?;
+    let explicit = parsed_explicit.as_ref().map(|p| p.base_target.as_str());
     let bound = session.get_target();
     let bound_ref = bound.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let chosen = explicit.or(bound_ref);

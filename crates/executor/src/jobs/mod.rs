@@ -21,8 +21,8 @@ pub use handlers::{handle_kill, handle_output, handle_start};
 #[cfg(test)]
 pub use registry::JobRegistry;
 pub use registry::{
-    active_spill_paths, kill_all_running_jobs, registry, running_job_session_ids,
-    seed_job_sequence,
+    ExecutorInstanceLease, active_spill_paths, kill_all_running_jobs,
+    kill_running_jobs_matching_scopes, registry, running_job_session_ids, seed_job_sequence,
 };
 
 /// job 输出缓冲与单次读取的缺省字节上限，与配置 maxOutputBytes 默认一致

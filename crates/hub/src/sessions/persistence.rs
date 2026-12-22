@@ -9,13 +9,88 @@ use serde_json::Value;
 use crate::config::write_private_file_atomic;
 use crate::history_db::PersistedSessionRow;
 
+use super::web_meta::normalize_stored_gemini_hex;
 use super::{
-    MAX_AGENT_ROLE_CHARS, MAX_PARENT_SID_CHARS, MAX_PERSISTED_SESSIONS, MAX_WEB_CHAT_ID_CHARS,
-    MAX_WEB_TITLE_CHARS, PersistedSessionRecord, RegistryInner, SESSION_TOUCH_PERSIST_MS,
-    SessionRegistry, SessionWebMeta, sanitize_persisted_web_url,
+    ExplicitParentAnchor, MAX_AGENT_ROLE_CHARS, MAX_PARENT_SID_CHARS, MAX_PERSISTED_SESSIONS,
+    MAX_WEB_CHAT_ID_CHARS, MAX_WEB_TITLE_CHARS, PersistedSessionRecord, RegistryInner,
+    SESSION_TOUCH_PERSIST_MS, SessionRegistry, SessionWebMeta, sanitize_persisted_web_url,
 };
 
 impl SessionRegistry {
+    pub(super) fn resolve_explicit_parent_anchor_locked(
+        guard: &RegistryInner,
+        child_sid: &str,
+        target_id: &Option<String>,
+        anchor: &ExplicitParentAnchor,
+    ) -> Option<String> {
+        let mut seen: HashSet<&str> =
+            HashSet::with_capacity(guard.persisted.len() + guard.active.len());
+        let mut best: Option<(bool, bool, bool, u64, String)> = None;
+
+        for cand_sid in guard.active.keys().chain(guard.persisted.keys()) {
+            if !seen.insert(cand_sid.as_str()) || cand_sid == child_sid {
+                continue;
+            }
+            let act = guard.active.get(cand_sid);
+            let rec = guard.persisted.get(cand_sid);
+            if act.is_none() && rec.is_some_and(|r| r.status == "archived") {
+                continue;
+            }
+            let cand_meta = match (act, rec) {
+                (Some(a), _) => &a.meta,
+                (None, Some(r)) => &r.meta,
+                (None, None) => continue,
+            };
+            if cand_meta.is_subagent == Some(true)
+                || cand_meta.agent_role.is_some()
+                || cand_meta.parent_session_id.is_some()
+                || crate::history_db::is_subagent_meta(cand_meta)
+            {
+                continue;
+            }
+            let anchor_matched = match anchor {
+                ExplicitParentAnchor::WebChatHex(hex) => cand_meta
+                    .web_chat_id
+                    .as_deref()
+                    .and_then(normalize_stored_gemini_hex)
+                    .as_deref()
+                    == Some(hex.as_str()),
+                ExplicitParentAnchor::SessionIdPrefix(prefix) => {
+                    cand_sid.starts_with(prefix.as_str())
+                }
+            };
+            if !anchor_matched {
+                continue;
+            }
+            let cand_target = act
+                .and_then(|a| a.target_id.as_ref())
+                .or_else(|| rec.and_then(|r| r.target_id.as_ref()));
+            let target_exact = cand_target == target_id.as_ref();
+            let has_web_identity = cand_meta
+                .web_chat_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || crate::history_db::has_explicit_web_title(cand_meta);
+            let is_act = act.is_some();
+            let last_seen = act
+                .map_or(0, |a| a.last_seen)
+                .max(rec.map_or(0, |r| r.last_seen));
+            let score = (target_exact, has_web_identity, is_act, last_seen);
+            if best.as_ref().is_none_or(|(b_ex, b_web, b_act, b_seen, _)| {
+                score > (*b_ex, *b_web, *b_act, *b_seen)
+            }) {
+                best = Some((
+                    target_exact,
+                    has_web_identity,
+                    is_act,
+                    last_seen,
+                    cand_sid.clone(),
+                ));
+            }
+        }
+        best.map(|(_, _, _, _, parent_id)| parent_id)
+    }
+
     pub(super) fn auto_crystallize_parent_locked(
         guard: &RegistryInner,
         child_sid: &str,
