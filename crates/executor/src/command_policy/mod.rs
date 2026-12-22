@@ -135,6 +135,7 @@ pub enum Decision {
 pub(super) enum UninspectableKind {
     Shell,
     PwshMethodCall,
+    PwshEnvHijack,
 }
 
 /// 一条简单命令段：wrapper/赋值剥离后的词序列（首词是待执行的可执行名）。
@@ -399,6 +400,10 @@ pub fn evaluate_for_platform_with_scripts(
                 UninspectableKind::PwshMethodCall => (
                     "builtin:pwsh_method_call".to_string(),
                     "PowerShell .NET/COM 方法调用".to_string(),
+                ),
+                UninspectableKind::PwshEnvHijack => (
+                    "builtin:pwsh_env_hijack".to_string(),
+                    "修改 PowerShell 可执行搜索路径环境变量".to_string(),
                 ),
             };
             if !hits

@@ -4,6 +4,7 @@
 //! 内置硬拦截（Deny）、内置/自定义客户端授权拦截（Ask）、嵌套包装穿透、白名单未命中策略、fail-closed。
 
 mod narrow_delete_ask;
+mod pwsh_assignment_and_expr;
 mod rules_and_parser;
 
 #[cfg(windows)]
