@@ -30,6 +30,8 @@ function parseArgs(argv) {
   let targetVersion = "";
   let subtitle = "";
   let highlightsFile = "";
+  let targetRef = "";
+  let prerelease = false;
   let publish = false;
   let updateDraft = false;
   let skipCheck = false;
@@ -38,12 +40,18 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--publish") {
       publish = true;
+    } else if (arg === "--prerelease") {
+      prerelease = true;
     } else if (arg === "--update-draft") {
       updateDraft = true;
     } else if (arg === "--skip-check") {
       skipCheck = true;
     } else if (arg === "--force-check") {
       forceCheck = true;
+    } else if (arg === "--target") {
+      if (i + 1 >= argv.length) fail("参数 --target 缺少取值");
+      targetRef = argv[++i].trim();
+      if (!targetRef || targetRef.startsWith("-")) fail(`参数 --target 取值不合法：${targetRef || "<空>"}`);
     } else if (arg === "--subtitle") {
       if (i + 1 >= argv.length) fail("参数 --subtitle 缺少取值");
       subtitle = argv[++i].trim();
@@ -58,7 +66,44 @@ function parseArgs(argv) {
       fail(`多余的位置参数：${arg}`);
     }
   }
-  return { targetVersion, subtitle, highlightsFile, publish, updateDraft, skipCheck, forceCheck };
+  return {
+    targetVersion,
+    subtitle,
+    highlightsFile,
+    targetRef,
+    prerelease,
+    publish,
+    updateDraft,
+    skipCheck,
+    forceCheck,
+  };
+}
+
+function resolveGitTarget(root, explicitTarget) {
+  if (explicitTarget) return explicitTarget;
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.GIT_DIR;
+  delete cleanEnv.GIT_WORK_TREE;
+  delete cleanEnv.GIT_INDEX_FILE;
+  try {
+    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: root,
+      env: cleanEnv,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+    if (branch && branch !== "HEAD") return branch;
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      env: cleanEnv,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+    if (sha) return sha;
+  } catch {
+    // 非 git 目录回退 main
+  }
+  return "main";
 }
 
 /** 工作区干净且 .git/last-check-ok 与当前 HEAD 一致时返回 fresh=true，免重复跑 55s 全量检查 */
@@ -197,7 +242,7 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
     "### macOS (Apple Silicon / darwin-arm64)",
     "- **推荐（免 Gatekeeper 拦截，终端一键安装到 `~/Applications/Nexus MCP.app`）**：",
     "  ```sh",
-    `  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install-macos.sh | NEXUS_VERSION=${version} sh`,
+    `  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/${tag}/scripts/install-macos.sh | NEXUS_VERSION=${version} sh`,
     "  ```",
     "- **手动下载**：`" + macZipName + "` 与无头精简包 `nexus-mcp-headless-" + version + "-darwin-arm64.zip`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
     "  ```sh",
@@ -222,8 +267,17 @@ function main() {
     ? path.resolve(process.env.NEXUS_RELEASE_ROOT.trim())
     : path.resolve(scriptDir, "..");
 
-  const { targetVersion, subtitle, highlightsFile, publish, updateDraft, skipCheck, forceCheck } =
-    parseArgs(process.argv.slice(2));
+  const {
+    targetVersion,
+    subtitle,
+    highlightsFile,
+    targetRef: explicitTarget,
+    prerelease,
+    publish,
+    updateDraft,
+    skipCheck,
+    forceCheck,
+  } = parseArgs(process.argv.slice(2));
 
   let highlights = "";
   if (highlightsFile) {
@@ -293,6 +347,8 @@ function main() {
   );
 
   const tag = `v${version}`;
+  const resolvedTarget = resolveGitTarget(root, explicitTarget);
+  const isPrerelease = prerelease || version.includes("-");
   const notes = buildReleaseNotes(version, setupName, zipName, { subtitle, highlights });
   const uploadFiles = [setupPath, zipPath, headlessZipPath, sumsPath];
 
@@ -305,11 +361,22 @@ function main() {
     `nexus-mcp ${tag}`,
     "--notes",
     notes,
+    "--target",
+    resolvedTarget,
+    ...(isPrerelease ? ["--prerelease"] : []),
     ...(publish ? [] : ["--draft"]),
   ];
 
   const uploadArgs = ["release", "upload", tag, ...uploadFiles, "--clobber"];
-  const editArgs = ["release", "edit", tag, "--draft=false", "--target", "main"];
+  const editArgs = [
+    "release",
+    "edit",
+    tag,
+    "--draft=false",
+    "--target",
+    resolvedTarget,
+    ...(isPrerelease ? ["--prerelease"] : []),
+  ];
 
   if (!isGhReady(root)) {
     console.log(`\n本地发布产物已就绪（未检测到已登录的 gh CLI，已跳过自动上传）：`);
@@ -318,14 +385,15 @@ function main() {
     console.log(`- 无头包:   ${headlessZipPath}`);
     console.log(`- 校验和:   ${sumsPath}`);
     console.log(`\n安装并登录 GitHub CLI 后，可手动执行：`);
+    const quoteArg = (a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
     if (updateDraft) {
-      console.log(`  gh ${uploadArgs.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`);
+      console.log(`  gh ${uploadArgs.map(quoteArg).join(" ")}`);
       if (publish) {
-        console.log(`  gh ${editArgs.join(" ")}`);
+        console.log(`  gh ${editArgs.map(quoteArg).join(" ")}`);
       }
     } else {
       console.log(
-        `  gh release create ${tag} "${setupPath}" "${zipPath}" "${headlessZipPath}" "${sumsPath}" --title "nexus-mcp ${tag}"${publish ? "" : " --draft"}`,
+        `  gh release create ${quoteArg(tag)} ${quoteArg(setupPath)} ${quoteArg(zipPath)} ${quoteArg(headlessZipPath)} ${quoteArg(sumsPath)} --title ${quoteArg(`nexus-mcp ${tag}`)} --target ${quoteArg(resolvedTarget)}${isPrerelease ? " --prerelease" : ""}${publish ? "" : " --draft"}`,
       );
     }
     return;
@@ -347,11 +415,11 @@ function main() {
     const uploadOut = runGh(uploadArgs, root);
     if (uploadOut.trim()) console.log(uploadOut.trim());
     if (publish) {
-      step(`将 Draft Release ${tag} 转为正式发布（target=main）`);
+      step(`将 Draft Release ${tag} 转为发布态（target=${resolvedTarget}）`);
       const pubOut = runGh(editArgs, root);
       if (pubOut.trim()) console.log(pubOut.trim());
     }
-    console.log(`\n完成：${tag}（${publish ? "已更新 Windows 产物并正式发布" : "已更新 Draft Release 中的 Windows 产物"}）`);
+    console.log(`\n完成：${tag}（${publish ? "已更新 Windows 产物并发布" : "已更新 Draft Release 中的 Windows 产物"}）`);
     return;
   }
 

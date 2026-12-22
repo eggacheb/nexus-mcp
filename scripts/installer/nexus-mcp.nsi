@@ -8,6 +8,9 @@ Unicode true
 !ifndef APP_VERSION
   !define APP_VERSION "0.0.0"
 !endif
+!ifndef APP_FILE_VERSION
+  !define APP_FILE_VERSION "0.0.0.0"
+!endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "build\package"
 !endif
@@ -32,7 +35,7 @@ InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${APP_FILE_VERSION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"

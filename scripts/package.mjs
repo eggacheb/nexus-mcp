@@ -98,6 +98,33 @@ export function resolvePackageArtifactNames(version) {
   };
 }
 
+export function toWindowsFileVersion(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(String(version ?? "").trim());
+  if (!match) {
+    throw new Error(`无法转换为 Windows 4 段数字版本号：${version}`);
+  }
+  const parsePart = (raw) => {
+    const num = Number.parseInt(raw, 10);
+    if (!Number.isInteger(num) || num < 0 || num > 65535) {
+      throw new Error(`Windows 版本号段超出 0..65535 范围：${version}`);
+    }
+    return num;
+  };
+  return `${parsePart(match[1])}.${parsePart(match[2])}.${parsePart(match[3])}.0`;
+}
+
+export function buildMakensisArgs({ version, stageDir: stage, setupPath, nsiScript }) {
+  return [
+    "/INPUTCHARSET",
+    "UTF8",
+    `/DAPP_VERSION=${version}`,
+    `/DAPP_FILE_VERSION=${toWindowsFileVersion(version)}`,
+    `/DSTAGE_DIR=${stage}`,
+    `/DOUT_FILE=${setupPath}`,
+    nsiScript,
+  ];
+}
+
 export function renderMacOsInfoPlist(version) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -265,14 +292,7 @@ async function packageWindows(opts, version) {
   const nsiScript = path.join(rootDir, "scripts", "installer", "nexus-mcp.nsi");
   execFileSync(
     makensis,
-    [
-      "/INPUTCHARSET",
-      "UTF8",
-      `/DAPP_VERSION=${version}`,
-      `/DSTAGE_DIR=${stageDir}`,
-      `/DOUT_FILE=${setupPath}`,
-      nsiScript,
-    ],
+    buildMakensisArgs({ version, stageDir, setupPath, nsiScript }),
     { cwd: rootDir, stdio: "inherit" },
   );
   requireFile(setupPath, "NSIS 安装包未生成。");

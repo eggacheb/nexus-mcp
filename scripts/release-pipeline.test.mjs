@@ -211,3 +211,191 @@ test("deploy-local blocks unsafe local worker fallback, validates CLI args, and 
   assert.throws(() => mod.parseArgs(["--unknown-flag"]), /未知或缺少参数值的选项/);
   assert.throws(() => mod.parseArgs(["--delay-ms", "not-a-number"]), /非负有限数字/);
 });
+
+test("release.mjs CLI passes current branch --target, auto --prerelease for hyphen semver, and tag-pinned macOS install URL", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const mod = await import("./release.mjs");
+  const notes = mod.buildReleaseNotes(
+    "2.0.0-alpha.1",
+    "nexus-mcp_2.0.0-alpha.1_x64-setup.exe",
+    "nexus-mcp-2.0.0-alpha.1-win64.zip",
+  );
+  assert.match(
+    notes,
+    /https:\/\/raw\.githubusercontent\.com\/eggacheb\/nexus-mcp\/v2\.0\.0-alpha\.1\/scripts\/install-macos\.sh/,
+  );
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "nexus-release-cli-test-"));
+  try {
+    const cleanGitEnv = { ...process.env };
+    delete cleanGitEnv.GIT_DIR;
+    delete cleanGitEnv.GIT_WORK_TREE;
+    delete cleanGitEnv.GIT_INDEX_FILE;
+
+    execFileSync("git", ["init", "-b", "v2-desktop"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@users.noreply.github.com"], {
+      cwd: tmp,
+      env: cleanGitEnv,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "test"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
+    writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "nexus-mcp", version: "2.0.0-alpha.1" }, null, 2),
+      "utf8",
+    );
+    execFileSync("git", ["add", "package.json"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
+
+    const relDir = path.join(tmp, "release");
+    mkdirSync(relDir, { recursive: true });
+    writeFileSync(path.join(relDir, "nexus-mcp_2.0.0-alpha.1_x64-setup.exe"), "setup");
+    writeFileSync(path.join(relDir, "nexus-mcp-2.0.0-alpha.1-win64.zip"), "zip");
+    writeFileSync(path.join(relDir, "nexus-mcp-headless-2.0.0-alpha.1-win64.zip"), "headless");
+
+    const logFile = path.join(tmp, "gh-calls.jsonl");
+    const stubPath = path.join(tmp, "gh-stub.mjs");
+    writeFileSync(
+      stubPath,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n", "utf8");`,
+        'if (args[0] === "release" && args[1] === "view") { process.stdout.write("true\\n"); }',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const env = {
+      ...process.env,
+      NEXUS_RELEASE_ROOT: tmp,
+      NEXUS_GH_STUB: stubPath,
+    };
+    delete env.NEXUS_GH_MISSING;
+
+    // 1) 创建预发布 Draft：应携带 --target v2-desktop、--prerelease 与 --draft
+    execFileSync(process.execPath, [path.join(root, "scripts", "release.mjs"), "--skip-check"], {
+      cwd: tmp,
+      env,
+      stdio: "pipe",
+    });
+
+    // 2) 更新 Draft 并转正式发布：不应硬编码回 --target main，仍保留 --target v2-desktop 与 --prerelease
+    execFileSync(
+      process.execPath,
+      [path.join(root, "scripts", "release.mjs"), "--skip-check", "--update-draft", "--publish"],
+      {
+        cwd: tmp,
+        env,
+        stdio: "pipe",
+      },
+    );
+
+    const calls = readFileSync(logFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+
+    const createCall = calls.find((a) => a[0] === "release" && a[1] === "create");
+    assert.ok(createCall, "应调用 gh release create");
+    assert.ok(createCall.includes("--draft"), "默认应带 --draft");
+    assert.ok(createCall.includes("--prerelease"), "带连字符的语义化版本应自动带 --prerelease");
+    const createTargetIdx = createCall.indexOf("--target");
+    assert.notEqual(createTargetIdx, -1, "gh release create 应显式传 --target");
+    assert.equal(createCall[createTargetIdx + 1], "v2-desktop");
+
+    const editCall = calls.find((a) => a[0] === "release" && a[1] === "edit");
+    assert.ok(editCall, "应调用 gh release edit");
+    assert.ok(editCall.includes("--prerelease"), "发布预发布版 Draft 时应带 --prerelease");
+    const editTargetIdx = editCall.indexOf("--target");
+    assert.notEqual(editTargetIdx, -1, "gh release edit 应显式传 --target");
+    assert.equal(editCall[editTargetIdx + 1], "v2-desktop");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("package.mjs builds valid 4-part Windows file version and makensis compiles prerelease 2.0.0-alpha.1 installer", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const mod = await import("./package.mjs");
+  assert.equal(typeof mod.toWindowsFileVersion, "function");
+  assert.equal(typeof mod.buildMakensisArgs, "function");
+
+  assert.equal(mod.toWindowsFileVersion("2.0.0-alpha.1"), "2.0.0.0");
+  assert.equal(mod.toWindowsFileVersion("2.0.0"), "2.0.0.0");
+  assert.equal(mod.toWindowsFileVersion("0.7.3-rc.2"), "0.7.3.0");
+  assert.throws(() => mod.toWindowsFileVersion("bad-ver"), /无法转换为 Windows 4 段数字版本号/);
+  assert.throws(() => mod.toWindowsFileVersion("70000.0.0"), /超出 0\.\.65535/);
+
+  const nsiScript = path.join(root, "scripts", "installer", "nexus-mcp.nsi");
+  const args = mod.buildMakensisArgs({
+    version: "2.0.0-alpha.1",
+    stageDir: "D:\\stage",
+    setupPath: "D:\\out\\setup.exe",
+    nsiScript,
+  });
+  assert.ok(args.includes("/DAPP_VERSION=2.0.0-alpha.1"));
+  assert.ok(args.includes("/DAPP_FILE_VERSION=2.0.0.0"));
+
+  const makensis = path.join(root, "build", "tools", "nsis", "nsis-3.11", "makensis.exe");
+  if (process.platform === "win32" && existsSync(makensis)) {
+    const tmpBase = path.join(root, "build", `tmp-nsis-prerelease-${process.pid}`);
+    const tmpStage = path.join(tmpBase, "stage");
+    const tmpOut = path.join(tmpBase, "nexus-mcp_2.0.0-alpha.1_x64-setup.exe");
+    try {
+      mkdirSync(tmpStage, { recursive: true });
+      writeFileSync(path.join(tmpStage, "nexus-mcp.exe"), "stub-desktop");
+      writeFileSync(path.join(tmpStage, "nexus-server.exe"), "stub-server");
+      writeFileSync(path.join(tmpStage, "nexus-node.exe"), "stub-node");
+      writeFileSync(path.join(tmpStage, "nexus-executor.exe"), "stub-executor");
+
+      execFileSync(
+        makensis,
+        mod.buildMakensisArgs({
+          version: "2.0.0-alpha.1",
+          stageDir: tmpStage,
+          setupPath: tmpOut,
+          nsiScript,
+        }),
+        { cwd: root, stdio: "pipe" },
+      );
+      assert.equal(existsSync(tmpOut), true, "makensis 应成功产出预发布版本号安装包");
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+});
+
+test("package-linux-wsl.mjs packages exact 2-binary headless tar.gz matching package.mjs and release notes", async () => {
+  const mod = await import("./package-linux-wsl.mjs");
+  assert.equal(typeof mod.toWslPath, "function");
+  assert.equal(typeof mod.buildWslHeadlessScript, "function");
+
+  assert.equal(mod.toWslPath("C:\\repo\\nexus-mcp"), "/mnt/c/repo/nexus-mcp");
+  assert.throws(
+    () =>
+      mod.buildWslHeadlessScript({
+        version: '2.0.0"; rm -rf / #',
+        wslRepo: "/mnt/c/repo/nexus-mcp",
+      }),
+    /版本号不合法/,
+  );
+
+  const script = mod.buildWslHeadlessScript({
+    version: "2.0.0-alpha.1",
+    wslRepo: "/mnt/c/repo/nexus-mcp",
+    targetDir: "/tmp/nexus-mcp-linux-target",
+    skipBuild: false,
+  });
+
+  assert.match(
+    script,
+    /cargo build --release --manifest-path crates\/Cargo\.toml -p nexus-server -p nexus-node(?:\s|$)/m,
+  );
+  assert.match(
+    script,
+    /tar -czf "release\/nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" -C "\$STAGE_DIR" nexus-server nexus-node(?:\s|$)/m,
+  );
+  assert.doesNotMatch(script, /nexus-executor/);
+  assert.match(script, /sha256sum "nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" > "SHA256SUMS-linux-x64\.txt"/);
+});
