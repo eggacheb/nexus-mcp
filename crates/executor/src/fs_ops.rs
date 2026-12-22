@@ -320,13 +320,21 @@ fn run_read_file(
         return error_response(id, "offset 不能为 0（正数从 1 开始，负数表示从文件末尾倒数）");
     }
     let file = match probe_open_file(canonical, rel_path, id) {
-        Ok(MediaProbe::Media { mime_type, bytes }) => {
+        Ok(MediaProbe::Media {
+            mime_type,
+            bytes,
+            dimensions,
+        }) => {
             let mut resp = serde_json::Map::new();
             resp.insert("id".into(), json!(request.id));
             resp.insert("ok".into(), json!(true));
             resp.insert("kind".into(), json!("media"));
             resp.insert("mime_type".into(), json!(mime_type));
             resp.insert("bytes".into(), json!(bytes));
+            if let Some((w, h)) = dimensions {
+                resp.insert("width".into(), json!(w));
+                resp.insert("height".into(), json!(h));
+            }
             if auto_matched {
                 resp.insert("auto_matched_path".into(), json!(rel_path));
             }

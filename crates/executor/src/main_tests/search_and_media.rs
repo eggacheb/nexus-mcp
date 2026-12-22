@@ -443,3 +443,199 @@ fn read_media_bytes_op_reads_valid_media_and_enforces_sandbox_and_limits() {
     cleanup(&outside);
     cleanup(&root);
 }
+
+#[test]
+fn read_op_extracts_bitmap_dimensions_in_phase_a_with_budget_and_omits_on_corrupt_or_pdf() {
+    let root = temp_root("read-bitmap-dims");
+
+    // 1. PNG (1920x1080)
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1920u32.to_be_bytes());
+    png.extend_from_slice(&1080u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    fs::write(root.join("valid.png"), &png).unwrap();
+
+    // 2. GIF87a (320x240) & GIF89a (640x480)
+    let mut gif87 = b"GIF87a".to_vec();
+    gif87.extend_from_slice(&320u16.to_le_bytes());
+    gif87.extend_from_slice(&240u16.to_le_bytes());
+    gif87.extend_from_slice(&[0x00, 0x00, 0x00, b';']);
+    fs::write(root.join("valid87.gif"), &gif87).unwrap();
+
+    let mut gif89 = b"GIF89a".to_vec();
+    gif89.extend_from_slice(&640u16.to_le_bytes());
+    gif89.extend_from_slice(&480u16.to_le_bytes());
+    gif89.extend_from_slice(&[0x00, 0x00, 0x00, b';']);
+    fs::write(root.join("valid89.gif"), &gif89).unwrap();
+
+    // 3. WebP: VP8 (lossy 800x600, high 2 scale bits set to verify 0x3FFF mask), VP8L (1280x720), VP8X (2560x1440)
+    let mut webp_vp8 = b"RIFF\x24\x00\x00\x00WEBPVP8 \x10\x00\x00\x00".to_vec();
+    webp_vp8.extend_from_slice(&[0x90, 0x01, 0x00]); // 3-byte frame tag
+    webp_vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]); // keyframe start code
+    webp_vp8.extend_from_slice(&(800u16 | 0x8000).to_le_bytes());
+    webp_vp8.extend_from_slice(&(600u16 | 0x4000).to_le_bytes());
+    fs::write(root.join("lossy.webp"), &webp_vp8).unwrap();
+
+    let mut webp_vp8l = b"RIFF\x20\x00\x00\x00WEBPVP8L\x08\x00\x00\x00".to_vec();
+    webp_vp8l.push(0x2F);
+    let vp8l_bits: u32 = (1280 - 1) | ((720 - 1) << 14);
+    webp_vp8l.extend_from_slice(&vp8l_bits.to_le_bytes());
+    fs::write(root.join("lossless.webp"), &webp_vp8l).unwrap();
+
+    let mut webp_vp8x = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00".to_vec();
+    webp_vp8x.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]); // flags + reserved
+    let w_m1: u32 = 2560 - 1;
+    let h_m1: u32 = 1440 - 1;
+    webp_vp8x.extend_from_slice(&[w_m1 as u8, (w_m1 >> 8) as u8, (w_m1 >> 16) as u8]);
+    webp_vp8x.extend_from_slice(&[h_m1 as u8, (h_m1 >> 8) as u8, (h_m1 >> 16) as u8]);
+    fs::write(root.join("extended.webp"), &webp_vp8x).unwrap();
+
+    // 4. JPEG: APP0 + APP1 EXIF + COM + 0xFF fill bytes + DHT (0xFFC4, must skip!) + DAC (0xFFCC, must skip!) + SOF2 (0xFFC2, height=768, width=1024)
+    let mut jpeg = vec![0xFF, 0xD8];
+    // APP0 (len 16)
+    jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+    jpeg.extend_from_slice(&[0u8; 14]);
+    // APP1 EXIF (len 34, pushes SOF well beyond 32-byte initial sniff prefix)
+    jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x22]);
+    jpeg.extend_from_slice(&[b'E'; 32]);
+    // COM (len 6) + consecutive 0xFF fill bytes
+    jpeg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x06, b't', b'e', b's', b't']);
+    jpeg.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+    // DHT (0xFFC4, len 8, contains fake 9999x9999 if misread as SOF!)
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x08, 8, 0x27, 0x0F, 0x27, 0x0F, 0]);
+    // DAC (0xFFCC, len 4)
+    jpeg.extend_from_slice(&[0xFF, 0xCC, 0x00, 0x04, 0x01, 0x02]);
+    // SOF2 (0xFFC2, len 11: precision=8, height=768, width=1024, components=1)
+    jpeg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 8]);
+    jpeg.extend_from_slice(&768u16.to_be_bytes());
+    jpeg.extend_from_slice(&1024u16.to_be_bytes());
+    jpeg.extend_from_slice(&[1, 1, 0x11, 0]);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    fs::write(root.join("photo.jpg"), &jpeg).unwrap();
+
+    for (name, exp_mime, exp_w, exp_h) in [
+        ("valid.png", "image/png", 1920u64, 1080u64),
+        ("valid87.gif", "image/gif", 320, 240),
+        ("valid89.gif", "image/gif", 640, 480),
+        ("lossy.webp", "image/webp", 800, 600),
+        ("lossless.webp", "image/webp", 1280, 720),
+        ("extended.webp", "image/webp", 2560, 1440),
+        ("photo.jpg", "image/jpeg", 1024, 768),
+    ] {
+        let resp = handle_request(
+            &json!({
+                "id": 1,
+                "op": "read",
+                "root": root.to_string_lossy(),
+                "path": root.join(name).to_string_lossy()
+            })
+            .to_string(),
+        );
+        assert_eq!(resp["ok"], json!(true), "{name}: {resp}");
+        assert_eq!(resp["kind"], json!("media"), "{name}: {resp}");
+        assert_eq!(resp["mime_type"], json!(exp_mime), "{name}: {resp}");
+        assert_eq!(resp["width"], json!(exp_w), "{name}: {resp}");
+        assert_eq!(resp["height"], json!(exp_h), "{name}: {resp}");
+    }
+
+    // Phase B (`read_media_bytes`) 不做宽高扫描且保持原始字节完整返回
+    let phase_b = handle_request(
+        &json!({
+            "id": 2,
+            "op": "read_media_bytes",
+            "root": root.to_string_lossy(),
+            "path": root.join("photo.jpg").to_string_lossy()
+        })
+        .to_string(),
+    );
+    assert_eq!(phase_b["ok"], json!(true));
+    assert!(phase_b.get("width").is_none() && phase_b.get("height").is_none());
+
+    // 5. 异常/超预算/零宽高/PDF 均安全省略 width & height 且不阻断媒体识别
+    let mut zero_png = png.clone();
+    zero_png[16..20].copy_from_slice(&0u32.to_be_bytes());
+    fs::write(root.join("zero_w.png"), &zero_png).unwrap();
+
+    let mut bad_vp8 = webp_vp8.clone();
+    bad_vp8[23] = 0x00; // 破坏 0x9D 0x01 0x2A 起始码
+    fs::write(root.join("bad_vp8.webp"), &bad_vp8).unwrap();
+
+    // 连续 0xFF 填充字节耗尽 256 KiB 预算后才出现 SOF0 -> 必须省略宽高
+    let mut over_budget_ff_jpeg = vec![0xFF, 0xD8];
+    over_budget_ff_jpeg.extend(std::iter::repeat_n(0xFFu8, 256 * 1024));
+    over_budget_ff_jpeg.extend_from_slice(&[0xC0, 0x00, 0x08, 8, 0x01, 0x00, 0x01, 0x00, 0]);
+    fs::write(root.join("over_ff.jpg"), &over_budget_ff_jpeg).unwrap();
+
+    // 多段 APP1 累计超过 256 KiB 预算后才出现 SOF0 -> 必须省略宽高
+    let mut over_budget_seg_jpeg = vec![0xFF, 0xD8];
+    for _ in 0..5 {
+        over_budget_seg_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        over_budget_seg_jpeg.extend_from_slice(&60002u16.to_be_bytes());
+        over_budget_seg_jpeg.extend(std::iter::repeat_n(0u8, 60000));
+    }
+    over_budget_seg_jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x08, 8, 0x01, 0x00, 0x01, 0x00, 0]);
+    fs::write(root.join("over_seg.jpg"), &over_budget_seg_jpeg).unwrap();
+
+    // 遇到 SOS / EOI / 段长 < 2 立即终止
+    let sos_before_sof = vec![
+        0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x08, 8, 0, 10, 0, 10, 0,
+    ];
+    fs::write(root.join("sos_first.jpg"), &sos_before_sof).unwrap();
+    let bad_seglen_jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0xFF, 0xC0, 0x00, 0x08, 8, 0, 10, 0, 10, 0,
+    ];
+    fs::write(root.join("bad_len.jpg"), &bad_seglen_jpeg).unwrap();
+    fs::write(root.join("doc.pdf"), b"%PDF-1.7\n%%EOF\n").unwrap();
+
+    for omit_name in [
+        "zero_w.png",
+        "bad_vp8.webp",
+        "over_ff.jpg",
+        "over_seg.jpg",
+        "sos_first.jpg",
+        "bad_len.jpg",
+        "doc.pdf",
+    ] {
+        let resp = handle_request(
+            &json!({
+                "id": 3,
+                "op": "read",
+                "root": root.to_string_lossy(),
+                "path": root.join(omit_name).to_string_lossy()
+            })
+            .to_string(),
+        );
+        assert_eq!(resp["ok"], json!(true), "{omit_name}: {resp}");
+        assert_eq!(resp["kind"], json!("media"), "{omit_name}: {resp}");
+        assert!(
+            resp.get("width").is_none() && resp.get("height").is_none(),
+            "{omit_name} 应省略宽高: {resp}"
+        );
+    }
+
+    // 6. 小于 32 字节的短文本文件无损拼回回退读取
+    for (fname, text) in [
+        ("tiny7.txt", "hello!\n"),
+        ("tiny31.txt", "123456789012345678901234567890\n"),
+    ] {
+        fs::write(root.join(fname), text).unwrap();
+        let resp = handle_request(
+            &json!({
+                "id": 4,
+                "op": "read",
+                "root": root.to_string_lossy(),
+                "path": root.join(fname).to_string_lossy()
+            })
+            .to_string(),
+        );
+        assert_eq!(resp["ok"], json!(true), "{fname}: {resp}");
+        assert!(resp.get("kind").is_none());
+        assert_eq!(resp["total_lines"], json!(1));
+        assert!(resp["content"].as_str().unwrap().contains(text.trim_end()));
+    }
+
+    cleanup(&root);
+}

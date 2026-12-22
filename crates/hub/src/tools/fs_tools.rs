@@ -137,6 +137,15 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
             .unwrap_or("application/octet-stream");
         let bytes = resp.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let size_label = format_binary_bytes(bytes);
+        let media_meta = match (
+            resp.get("width").and_then(Value::as_u64),
+            resp.get("height").and_then(Value::as_u64),
+        ) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                format!("{mime_type} | {w}x{h} | {size_label}")
+            }
+            _ => format!("{mime_type} | {size_label}"),
+        };
         let mut extra_notes = Vec::new();
         if auto_matched.is_some() {
             extra_notes.push("已按相似文件名自动匹配".to_string());
@@ -147,10 +156,10 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
 
         let Some(ref origin) = env.active_public_origin else {
             let header = if extra_notes.is_empty() {
-                format!("[媒体 {display_rel} | {mime_type} | {size_label}]")
+                format!("[媒体 {display_rel} | {media_meta}]")
             } else {
                 format!(
-                    "[媒体 {display_rel} | {mime_type} | {size_label}；{}]",
+                    "[媒体 {display_rel} | {media_meta}；{}]",
                     extra_notes.join("；")
                 )
             };
@@ -171,7 +180,7 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         )];
         notes.extend(extra_notes);
         let header = format!(
-            "[媒体 {display_rel} | {mime_type} | {size_label}；{}]",
+            "[媒体 {display_rel} | {media_meta}；{}]",
             notes.join("；")
         );
         let body = format!(

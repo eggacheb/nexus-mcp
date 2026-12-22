@@ -5078,3 +5078,241 @@ async fn v4_t02_file_transfer_verified_move_across_five_topologies_and_guards() 
     hub.shutdown(false).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v4_t04_read_bitmap_dimensions_across_tunnel_and_non_tunnel_modes() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nexus-hub-v4-t04-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 写入四类合法位图 + 1 个截断 PNG + 1 个 PDF
+    let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1920u32.to_be_bytes());
+    png.extend_from_slice(&1080u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    std::fs::write(root.join("shot.png"), &png).unwrap();
+
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend_from_slice(&320u16.to_le_bytes());
+    gif.extend_from_slice(&180u16.to_le_bytes());
+    gif.extend_from_slice(&[0x00, 0x00, 0x00, b';']);
+    std::fs::write(root.join("clip.gif"), &gif).unwrap();
+
+    let mut webp = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00".to_vec();
+    webp.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]);
+    let w_m1: u32 = 2560 - 1;
+    let h_m1: u32 = 1440 - 1;
+    webp.extend_from_slice(&[w_m1 as u8, (w_m1 >> 8) as u8, (w_m1 >> 16) as u8]);
+    webp.extend_from_slice(&[h_m1 as u8, (h_m1 >> 8) as u8, (h_m1 >> 16) as u8]);
+    std::fs::write(root.join("hero.webp"), &webp).unwrap();
+
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpg.extend_from_slice(&[0u8; 14]);
+    jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8]);
+    jpg.extend_from_slice(&768u16.to_be_bytes());
+    jpg.extend_from_slice(&1024u16.to_be_bytes());
+    jpg.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+    std::fs::write(root.join("cam.jpg"), &jpg).unwrap();
+
+    std::fs::write(
+        root.join("corrupt.png"),
+        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 4],
+    )
+    .unwrap();
+    std::fs::write(root.join("spec.pdf"), b"%PDF-1.7\n%%EOF\n").unwrap();
+
+    let norm_root = root.to_string_lossy().replace('\\', "/");
+    let token = "v4_t04_bitmap_dims_token_1234567890";
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 分支 A：未启用公网隧道（publicUrl 为空）
+    {
+        let (mcp_listener, mcp_port, _, _) = HubServer::bind_test_port_pair(false).await;
+        let cfg_path = tmp.join("config_no_tunnel.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "root": norm_root,
+                "port": mcp_port,
+                "token": token,
+                "ingressMode": "any"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut hub = HubServer::start_with_listeners(
+            HubStartOptions {
+                config_path: cfg_path,
+                enable_panel: false,
+                open_panel: false,
+                enable_lan_discovery: false,
+            },
+            mcp_listener,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+        let init_resp = client
+            .post(&mcp_url)
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "v4-t04-test", "version": "1.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        for (id, file, expected_prefix) in [
+            (2, "shot.png", "[媒体 shot.png | image/png | 1920x1080 | "),
+            (3, "clip.gif", "[媒体 clip.gif | image/gif | 320x180 | "),
+            (4, "hero.webp", "[媒体 hero.webp | image/webp | 2560x1440 | "),
+            (5, "cam.jpg", "[媒体 cam.jpg | image/jpeg | 1024x768 | "),
+            (6, "corrupt.png", "[媒体 corrupt.png | image/png | 12 B]"),
+            (7, "spec.pdf", "[媒体 spec.pdf | application/pdf | 15 B]"),
+        ] {
+            let res: Value = client
+                .post(&mcp_url)
+                .bearer_auth(token)
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "read", "arguments": { "path": file } }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let text = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(expected_prefix),
+                "无隧道分支 {file} 摘要头不符，期望前缀 {expected_prefix}，实际: {text}"
+            );
+        }
+
+        hub.shutdown(false).await;
+    }
+
+    // 分支 B：已启用公网入口（配置 publicUrl），同时核验附加说明在 <size_label> 之后且临时媒体链原件可拉取
+    {
+        let (mcp_listener, mcp_port, _, _) = HubServer::bind_test_port_pair(false).await;
+        let pub_origin = format!("{HTTP_LOCAL_TEST}{mcp_port}");
+        let cfg_path = tmp.join("config_with_tunnel.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "root": norm_root,
+                "port": mcp_port,
+                "token": token,
+                "publicUrl": pub_origin,
+                "ingressMode": "any"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut hub = HubServer::start_with_listeners(
+            HubStartOptions {
+                config_path: cfg_path,
+                enable_panel: false,
+                open_panel: false,
+                enable_lan_discovery: false,
+            },
+            mcp_listener,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mcp_url = format!("{HTTP_LOCAL_TEST}{}/mcp", hub.mcp_port());
+        let init_resp = client
+            .post(&mcp_url)
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "v4-t04-tunnel", "version": "1.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let res: Value = client
+            .post(&mcp_url)
+            .bearer_auth(token)
+            .header("Mcp-Session-Id", &sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "read", "arguments": { "path": "hero.webp", "offset": 1 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        let first_line = text.lines().next().unwrap();
+        assert!(
+            first_line.starts_with("[媒体 hero.webp | image/webp | 2560x1440 | 30 B；临时媒体链 ")
+                && first_line.ends_with("；已忽略 offset/limit]"),
+            "已开隧道分支摘要头格式不符: {first_line}"
+        );
+        let media_url = text
+            .lines()
+            .find_map(|l| l.strip_prefix("临时媒体链："))
+            .expect("应包含临时媒体链 URL");
+        let raw_bytes = client
+            .get(media_url)
+            .header("User-Agent", "Mozilla/5.0 (compatible; Google-Agent)")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(raw_bytes.as_ref(), webp.as_slice());
+
+        hub.shutdown(false).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
