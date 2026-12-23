@@ -11,13 +11,13 @@
 
 ### 命名隧道状态灯语义
 
-**命名隧道**状态灯**只读本机信号**（`GET http://127.0.0.1:20241/ready` 返回的 `readyConnections`），**不依赖公网往返**，避免代理抖动导致状态灯反复闪红：
+**命名隧道**状态灯**只读归属当前隧道进程的本机信号**（默认 `GET http://127.0.0.1:20241/ready` 返回的 `readyConnections`；若 `20241` 已被同机其他进程占用，受管拉起时会自动顺延空闲 `--metrics` 端口，外部进程则按 PID 核验实际监听端口），**不依赖公网往返**，也不会串读同机其他 `cloudflared` 实例：
 
 | 状态灯 | 含义 | 排查动作 |
 |---|---|---|
 | 绿「在线」 | `cloudflared` 正常运行且 `readyConnections > 0`（`/ready` 返回 `200`） | 隧道已连上 Cloudflare 边缘；若云端仍连不上，点「探测」排查 DNS 或门禁 |
 | 黄「连接中」 | 进程在跑，但 `readyConnections` 为 `0`（`/ready` 返回 `503`） | 正在建连，或本机网络/防火墙阻断了 Cloudflare 边缘连接（优先检查 UDP `7844` / QUIC 是否受限） |
-| 黄「运行中」 | 进程在跑，但本地 `20241` metrics 端口探不到 | 多为外部手动拉起或修改了 `metricsPort`；探不到不等于不通，可点「探测」实测 |
+| 黄「运行中」 | 进程在跑，但尚未探到归属该进程的本地 metrics 端口 | 多为外部手动拉起且关闭了 metrics 或尚在绑定端口；探不到不等于不通，可点「探测」实测 |
 | 黄「不可用」 | `cloudflaredPath` 或 `configPath` 文件不存在 | 核对 `config.json` 中 `tunnel` 段的路径配置 |
 | 黄「未启用管理」 | `config.json` 没有 `tunnel` 段（只填了 `tunnelUrl`） | 在 `config.json` 补上 `"tunnel": {}` 后点「重载配置」 |
 | 红「离线」 | `cloudflared` 进程未运行（附退出码与日志尾行） | 查看 `tunnel.log` 尾行报错 |
@@ -42,7 +42,7 @@
 
 - **原因**：DNS 已指向 Cloudflare，但本机 `cloudflared` 没跑，或没成功连上 Cloudflare 边缘。如果 `tunnel.log` 反复出现 `failed to dial to edge with quic: timeout`，通常是当前网络丢弃或阻断了默认的 UDP `7844`（QUIC）流量，且 `cloudflared` 默认不走 `HTTP_PROXY` / `HTTPS_PROXY`。
 - **解决**：
-  1. 若日志报 QUIC 超时，优先在 `~/.cloudflared/config.yml` 顶层加上 `protocol: http2`（与 `tunnel:`、`ingress:` 同级），保存后在**面板**重启隧道，改走 TCP `7844`。
+  1. 若日志报 QUIC 超时，优先在 `~/.cloudflared/config.yml` 顶层加上 `protocol: http2`（与 `tunnel:`、`ingress:` 同级），保存后在**面板**重启隧道，改走 TCP `7844`；若本机运营商 IPv6 连 `[2606:4700:*]:7844` 偶发 `i/o timeout`，可再加一行 `edge-ip-version: "4"` 固定走 IPv4 边缘节点。
   2. 检查 `~/.cloudflared/config.yml` 中的 `tunnel:` UUID 和 `credentials-file:` 路径是否完全正确。
   3. 检查本机防火墙或代理规则是否拦截了 `cloudflared` 出网。
 

@@ -47,13 +47,24 @@ function firstNonEmptyString(...values) {
 export function deriveTunnelView(status) {
   const tunnel = status?.tunnel;
   const mode = normalizeTunnelMode(tunnel?.mode);
-  const state = typeof tunnel?.state === "string" ? tunnel.state : "";
+  const rawState = typeof tunnel?.state === "string" ? tunnel.state : "";
+  const autoRestarting = Boolean(tunnel?.process?.autoRestarting);
+  const processExplicitlyStopped =
+    mode !== "none" &&
+    tunnel?.process?.running === false &&
+    !autoRestarting &&
+    (rawState === "up" || rawState === "connecting");
+  const state = processExplicitlyStopped ? "down" : rawState;
   const publicUrl = firstNonEmptyString(
     status?.publicUrl,
     tunnel?.publicUrl,
     tunnel?.url
   );
-  const rawLabel = typeof tunnel?.label === "string" ? tunnel.label.trim() : "";
+  const rawLabel = processExplicitlyStopped
+    ? ""
+    : typeof tunnel?.label === "string"
+      ? tunnel.label.trim()
+      : "";
 
   const ready = state === "up";
   const connecting = state === "connecting";
@@ -71,7 +82,6 @@ export function deriveTunnelView(status) {
       ? rawApprovalUrl
       : "";
   const tailscalePendingApproval = Boolean(tailscaleApprovalUrl);
-  const autoRestarting = Boolean(tunnel?.process?.autoRestarting);
 
   /** @type {"success" | "warning" | "error" | "neutral"} */
   let tone = "neutral";

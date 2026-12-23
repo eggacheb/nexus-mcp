@@ -413,21 +413,36 @@ pub struct MetricsProbe {
     pub error: Option<String>,
 }
 
-/// 探测本机 cloudflared metrics `/ready`（直连 127.0.0.1 TCP，绕过任何系统代理）。
+/// 探测本机 cloudflared metrics `/ready`（直连本机回环 TCP，优先 `127.0.0.1` 并回退 `[::1]`，绕过任何系统代理）。
 pub async fn probe_cloudflared_metrics(port: u16) -> MetricsProbe {
-    let addr = format!("127.0.0.1:{port}");
-    let connect_fut = TcpStream::connect(&addr);
-    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_millis(800), connect_fut).await
-    else {
-        return MetricsProbe {
-            ok: false,
-            ready_connections: 0,
-            error: Some("连接 metrics 端口超时或未监听".to_string()),
-        };
+    let v4_res = tokio::time::timeout(
+        Duration::from_millis(600),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await;
+    let (mut stream, host_header) = match v4_res {
+        Ok(Ok(s)) => (s, format!("127.0.0.1:{port}")),
+        _ => {
+            let v6_res = tokio::time::timeout(
+                Duration::from_millis(400),
+                TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
+            )
+            .await;
+            match v6_res {
+                Ok(Ok(s)) => (s, format!("[::1]:{port}")),
+                _ => {
+                    return MetricsProbe {
+                        ok: false,
+                        ready_connections: 0,
+                        error: Some("连接 metrics 端口超时或未监听".to_string()),
+                    };
+                }
+            }
+        }
     };
 
     let req = format!(
-        "GET /ready HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /ready HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).await.is_err() {
         return MetricsProbe {

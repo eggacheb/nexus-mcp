@@ -82,7 +82,7 @@ v2 完全向后兼容 v0.7 的 `config.json` 与 `oauth-store.json`：未知字�
 - `configPath`：可省略。默认 `~/.cloudflared/config.yml`。
 - `autoStart`：默认 `true`，服务启动时自动拉起**命名隧道**。
 - `autoRestart`：默认 `true`，开启**隧道守护**（异常退出按 10 秒起步、上限 60 秒递增退避自动拉回；手动停止不触发守护）。
-- `metricsPort`：默认 `20241`，供**面板**隧道**状态灯**读取 `127.0.0.1:<port>/ready`。
+- `metricsPort`：默认 `20241`，供**面板**隧道**状态灯**读取 `127.0.0.1:<port>/ready`（受管拉起时若默认端口已被同机其他进程占用会自动顺延分配空闲端口并写入 `--metrics`，外部进程则按 PID 核验实际监听端口，防止串读无关实例状态）。
 
 ### `upstreams` 与 `upstreamMedia` 详细字段
 

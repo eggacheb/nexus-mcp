@@ -61,10 +61,14 @@ struct ComponentJson {
 struct TunnelProcessJson {
     #[serde(default)]
     running: bool,
+    #[serde(default, rename = "autoRestarting")]
+    auto_restarting: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct TunnelJson {
+    #[serde(default)]
+    mode: String,
     state: String,
     #[serde(default)]
     label: String,
@@ -82,22 +86,36 @@ pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
 
     let service_ok = parsed.service.state == "running";
     let executor_ok = parsed.executor.state == "up";
-    let tunnel_configured = parsed.tunnel.state != "unconfigured";
+    let process_explicitly_stopped = parsed.tunnel.mode != "none"
+        && parsed
+            .tunnel
+            .process
+            .as_ref()
+            .is_some_and(|p| !p.running && !p.auto_restarting)
+        && matches!(parsed.tunnel.state.as_str(), "up" | "connecting");
+    let effective_tunnel_state = if process_explicitly_stopped {
+        "down"
+    } else {
+        parsed.tunnel.state.as_str()
+    };
+    let tunnel_configured = effective_tunnel_state != "unconfigured";
     let tunnel_running = parsed
         .tunnel
         .process
         .as_ref()
-        .map(|p| p.running)
-        .unwrap_or_else(|| parsed.tunnel.state == "up" || parsed.tunnel.state == "connecting");
+        .map(|p| p.running || p.auto_restarting)
+        .unwrap_or_else(|| {
+            effective_tunnel_state == "up" || effective_tunnel_state == "connecting"
+        });
 
     let color = if !service_ok
         || parsed.executor.state == "down"
-        || parsed.tunnel.state == "down"
+        || effective_tunnel_state == "down"
     {
         LightColor::Red
     } else if parsed.pending_approvals_count > 0 {
         LightColor::Yellow
-    } else if executor_ok && parsed.tunnel.state == "up" {
+    } else if executor_ok && effective_tunnel_state == "up" {
         LightColor::Green
     } else {
         LightColor::Yellow
@@ -113,8 +131,10 @@ pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
     } else {
         parsed.service.label.as_str()
     };
-    let tun_label = if parsed.tunnel.label.is_empty() {
-        parsed.tunnel.state.as_str()
+    let tun_label = if process_explicitly_stopped {
+        "离线"
+    } else if parsed.tunnel.label.is_empty() {
+        effective_tunnel_state
     } else {
         parsed.tunnel.label.as_str()
     };
@@ -253,5 +273,38 @@ mod tests {
         let mapped = map_status_json("not-json", 8787);
         assert_eq!(mapped.color, LightColor::Red);
         assert!(mapped.tooltip.contains("未响应"));
+    }
+
+    #[test]
+    fn stopped_process_never_maps_to_green_while_auto_restarting_stays_yellow_and_stoppable() {
+        let split_up_but_stopped = r#"{
+            "service": { "state": "running", "label": "运行中", "port": 8787 },
+            "executor": { "state": "up", "label": "正常" },
+            "tunnel": {
+                "mode": "named",
+                "state": "up",
+                "label": "在线",
+                "process": { "running": false, "autoRestarting": false }
+            }
+        }"#;
+        let m1 = map_status_json(split_up_but_stopped, 8787);
+        assert_eq!(m1.color, LightColor::Red);
+        assert!(!m1.tunnel_running);
+        assert!(m1.tooltip.contains("隧道:离线"));
+
+        let backoff_restarting = r#"{
+            "service": { "state": "running", "label": "运行中", "port": 8787 },
+            "executor": { "state": "up", "label": "正常" },
+            "tunnel": {
+                "mode": "named",
+                "state": "connecting",
+                "label": "重启中",
+                "process": { "running": false, "autoRestarting": true }
+            }
+        }"#;
+        let m2 = map_status_json(backoff_restarting, 8787);
+        assert_eq!(m2.color, LightColor::Yellow);
+        assert!(m2.tunnel_running);
+        assert!(m2.tooltip.contains("隧道:重启中"));
     }
 }

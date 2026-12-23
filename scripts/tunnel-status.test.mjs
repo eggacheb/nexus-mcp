@@ -166,6 +166,37 @@ test("异常与边界载荷（null、非字符串 publicUrl、unconfigured、无
   assert.equal(downButRunning.label, "离线");
   assert.equal(downButRunning.running, true);
   assert.equal(downButRunning.nextAction, "stop");
+
+  const splitUpButStopped = deriveTunnelView({
+    publicUrl: "https://nexus.example.com/mcp",
+    tunnel: {
+      mode: "named",
+      state: "up",
+      label: "在线",
+      process: { running: false, autoRestarting: false },
+    },
+  });
+  assert.equal(splitUpButStopped.state, "down");
+  assert.equal(splitUpButStopped.tone, "error");
+  assert.equal(splitUpButStopped.label, "离线");
+  assert.equal(splitUpButStopped.shortLabel, "已停止");
+  assert.equal(splitUpButStopped.running, false);
+  assert.equal(splitUpButStopped.nextAction, "start");
+  assert.equal(splitUpButStopped.toggleLabel, "启动隧道");
+
+  const splitConnectingButStopped = deriveTunnelView({
+    tunnel: {
+      mode: "named",
+      state: "connecting",
+      label: "连接中",
+      process: { running: false },
+    },
+  });
+  assert.equal(splitConnectingButStopped.state, "down");
+  assert.equal(splitConnectingButStopped.tone, "error");
+  assert.equal(splitConnectingButStopped.label, "离线");
+  assert.equal(splitConnectingButStopped.running, false);
+  assert.equal(splitConnectingButStopped.toggleLabel, "启动隧道");
 });
 
 test("DashboardPage 与 AccessPage 均接入 deriveTunnelView、等待状态刷新完成且避免待授权重复按钮", () => {

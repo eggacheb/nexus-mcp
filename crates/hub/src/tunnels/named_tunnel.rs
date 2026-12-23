@@ -55,12 +55,22 @@ pub(crate) struct NamedTunnelStateFile {
     pub config_path: String,
     pub cloudflared_path: String,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_port: Option<u16>,
+}
+
+struct CachedPidMetricsPort {
+    pid: u32,
+    port: Option<u16>,
+    checked_at: Instant,
 }
 
 struct NamedInner {
     child: Option<Child>,
     adopted_pid: Option<u32>,
     adopted_config_path: Option<PathBuf>,
+    active_metrics_port: Option<u16>,
+    cached_pid_metrics: Option<CachedPidMetricsPort>,
     started_at: Option<Instant>,
     last_exit_code: Option<i32>,
     last_exit_at: Option<String>,
@@ -146,7 +156,7 @@ pub(crate) async fn get_process_cmdline(pid: u32) -> Option<String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_hidden_command(&mut cmd);
-        let out = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        let out = tokio::time::timeout(Duration::from_secs(6), cmd.output())
             .await
             .ok()?
             .ok()?;
@@ -198,7 +208,7 @@ pub(crate) async fn find_matching_cloudflared_pids(config_path: &Path) -> Vec<u3
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_hidden_command(&mut cmd);
-        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await else {
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
             return Vec::new();
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -280,7 +290,234 @@ pub(crate) async fn kill_pid_precise(pid: u32) {
     }
 }
 
-fn spawn_named_process(cf_path: &Path, cfg_path: &Path, logfile: &Path) -> Result<Child, TunnelOpError> {
+fn pick_available_metrics_port(preferred: u16) -> Option<u16> {
+    if preferred > 0
+        && let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred))
+        && let Ok(addr) = listener.local_addr()
+    {
+        return Some(addr.port());
+    }
+    for cand in DEFAULT_METRICS_PORT..=DEFAULT_METRICS_PORT.saturating_add(14) {
+        if cand == preferred {
+            continue;
+        }
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", cand))
+            && let Ok(addr) = listener.local_addr()
+        {
+            return Some(addr.port());
+        }
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.local_addr().ok().map(|a| a.port())
+}
+
+pub(crate) fn parse_metrics_port_from_cmdline(cmdline: &str) -> Option<u16> {
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].trim_matches(['"', '\'']);
+        let raw_val = if tok == "--metrics" {
+            idx += 1;
+            tokens.get(idx).map(|v| v.trim_matches(['"', '\'']))
+        } else {
+            tok.strip_prefix("--metrics=")
+                .map(|v| v.trim_matches(['"', '\'']))
+        };
+        if let Some(addr) = raw_val
+            && let Some((_, port_s)) = addr.rsplit_once(':')
+            && let Ok(port) = port_s.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+        idx += 1;
+    }
+    None
+}
+
+async fn detect_listening_loopback_ports_for_pid(pid: u32) -> Option<Vec<u16>> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("netstat");
+        cmd.args(["-ano"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_hidden_command(&mut cmd);
+        let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ports = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5
+                || !cols[0].eq_ignore_ascii_case("TCP")
+                || !cols[3].eq_ignore_ascii_case("LISTENING")
+                || cols[4].parse::<u32>().ok() != Some(pid)
+            {
+                continue;
+            }
+            let local = cols[1];
+            let is_local_bind = local.starts_with("127.0.0.1:")
+                || local.starts_with("0.0.0.0:")
+                || local.starts_with("[::1]:")
+                || local.starts_with("[::]:");
+            if is_local_bind
+                && let Some((_, port_s)) = local.rsplit_once(':')
+                && let Ok(p) = port_s.parse::<u16>()
+                && p > 0
+                && !ports.contains(&p)
+            {
+                ports.push(p);
+            }
+        }
+        Some(ports)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd_dir = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let mut inodes = std::collections::HashSet::new();
+        for entry in fd_dir.flatten() {
+            if let Ok(link) = fs::read_link(entry.path()) {
+                let s = link.to_string_lossy();
+                if let Some(inode_s) = s
+                    .strip_prefix("socket:[")
+                    .and_then(|r| r.strip_suffix(']'))
+                    && let Ok(ino) = inode_s.parse::<u64>()
+                {
+                    inodes.insert(ino);
+                }
+            }
+        }
+        let mut ports = Vec::new();
+        for table in ["tcp", "tcp6"] {
+            let Ok(content) = fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+                continue;
+            };
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 || cols[3] != "0A" {
+                    continue;
+                }
+                let Ok(ino) = cols[9].parse::<u64>() else {
+                    continue;
+                };
+                if !inodes.contains(&ino) {
+                    continue;
+                }
+                if let Some((ip_hex, port_hex)) = cols[1].split_once(':')
+                    && matches!(
+                        ip_hex,
+                        "0100007F"
+                            | "00000000"
+                            | "00000000000000000000000001000000"
+                            | "00000000000000000000000000000000"
+                    )
+                    && let Ok(p) = u16::from_str_radix(port_hex, 16)
+                    && p > 0
+                    && !ports.contains(&p)
+                {
+                    ports.push(p);
+                }
+            }
+        }
+        Some(ports)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut cmd = Command::new("lsof");
+        cmd.args([
+            "-Pan",
+            "-p",
+            &pid.to_string(),
+            "-iTCP",
+            "-sTCP:LISTEN",
+            "-Fn",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() && !out.stderr.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ports = Vec::new();
+        for line in text.lines() {
+            let Some(addr) = line.strip_prefix('n') else {
+                continue;
+            };
+            let is_local_bind = addr.starts_with("127.0.0.1:")
+                || addr.starts_with("*:")
+                || addr.starts_with("[::1]:")
+                || addr.starts_with("[::]:");
+            if is_local_bind
+                && let Some((_, port_s)) = addr.rsplit_once(':')
+                && let Ok(p) = port_s.parse::<u16>()
+                && p > 0
+                && !ports.contains(&p)
+            {
+                ports.push(p);
+            }
+        }
+        Some(ports)
+    }
+}
+
+async fn resolve_owned_metrics_port_for_pid(pid: u32, preferred: u16) -> Option<u16> {
+    if let Some(cmdline) = get_process_cmdline(pid).await
+        && let Some(port) = parse_metrics_port_from_cmdline(&cmdline)
+    {
+        return Some(port);
+    }
+    let ports = detect_listening_loopback_ports_for_pid(pid).await?;
+    if ports.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<u16> = Vec::with_capacity(ports.len());
+    if preferred > 0 && ports.contains(&preferred) {
+        ordered.push(preferred);
+    }
+    for &p in &ports {
+        if (DEFAULT_METRICS_PORT..=DEFAULT_METRICS_PORT.saturating_add(14)).contains(&p)
+            && !ordered.contains(&p)
+        {
+            ordered.push(p);
+        }
+    }
+    for &p in &ports {
+        if !ordered.contains(&p) {
+            ordered.push(p);
+        }
+    }
+    if ordered.len() == 1 {
+        return ordered.first().copied();
+    }
+    for &cand in &ordered {
+        if probe_cloudflared_metrics(cand).await.ok {
+            return Some(cand);
+        }
+    }
+    ordered.first().copied()
+}
+
+fn spawn_named_process(
+    cf_path: &Path,
+    cfg_path: &Path,
+    logfile: &Path,
+    metrics_port: Option<u16>,
+) -> Result<Child, TunnelOpError> {
     if let Some(parent) = logfile.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -292,12 +529,14 @@ fn spawn_named_process(cf_path: &Path, cfg_path: &Path, logfile: &Path) -> Resul
             &cfg_path.to_string_lossy(),
             "--logfile",
             &logfile.to_string_lossy(),
-            "tunnel",
-            "run",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        ]);
+        if let Some(mp) = metrics_port.filter(|&p| p > 0) {
+            cmd.args(["--metrics", &format!("127.0.0.1:{mp}")]);
+        }
+        cmd.args(["tunnel", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         {
             // 注意：Windows 上 CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥；
@@ -357,6 +596,8 @@ impl NamedManager {
                 child: None,
                 adopted_pid: None,
                 adopted_config_path: None,
+                active_metrics_port: None,
+                cached_pid_metrics: None,
                 started_at: None,
                 last_exit_code: None,
                 last_exit_at: None,
@@ -376,7 +617,13 @@ impl NamedManager {
         self.data_dir.join(NAMED_STATE_FILENAME)
     }
 
-    fn write_state_file(state_path: &Path, pid: u32, cfg_path: &Path, cf_path: &Path) {
+    fn write_state_file(
+        state_path: &Path,
+        pid: u32,
+        cfg_path: &Path,
+        cf_path: &Path,
+        metrics_port: Option<u16>,
+    ) {
         if let Some(parent) = state_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -385,6 +632,7 @@ impl NamedManager {
             config_path: cfg_path.to_string_lossy().into_owned(),
             cloudflared_path: cf_path.to_string_lossy().into_owned(),
             started_at: chrono::Utc::now().to_rfc3339(),
+            metrics_port,
         };
         if let Ok(text) = serde_json::to_string_pretty(&rec) {
             let tmp = state_path.with_extension(format!("json.tmp.{}", std::process::id()));
@@ -441,6 +689,8 @@ impl NamedManager {
                 g.last_exit_code = st.code();
                 g.last_exit_at = Some(chrono::Utc::now().to_rfc3339());
                 g.child = None;
+                g.active_metrics_port = None;
+                g.cached_pid_metrics = None;
             } else {
                 return (
                     true,
@@ -467,10 +717,16 @@ impl NamedManager {
         if let Some(cmd) = cmdline
             && cmdline_matches_config_path(&cmd, cfg_path)
         {
+            let adopted_metrics = rec
+                .metrics_port
+                .filter(|&p| p > 0)
+                .or_else(|| parse_metrics_port_from_cmdline(&cmd));
             let epoch = {
                 let mut g = self.inner.lock().ok()?;
                 g.adopted_pid = Some(rec.pid);
                 g.adopted_config_path = Some(cfg_path.to_path_buf());
+                g.active_metrics_port = adopted_metrics;
+                g.cached_pid_metrics = None;
                 g.started_at = Some(Instant::now());
                 g.auto_restarting = false;
                 g.generation = g.generation.wrapping_add(1);
@@ -543,6 +799,8 @@ impl NamedManager {
                                 g.last_exit_code = code;
                                 g.last_exit_at = Some(chrono::Utc::now().to_rfc3339());
                                 g.child = None;
+                                g.active_metrics_port = None;
+                                g.cached_pid_metrics = None;
                                 PollState::Exited { code, uptime }
                             }
                             Ok(None) => PollState::Alive,
@@ -554,6 +812,8 @@ impl NamedManager {
                                 g.last_exit_code = None;
                                 g.last_exit_at = Some(chrono::Utc::now().to_rfc3339());
                                 g.child = None;
+                                g.active_metrics_port = None;
+                                g.cached_pid_metrics = None;
                                 PollState::Exited { code: None, uptime }
                             }
                         }
@@ -583,6 +843,8 @@ impl NamedManager {
                             }
                             g.adopted_pid = None;
                             g.adopted_config_path = None;
+                            g.active_metrics_port = None;
+                            g.cached_pid_metrics = None;
                             g.last_exit_code = None;
                             g.last_exit_at = Some(chrono::Utc::now().to_rfc3339());
                             g.started_at.map(|s| s.elapsed()).unwrap_or_default()
@@ -699,7 +961,9 @@ impl NamedManager {
                     continue;
                 }
 
-                match spawn_named_process(&cf_bin, &next_cfg_path, &logfile) {
+                let preferred_metrics_port = tun.metrics_port.unwrap_or(DEFAULT_METRICS_PORT);
+                let assigned_metrics_port = pick_available_metrics_port(preferred_metrics_port);
+                match spawn_named_process(&cf_bin, &next_cfg_path, &logfile, assigned_metrics_port) {
                     Ok(child) => {
                         let pid = child.id();
                         let mut cancelled_mid_spawn = false;
@@ -713,6 +977,8 @@ impl NamedManager {
                                 g.child = Some(child);
                                 g.adopted_pid = None;
                                 g.adopted_config_path = None;
+                                g.active_metrics_port = assigned_metrics_port;
+                                g.cached_pid_metrics = None;
                                 g.started_at = Some(Instant::now());
                                 g.auto_restarting = false;
                             }
@@ -724,7 +990,13 @@ impl NamedManager {
                             return;
                         }
                         if let Some(p) = pid {
-                            Self::write_state_file(&state_path, p, &next_cfg_path, &cf_bin);
+                            Self::write_state_file(
+                                &state_path,
+                                p,
+                                &next_cfg_path,
+                                &cf_bin,
+                                assigned_metrics_port,
+                            );
                         }
                         logs.info("tunnel.named.restarted", &[("pid", json!(pid))]);
                         backoff = next_backoff_duration(backoff, timing.initial_backoff, timing.max_backoff);
@@ -807,7 +1079,13 @@ impl NamedManager {
             });
         }
 
-        let child = spawn_named_process(&cf_path, &cfg_path, &logfile)?;
+        let preferred_metrics_port = config
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.metrics_port)
+            .unwrap_or(DEFAULT_METRICS_PORT);
+        let assigned_metrics_port = pick_available_metrics_port(preferred_metrics_port);
+        let child = spawn_named_process(&cf_path, &cfg_path, &logfile, assigned_metrics_port)?;
         let pid = child.id();
         let epoch = {
             let Ok(mut g) = self.inner.lock() else {
@@ -816,13 +1094,21 @@ impl NamedManager {
             g.child = Some(child);
             g.adopted_pid = None;
             g.adopted_config_path = None;
+            g.active_metrics_port = assigned_metrics_port;
+            g.cached_pid_metrics = None;
             g.started_at = Some(Instant::now());
             g.auto_restarting = false;
             g.generation = g.generation.wrapping_add(1);
             g.generation
         };
         if let Some(p) = pid {
-            Self::write_state_file(&self.state_file_path(), p, &cfg_path, &cf_path);
+            Self::write_state_file(
+                &self.state_file_path(),
+                p,
+                &cfg_path,
+                &cf_path,
+                assigned_metrics_port,
+            );
         }
         self.cancel_notify.notify_waiters();
         self.spawn_supervisor_task(epoch, cfg_path);
@@ -845,6 +1131,8 @@ impl NamedManager {
             let _ = g.child.take();
             g.adopted_pid = None;
             g.adopted_config_path = None;
+            g.active_metrics_port = None;
+            g.cached_pid_metrics = None;
         }
         self.cancel_notify.notify_waiters();
     }
@@ -860,6 +1148,8 @@ impl NamedManager {
             };
             g.generation = g.generation.wrapping_add(1);
             g.auto_restarting = false;
+            g.active_metrics_port = None;
+            g.cached_pid_metrics = None;
             (
                 g.child.take(),
                 g.adopted_pid.take(),
@@ -968,6 +1258,14 @@ impl NamedManager {
                     running = true;
                     managed = true;
                 } else {
+                    if let Ok(mut g) = self.inner.lock()
+                        && g.adopted_pid == Some(adopted)
+                    {
+                        g.adopted_pid = None;
+                        g.adopted_config_path = None;
+                        g.active_metrics_port = None;
+                        g.cached_pid_metrics = None;
+                    }
                     pid = None;
                 }
             }
@@ -1027,45 +1325,6 @@ impl NamedManager {
             };
         }
 
-        let metrics_port = config
-            .tunnel
-            .as_ref()
-            .and_then(|t| t.metrics_port)
-            .unwrap_or(DEFAULT_METRICS_PORT);
-        let metrics = probe_cloudflared_metrics(metrics_port).await;
-        if metrics.ok {
-            if metrics.ready_connections > 0 {
-                return TunnelStatus {
-                    mode: "named".to_string(),
-                    state: "up".to_string(),
-                    label: "在线".to_string(),
-                    detail: Some(format!("{} 条就绪连接", metrics.ready_connections)),
-                    ephemeral: None,
-                    url: named_url.clone(),
-                    public_url: named_url,
-                    process: Some(proc_info),
-                    quick: None,
-                    tailscale: None,
-                ingress_hint: None,
-                };
-            }
-            return TunnelStatus {
-                mode: "named".to_string(),
-                state: "connecting".to_string(),
-                label: "连接中".to_string(),
-                detail: Some(format!(
-                    "cloudflared 在跑，还没连上 Cloudflare 边缘（metrics :{metrics_port}）"
-                )),
-                ephemeral: None,
-                url: named_url.clone(),
-                public_url: named_url,
-                process: Some(proc_info),
-                quick: None,
-                tailscale: None,
-                ingress_hint: None,
-            };
-        }
-
         if !running {
             let detail = if auto_restarting {
                 "异常退出，隧道守护退避重启中".to_string()
@@ -1096,6 +1355,120 @@ impl NamedManager {
                 tailscale: None,
                 ingress_hint: None,
             };
+        }
+
+        let preferred_metrics_port = config
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.metrics_port)
+            .unwrap_or(DEFAULT_METRICS_PORT);
+        let (owned_metrics_port, used_cached_pid_port) = {
+            let (gen_before, cached_lookup) = self
+                .inner
+                .lock()
+                .ok()
+                .map(|g| {
+                    let gen_epoch = g.generation;
+                    if managed
+                        && (child_alive || g.adopted_pid == pid)
+                        && let Some(mp) = g.active_metrics_port.filter(|&p| p > 0)
+                    {
+                        return (gen_epoch, Some((Some(mp), false)));
+                    }
+                    if let (Some(live_pid), Some(cached)) = (pid, g.cached_pid_metrics.as_ref())
+                        && cached.pid == live_pid
+                        && (cached.port.is_some()
+                            || cached.checked_at.elapsed() < Duration::from_secs(3))
+                    {
+                        return (gen_epoch, Some((cached.port, true)));
+                    }
+                    (gen_epoch, None)
+                })
+                .unwrap_or((0, None));
+            match cached_lookup {
+                Some(pair) => pair,
+                None => {
+                    if let Some(live_pid) = pid {
+                        let resolved =
+                            resolve_owned_metrics_port_for_pid(live_pid, preferred_metrics_port)
+                                .await;
+                        if let Ok(mut g) = self.inner.lock()
+                            && g.generation == gen_before
+                        {
+                            if managed && resolved.is_some() && g.adopted_pid == Some(live_pid) {
+                                g.active_metrics_port = resolved;
+                            }
+                            g.cached_pid_metrics = Some(CachedPidMetricsPort {
+                                pid: live_pid,
+                                port: resolved,
+                                checked_at: Instant::now(),
+                            });
+                        }
+                        (resolved, false)
+                    } else {
+                        (None, false)
+                    }
+                }
+            }
+        };
+
+        let Some(metrics_port) = owned_metrics_port else {
+            return TunnelStatus {
+                mode: "named".to_string(),
+                state: "connecting".to_string(),
+                label: "运行中".to_string(),
+                detail: Some("进程在跑（尚未检测到归属当前隧道进程的 metrics 端口）".to_string()),
+                ephemeral: None,
+                url: named_url.clone(),
+                public_url: named_url,
+                process: Some(proc_info),
+                quick: None,
+                tailscale: None,
+                ingress_hint: None,
+            };
+        };
+
+        let metrics = probe_cloudflared_metrics(metrics_port).await;
+        if metrics.ok {
+            if metrics.ready_connections > 0 {
+                return TunnelStatus {
+                    mode: "named".to_string(),
+                    state: "up".to_string(),
+                    label: "在线".to_string(),
+                    detail: Some(format!("{} 条就绪连接", metrics.ready_connections)),
+                    ephemeral: None,
+                    url: named_url.clone(),
+                    public_url: named_url,
+                    process: Some(proc_info),
+                    quick: None,
+                    tailscale: None,
+                    ingress_hint: None,
+                };
+            }
+            return TunnelStatus {
+                mode: "named".to_string(),
+                state: "connecting".to_string(),
+                label: "连接中".to_string(),
+                detail: Some(format!(
+                    "cloudflared 在跑，还没连上 Cloudflare 边缘（metrics :{metrics_port}）"
+                )),
+                ephemeral: None,
+                url: named_url.clone(),
+                public_url: named_url,
+                process: Some(proc_info),
+                quick: None,
+                tailscale: None,
+                ingress_hint: None,
+            };
+        }
+
+        if used_cached_pid_port
+            && let Ok(mut g) = self.inner.lock()
+            && g.cached_pid_metrics
+                .as_ref()
+                .is_some_and(|c| Some(c.pid) == pid && c.checked_at.elapsed() >= Duration::from_secs(3))
+        {
+            g.cached_pid_metrics = None;
         }
 
         TunnelStatus {
@@ -1202,8 +1575,11 @@ mod tests {
         crate::config::load_config_from_path(&p).unwrap()
     }
 
+    static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn named_tunnel_supervisor_restarts_on_exit_and_cancels_on_stop() {
+        let _spawn_guard = SPAWN_LOCK.lock().await;
         let tmp = make_temp_dir("supervisor");
         let stub = create_stub_script(&tmp, "cf-exit", 0);
         let cfg_yml = tmp.join("config.yml");
@@ -1264,6 +1640,7 @@ mod tests {
 
     #[tokio::test]
     async fn hotswap_takeover_adopts_live_pid_and_precise_stop_spares_unrelated_process() {
+        let _spawn_guard = SPAWN_LOCK.lock().await;
         let tmp = make_temp_dir("hotswap-precise");
         let stub = create_stub_script(&tmp, "cf-long", 20);
         let cfg_a = tmp.join("config-a.yml");
@@ -1272,7 +1649,7 @@ mod tests {
         fs::write(&cfg_b, "tunnel: b\n").unwrap();
 
         // 启动一个使用 config-b.yml 的无关外部进程
-        let mut unrelated_child = spawn_named_process(&stub, &cfg_b, &tmp.join("b.log"))
+        let mut unrelated_child = spawn_named_process(&stub, &cfg_b, &tmp.join("b.log"), None)
             .expect("应成功启动无关桩进程");
         let unrelated_pid = unrelated_child.id().expect("无关进程应有 PID");
 
@@ -1336,6 +1713,290 @@ mod tests {
 
         kill_pid_precise(unrelated_pid).await;
         let _ = unrelated_child.wait().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn compile_metrics_stub_binary(dir: &Path) -> PathBuf {
+        let src = dir.join("stub_cloudflared.rs");
+        let bin_name = if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        };
+        let bin = dir.join(bin_name);
+        let code = r#"
+use std::env;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut metrics_addr: Option<String> = None;
+    let mut ready_conns: u64 = 3;
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--metrics" if idx + 1 < args.len() => {
+                metrics_addr = Some(args[idx + 1].clone());
+                idx += 2;
+            }
+            "--fallback-metrics" if idx + 1 < args.len() => {
+                if metrics_addr.is_none() {
+                    metrics_addr = Some(args[idx + 1].clone());
+                }
+                idx += 2;
+            }
+            "--ready-conns" if idx + 1 < args.len() => {
+                ready_conns = args[idx + 1].parse().unwrap_or(3);
+                idx += 2;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    let Some(addr) = metrics_addr else {
+        thread::sleep(Duration::from_secs(20));
+        return;
+    };
+    let listener = TcpListener::bind(&addr).expect("stub bind metrics");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let body = format!("{{\"status\":200,\"readyConnections\":{ready_conns}}}");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        } else {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+"#;
+        fs::write(&src, code).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let mut rustc_cmd = std::process::Command::new(rustc);
+        rustc_cmd.arg(&src).arg("-O").arg("-o").arg(&bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            rustc_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let st = rustc_cmd
+            .status()
+            .expect("应能调用 rustc 编译测试桩二进制");
+        assert!(st.success(), "rustc 编译测试桩二进制应成功");
+        bin
+    }
+
+    async fn spawn_foreign_metrics_listener(ready_conns: u64) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能绑定模拟外部隧道的 metrics 端口");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let body = format!("{{\"status\":200,\"readyConnections\":{ready_conns},\"connectorId\":\"foreign\"}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    acc = listener.accept() => {
+                        if let Ok((mut stream, _)) = acc {
+                            let resp_bytes = resp.clone().into_bytes();
+                            tokio::spawn(async move {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let mut buf = [0u8; 512];
+                                let _ = stream.read(&mut buf).await;
+                                let _ = stream.write_all(&resp_bytes).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (port, tx)
+    }
+
+    #[tokio::test]
+    async fn status_ignores_foreign_metrics_when_stopped_and_binds_owned_metrics_port_when_running() {
+        let _spawn_guard = SPAWN_LOCK.lock().await;
+        let tmp = make_temp_dir("metrics-isolation");
+        let cf_bin = compile_metrics_stub_binary(&tmp);
+        let cfg_yml = tmp.join("config.yml");
+        fs::write(&cfg_yml, "tunnel: metrics-isolation\n").unwrap();
+
+        // 模拟同机另一个无关 cloudflared 长期占用配置的默认 metrics 端口并返回 4 条就绪连接
+        let (foreign_port, stop_foreign) = spawn_foreign_metrics_listener(4).await;
+
+        let p = tmp.join("test-app-config.json");
+        fs::write(
+            &p,
+            serde_json::to_string_pretty(&json!({
+                "root": tmp.to_string_lossy().replace('\\', "/"),
+                "tunnelMode": "named",
+                "tunnel": {
+                    "cloudflaredPath": cf_bin.to_string_lossy(),
+                    "configPath": cfg_yml.to_string_lossy(),
+                    "metricsPort": foreign_port,
+                    "autoStart": false,
+                    "autoRestart": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app_cfg = crate::config::load_config_from_path(&p).unwrap();
+        let cfg_lock = Arc::new(RwLock::new(app_cfg.clone()));
+        let logs = Arc::new(LogStore::new(LogLevel::Debug, None, Vec::new()));
+
+        let mgr = NamedManager::new_with_timing(
+            tmp.clone(),
+            tmp.join("logs"),
+            Arc::clone(&cfg_lock),
+            Arc::clone(&logs),
+            SupervisorTiming {
+                initial_backoff: Duration::from_secs(5),
+                max_backoff: Duration::from_secs(10),
+                stable_reset: Duration::from_secs(120),
+                poll_interval: Duration::from_millis(50),
+            },
+        );
+
+        // 1. 未启动时：即便 foreign_port 返回 4 条就绪连接，自身未运行也必须报 down / 离线，绝不能误报 up
+        let st_initial = mgr.status(&app_cfg).await;
+        assert_eq!(st_initial.state, "down");
+        assert_eq!(st_initial.label, "离线");
+        assert_eq!(st_initial.process.as_ref().map(|p| p.running), Some(false));
+
+        // 2. 启动托管命名隧道：因 foreign_port 已被占用，主控应自动分配空闲 --metrics 端口并读到自家桩进程的 3 条连接（而非外部的 4 条）
+        let start_res = mgr.start(&app_cfg).await.expect("应成功启动命名隧道桩");
+        assert_eq!(start_res.started, Some(true));
+
+        let mut st_running = mgr.status(&app_cfg).await;
+        for _ in 0..30 {
+            if st_running.state == "up" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            st_running = mgr.status(&app_cfg).await;
+        }
+        assert_eq!(st_running.state, "up");
+        assert_eq!(
+            st_running.detail.as_deref(),
+            Some("3 条就绪连接"),
+            "运行期必须读取自身隧道进程的 metrics（3 条），不得串读外部占用端口（4 条）"
+        );
+
+        // 3. 热切换接管（且模拟升级前旧版 .named-tunnel.json 不含 metricsPort 字段）：新主控接管后仍须定位到该 PID 真实监听端口（3 条）
+        let saved_rec = mgr.read_state_file().expect("应已写入状态文件");
+        mgr.detach_for_hotswap();
+        fs::write(
+            tmp.join(NAMED_STATE_FILENAME),
+            serde_json::to_string_pretty(&json!({
+                "pid": saved_rec.pid,
+                "configPath": saved_rec.config_path,
+                "cloudflaredPath": saved_rec.cloudflared_path,
+                "startedAt": saved_rec.started_at,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mgr_adopted = NamedManager::new_with_timing(
+            tmp.clone(),
+            tmp.join("logs"),
+            Arc::clone(&cfg_lock),
+            Arc::clone(&logs),
+            SupervisorTiming::default(),
+        );
+        let adopt_res = mgr_adopted.start(&app_cfg).await.expect("应接管原 PID");
+        assert_eq!(adopt_res.started, Some(false));
+        assert_eq!(adopt_res.pid, Some(saved_rec.pid));
+        let st_adopted = mgr_adopted.status(&app_cfg).await;
+        assert_eq!(st_adopted.state, "up");
+        assert_eq!(
+            st_adopted.detail.as_deref(),
+            Some("3 条就绪连接"),
+            "热切换接管旧状态文件后仍须读取被接管 PID 的真实 metrics 端口"
+        );
+
+        // 4. 点击停止隧道后：即使外部 foreign_port 仍在返回 4 条连接，自身停止后必须立即回到 down / 离线
+        mgr_adopted.stop_managed().await;
+        let st_stopped = mgr_adopted.status(&app_cfg).await;
+        assert_eq!(st_stopped.state, "down");
+        assert_eq!(st_stopped.label, "离线");
+        assert_eq!(st_stopped.process.as_ref().map(|p| p.running), Some(false));
+
+        // 5. 外部手动启动的匹配 config.yml 进程（命令行未传 --metrics，自动顺延监听 fallback 端口返回 2 条连接），
+        //    同时模拟上一代已退出 adopted_pid 在守护尚未清场前遗留了旧 active_metrics_port = Some(foreign_port)：
+        //    status() 检出 adopted_pid 失效后必须清理旧 active_metrics_port，并按新外部 PID 反查到 2 条而非串读 foreign_port 的 4 条
+        if let Ok(mut g) = mgr_adopted.inner.lock() {
+            g.adopted_pid = Some(999_999_991);
+            g.active_metrics_port = Some(foreign_port);
+        }
+        let fallback_hold = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fallback_port = fallback_hold.local_addr().unwrap().port();
+        drop(fallback_hold);
+        let mut ext_cmd = Command::new(&cf_bin);
+        ext_cmd
+            .args([
+                "--config",
+                &cfg_yml.to_string_lossy(),
+                "--fallback-metrics",
+                &format!("127.0.0.1:{fallback_port}"),
+                "--ready-conns",
+                "2",
+                "tunnel",
+                "run",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        configure_hidden_command(&mut ext_cmd);
+        let mut ext_child = ext_cmd
+            .spawn()
+            .expect("应启动模拟外部顺延端口的 cloudflared 桩");
+        let ext_pid = ext_child.id().expect("外部桩应有 PID");
+
+        let mut st_ext = mgr_adopted.status(&app_cfg).await;
+        for _ in 0..30 {
+            if st_ext.state == "up" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            st_ext = mgr_adopted.status(&app_cfg).await;
+        }
+        assert_eq!(st_ext.process.as_ref().map(|p| p.running), Some(true));
+        assert_eq!(st_ext.state, "up");
+        assert_eq!(
+            st_ext.detail.as_deref(),
+            Some("2 条就绪连接"),
+            "未传 --metrics 的外部匹配进程也应按 PID 识别其真实监听端口（2 条），不得串读 foreign_port（4 条）"
+        );
+
+        kill_pid_precise(ext_pid).await;
+        let _ = ext_child.wait().await;
+        let _ = stop_foreign.send(());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
