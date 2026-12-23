@@ -1,6 +1,6 @@
 [package]
 name = "nexus-node"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 纯 Rust 轻量客户端节点（~3MB，反向 WebSocket + 进程内执行器 + HTTP 流式管道）"

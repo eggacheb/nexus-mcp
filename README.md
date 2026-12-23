@@ -30,8 +30,8 @@
   # 安装最新正式版
   curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install-macos.sh | sh
 
-  # 或安装指定预发布版（以 2.0.0-alpha.1 为例）
-  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/v2.0.0-alpha.1/scripts/install-macos.sh | NEXUS_VERSION=2.0.0-alpha.1 sh
+  # 或指定固定版本号安装（以 2.0.0 为例）
+  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/v2.0.0/scripts/install-macos.sh | NEXUS_VERSION=2.0.0 sh
 
   open "$HOME/Applications/Nexus MCP.app"
   ```
@@ -129,6 +129,7 @@ Gemini 网页版（尤其是支持后台子代理与持久记忆的 Task 模式�
 - **[配置参考与命令闸门](docs/guides/configuration.md)** —— 环境变量优先级、`config.json` 字段全表、`toolAnnotationMode` 与**命令闸门**通配规则
 - **[常见排障手册](docs/guides/troubleshooting.md)** —— **状态灯**信号、`1033` 错误、Gemini 延迟工具与确认卡提示、系统代理干扰及只读历史库核查
 - **[开发、本地构建与三平台发布指南](docs/guides/development-and-release.md)** —— 源码编译、隔离试跑、本地门禁、本机**热切换**与 Windows / Linux / macOS 三平台打包发布
+- **[版本变更日志](CHANGELOG.md)** —— 各正式版本的核心架构与功能变更记录
 
 ---
 
