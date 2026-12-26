@@ -35,6 +35,7 @@ import { deriveTunnelView, type TunnelMode } from "../features/access/tunnelStat
 
 const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "none", label: "关闭" },
+  { value: "external", label: "外部中转" },
   { value: "quick", label: "临时隧道" },
   { value: "tailscale", label: "Tailscale" },
   { value: "named", label: "命名隧道" },
@@ -387,7 +388,7 @@ export function AccessPage({
           </KvRow>
 
           <KvRow
-            label="内置公网隧道"
+            label="公网隧道模式"
             actions={
               <div className="nx-row" style={{ gap: 6 }}>
                 <Button
@@ -435,7 +436,8 @@ export function AccessPage({
               options={TUNNEL_OPTIONS}
               onChange={(mode) => {
                 const labels: Record<TunnelMode, string> = {
-                  none: "已关闭内置隧道",
+                  none: "已关闭公网隧道",
+                  external: "已切换外部中转隧道",
                   quick: "已切换临时隧道",
                   tailscale: "已切换 Tailscale",
                   named: "已切换命名隧道",
@@ -534,7 +536,7 @@ export function AccessPage({
               className="st-url-input"
               value={publicUrlInput}
               onChange={setPublicUrlInput}
-              placeholder="mcp.yourdomain.com（支持裸域名，自动补 https://；留空走内置隧道）"
+              placeholder="mcp.yourdomain.com（支持裸域名，自动补 https://；SSH 反向隧道 / 自建反代请填此处）"
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
                   e.preventDefault();

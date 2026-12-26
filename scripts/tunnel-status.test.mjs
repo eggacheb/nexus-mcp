@@ -97,6 +97,37 @@ test("未开启内置隧道（mode=none）即使配置自定义外部入口也�
   assert.equal(none.canToggle, false);
 });
 
+test("外部中转隧道模式（mode=external）已配置入口亮绿灯且禁用面板启停，待填入口亮黄灯", () => {
+  const ready = deriveTunnelView({
+    publicUrl: "https://relay.example.com",
+    tunnel: {
+      mode: "external",
+      state: "up",
+      label: "外部中转",
+      publicUrl: "https://relay.example.com",
+    },
+  });
+  assert.equal(ready.mode, "external");
+  assert.equal(ready.tone, "success");
+  assert.equal(ready.label, "外部中转");
+  assert.equal(ready.running, true);
+  assert.equal(ready.canToggle, false);
+
+  const pending = deriveTunnelView({
+    publicUrl: "",
+    tunnel: {
+      mode: "external",
+      state: "unconfigured",
+      label: "待填入口",
+    },
+  });
+  assert.equal(pending.mode, "external");
+  assert.equal(pending.tone, "warning");
+  assert.equal(pending.label, "待填入口");
+  assert.equal(pending.running, false);
+  assert.equal(pending.canToggle, false);
+});
+
 test("命名隧道退避重启态应允许停止，Tailscale 待授权态按未运行处理", () => {
   const restarting = deriveTunnelView({
     tunnel: {

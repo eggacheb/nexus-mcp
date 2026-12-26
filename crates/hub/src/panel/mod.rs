@@ -17,6 +17,7 @@ mod sessions_api;
 mod status_settings;
 mod targets_api;
 mod upstreams_api;
+mod userscript_api;
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -355,7 +356,11 @@ impl PanelDeps {
                 "openUntil": pairing.open_until,
                 "authorizedClients": pairing.authorized_clients,
             },
-            "publicUrl": cfg.public_url.clone().unwrap_or_default(),
+            "publicUrl": if cfg.effective_tunnel_mode() == crate::config::TunnelMode::External {
+                cfg.external_public_url().unwrap_or("").to_string()
+            } else {
+                cfg.public_url.clone().unwrap_or_default()
+            },
             "targetCount": cfg.targets.len(),
             "nodeCount": node_count,
             "onlineNodeCount": online_node_count,
@@ -516,6 +521,13 @@ pub async fn dispatch_panel_api_request(
         );
     }
 
+    // 仅本机回环放行携带有效短时票据的油猴脚本 `.user.js` 安装下载（供浏览器油猴扩展直接接管安装）
+    if !remote_authenticated
+        && let Some(resp) = userscript_api::handle_userscript_install_download(&method, &pathname)
+    {
+        return resp;
+    }
+
     if !remote_authenticated
         && let Err(resp) = check_local_panel_token(&headers, &deps.local_panel_token)
     {
@@ -617,6 +629,18 @@ pub async fn dispatch_panel_api_request(
 
             if pathname == "/api/jobs" || pathname.starts_with("/api/jobs/") {
                 return jobs_api::handle_jobs_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
+
+            if pathname == "/api/userscript" || pathname.starts_with("/api/userscript/") {
+                return userscript_api::handle_userscript_route(
                     deps,
                     method,
                     &pathname,

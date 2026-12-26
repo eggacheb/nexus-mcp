@@ -190,6 +190,58 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   return window.open(parsed.href, "_blank", "noopener,noreferrer") !== null;
 }
 
+export type BrowserExtensionSettingsTarget =
+  | "chrome-tampermonkey"
+  | "chrome-extensions"
+  | "edge-tampermonkey"
+  | "edge-extensions";
+
+export interface BrowserExtensionOpenResult {
+  opened: boolean;
+  url: string;
+  browserName: string;
+}
+
+const EXTENSION_SETTINGS_FALLBACK: Record<
+  BrowserExtensionSettingsTarget,
+  { url: string; browserName: string }
+> = {
+  "chrome-tampermonkey": {
+    url: "chrome://extensions/?id=dhdgffkkebhmkfjojejmpbldmpobfkfo",
+    browserName: "Google Chrome",
+  },
+  "chrome-extensions": {
+    url: "chrome://extensions/",
+    browserName: "Google Chrome",
+  },
+  "edge-tampermonkey": {
+    url: "edge://extensions/?id=iikmkjmpaadaobahmlepeloendndfphd",
+    browserName: "Microsoft Edge",
+  },
+  "edge-extensions": {
+    url: "edge://extensions/",
+    browserName: "Microsoft Edge",
+  },
+};
+
+export async function openBrowserExtensionSettings(
+  target: BrowserExtensionSettingsTarget
+): Promise<BrowserExtensionOpenResult> {
+  const fallback = EXTENSION_SETTINGS_FALLBACK[target];
+  if (!isTauriDesktop()) {
+    return { opened: false, ...fallback };
+  }
+  try {
+    return await invoke<BrowserExtensionOpenResult>(
+      "desktop_open_browser_extension_settings",
+      { target }
+    );
+  } catch (err) {
+    console.error("[desktop] openBrowserExtensionSettings failed:", err);
+    return { opened: false, ...fallback };
+  }
+}
+
 export async function getDesktopInfo(): Promise<DesktopInfo | null> {
   if (!isTauriDesktop()) return null;
   return invoke<DesktopInfo>("desktop_get_info");

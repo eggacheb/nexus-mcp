@@ -300,6 +300,7 @@ pub fn run() {
             commands::desktop_hide_window,
             commands::desktop_focus_main,
             commands::desktop_dismiss_approval_if_empty,
+            commands::desktop_open_browser_extension_settings,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

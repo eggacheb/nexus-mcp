@@ -1,4 +1,4 @@
-//! 内置公网隧道单通道互斥编排器（`none` / `quick` / `tailscale` / `named`）与公网可达性探测。
+//! 公网隧道单通道互斥编排器（`none` / `external` / `quick` / `tailscale` / `named`）与公网可达性探测。
 //!
 //! 100% 对齐 `crates/tray` 三色状态灯映射（`state: "up" | "down" | "connecting" | "unavailable" | "unconfigured"`）
 //! 与 WebUI `AccessPage` 控制契约。
@@ -370,6 +370,7 @@ impl TunnelCoordinator {
         let cfg = self.config.read().await;
         match cfg.effective_tunnel_mode() {
             TunnelMode::None => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
+            TunnelMode::External => cfg.external_public_url().unwrap_or("").to_string(),
             TunnelMode::Quick => self.quick.current_url().unwrap_or_default(),
             TunnelMode::Named => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
             TunnelMode::Tailscale => self
@@ -418,6 +419,7 @@ impl TunnelCoordinator {
         }
         match cfg.effective_tunnel_mode() {
             TunnelMode::None => None,
+            TunnelMode::External => cfg.external_public_url().and_then(normalize_media_origin),
             TunnelMode::Named => cfg
                 .tunnel_url
                 .as_deref()
@@ -488,7 +490,7 @@ impl TunnelCoordinator {
 
         if active_mode != next_mode {
             match active_mode {
-                TunnelMode::None => {}
+                TunnelMode::None | TunnelMode::External => {}
                 TunnelMode::Quick => self.quick.stop().await,
                 TunnelMode::Tailscale => self.tailscale.stop().await,
                 TunnelMode::Named => self.named.stop_managed().await,
@@ -501,7 +503,7 @@ impl TunnelCoordinator {
 
         let mut new_ts_url: Option<String> = None;
         let start_res: Result<(), TunnelOpError> = match next_mode {
-            TunnelMode::None => Ok(()),
+            TunnelMode::None | TunnelMode::External => Ok(()),
             TunnelMode::Quick => self.quick.start(local_port, &cfg_snapshot).await.map(|_| ()),
             TunnelMode::Tailscale => self.tailscale.start(local_port).await.map(|res| {
                 new_ts_url = res.tailscale_url;
@@ -551,6 +553,11 @@ impl TunnelCoordinator {
                     "当前未启用隧道管理（请先选择一种隧道渠道）",
                 ));
             }
+            TunnelMode::External => {
+                return Err(TunnelOpError::bad_request(
+                    "外部中转隧道由本机 SSH 隧道或外部反代托管，无需在面板内启动；可点击「探测」验证连通性",
+                ));
+            }
             TunnelMode::Quick => {
                 let info = self.quick.start(local_port, &cfg_snapshot).await?;
                 TunnelStartResult {
@@ -590,6 +597,11 @@ impl TunnelCoordinator {
             TunnelMode::None => {
                 return Err(TunnelOpError::bad_request(
                     "当前未启用隧道管理（请先选择一种隧道渠道）",
+                ));
+            }
+            TunnelMode::External => {
+                return Err(TunnelOpError::bad_request(
+                    "外部中转隧道由本机 SSH 隧道或外部反代托管，无需在面板内停止",
                 ));
             }
             TunnelMode::Quick => self.quick.stop().await,
@@ -649,6 +661,44 @@ impl TunnelCoordinator {
                     quick: Some(self.quick.info()),
                     tailscale: None,
                     ingress_hint: None,
+                }
+            }
+            TunnelMode::External => {
+                let ext_url = cfg.external_public_url().map(String::from);
+                if let Some(u) = ext_url {
+                    TunnelStatus {
+                        mode: "external".to_string(),
+                        state: "up".to_string(),
+                        label: "外部中转".to_string(),
+                        detail: Some(
+                            "使用外部 SSH 隧道 / 自建反代入口，支持临时媒体链；请确认反代已转发 /mcp、/.well-known/、/oauth/ 与 /media/，可点「探测」验活"
+                                .to_string(),
+                        ),
+                        ephemeral: Some(false),
+                        url: Some(u.clone()),
+                        public_url: Some(u),
+                        process: None,
+                        quick: Some(self.quick.info()),
+                        tailscale: None,
+                        ingress_hint: None,
+                    }
+                } else {
+                    TunnelStatus {
+                        mode: "external".to_string(),
+                        state: "unconfigured".to_string(),
+                        label: "待填入口".to_string(),
+                        detail: Some(
+                            "请在下方「自定义公网 URL」填入 SSH 隧道或外部反代域名（如 https://mcp.yourdomain.com）"
+                                .to_string(),
+                        ),
+                        ephemeral: Some(false),
+                        url: None,
+                        public_url: None,
+                        process: None,
+                        quick: Some(self.quick.info()),
+                        tailscale: None,
+                        ingress_hint: None,
+                    }
                 }
             }
             TunnelMode::Quick => {

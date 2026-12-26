@@ -55,6 +55,7 @@ impl LogLevel {
 pub enum TunnelMode {
     #[default]
     None,
+    External,
     Quick,
     Tailscale,
     Named,
@@ -64,6 +65,7 @@ impl TunnelMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::External => "external",
             Self::Quick => "quick",
             Self::Tailscale => "tailscale",
             Self::Named => "named",
@@ -73,11 +75,12 @@ impl TunnelMode {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "none" => Ok(Self::None),
+            "external" => Ok(Self::External),
             "quick" => Ok(Self::Quick),
             "tailscale" => Ok(Self::Tailscale),
             "named" => Ok(Self::Named),
             other => Err(format!(
-                "config.json 的 tunnelMode 只支持 \"none\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
+                "config.json 的 tunnelMode 只支持 \"none\" / \"external\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
             )),
         }
     }
@@ -346,11 +349,26 @@ impl AppConfig {
         self.auto_archive_idle_hours.unwrap_or(24).min(8760)
     }
 
+    pub fn external_public_url(&self) -> Option<&str> {
+        self.public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.tunnel_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
     pub fn effective_tunnel_mode(&self) -> TunnelMode {
         if let Some(m) = self.tunnel_mode {
             m
         } else if self.tunnel.is_some() {
             TunnelMode::Named
+        } else if self.external_public_url().is_some() {
+            TunnelMode::External
         } else {
             TunnelMode::None
         }

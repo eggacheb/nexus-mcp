@@ -14,6 +14,7 @@ import {
 import { AccessPage } from "./AccessPage";
 import { AdvancedPage } from "./AdvancedPage";
 import { NodesPage } from "./NodesPage";
+import { UserscriptPage } from "./UserscriptPage";
 import { DesktopModeSection } from "../features/settings/DesktopModeSection";
 
 export interface SettingsStageProps {
@@ -39,6 +40,7 @@ export function SettingsStage({
       nodes: initialSettingsTab === "nodes",
       access: initialSettingsTab === "access",
       advanced: initialSettingsTab === "advanced",
+      userscript: initialSettingsTab === "userscript",
     })
   );
   const settingsDir = useTabDirection(settingsTab, SETTINGS_TAB_ORDER);
@@ -100,6 +102,16 @@ export function SettingsStage({
               headActionsSlot={settingsActionsSlot}
             />
           </div>
+        </TabKeepAlivePanel>
+      )}
+      {(visitedSettingsTabs.userscript || settingsTab === "userscript") && (
+        <TabKeepAlivePanel active={settingsTab === "userscript"} dir={settingsDir}>
+          <UserscriptPage
+            active={settingsTab === "userscript"}
+            status={status}
+            headMetaSlot={settingsMetaSlot}
+            headActionsSlot={settingsActionsSlot}
+          />
         </TabKeepAlivePanel>
       )}
     </div>

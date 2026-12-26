@@ -98,15 +98,20 @@ pub fn map_status_json(raw: &str, fallback_port: u16) -> MappedStatus {
     } else {
         parsed.tunnel.state.as_str()
     };
-    let tunnel_configured = effective_tunnel_state != "unconfigured";
-    let tunnel_running = parsed
-        .tunnel
-        .process
-        .as_ref()
-        .map(|p| p.running || p.auto_restarting)
-        .unwrap_or_else(|| {
-            effective_tunnel_state == "up" || effective_tunnel_state == "connecting"
-        });
+    let is_external = parsed.tunnel.mode == "external";
+    let tunnel_configured = !is_external && effective_tunnel_state != "unconfigured";
+    let tunnel_running = if is_external {
+        false
+    } else {
+        parsed
+            .tunnel
+            .process
+            .as_ref()
+            .map(|p| p.running || p.auto_restarting)
+            .unwrap_or_else(|| {
+                effective_tunnel_state == "up" || effective_tunnel_state == "connecting"
+            })
+    };
 
     let color = if !service_ok
         || parsed.executor.state == "down"
@@ -306,5 +311,19 @@ mod tests {
         assert_eq!(m2.color, LightColor::Yellow);
         assert!(m2.tunnel_running);
         assert!(m2.tooltip.contains("隧道:重启中"));
+    }
+
+    #[test]
+    fn external_tunnel_maps_to_green_without_tray_toggle() {
+        let external_up = r#"{
+            "service": { "state": "running", "label": "运行中", "port": 8787 },
+            "executor": { "state": "up", "label": "正常" },
+            "tunnel": { "mode": "external", "state": "up", "label": "外部中转" }
+        }"#;
+        let mapped = map_status_json(external_up, 8787);
+        assert_eq!(mapped.color, LightColor::Green);
+        assert!(!mapped.tunnel_configured);
+        assert!(!mapped.tunnel_running);
+        assert!(mapped.tooltip.contains("隧道:外部中转"));
     }
 }

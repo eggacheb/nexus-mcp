@@ -2,11 +2,13 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
@@ -366,6 +368,124 @@ pub fn desktop_focus_main(window: WebviewWindow, app: AppHandle) -> Result<(), S
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserExtensionOpenResult {
+    pub opened: bool,
+    pub url: String,
+    pub browser_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserKind {
+    Chrome,
+    Edge,
+}
+
+fn resolve_extension_settings_target(
+    target: &str,
+) -> Result<(BrowserKind, &'static str, &'static str), String> {
+    match target.trim() {
+        "chrome-tampermonkey" => Ok((
+            BrowserKind::Chrome,
+            "Google Chrome",
+            "chrome://extensions/?id=dhdgffkkebhmkfjojejmpbldmpobfkfo",
+        )),
+        "chrome-extensions" => Ok((BrowserKind::Chrome, "Google Chrome", "chrome://extensions/")),
+        "edge-tampermonkey" => Ok((
+            BrowserKind::Edge,
+            "Microsoft Edge",
+            "edge://extensions/?id=iikmkjmpaadaobahmlepeloendndfphd",
+        )),
+        "edge-extensions" => Ok((BrowserKind::Edge, "Microsoft Edge", "edge://extensions/")),
+        other => Err(format!("不支持的浏览器扩展设置跳转目标：{other}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_browser_with_internal_url(kind: BrowserKind, url: &str) -> bool {
+    let rel_subpaths: &[&str] = match kind {
+        BrowserKind::Chrome => &["Google\\Chrome\\Application\\chrome.exe"],
+        BrowserKind::Edge => &["Microsoft\\Edge\\Application\\msedge.exe"],
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                for rel in rel_subpaths {
+                    candidates.push(PathBuf::from(trimmed).join(rel));
+                }
+            }
+        }
+    }
+    for exe in candidates {
+        if exe.is_file() && Command::new(&exe).arg(url).spawn().is_ok() {
+            return true;
+        }
+    }
+    let fallback_name = match kind {
+        BrowserKind::Chrome => "chrome.exe",
+        BrowserKind::Edge => "msedge.exe",
+    };
+    Command::new(fallback_name).arg(url).spawn().is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_browser_with_internal_url(kind: BrowserKind, url: &str) -> bool {
+    let app_name = match kind {
+        BrowserKind::Chrome => "Google Chrome",
+        BrowserKind::Edge => "Microsoft Edge",
+    };
+    let app_bundle = format!("{app_name}.app");
+    let has_app = Path::new("/Applications").join(&app_bundle).exists()
+        || std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join("Applications").join(&app_bundle).exists())
+            .unwrap_or(false);
+    if !has_app {
+        return false;
+    }
+    Command::new("/usr/bin/open")
+        .args(["-a", app_name, url])
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_browser_with_internal_url(kind: BrowserKind, url: &str) -> bool {
+    let bins: &[&str] = match kind {
+        BrowserKind::Chrome => &[
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ],
+        BrowserKind::Edge => &["microsoft-edge", "microsoft-edge-stable"],
+    };
+    for bin in bins {
+        if Command::new(bin).arg(url).spawn().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub fn desktop_open_browser_extension_settings(
+    window: WebviewWindow,
+    target: String,
+) -> Result<BrowserExtensionOpenResult, String> {
+    ensure_main_window(&window)?;
+    let (kind, browser_name, url) = resolve_extension_settings_target(&target)?;
+    let opened = spawn_browser_with_internal_url(kind, url);
+    Ok(BrowserExtensionOpenResult {
+        opened,
+        url: url.to_string(),
+        browser_name: browser_name.to_string(),
+    })
+}
+
 #[tauri::command]
 pub async fn desktop_dismiss_approval_if_empty(
     window: WebviewWindow,
@@ -541,5 +661,27 @@ mod tests {
     fn ensure_local_desktop_mode_rejects_remote() {
         assert!(ensure_local_desktop_mode(DesktopMode::Local).is_ok());
         assert!(ensure_local_desktop_mode(DesktopMode::Remote).is_err());
+    }
+
+    #[test]
+    fn resolve_extension_settings_target_allows_only_whitelisted_urls() {
+        let (k1, b1, u1) = resolve_extension_settings_target("chrome-tampermonkey").unwrap();
+        assert_eq!(k1, BrowserKind::Chrome);
+        assert_eq!(b1, "Google Chrome");
+        assert_eq!(
+            u1,
+            "chrome://extensions/?id=dhdgffkkebhmkfjojejmpbldmpobfkfo"
+        );
+
+        let (k2, b2, u2) = resolve_extension_settings_target("edge-tampermonkey").unwrap();
+        assert_eq!(k2, BrowserKind::Edge);
+        assert_eq!(b2, "Microsoft Edge");
+        assert_eq!(
+            u2,
+            "edge://extensions/?id=iikmkjmpaadaobahmlepeloendndfphd"
+        );
+
+        assert!(resolve_extension_settings_target("chrome://settings").is_err());
+        assert!(resolve_extension_settings_target("javascript:alert(1)").is_err());
     }
 }

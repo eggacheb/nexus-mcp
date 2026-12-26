@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::config::{
     IngressMode, LogLevel, MAX_AUTO_ARCHIVE_IDLE_HOURS, MAX_HISTORY_RETENTION_DAYS,
-    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, ToolAnnotationMode,
+    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, ToolAnnotationMode, TunnelMode,
     normalize_log_retention_days, normalize_public_url, save_config_to_path, validate_shell,
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
@@ -423,10 +423,12 @@ pub(super) async fn handle_status_settings_route(
 
     if method == Method::GET && pathname == "/api/public-url" {
         let cfg = deps.config.read().await;
-        return panel_json(
-            StatusCode::OK,
-            &json!({ "publicUrl": cfg.public_url.clone().unwrap_or_default() }),
-        );
+        let current = if cfg.effective_tunnel_mode() == TunnelMode::External {
+            cfg.external_public_url().unwrap_or("").to_string()
+        } else {
+            cfg.public_url.clone().unwrap_or_default()
+        };
+        return panel_json(StatusCode::OK, &json!({ "publicUrl": current }));
     }
 
     if method == Method::POST && pathname == "/api/public-url" {
@@ -452,7 +454,18 @@ pub(super) async fn handle_status_settings_route(
         {
             let _lock = deps.config_write_lock.lock().await;
             let mut candidate = deps.config.read().await.clone();
+            let prev_mode = candidate.effective_tunnel_mode();
             candidate.public_url = normalized.clone();
+            if normalized.is_some() && prev_mode == TunnelMode::None {
+                // 未启用内置隧道时保存自定义公网 URL，自动启用外部中转模式以打通状态灯与临时媒体链
+                candidate.tunnel_mode = Some(TunnelMode::External);
+            } else if normalized.is_none()
+                && prev_mode == TunnelMode::External
+                && candidate.tunnel.is_none()
+            {
+                // 清空外部中转入口时同步清理遗留的独立 tunnelUrl，避免旧地址继续生效
+                candidate.tunnel_url = None;
+            }
             let cfg_path = deps.config_path.clone();
             let to_save = candidate.clone();
             let save_res =

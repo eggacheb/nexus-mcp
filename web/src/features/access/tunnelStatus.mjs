@@ -5,10 +5,15 @@
 
 /**
  * @param {string | undefined | null} mode
- * @returns {"none" | "quick" | "tailscale" | "named"}
+ * @returns {"none" | "external" | "quick" | "tailscale" | "named"}
  */
 export function normalizeTunnelMode(mode) {
-  if (mode === "quick" || mode === "tailscale" || mode === "named") {
+  if (
+    mode === "external" ||
+    mode === "quick" ||
+    mode === "tailscale" ||
+    mode === "named"
+  ) {
     return mode;
   }
   return "none";
@@ -31,7 +36,7 @@ function firstNonEmptyString(...values) {
 /**
  * @param {any} status
  * @returns {{
- *   mode: "none" | "quick" | "tailscale" | "named",
+ *   mode: "none" | "external" | "quick" | "tailscale" | "named",
  *   state: string,
  *   publicUrl: string,
  *   tailscaleApprovalUrl: string,
@@ -96,33 +101,43 @@ export function deriveTunnelView(status) {
       ? publicUrl
         ? "外部入口"
         : "未启用"
-      : ready
-        ? "已连通"
-        : connecting
-          ? "连接中"
-          : unavailable
-            ? "不可用"
-            : down
-              ? "离线"
-              : "未启用";
+      : mode === "external"
+        ? ready
+          ? "外部中转"
+          : "待填入口"
+        : ready
+          ? "已连通"
+          : connecting
+            ? "连接中"
+            : unavailable
+              ? "不可用"
+              : down
+                ? "离线"
+                : "未启用";
 
   const label = rawLabel || fallbackLabel;
   const shortLabel =
     rawLabel && rawLabel.length <= 14
       ? rawLabel
-      : ready
-        ? "已连通"
-        : connecting
-          ? "连接中"
-          : unavailable
-            ? "不可用"
-            : down
-              ? "已停止"
-              : "待就绪";
+      : mode === "external"
+        ? ready
+          ? "外部中转"
+          : "待填入口"
+        : ready
+          ? "已连通"
+          : connecting
+            ? "连接中"
+            : unavailable
+              ? "不可用"
+              : down
+                ? "已停止"
+                : "待就绪";
 
   let running;
   if (tailscalePendingApproval) {
     running = false;
+  } else if (mode === "external") {
+    running = ready;
   } else if (autoRestarting) {
     running = true;
   } else if (typeof tunnel?.process?.running === "boolean") {
@@ -131,7 +146,7 @@ export function deriveTunnelView(status) {
     running = ready || connecting;
   }
 
-  const canToggle = mode !== "none" && !unconfigured;
+  const canToggle = mode !== "none" && mode !== "external" && !unconfigured;
   /** @type {"start" | "stop"} */
   const nextAction = running ? "stop" : "start";
   /** @type {"启动隧道" | "停止隧道"} */

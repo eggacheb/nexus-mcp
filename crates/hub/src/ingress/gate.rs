@@ -185,6 +185,16 @@ impl IngressGuard {
             ));
         }
 
+        if pathname == "/.well-known/oauth-protected-resource" {
+            let provided = headers
+                .get(PROBE_HEADER_NAME)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !provided.is_empty() && safe_equal(provided, &self.probe_secret) {
+                return None;
+            }
+        }
+
         if ingress_mode == IngressMode::Any {
             return None;
         }

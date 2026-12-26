@@ -12,9 +12,9 @@ pub const DEFAULT_METRICS_PORT: u16 = 20241;
 
 fn format_probe_http_error(code: u16) -> String {
     match code {
-        404 => "HTTP 404（隧道已连通但域名未匹配到本机 MCP 服务，请检查 config.yml 的 hostname 与端口）".to_string(),
+        404 => "HTTP 404（隧道已连通但域名未匹配到本机 MCP 服务，请检查命名隧道 config.yml 或外部反代的域名与端口转发规则）".to_string(),
         502 | 503 => format!(
-            "HTTP {code}（隧道边缘已连通但本机后端未响应，请检查 config.yml 转发端口是否与当前 MCP 端口一致）"
+            "HTTP {code}（公网入口已连通但本机后端未响应，请检查本地 SSH 隧道 / 外部反代或 config.yml 转发端口是否与当前 MCP 端口一致）"
         ),
         530 => "HTTP 530（Cloudflare 隧道连接未就绪或 DNS 指向了离线隧道）".to_string(),
         _ => format!("HTTP {code}"),
@@ -565,6 +565,37 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
                     status: Some(code),
                     error: None,
                     ms,
+                }
+            } else if code == 404 && !probe_token.is_empty() {
+                // 兼容仅反代 /mcp 与 /.well-known/* 而未暴露 /health 的自建 Nginx / SSH 反向隧道
+                let fallback_ep = format!(
+                    "{}/.well-known/oauth-protected-resource",
+                    raw.trim_end_matches('/')
+                );
+                if let Ok(fb_resp) = client
+                    .get(&fallback_ep)
+                    .header(PROBE_HEADER_NAME, probe_token)
+                    .send()
+                    .await
+                    && fb_resp.status().as_u16() == 200
+                    && fb_resp
+                        .text()
+                        .await
+                        .ok()
+                        .is_some_and(|body| body.contains("\"nexus-mcp\""))
+                {
+                    return ProbeResult {
+                        ok: true,
+                        status: Some(200),
+                        error: None,
+                        ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+                ProbeResult {
+                    ok: false,
+                    status: Some(code),
+                    error: Some(format_probe_http_error(code)),
+                    ms: started.elapsed().as_millis() as u64,
                 }
             } else {
                 ProbeResult {
