@@ -28,6 +28,9 @@ fn required_google_ua(pathname: &str) -> Option<&'static str> {
         || pathname == "/.well-known/oauth-protected-resource"
         || pathname.starts_with("/.well-known/oauth-protected-resource/")
         || pathname == "/.well-known/oauth-authorization-server"
+        || pathname.starts_with("/.well-known/oauth-authorization-server/")
+        || pathname == "/.well-known/openid-configuration"
+        || pathname.starts_with("/.well-known/openid-configuration/")
     {
         return Some("Google");
     }

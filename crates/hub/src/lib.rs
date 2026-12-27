@@ -17,6 +17,7 @@ pub mod oauth;
 pub mod panel;
 pub mod router;
 pub mod sessions;
+pub mod tenants;
 pub mod tool_calls;
 pub mod tools;
 pub mod tunnels;
@@ -26,6 +27,8 @@ mod http_dispatch;
 mod hub_runtime;
 #[cfg(test)]
 mod hub_tests;
+#[cfg(test)]
+mod multi_tenant_tests;
 #[cfg(test)]
 mod panel_archive_tests;
 
@@ -54,6 +57,7 @@ pub(crate) struct ParsedHubCliArgs {
     pub enable_panel: bool,
     pub open_panel: bool,
     pub enable_lan_discovery: bool,
+    pub disable_local_executor: bool,
 }
 
 pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, String> {
@@ -62,6 +66,7 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
     let mut open_panel = false;
     let mut no_panel = false;
     let mut hub_only_mode = false;
+    let mut disable_local_executor = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -96,6 +101,11 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
                 i += 1;
                 continue;
             }
+            "--disable-local-executor" => {
+                disable_local_executor = true;
+                i += 1;
+                continue;
+            }
             other => {
                 return Err(format!("未知参数: {other}（使用 --help 查看帮助）"));
             }
@@ -112,6 +122,7 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
         enable_panel,
         open_panel: open_panel && enable_panel,
         enable_lan_discovery,
+        disable_local_executor,
     })
 }
 
@@ -143,12 +154,15 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
         return run_stdio_mcp(cfg, router, upstreams, logs).await;
     }
 
-    let server = HubServer::start(HubStartOptions {
-        config_path: cfg_path,
-        enable_panel: parsed.enable_panel,
-        open_panel: parsed.open_panel,
-        enable_lan_discovery: parsed.enable_lan_discovery,
-    })
+    let server = HubServer::start_with_local_override(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: parsed.enable_panel,
+            open_panel: parsed.open_panel,
+            enable_lan_discovery: parsed.enable_lan_discovery,
+        },
+        parsed.disable_local_executor,
+    )
     .await?;
     server.wait_for_shutdown().await;
     Ok(())

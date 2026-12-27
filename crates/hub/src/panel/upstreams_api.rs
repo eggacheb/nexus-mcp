@@ -31,6 +31,13 @@ pub(super) async fn handle_upstreams_route(
         );
     }
 
+    if deps.is_tenant() {
+        return panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "租户空间禁止自行增改或触发上游 MCP 代理请求，以防止服务端内网探测（SSRF）" }),
+        );
+    }
+
     if method == Method::POST && (pathname == "/api/upstreams/create" || pathname == "/api/upstreams/update") {
         let is_create = pathname.ends_with("/create");
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {

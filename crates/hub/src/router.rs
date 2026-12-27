@@ -66,6 +66,7 @@ impl Drop for TempPartCleanup {
 
 pub struct ExecutorRouter {
     node_hub: Arc<NodeHub>,
+    local_enabled: bool,
     local_control_sem: Arc<Semaphore>,
     local_ordinary_sem: Arc<Semaphore>,
     local_seq: AtomicU64,
@@ -140,12 +141,21 @@ fn namespace_response_job_ids(node_id: &str, resp: &mut Value) {
 
 impl ExecutorRouter {
     pub fn new(node_hub: Arc<NodeHub>) -> Arc<Self> {
+        Self::new_with_local_enabled(node_hub, true)
+    }
+
+    pub fn new_with_local_enabled(node_hub: Arc<NodeHub>, local_enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             node_hub,
+            local_enabled,
             local_control_sem: Arc::new(Semaphore::new(LOCAL_LANE_CONCURRENCY)),
             local_ordinary_sem: Arc::new(Semaphore::new(LOCAL_LANE_CONCURRENCY)),
             local_seq: AtomicU64::new(1),
         })
+    }
+
+    pub fn is_local_enabled(&self) -> bool {
+        self.local_enabled
     }
 
     pub fn node_hub(&self) -> &Arc<NodeHub> {
@@ -158,6 +168,9 @@ impl ExecutorRouter {
 
     /// 探活本机进程内执行器，返回耗时毫秒。
     pub async fn ping_local(&self) -> Result<u64, String> {
+        if !self.local_enabled {
+            return Err("本机执行器已禁用（纯远端中继模式）".to_string());
+        }
         let started = std::time::Instant::now();
         let resp = self
             .exec("local", json!({ "op": "ping" }), Duration::from_secs(5))
@@ -177,6 +190,12 @@ impl ExecutorRouter {
         timeout: Duration,
     ) -> Result<Value, String> {
         if node_id == "local" {
+            if !self.local_enabled {
+                return Err(
+                    "当前主控已禁用本机执行器（禁止访问宿主机文件或执行本机命令），请绑定并使用已配对的远端设备节点工作目标"
+                        .to_string(),
+                );
+            }
             let req_id = self.local_seq.fetch_add(1, Ordering::Relaxed);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("id".to_string(), json!(req_id));
@@ -215,6 +234,9 @@ impl ExecutorRouter {
         path: Option<String>,
         bypass_grants: bool,
     ) -> Result<Value, String> {
+        if node_id == "local" && !self.local_enabled {
+            return Err("当前主控已禁用本机执行器，禁止浏览宿主机目录".to_string());
+        }
         let resp = if node_id == "local" {
             self.exec(
                 "local",
@@ -319,6 +341,12 @@ impl ExecutorRouter {
 
     /// 执行跨节点或同节点零落盘流式文件传输，并在两侧核对 SHA-256 一致性。
     pub async fn transfer_file(&self, spec: FileTransferSpec) -> Result<FileTransferOutcome, String> {
+        if !self.local_enabled && (spec.src_node_id == "local" || spec.dst_node_id == "local") {
+            return Err(
+                "当前主控已禁用本机执行器，禁止读写宿主机文件；仅支持远端设备节点之间流式传输"
+                    .to_string(),
+            );
+        }
         // 情况 1 & 2：源与目标位于同一节点（本机或同一远端节点）→ 直接在该节点本地完成 64KiB 分块流式复制或移动
         if spec.src_node_id == spec.dst_node_id {
             let resp = self

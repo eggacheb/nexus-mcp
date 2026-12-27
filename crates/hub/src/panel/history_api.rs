@@ -149,8 +149,11 @@ pub(super) async fn handle_history_route(
             );
         };
 
+        let local_enabled = deps.router.is_local_enabled() && !deps.is_tenant();
         let mut active_ids = deps.sessions.live_session_ids();
-        active_ids.extend(nexus_executor::running_job_session_ids());
+        if local_enabled {
+            active_ids.extend(nexus_executor::running_job_session_ids());
+        }
 
         let db = Arc::clone(&deps.history_db);
         let logs = Arc::clone(&deps.logs);
@@ -167,11 +170,13 @@ pub(super) async fn handle_history_route(
                 ClearCategory::Logs => logs.clear_ring(),
                 ClearCategory::DiskLogs => {
                     disk_report = clear_disk_logs_in_dir(&log_dir);
-                    let (del_spills, spill_bytes) = router
-                        .output_store()
-                        .sweep_expired_spill_files(Duration::ZERO);
-                    disk_report.deleted_spill_files += del_spills;
-                    disk_report.reclaimed_bytes += spill_bytes;
+                    if local_enabled {
+                        let (del_spills, spill_bytes) = router
+                            .output_store()
+                            .sweep_expired_spill_files(Duration::ZERO);
+                        disk_report.deleted_spill_files += del_spills;
+                        disk_report.reclaimed_bytes += spill_bytes;
+                    }
                 }
                 ClearCategory::ToolCalls => tool_calls.clear_completed(),
                 ClearCategory::Sessions => sessions.drop_inactive_from_memory(),
@@ -182,11 +187,13 @@ pub(super) async fn handle_history_route(
                     tool_calls.clear_completed();
                     sessions.drop_inactive_from_memory();
                     disk_report = clear_disk_logs_in_dir(&log_dir);
-                    let (del_spills, spill_bytes) = router
-                        .output_store()
-                        .sweep_expired_spill_files(Duration::ZERO);
-                    disk_report.deleted_spill_files += del_spills;
-                    disk_report.reclaimed_bytes += spill_bytes;
+                    if local_enabled {
+                        let (del_spills, spill_bytes) = router
+                            .output_store()
+                            .sweep_expired_spill_files(Duration::ZERO);
+                        disk_report.deleted_spill_files += del_spills;
+                        disk_report.reclaimed_bytes += spill_bytes;
+                    }
                 }
             }
             (cleared, disk_report)

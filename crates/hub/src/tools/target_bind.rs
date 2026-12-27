@@ -16,15 +16,21 @@ use super::formatting::{
 };
 
 fn format_targets_list(config: &AppConfig) -> String {
-    let allow_default = config.require_target_binding != Some(true);
-    if !allow_default && config.targets.is_empty() {
-        return "可用目标：无（尚未在 config.json 或面板中配置 targets）".to_string();
+    let allow_default = !config.effective_require_target_binding();
+    let disable_local = config.effective_disable_local_executor();
+    let visible_targets: Vec<&crate::config::TargetConfig> = config
+        .targets
+        .values()
+        .filter(|t| !disable_local || t.node_id != "local")
+        .collect();
+    if !allow_default && visible_targets.is_empty() {
+        return "可用目标：无（尚未配置远端设备节点工作目标）".to_string();
     }
-    let mut lines: Vec<String> = Vec::with_capacity(config.targets.len() + usize::from(allow_default));
+    let mut lines: Vec<String> = Vec::with_capacity(visible_targets.len() + usize::from(allow_default));
     if allow_default {
         lines.push(format!("- default（默认工作区）: {}", config.root));
     }
-    for t in config.targets.values() {
+    for t in visible_targets {
         let label_part = t
             .label
             .as_ref()
@@ -172,7 +178,9 @@ pub(super) async fn exec_target_bind(
         {
             return (fail_result(e), None);
         }
-        let fallback_note = if env.config.require_target_binding == Some(true) {
+        let fallback_note = if env.config.effective_disable_local_executor() {
+            "当前主控已禁用本机执行器，后续执行工具前需重新绑定远端设备节点工作目标或传 target_id。".to_string()
+        } else if env.config.require_target_binding == Some(true) {
             "当前服务已开启强制目标绑定（requireTargetBinding），后续执行工具前需重新绑定目标或传 target_id。".to_string()
         } else if !env.config.targets.is_empty() {
             "当前已配置命名工作目标，后续调用核心工具须显式传入 target_id（传 \"default\" 访问默认工作区）或重新调用 target_bind 绑定。".to_string()
@@ -217,12 +225,15 @@ pub(super) async fn exec_target_bind(
     if let Some(parsed) = parsed_target {
         let tid = parsed.base_target.as_str();
         if is_reserved_default_target_id(tid) {
-            if env.config.require_target_binding == Some(true) {
+            if env.config.effective_require_target_binding() {
                 let avail_text = format_available_targets(env.config);
+                let reason = if env.config.effective_disable_local_executor() {
+                    "当前主控已禁用本机执行器，禁止绑定保留工作目标 \"default\""
+                } else {
+                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止绑定保留工作目标 \"default\""
+                };
                 return (
-                    fail_result(format!(
-                        "当前服务已开启强制目标绑定（requireTargetBinding），禁止绑定保留工作目标 \"default\"。{avail_text}"
-                    )),
+                    fail_result(format!("{reason}。{avail_text}")),
                     None,
                 );
             }
@@ -260,6 +271,15 @@ pub(super) async fn exec_target_bind(
             let avail_text = format_available_targets(env.config);
             return (fail_result(format!("工作目标 \"{tid}\" 不存在。{avail_text}")), None);
         };
+        if env.config.effective_disable_local_executor() && target.node_id == "local" {
+            let avail_text = format_available_targets(env.config);
+            return (
+                fail_result(format!(
+                    "当前主控已禁用本机执行器，禁止绑定本机工作目标 \"{tid}\"。{avail_text}"
+                )),
+                None,
+            );
+        }
         if let Some(ref scope) = parsed.subagent_scope
             && !explicit_main_in_args
         {
@@ -330,7 +350,11 @@ pub(super) async fn exec_target_bind(
             ]
         }
     } else if default_bound {
-        if env.config.require_target_binding == Some(true) {
+        if env.config.effective_disable_local_executor() {
+            vec![
+                "当前绑定目标：default（已因禁用本机执行器而失效，请重新绑定远端设备节点工作目标或传 clear: true 清除）".to_string(),
+            ]
+        } else if env.config.require_target_binding == Some(true) {
             vec![
                 "当前绑定目标：default（已因开启 requireTargetBinding 强隔离失效，请重新绑定命名工作目标或传 clear: true 清除）".to_string(),
                 format!("系统：{os_label}"),
@@ -345,6 +369,11 @@ pub(super) async fn exec_target_bind(
                 format!("Shell：{shell_label}"),
             ]
         }
+    } else if env.config.effective_disable_local_executor() {
+        vec![
+            "当前绑定目标：未绑定（本机执行器已禁用，仅支持已配对远端设备节点工作目标）"
+                .to_string(),
+        ]
     } else {
         let mode_note = if env.config.require_target_binding == Some(true) {
             "未绑定（已开启 requireTargetBinding，执行工具前需先绑定目标）"

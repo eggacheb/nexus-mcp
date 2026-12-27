@@ -60,6 +60,12 @@ pub(super) async fn handle_service_tunnel_route(
             Err(r) => return r,
         };
         let action = body_map.get("action").and_then(Value::as_str).unwrap_or("");
+        if deps.is_tenant() && matches!(action, "start" | "stop" | "restart") {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间禁止启停共享主控服务" }),
+            );
+        }
         let op_res = match action {
             "stop" => {
                 let r = deps.service_ctrl.stop_mcp().await;
@@ -136,6 +142,12 @@ pub(super) async fn handle_service_tunnel_route(
             Err(r) => return r,
         };
         let action = body_map.get("action").and_then(Value::as_str).unwrap_or("");
+        if deps.is_tenant() && action != "probe" {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间的公网入口由管理员统一管理" }),
+            );
+        }
         let mcp_port = deps.service_ctrl.mcp_port();
 
         match action {
@@ -263,17 +275,21 @@ pub(super) async fn handle_service_tunnel_route(
                 }
             }
             "probe" => {
-                let tun_pub = deps.tunnels.active_public_url().await;
-                let cfg_pub = {
-                    let cfg = deps.config.read().await;
-                    cfg.public_url
-                        .clone()
-                        .or_else(|| cfg.tunnel_url.clone())
-                };
-                let target = if !tun_pub.trim().is_empty() {
-                    Some(tun_pub)
+                let target = if deps.is_tenant() {
+                    Some(deps.effective_hub_base_url().await)
                 } else {
-                    cfg_pub
+                    let tun_pub = deps.tunnels.active_public_url().await;
+                    let cfg_pub = {
+                        let cfg = deps.config.read().await;
+                        cfg.public_url
+                            .clone()
+                            .or_else(|| cfg.tunnel_url.clone())
+                    };
+                    if !tun_pub.trim().is_empty() {
+                        Some(tun_pub)
+                    } else {
+                        cfg_pub
+                    }
                 };
                 let mut probe =
                     probe_public_tunnel(target.as_deref(), deps.ingress.probe_token()).await;
@@ -327,6 +343,12 @@ pub(super) async fn handle_service_tunnel_route(
 
     // 14. 进程优雅关停（/api/shutdown — 立即 200 返回以支持托盘 <800ms 热切换）
     if method == Method::POST && pathname == "/api/shutdown" {
+        if deps.is_tenant() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间禁止关停共享主控进程" }),
+            );
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,

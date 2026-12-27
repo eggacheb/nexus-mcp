@@ -47,9 +47,12 @@ fn tool_annotations(
 pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
     let shell_label = configured_shell_label(&config.shell);
     let os_label = host_os_label();
-    let targets_non_empty = !config.targets.is_empty();
+    let disable_local = config.effective_disable_local_executor();
+    let targets_non_empty = !config.targets.is_empty() || disable_local;
     let named_rel_rule = "传入命名 target_id 时按该工作目标自身沙箱根解析相对路径，勿重复拼接目标目录名";
-    let env_suffix = if targets_non_empty {
+    let env_suffix = if disable_local {
+        format!("（云端中继模式，本机执行器已禁用，请绑定或传入已配对远端设备节点工作目标；{named_rel_rule}）")
+    } else if targets_non_empty {
         format!(
             "（默认工作区沙箱根：{}；{named_rel_rule}｜系统：{os_label}｜Shell：{shell_label}）",
             config.root
@@ -61,7 +64,7 @@ pub fn builtin_tool_definitions(config: &AppConfig) -> Vec<Value> {
         )
     };
     let default_timeout_sec = (config.default_timeout_ms as f64 / 1000.0).round() as u64;
-    let allow_default_target = config.require_target_binding != Some(true);
+    let allow_default_target = !config.effective_require_target_binding();
     let read_path_desc = if targets_non_empty {
         format!("文件或目录路径，可传相对沙箱根路径或已授权绝对路径（{named_rel_rule}；列沙箱根传 \".\"）")
     } else {

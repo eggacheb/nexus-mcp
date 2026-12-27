@@ -1,0 +1,35 @@
+services:
+  nexus-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: nexus-mcp-hub:latest
+    container_name: nexus-mcp-hub
+    restart: unless-stopped
+
+    # 安全加固：非 root、只读根文件系统、移除全部 Linux Capabilities、禁止提权
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    # 强制开启纯中继隔离模式（禁用宿主机/容器内本机执行器）
+    environment:
+      NEXUS_DISABLE_LOCAL_EXECUTOR: "1"
+      NEXUS_MCP_CONFIG: "/data/config.json"
+      NEXUS_MCP_LOG_DIR: "/data/logs"
+
+    # 仅绑定宿主机回环端口，由前端 Nginx / Caddy 终止 TLS 并做单域名反向代理
+    ports:
+      - "127.0.0.1:8787:8787"
+
+    # 仅挂载独立数据卷（存放 config.json、tenants.json、tenants/<slug>/ 与可选 node-dist/）
+    # 切勿挂载宿主机根目录或 Docker Socket
+    volumes:
+      - ./data:/data

@@ -23,20 +23,30 @@ pub(super) async fn handle_targets_route(
     // 10. 工作目标（Targets）
     if method == Method::GET && pathname == "/api/targets" {
         let cfg = deps.config.read().await;
-        let targets: Vec<TargetConfig> = cfg.targets.values().cloned().collect();
+        let local_disabled = !deps.router.is_local_enabled();
+        let targets: Vec<TargetConfig> = cfg
+            .targets
+            .values()
+            .filter(|t| !local_disabled || t.node_id != "local")
+            .cloned()
+            .collect();
         return panel_json(
             StatusCode::OK,
             &json!({
                 "targets": targets,
-                "allowedPaths": cfg.allowed_paths,
-                "defaultRoot": cfg.root,
-                "requireTargetBinding": cfg.require_target_binding.unwrap_or(false),
+                "allowedPaths": if local_disabled { Vec::new() } else { cfg.allowed_paths.clone() },
+                "defaultRoot": if local_disabled { String::new() } else { cfg.root.clone() },
+                "requireTargetBinding": cfg.effective_require_target_binding() || local_disabled,
+                "localExecutorDisabled": local_disabled,
             }),
         );
     }
 
     if method == Method::POST && pathname == "/api/targets" {
-        if let Err(r) = reject_if_remote("新增或修改工作目标") {
+        let local_disabled = !deps.router.is_local_enabled();
+        if !local_disabled
+            && let Err(r) = reject_if_remote("新增或修改工作目标")
+        {
             return r;
         }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
@@ -79,6 +89,12 @@ pub(super) async fn handle_targets_route(
                 );
             }
         };
+        if local_disabled && node_id == "local" {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "当前主控已禁用本机执行器，仅允许为已配对的远端设备节点创建工作目标" }),
+            );
+        }
         let label = match body_map.get("label") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -135,9 +151,17 @@ pub(super) async fn handle_targets_route(
                 );
             }
             (
-                cfg.targets.values().cloned().collect::<Vec<_>>(),
-                cfg.root.clone(),
-                cfg.require_target_binding.unwrap_or(false),
+                cfg.targets
+                    .values()
+                    .filter(|t| !local_disabled || t.node_id != "local")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                if local_disabled {
+                    String::new()
+                } else {
+                    cfg.root.clone()
+                },
+                cfg.effective_require_target_binding() || local_disabled,
             )
         };
         deps.sessions.notify_tools_list_changed();
@@ -153,6 +177,12 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::POST && pathname == "/api/targets/policy" {
+        if !deps.router.is_local_enabled() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "当前主控已禁用本机执行器，已强制锁定目标绑定策略，不可关闭" }),
+            );
+        }
         if let Err(r) = reject_if_remote("修改工作目标绑定策略") {
             return r;
         }
@@ -195,7 +225,9 @@ pub(super) async fn handle_targets_route(
     }
 
     if method == Method::DELETE && let Some(rest) = pathname.strip_prefix("/api/targets/") {
-        if let Err(r) = reject_if_remote("删除工作目标") {
+        if deps.router.is_local_enabled()
+            && let Err(r) = reject_if_remote("删除工作目标")
+        {
             return r;
         }
         if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
@@ -214,11 +246,20 @@ pub(super) async fn handle_targets_route(
                     &json!({ "error": format!("保存配置失败: {e}") }),
                 );
             }
+            let local_disabled = !deps.router.is_local_enabled();
             (
                 existed,
-                cfg.targets.values().cloned().collect::<Vec<_>>(),
-                cfg.root.clone(),
-                cfg.require_target_binding.unwrap_or(false),
+                cfg.targets
+                    .values()
+                    .filter(|t| !local_disabled || t.node_id != "local")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                if local_disabled {
+                    String::new()
+                } else {
+                    cfg.root.clone()
+                },
+                cfg.effective_require_target_binding() || local_disabled,
             )
         };
         if !removed {

@@ -25,7 +25,11 @@ pub(super) async fn handle_nodes_route(
     if method == Method::GET && pathname == "/api/nodes" {
         let (nodes, knocks) = deps.node_hub.list_nodes_and_knocks().await;
         let hub_url = deps.effective_hub_base_url().await;
-        let lan_urls = detect_lan_ipv4_urls(deps.service_ctrl.mcp_port());
+        let lan_urls = if deps.is_tenant() || !deps.router.is_local_enabled() {
+            Vec::new()
+        } else {
+            detect_lan_ipv4_urls(deps.service_ctrl.mcp_port())
+        };
         return panel_json(
             StatusCode::OK,
             &json!({
@@ -33,6 +37,7 @@ pub(super) async fn handle_nodes_route(
                 "knocks": knocks,
                 "hubUrl": hub_url,
                 "lanUrls": lan_urls,
+                "localExecutorDisabled": !deps.router.is_local_enabled(),
             }),
         );
     }

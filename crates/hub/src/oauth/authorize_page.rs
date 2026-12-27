@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use crate::log_store::LogStore;
 
 use super::types_store::{AUTH_CODE_TTL_MS, OAuthClient, OAuthProvider, OAuthStore, PendingCode};
-use super::{header_str, now_ms, random_token_b64url, safe_equal, sha256_hex};
+use super::{
+    header_str, now_ms, protected_resource_metadata_url, random_token_b64url, safe_equal,
+    sha256_hex,
+};
 
 const APPROVAL_FAILURE_WINDOW_MS: u64 = 60_000;
 const APPROVAL_FAILURE_LIMIT: usize = 5;
@@ -39,7 +42,7 @@ impl OAuthProvider {
 <p class=\"muted\">把面板上的 MCP 地址填进客户端后，客户端会带着参数跳转到 <code>{}</code>；批准时需要输入 config.json 里的 <code>token</code>。</p>\
 <p class=\"muted\">资源元数据：<code>{}</code></p>",
                     escape_html(&format!("{base}/oauth/authorize")),
-                    escape_html(&format!("{base}/.well-known/oauth-protected-resource"))
+                    escape_html(&protected_resource_metadata_url(base))
                 ),
             );
             return oauth_html_response(StatusCode::OK, html);
@@ -53,7 +56,9 @@ impl OAuthProvider {
             );
         };
         match validate_authorize_params(&state.store, &params) {
-            Ok(client) => oauth_html_response(StatusCode::OK, render_consent(&params, &client, None)),
+            Ok(client) => {
+                oauth_html_response(StatusCode::OK, render_consent(&params, &client, base, None))
+            }
             Err(msg) => {
                 if let Some(cid) = params.get("client_id") {
                     self.record_client_error_locked(&mut state, cid, &msg, now);
@@ -130,7 +135,7 @@ impl OAuthProvider {
         if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
             return oauth_html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, Some("尝试次数过多，请一分钟后再试。")),
+                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试。")),
             );
         }
         if let Some((count, win_start)) = state.approval_failures.get(client_ip)
@@ -152,7 +157,7 @@ impl OAuthProvider {
             );
             return oauth_html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, Some("尝试次数过多，请一分钟后再试。")),
+                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试。")),
             );
         }
 
@@ -182,7 +187,7 @@ impl OAuthProvider {
             );
             return oauth_html_response(
                 StatusCode::UNAUTHORIZED,
-                render_consent(&params, &client, Some("本地令牌不正确。")),
+                render_consent(&params, &client, base, Some("本地令牌不正确。")),
             );
         }
 
@@ -257,9 +262,20 @@ fn parse_form_string_map(body: &[u8], content_type: Option<&str>) -> HashMap<Str
         .collect()
 }
 
+fn authorize_form_action(base: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(base) {
+        let p = parsed.path().trim_end_matches('/');
+        if !p.is_empty() {
+            return format!("{p}/oauth/authorize");
+        }
+    }
+    "/oauth/authorize".to_string()
+}
+
 fn render_consent(
     params: &HashMap<String, String>,
     client: &OAuthClient,
+    base: &str,
     error: Option<&str>,
 ) -> String {
     let keys = [
@@ -300,6 +316,8 @@ fn render_consent(
         .map(|e| format!("<p class=\"err\">{}</p>", escape_html(e)))
         .unwrap_or_default();
 
+    let form_action = authorize_form_action(base);
+
     render_page(
         "授权访问本地 nexus-mcp",
         &format!(
@@ -307,18 +325,19 @@ fn render_consent(
 <p class=\"muted\">授权完成后将跳转到：<code>{}</code></p>\
 <p class=\"muted\">批准后，该客户端可通过 MCP 调用受沙箱与命令闸门约束的全部工具。</p>\
 {err_html}\
-<form method=\"POST\" action=\"/oauth/authorize\" autocomplete=\"off\">\
+<form method=\"POST\" action=\"{}\" autocomplete=\"off\">\
 {hidden}\
-<label for=\"t\">本地令牌</label>\
-<p class=\"muted\">输入 config.json 里 <code>token</code> 字段的值，批准才生效。</p>\
-<input id=\"t\" type=\"password\" name=\"approval_token\" placeholder=\"config.json 的 token\" autofocus>\
+<label for=\"t\">访问令牌</label>\
+<p class=\"muted\">输入当前空间的 MCP <code>token</code>，批准才生效。</p>\
+<input id=\"t\" type=\"password\" name=\"approval_token\" placeholder=\"输入 MCP token\" autofocus>\
 <div class=\"row\">\
 <button type=\"submit\" name=\"action\" value=\"deny\" class=\"secondary\">拒绝</button>\
 <button type=\"submit\" name=\"action\" value=\"approve\">批准</button>\
 </div>\
 </form>",
             escape_html(name),
-            escape_html(&redirect_display)
+            escape_html(&redirect_display),
+            escape_html(&form_action)
         ),
     )
 }

@@ -18,7 +18,7 @@ export const TITLES_STORAGE_KEY = "nexus.sessionTitles.v1";
 
 export type MainView = "workspace" | "jobs" | "history" | "dashboard" | "settings";
 export type HistorySubTab = "sessions" | "agents" | "tools" | "jobs";
-export type SettingsSubTab = "nodes" | "access" | "advanced" | "userscript";
+export type SettingsSubTab = "nodes" | "access" | "tenants" | "advanced" | "userscript";
 export type InspectorTab = "tools" | "jobs" | "logs";
 export type JobsScopeMode = "session" | "global";
 export type AgentLaneFilter = "ALL" | "MAIN" | string;
@@ -35,6 +35,7 @@ export const HISTORY_TAB_ORDER: readonly HistorySubTab[] = [
 export const SETTINGS_TAB_ORDER: readonly SettingsSubTab[] = [
   "nodes",
   "access",
+  "tenants",
   "advanced",
   "userscript",
 ];
@@ -48,6 +49,7 @@ export const INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
 export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
   { value: "nodes", label: "设备节点" },
   { value: "access", label: "入口与安全" },
+  { value: "tenants", label: "多租户" },
   { value: "advanced", label: "运行参数" },
   { value: "userscript", label: "油猴脚本" },
 ];

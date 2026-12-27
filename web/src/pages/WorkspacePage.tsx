@@ -67,6 +67,8 @@ export function WorkspacePage({
 
   const actions = useWorkspaceActions({
     isRemoteMode: !status || Boolean(status.remoteAdminMode),
+    localExecutorDisabled: Boolean(status?.localExecutorDisabled),
+    remoteNodes,
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate: bumpHistoryRefresh, toast,
   });
@@ -266,7 +268,7 @@ export function WorkspacePage({
       <WorkspaceContextMenu
         ctxMenu={ctxMenu} onClose={() => setCtxMenu(null)} defaultRoot={defaultRoot}
         targetMap={derived.targetMap} focusActive={focusActive} setFocusActive={setFocusActive}
-        remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
+        remoteAdminMode={(!status || Boolean(status.remoteAdminMode)) && !status?.localExecutorDisabled}
         isSessionPinned={actions.isSessionPinned}
         resolveSessionWorkspacePath={derived.resolveSessionWorkspacePath}
         onCopyText={(txt, msg) => void actions.copyText(txt, msg)} openNewChatView={openNewChatView}
@@ -284,6 +286,7 @@ export function WorkspacePage({
         projectModal={actions.projectModal} setProjectModal={actions.setProjectModal}
         onSaveProject={actions.handleSaveProject} remoteNodes={remoteNodes} nodeMap={nodeMap}
         remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
+        localExecutorDisabled={Boolean(status?.localExecutorDisabled)}
         deleteConfirm={actions.deleteConfirm} setDeleteConfirm={actions.setDeleteConfirm}
         onConfirmDeleteProject={actions.handleDeleteProject}
         permanentDeleteSession={actions.permanentDeleteSession}

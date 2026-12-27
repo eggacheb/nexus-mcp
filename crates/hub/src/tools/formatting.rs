@@ -286,15 +286,20 @@ pub(super) fn resolve_access_root(
 }
 
 pub(super) fn format_available_targets(config: &AppConfig) -> String {
-    let allow_default = config.require_target_binding != Some(true);
-    if !allow_default && config.targets.is_empty() {
-        return "当前尚未配置任何工作目标，请先在面板中添加工作目标".to_string();
+    let allow_default = !config.effective_require_target_binding();
+    let disable_local = config.effective_disable_local_executor();
+    let mut items: Vec<(&String, &crate::config::TargetConfig)> = config
+        .targets
+        .iter()
+        .filter(|(_, t)| !disable_local || t.node_id != "local")
+        .collect();
+    if !allow_default && items.is_empty() {
+        return "当前尚未配置任何可用工作目标，请先在面板中添加远端设备节点工作目标".to_string();
     }
-    let mut formatted: Vec<String> = Vec::with_capacity(config.targets.len() + usize::from(allow_default));
+    let mut formatted: Vec<String> = Vec::with_capacity(items.len() + usize::from(allow_default));
     if allow_default {
         formatted.push(format!("default（默认工作区）: {}", config.root));
     }
-    let mut items: Vec<(&String, &crate::config::TargetConfig)> = config.targets.iter().collect();
     items.sort_by(|a, b| a.0.cmp(b.0));
     for (id, t) in items {
         let entry = match t.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -482,10 +487,15 @@ fn resolve_execution_target_inner(
 
     if let Some(tid) = chosen {
         if crate::config::is_reserved_default_target_id(tid) {
-            if config.require_target_binding == Some(true) {
+            if config.effective_require_target_binding() {
                 let avail_text = format_available_targets(config);
+                let reason = if config.effective_disable_local_executor() {
+                    "当前主控已禁用本机执行器，禁止使用保留工作目标 \"default\""
+                } else {
+                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止使用保留工作目标 \"default\""
+                };
                 return Err(format!(
-                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止使用保留工作目标 \"default\"。{avail_text}；请在 `{param_name}` 中传入已配置的命名工作目标。"
+                    "{reason}。{avail_text}；请在 `{param_name}` 中传入已配置的命名工作目标。"
                 ));
             }
             return Ok(ResolvedTarget {
@@ -501,6 +511,12 @@ fn resolve_execution_target_inner(
                 "工作目标 \"{tid}\" 不存在。{avail_text}；请使用 target_bind 切换或清除绑定，或检查 {param_name} 参数。"
             ));
         };
+        if config.effective_disable_local_executor() && target.node_id == "local" {
+            let avail_text = format_available_targets(config);
+            return Err(format!(
+                "当前主控已禁用本机执行器，禁止访问绑定在本机的工作目标 \"{tid}\"。{avail_text}。"
+            ));
+        }
         return Ok(ResolvedTarget {
             root: target.path.clone(),
             target_id: Some(target.id.clone()),
@@ -510,10 +526,15 @@ fn resolve_execution_target_inner(
     }
 
     if session.is_default_target_bound() {
-        if config.require_target_binding == Some(true) {
+        if config.effective_require_target_binding() {
             let avail_text = format_available_targets(config);
+            let reason = if config.effective_disable_local_executor() {
+                "当前主控已禁用本机执行器，本会话的保留工作目标 \"default\" 绑定已失效"
+            } else {
+                "当前服务已开启强制目标绑定（requireTargetBinding），本会话的保留工作目标 \"default\" 绑定已失效"
+            };
             return Err(format!(
-                "当前服务已开启强制目标绑定（requireTargetBinding），本会话的保留工作目标 \"default\" 绑定已失效。{avail_text}；请重新调用 target_bind 绑定命名工作目标或在 `{param_name}` 中显式传入。"
+                "{reason}。{avail_text}；请重新调用 target_bind 绑定命名工作目标或在 `{param_name}` 中显式传入。"
             ));
         }
         return Ok(ResolvedTarget {
@@ -531,10 +552,15 @@ fn resolve_execution_target_inner(
         ));
     }
 
-    if config.require_target_binding == Some(true) {
+    if config.effective_require_target_binding() {
         let avail_text = format_available_targets(config);
+        let reason = if config.effective_disable_local_executor() {
+            "当前主控已禁用本机执行器，请先调用 target_bind 绑定远端设备节点工作目标"
+        } else {
+            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标"
+        };
         return Err(format!(
-            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 `{param_name}`。{avail_text}。"
+            "{reason}，或在工具参数中显式传入 `{param_name}`。{avail_text}。"
         ));
     }
 

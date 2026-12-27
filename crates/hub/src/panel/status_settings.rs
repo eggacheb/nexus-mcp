@@ -143,6 +143,13 @@ pub(super) async fn handle_status_settings_route(
             Err(r) => return r,
         };
 
+        if deps.is_tenant() && body_map.contains_key("tunnelUrl") {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间的公网入口由管理员统一管理，禁止修改 tunnelUrl" }),
+            );
+        }
+
         if is_remote_authenticated() {
             const LOCKED_REMOTE_FIELDS: &[&str] = &[
                 "commandPolicy",
@@ -422,6 +429,12 @@ pub(super) async fn handle_status_settings_route(
     }
 
     if method == Method::GET && pathname == "/api/public-url" {
+        if deps.is_tenant() {
+            return panel_json(
+                StatusCode::OK,
+                &json!({ "publicUrl": deps.effective_hub_base_url().await }),
+            );
+        }
         let cfg = deps.config.read().await;
         let current = if cfg.effective_tunnel_mode() == TunnelMode::External {
             cfg.external_public_url().unwrap_or("").to_string()
@@ -432,6 +445,12 @@ pub(super) async fn handle_status_settings_route(
     }
 
     if method == Method::POST && pathname == "/api/public-url" {
+        if deps.is_tenant() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间的公网入口由管理员统一管理" }),
+            );
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,

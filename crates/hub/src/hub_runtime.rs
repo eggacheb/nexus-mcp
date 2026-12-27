@@ -29,6 +29,7 @@ use crate::panel::{
 };
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
+use crate::tenants::TenantManager;
 use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
@@ -69,6 +70,7 @@ struct ServiceController {
     log_dir: PathBuf,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     sweep_lock: tokio::sync::Mutex<()>,
+    force_disable_local: bool,
     running: AtomicBool,
     mcp_port: Arc<AtomicU16>,
     listener_slot: tokio::sync::Mutex<Option<RunningListener>>,
@@ -204,7 +206,7 @@ impl ServiceController {
         let router = Arc::clone(&self.http_state.router);
         let log_dir = self.log_dir.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             db.flush_sync(Duration::from_millis(80));
             let now = now_ms();
 
@@ -243,7 +245,12 @@ impl ServiceController {
             }
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+        if let Some(ref tenants) = self.http_state.tenants {
+            tenants.sweep_lifecycle_all().await;
+        }
+        outcome
     }
 }
 
@@ -274,7 +281,11 @@ impl PanelServiceControl for ServiceController {
     fn reload_runtime_config(&self) -> BoxFuture<'_, Result<u16, String>> {
         Box::pin(async move {
             let _lock = self.config_write_lock.lock().await;
-            let loaded = load_config_from_path(&self.config_path)?;
+            let mut loaded = load_config_from_path(&self.config_path)?;
+            if self.force_disable_local || !self.http_state.router.is_local_enabled() {
+                loaded.disable_local_executor = Some(true);
+                loaded.require_target_binding = Some(true);
+            }
             let loaded_panel_port = loaded.panel_port;
             let old_port = self.mcp_port();
             let new_port = loaded.port;
@@ -354,7 +365,14 @@ pub type HubRuntime = HubServer;
 
 impl HubServer {
     pub async fn start(options: HubStartOptions) -> Result<Self, String> {
-        Self::start_inner(options, None, None).await
+        Self::start_inner(options, None, None, false).await
+    }
+
+    pub async fn start_with_local_override(
+        options: HubStartOptions,
+        disable_local_override: bool,
+    ) -> Result<Self, String> {
+        Self::start_inner(options, None, None, disable_local_override).await
     }
 
     #[cfg(test)]
@@ -391,15 +409,22 @@ impl HubServer {
         mcp_listener: TcpListener,
         panel_listener: Option<TcpListener>,
     ) -> Result<Self, String> {
-        Self::start_inner(options, Some(mcp_listener), panel_listener).await
+        Self::start_inner(options, Some(mcp_listener), panel_listener, false).await
     }
 
     async fn start_inner(
         options: HubStartOptions,
         prebound_mcp: Option<TcpListener>,
         prebound_panel: Option<TcpListener>,
+        disable_local_override: bool,
     ) -> Result<Self, String> {
-        let initial_cfg = load_config_from_path(&options.config_path)?;
+        let mut initial_cfg = load_config_from_path(&options.config_path)?;
+        let disable_local =
+            initial_cfg.effective_disable_local_executor() || disable_local_override;
+        if disable_local {
+            initial_cfg.disable_local_executor = Some(true);
+            initial_cfg.require_target_binding = Some(true);
+        }
         let data_dir = resolve_data_dir_from_config(&options.config_path);
         let log_dir = resolve_log_dir(&options.config_path);
         nexus_executor::init_output_dir(Some(log_dir.join("outputs")));
@@ -434,7 +459,7 @@ impl HubServer {
         let cidr_cache = data_dir.join("google-cidr-cache.json");
         let google_cidr = GoogleCidrMatcher::new(cidr_cache, None);
         google_cidr.spawn_background_refresh();
-        let ingress = Arc::new(IngressGuard::new(google_cidr));
+        let ingress = Arc::new(IngressGuard::new(Arc::clone(&google_cidr)));
 
         let oauth = Arc::new(OAuthProvider::new(data_dir.join("oauth-store.json")));
         if let Some(warn) = oauth.recovery_warning() {
@@ -472,7 +497,7 @@ impl HubServer {
             Arc::clone(&config_write_lock),
             Arc::clone(&logs),
         );
-        let router = ExecutorRouter::new(Arc::clone(&node_hub));
+        let router = ExecutorRouter::new_with_local_enabled(Arc::clone(&node_hub), !disable_local);
 
         let ingress_for_tunnel = Arc::clone(&ingress);
         let tunnels = TunnelCoordinator::new(
@@ -487,13 +512,23 @@ impl HubServer {
 
         let mcp_port = Arc::new(AtomicU16::new(initial_port));
         let panel_port = Arc::new(AtomicU16::new(initial_panel_port));
+        let tenant_manager = TenantManager::load(
+            data_dir.clone(),
+            Arc::clone(&config),
+            Arc::clone(&tunnels),
+            Arc::clone(&logs),
+            Arc::clone(&google_cidr),
+            Arc::clone(&mcp_port),
+            Arc::clone(&panel_port),
+        )
+        .await?;
         let service_ctrl_slot: Arc<OnceLock<Weak<dyn PanelServiceControl>>> =
             Arc::new(OnceLock::new());
         let http_state = MainHttpState {
             config: Arc::clone(&config),
             config_path: options.config_path.clone(),
             config_write_lock: Arc::clone(&config_write_lock),
-            data_dir: data_dir.clone(),
+            shared_node_dist_dir: data_dir.clone(),
             log_dir: log_dir.clone(),
             logs: Arc::clone(&logs),
             history_db: Arc::clone(&history_db),
@@ -510,6 +545,10 @@ impl HubServer {
             mcp_port: Arc::clone(&mcp_port),
             panel_port: Arc::clone(&panel_port),
             service_ctrl: Arc::clone(&service_ctrl_slot),
+            tenant_slug: None,
+            tenants: Some(Arc::clone(&tenant_manager)),
+            root_config: None,
+            root_tunnels: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel::<Option<bool>>(None);
@@ -519,6 +558,7 @@ impl HubServer {
             log_dir: log_dir.clone(),
             config_write_lock: Arc::clone(&config_write_lock),
             sweep_lock: tokio::sync::Mutex::new(()),
+            force_disable_local: disable_local,
             running: AtomicBool::new(false),
             mcp_port: Arc::clone(&mcp_port),
             listener_slot: tokio::sync::Mutex::new(None),
@@ -564,6 +604,9 @@ impl HubServer {
                     router: Arc::clone(&router),
                     tunnels: Arc::clone(&tunnels),
                     service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
+                    tenant_slug: None,
+                    tenants: Some(Arc::clone(&tenant_manager)),
+                    root_public_base: None,
                 },
                 prebound_panel,
             )
@@ -617,6 +660,9 @@ impl HubServer {
                 tokio::time::sleep(Duration::from_secs(IDLE_TICK_SECS)).await;
                 ticks = ticks.wrapping_add(1);
                 ctrl_sweep.http_state.sessions.sweep_idle();
+                if let Some(ref tenants) = ctrl_sweep.http_state.tenants {
+                    tenants.sweep_idle_all().await;
+                }
                 if ticks.is_multiple_of(LIFECYCLE_PATROL_TICKS) {
                     let _ = ctrl_sweep.execute_lifecycle_sweep(None).await;
                 }
@@ -630,6 +676,7 @@ impl HubServer {
             &[
                 ("version", json!(VERSION)),
                 ("mcpPort", json!(bound_mcp_port)),
+                ("localExecutorDisabled", json!(disable_local)),
                 (
                     "panel",
                     json!(panel.as_ref().map(|p| p.url.as_str()).unwrap_or("disabled")),
@@ -697,6 +744,10 @@ impl HubServer {
     pub async fn shutdown(&mut self, include_tunnel: bool) {
         let _ = self.discovery_stop_tx.send(true);
         self.sweeper_task.abort();
+        if let Some(ref tenants) = self.controller.http_state.tenants {
+            tenants.shutdown_all().await;
+        }
+        self.controller.http_state.node_hub.disconnect_all();
         self.sessions.flush_and_release_active();
         let owned_scopes = {
             let cfg = self.controller.http_state.config.read().await;

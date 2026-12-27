@@ -215,6 +215,7 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
         folderId={p.activeWorkspaceFolderId} selectedProject={p.selectedWorkspaceProject}
         defaultRoot={p.defaultRoot}
         remoteAdminMode={!p.status || Boolean(p.status.remoteAdminMode)}
+        localExecutorDisabled={Boolean(p.status?.localExecutorDisabled)}
         onDefaultRootUpdated={() => {
           p.onRefreshStatus();
           void p.loadAll(true);

@@ -429,7 +429,7 @@ export function SidebarRail({
             resolveSessionTitle={resolveSessionTitle} isSessionPinned={isSessionPinned}
             openNewChatView={openNewChatView} openCreateProject={openCreateProject}
             openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
-            remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
+            remoteAdminMode={(!status || Boolean(status.remoteAdminMode)) && !status?.localExecutorDisabled}
             busySid={busySid} onArchiveSession={onArchiveSession} pruning={pruning}
           />
         </div>

@@ -14,6 +14,7 @@ import {
 import { AccessPage } from "./AccessPage";
 import { AdvancedPage } from "./AdvancedPage";
 import { NodesPage } from "./NodesPage";
+import { TenantsPage } from "./TenantsPage";
 import { UserscriptPage } from "./UserscriptPage";
 import { DesktopModeSection } from "../features/settings/DesktopModeSection";
 
@@ -35,10 +36,15 @@ export function SettingsStage({
   const [settingsMetaSlot, setSettingsMetaSlot] = useState<HTMLDivElement | null>(null);
   const [settingsActionsSlot, setSettingsActionsSlot] = useState<HTMLDivElement | null>(null);
   const [nodesHeadFused, setNodesHeadFused] = useState(true);
+  const showTenantsTab = !status?.tenantSlug && status?.tenantsEnabled !== false;
+  const visibleTabs = showTenantsTab
+    ? SETTINGS_TABS
+    : SETTINGS_TABS.filter((t) => t.value !== "tenants");
   const [visitedSettingsTabs, setVisitedSettingsTabs] = useState<Record<SettingsSubTab, boolean>>(
     () => ({
       nodes: initialSettingsTab === "nodes",
       access: initialSettingsTab === "access",
+      tenants: initialSettingsTab === "tenants",
       advanced: initialSettingsTab === "advanced",
       userscript: initialSettingsTab === "userscript",
     })
@@ -46,10 +52,14 @@ export function SettingsStage({
   const settingsDir = useTabDirection(settingsTab, SETTINGS_TAB_ORDER);
 
   useEffect(() => {
+    if (!showTenantsTab && settingsTab === "tenants") {
+      setSettingsTab("nodes");
+      return;
+    }
     setVisitedSettingsTabs((prev) =>
       prev[settingsTab] ? prev : { ...prev, [settingsTab]: true }
     );
-  }, [settingsTab]);
+  }, [settingsTab, showTenantsTab, setSettingsTab]);
 
   return (
     <div className="st-page-container">
@@ -59,7 +69,7 @@ export function SettingsStage({
           <>
             <Segmented
               value={settingsTab}
-              options={SETTINGS_TABS}
+              options={visibleTabs}
               onChange={(v) => setSettingsTab(v as SettingsSubTab)}
             />
             <div ref={setSettingsMetaSlot} className="st-head-slot-meta" />
@@ -83,6 +93,17 @@ export function SettingsStage({
         <TabKeepAlivePanel active={settingsTab === "access"} dir={settingsDir}>
           <AccessPage
             active={settingsTab === "access"}
+            status={status}
+            onRefresh={onRefreshStatus}
+            headMetaSlot={settingsMetaSlot}
+            headActionsSlot={settingsActionsSlot}
+          />
+        </TabKeepAlivePanel>
+      )}
+      {showTenantsTab && (visitedSettingsTabs.tenants || settingsTab === "tenants") && (
+        <TabKeepAlivePanel active={settingsTab === "tenants"} dir={settingsDir}>
+          <TenantsPage
+            active={settingsTab === "tenants"}
             status={status}
             onRefresh={onRefreshStatus}
             headMetaSlot={settingsMetaSlot}

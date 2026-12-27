@@ -12,7 +12,7 @@ mod ws_handler;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -57,14 +57,17 @@ impl NodeHub {
             stream_ready_waiters: Mutex::new(HashMap::new()),
             stream_done_waiters: Mutex::new(HashMap::new()),
         });
-        Self::spawn_heartbeat_loop(Arc::clone(&hub));
+        Self::spawn_heartbeat_loop(Arc::downgrade(&hub));
         hub
     }
 
-    fn spawn_heartbeat_loop(hub: Arc<Self>) {
+    fn spawn_heartbeat_loop(hub_weak: Weak<Self>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+                let Some(hub) = hub_weak.upgrade() else {
+                    break;
+                };
                 let ts = now_ms();
                 if let Ok(conns) = hub.conns.lock() {
                     for conn in conns.values() {
@@ -74,6 +77,21 @@ impl NodeHub {
                 hub.prune_expired_ephemeral(ts);
             }
         });
+    }
+
+    /// 主动断开当前所有已连接的远端节点 WebSocket（用于租户停用/删除或主控关停）。
+    pub fn disconnect_all(&self) {
+        if let Ok(mut conns) = self.conns.lock() {
+            for (_, conn) in conns.drain() {
+                let _ = conn.close_tx.send(true);
+            }
+        }
+        if let Ok(mut codes) = self.pair_codes.lock() {
+            codes.clear();
+        }
+        if let Ok(mut knocks) = self.knocks.lock() {
+            knocks.clear();
+        }
     }
 
     pub(super) fn prune_expired_ephemeral(&self, now: u64) {

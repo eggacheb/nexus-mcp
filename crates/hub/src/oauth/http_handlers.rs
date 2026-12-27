@@ -60,7 +60,12 @@ impl OAuthProvider {
             );
         }
 
-        if *method == Method::GET && pathname == "/.well-known/oauth-authorization-server" {
+        if *method == Method::GET
+            && (pathname == "/.well-known/oauth-authorization-server"
+                || pathname.starts_with("/.well-known/oauth-authorization-server/")
+                || pathname == "/.well-known/openid-configuration"
+                || pathname.starts_with("/.well-known/openid-configuration/"))
+        {
             return oauth_json_response(
                 StatusCode::OK,
                 &json!({

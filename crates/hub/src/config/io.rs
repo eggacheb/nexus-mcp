@@ -317,6 +317,11 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
     );
     set_or_remove(
         &mut map,
+        "disableLocalExecutor",
+        config.disable_local_executor.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
         "lanDiscovery",
         config.lan_discovery.map(|b| json!(b)),
     );

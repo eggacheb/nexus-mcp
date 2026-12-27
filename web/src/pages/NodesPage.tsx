@@ -83,12 +83,13 @@ export function NodesPage({
     return () => window.clearInterval(timer);
   }, [active, loadNodes]);
 
-  const hasKnocks = snapshot.knocks.length > 0;
+  const localDisabled = Boolean(status?.localExecutorDisabled);
+  const hasBanners = snapshot.knocks.length > 0 || localDisabled;
   useEffect(() => {
     if (active) {
-      onFusedChange?.(!hasKnocks);
+      onFusedChange?.(!hasBanners);
     }
-  }, [active, hasKnocks, onFusedChange]);
+  }, [active, hasBanners, onFusedChange]);
 
   const handleApproveKnock = async (k: KnockItem) => {
     setKnockBusyId(k.id);
@@ -133,8 +134,8 @@ export function NodesPage({
 
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const onlineCount = snapshot.nodes.filter((n) => n.online).length;
-  const totalOnline = onlineCount + (execOk ? 1 : 0);
-  const totalDevices = snapshot.nodes.length + 1;
+  const totalOnline = onlineCount + (localDisabled ? 0 : execOk ? 1 : 0);
+  const totalDevices = snapshot.nodes.length + (localDisabled ? 0 : 1);
   const mcpPort = status?.service?.port ?? 8787;
 
   const headMetaContent = (
@@ -181,7 +182,7 @@ export function NodesPage({
 
       {!useExternalHead && (
         <PageHead
-          fused={!hasKnocks}
+          fused={!hasBanners}
           meta={
             <>
               {tabSwitcher}
@@ -190,6 +191,21 @@ export function NodesPage({
           }
           actions={headActionsContent}
         />
+      )}
+
+      {localDisabled && (
+        <div className="st-banner">
+          <div className="nx-row" style={{ gap: 10 }}>
+            <StatusIndicator
+              tone="success"
+              label="纯远端中继模式：已禁用宿主机本机执行器"
+            />
+            {status?.tenantSlug && <CodeTag>{`/t/${status.tenantSlug}`}</CodeTag>}
+            <span className="nx-muted">
+              禁止读写宿主机文件或执行宿主命令；请点击右上角「添加设备」将你自己的电脑作为工作节点接入。
+            </span>
+          </div>
+        </div>
       )}
 
       {snapshot.knocks.map((k) => {
@@ -233,7 +249,7 @@ export function NodesPage({
         );
       })}
 
-      <TableCard fusedTop={!hasKnocks}>
+      <TableCard fusedTop={!hasBanners}>
         <div className="st-table-wrap">
           <table className="st-table">
             <thead>
@@ -247,32 +263,34 @@ export function NodesPage({
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td>
-                  <div className="nx-row" style={{ gap: 8 }}>
-                    <span className="nx-strong">本机主控</span>
-                    <CodeTag>local</CodeTag>
-                  </div>
-                </td>
-                <td>
-                  <StatusIndicator
-                    tone={execOk ? "success" : "error"}
-                    label={execOk ? `在线 · ${status?.executor?.ms ?? 0}ms` : "执行器异常"}
-                  />
-                </td>
-                <td>
-                  <span className="nx-muted">宿主进程内 · v{status?.version ?? "0.7.0"}</span>
-                </td>
-                <td>
-                  <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
-                </td>
-                <td>
-                  <Badge>按项目沙箱隔离</Badge>
-                </td>
-                <td className="is-right">
-                  <span className="nx-muted">当前宿主</span>
-                </td>
-              </tr>
+              {!localDisabled && (
+                <tr>
+                  <td>
+                    <div className="nx-row" style={{ gap: 8 }}>
+                      <span className="nx-strong">本机主控</span>
+                      <CodeTag>local</CodeTag>
+                    </div>
+                  </td>
+                  <td>
+                    <StatusIndicator
+                      tone={execOk ? "success" : "error"}
+                      label={execOk ? `在线 · ${status?.executor?.ms ?? 0}ms` : "执行器异常"}
+                    />
+                  </td>
+                  <td>
+                    <span className="nx-muted">宿主进程内 · v{status?.version ?? "0.7.0"}</span>
+                  </td>
+                  <td>
+                    <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
+                  </td>
+                  <td>
+                    <Badge>按项目沙箱隔离</Badge>
+                  </td>
+                  <td className="is-right">
+                    <span className="nx-muted">当前宿主</span>
+                  </td>
+                </tr>
+              )}
 
               {snapshot.nodes.map((node) => {
                 const grantCount = node.grants?.length ?? 0;

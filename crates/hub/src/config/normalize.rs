@@ -565,6 +565,26 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(_) => return Err("config.json 的 requireTargetBinding 必须是布尔值".to_string()),
     };
 
+    let file_disable_local = match raw.get("disableLocalExecutor") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("config.json 的 disableLocalExecutor 必须是布尔值".to_string()),
+    };
+    let disable_local_executor = match std::env::var("NEXUS_DISABLE_LOCAL_EXECUTOR") {
+        Ok(env_val) if !env_val.trim().is_empty() => {
+            match env_val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => {
+                    return Err(format!(
+                        "环境变量 NEXUS_DISABLE_LOCAL_EXECUTOR 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                    ));
+                }
+            }
+        }
+        _ => file_disable_local,
+    };
+
     let lan_discovery = match raw.get("lanDiscovery") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -619,6 +639,7 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         targets,
         allowed_paths,
         require_target_binding,
+        disable_local_executor,
         lan_discovery,
         public_url,
         nodes,

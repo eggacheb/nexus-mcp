@@ -38,6 +38,7 @@ export interface WorkspaceModalsProps {
   remoteNodes: NodeItem[];
   nodeMap: Map<string, NodeItem>;
   remoteAdminMode?: boolean;
+  localExecutorDisabled?: boolean;
   deleteConfirm: TargetItem | null;
   setDeleteConfirm: React.Dispatch<React.SetStateAction<TargetItem | null>>;
   onConfirmDeleteProject: () => Promise<void>;
@@ -60,6 +61,7 @@ export function WorkspaceModals({
   remoteNodes,
   nodeMap,
   remoteAdminMode = false,
+  localExecutorDisabled = false,
   deleteConfirm,
   setDeleteConfirm,
   onConfirmDeleteProject,
@@ -294,7 +296,7 @@ export function WorkspaceModals({
             if (!projectModal.saving) void onSaveProject();
           }}
         >
-          {(remoteNodes.length > 0 || projectModal.nodeId !== "local") && (
+          {(remoteNodes.length > 0 || projectModal.nodeId !== "local" || localExecutorDisabled) && (
             <div className="nx-field">
               <label className="nx-field-label">所在设备节点</label>
               <Select
@@ -309,7 +311,9 @@ export function WorkspaceModals({
                   }));
                 }}
                 options={[
-                  { value: "local", label: "本机主控 (local)", hint: "进程内直连" },
+                  ...(!localExecutorDisabled
+                    ? [{ value: "local", label: "本机主控 (local)", hint: "进程内直连" }]
+                    : []),
                   ...remoteNodes.map((n) => ({
                     value: n.id,
                     label: `${n.label || n.id} (${n.id})`,

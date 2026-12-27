@@ -28,6 +28,7 @@ use crate::oauth::{OAuthProvider, now_ms, safe_equal, stealth_404_response};
 use crate::panel::{PanelDeps, PanelServiceControl, dispatch_panel_api_request};
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
+use crate::tenants::{TenantManager, extract_tenant_route};
 use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
@@ -40,7 +41,7 @@ pub(crate) struct MainHttpState {
     pub(crate) config: Arc<RwLock<AppConfig>>,
     pub(crate) config_path: PathBuf,
     pub(crate) config_write_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) data_dir: PathBuf,
+    pub(crate) shared_node_dist_dir: PathBuf,
     pub(crate) log_dir: PathBuf,
     pub(crate) logs: Arc<LogStore>,
     pub(crate) history_db: Arc<HistoryDb>,
@@ -57,6 +58,10 @@ pub(crate) struct MainHttpState {
     pub(crate) mcp_port: Arc<AtomicU16>,
     pub(crate) panel_port: Arc<AtomicU16>,
     pub(crate) service_ctrl: Arc<OnceLock<Weak<dyn PanelServiceControl>>>,
+    pub(crate) tenant_slug: Option<String>,
+    pub(crate) tenants: Option<Arc<TenantManager>>,
+    pub(crate) root_config: Option<Arc<RwLock<AppConfig>>>,
+    pub(crate) root_tunnels: Option<Arc<TunnelCoordinator>>,
 }
 
 fn json_simple(status: StatusCode, val: &Value) -> Response {
@@ -129,16 +134,50 @@ fn resolve_request_public_base_url(
     format!("http://127.0.0.1:{mcp_port}")
 }
 
+fn rewrite_request_path(req: &mut Request, new_path: &str) {
+    let path_and_query = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+        _ => new_path.to_string(),
+    };
+    if let Ok(parsed_uri) = path_and_query.parse::<axum::http::Uri>() {
+        *req.uri_mut() = parsed_uri;
+    }
+}
+
+async fn resolve_scoped_base_urls(
+    state: &MainHttpState,
+    headers: &HeaderMap,
+    cfg_snapshot: &AppConfig,
+) -> (String, String) {
+    let mcp_port = state.mcp_port.load(Ordering::Relaxed);
+    let root_origin = if let Some(ref root_cfg_lock) = state.root_config {
+        let root_cfg = root_cfg_lock.read().await.clone();
+        let root_tun = match state.root_tunnels {
+            Some(ref rt) => rt.active_public_url().await,
+            None => state.tunnels.active_public_url().await,
+        };
+        resolve_request_public_base_url(headers, &root_cfg, &root_tun, mcp_port)
+    } else {
+        let tun_pub = state.tunnels.active_public_url().await;
+        resolve_request_public_base_url(headers, cfg_snapshot, &tun_pub, mcp_port)
+    };
+    let clean_origin = root_origin.trim_end_matches('/').to_string();
+    let effective_base = match state.tenant_slug.as_deref() {
+        Some(slug) => format!("{clean_origin}/t/{slug}"),
+        None => clean_origin.clone(),
+    };
+    (clean_origin, effective_base)
+}
+
 pub(crate) async fn handle_main_port_request(
     State(state): State<MainHttpState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
-    req: Request,
+    mut req: Request,
 ) -> Response {
-    let pathname = req.uri().path().to_string();
-    let method = req.method().clone();
+    let raw_pathname = req.uri().path().to_string();
     let is_pub_req = is_public_request(Some(remote_addr), req.headers());
 
-    // 前置校验：拒绝包含多个 Origin 请求头的请求（覆盖 /node/*、/api/* 与 /mcp 全路径）
+    // 前置校验：拒绝包含多个 Origin 请求头的请求（覆盖根主控与所有租户全路径）
     let origin_count = req.headers().get_all(header::ORIGIN).iter().count();
     if origin_count > 1 {
         let client_ip = extract_client_ip(Some(remote_addr), req.headers())
@@ -147,7 +186,7 @@ pub(crate) async fn handle_main_port_request(
             "http.multi_origin_reject",
             &[
                 ("ip", json!(client_ip)),
-                ("path", json!(pathname)),
+                ("path", json!(raw_pathname)),
                 ("count", json!(origin_count)),
             ],
         );
@@ -160,6 +199,36 @@ pub(crate) async fn handle_main_port_request(
         );
     }
 
+    // 单域名多租户路径前缀路由（/t/<slug>/* 与 RFC 9728 / RFC 8414 路径插入式 /.well-known/*/t/<slug>*）
+    if let Some(route) = extract_tenant_route(&raw_pathname) {
+        let Some(ref mgr) = state.tenants else {
+            return stealth_404_response();
+        };
+        let Some(tenant_state) = mgr.get_enabled_state(&route.slug).await else {
+            if is_pub_req {
+                return stealth_404_response();
+            }
+            return json_simple(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": format!("租户空间不存在或已停用: {}", route.slug) }),
+            );
+        };
+        rewrite_request_path(&mut req, &route.inner_pathname);
+        return handle_scoped_request(tenant_state, remote_addr, req).await;
+    }
+
+    handle_scoped_request(state, remote_addr, req).await
+}
+
+async fn handle_scoped_request(
+    state: MainHttpState,
+    remote_addr: SocketAddr,
+    req: Request,
+) -> Response {
+    let pathname = req.uri().path().to_string();
+    let method = req.method().clone();
+    let is_pub_req = is_public_request(Some(remote_addr), req.headers());
+
     // ========================================================================
     // A. 多节点控制面、零落盘流式数据面与客户端自托管分发（/node/*）
     // ========================================================================
@@ -169,16 +238,14 @@ pub(crate) async fn handle_main_port_request(
         let query = req.uri().query().map(String::from);
         let headers = req.headers().clone();
         let cfg_snapshot = state.config.read().await.clone();
-        let tun_pub = state.tunnels.active_public_url().await;
-        let mcp_port = state.mcp_port.load(Ordering::Relaxed);
-        let hub_base = resolve_request_public_base_url(&headers, &cfg_snapshot, &tun_pub, mcp_port);
+        let (_, hub_base) = resolve_scoped_base_urls(&state, &headers, &cfg_snapshot).await;
         return handle_node_dist_request(
             &pathname,
             query.as_deref(),
             Some(remote_addr),
             &headers,
             &hub_base,
-            &state.data_dir,
+            &state.shared_node_dist_dir,
             &state.node_hub,
         )
         .await;
@@ -257,8 +324,8 @@ pub(crate) async fn handle_main_port_request(
     }
 
     if method == Method::POST && pathname == "/node/knock" {
-        // 读体前先判定局域网直连，公网请求进门即回隐身 404
-        if !is_lan_direct_request(Some(remote_addr), req.headers()) {
+        // 租户空间禁用局域网免码敲门，且读体前先判定局域网直连，公网请求进门即回隐身 404
+        if state.tenant_slug.is_some() || !is_lan_direct_request(Some(remote_addr), req.headers()) {
             state.logs.warn("node.knock.non_lan_reject", &[("path", json!(pathname))]);
             return stealth_404_response();
         }
@@ -281,8 +348,8 @@ pub(crate) async fn handle_main_port_request(
     }
 
     if method == Method::POST && pathname == "/node/knock/poll" {
-        // 读体前先判定局域网直连，公网请求进门即回隐身 404
-        if !is_lan_direct_request(Some(remote_addr), req.headers()) {
+        // 租户空间禁用局域网免码敲门，且读体前先判定局域网直连，公网请求进门即回隐身 404
+        if state.tenant_slug.is_some() || !is_lan_direct_request(Some(remote_addr), req.headers()) {
             state.logs.warn("node.knock_poll.non_lan_reject", &[("path", json!(pathname))]);
             return stealth_404_response();
         }
@@ -400,6 +467,12 @@ pub(crate) async fn handle_main_port_request(
             );
         };
 
+        let root_public_base = {
+            let cfg_snap = state.config.read().await.clone();
+            let (origin, _) = resolve_scoped_base_urls(&state, req.headers(), &cfg_snap).await;
+            Some(origin)
+        };
+
         let panel_deps = Arc::new(PanelDeps {
             panel_port: state.panel_port.load(Ordering::Relaxed),
             local_panel_token: String::new(),
@@ -420,6 +493,9 @@ pub(crate) async fn handle_main_port_request(
             router: Arc::clone(&state.router),
             tunnels: Arc::clone(&state.tunnels),
             service_ctrl,
+            tenant_slug: state.tenant_slug.clone(),
+            tenants: state.tenants.clone(),
+            root_public_base,
         });
         return dispatch_panel_api_request(&panel_deps, req, true).await;
     }
@@ -447,6 +523,7 @@ pub(crate) async fn handle_main_port_request(
     // ========================================================================
     if method == Method::GET && pathname == "/health" {
         let id = get_runtime_identity();
+        let local_online = usize::from(state.router.is_local_enabled());
         return json_simple(
             StatusCode::OK,
             &json!({
@@ -456,7 +533,9 @@ pub(crate) async fn handle_main_port_request(
                 "startedAt": id.started_at,
                 "pid": id.pid,
                 "sessions": state.sessions.active_count(),
-                "onlineNodes": 1 + state.node_hub.online_count(),
+                "onlineNodes": local_online + state.node_hub.online_count(),
+                "localExecutorDisabled": !state.router.is_local_enabled(),
+                "tenantSlug": state.tenant_slug,
             }),
         );
     }
@@ -465,10 +544,7 @@ pub(crate) async fn handle_main_port_request(
         return icon_resp;
     }
 
-    let tun_pub = state.tunnels.active_public_url().await;
-    let mcp_port = state.mcp_port.load(Ordering::Relaxed);
-    let public_base_url =
-        resolve_request_public_base_url(&headers, &cfg_snapshot, &tun_pub, mcp_port);
+    let (_, public_base_url) = resolve_scoped_base_urls(&state, &headers, &cfg_snapshot).await;
 
     // ========================================================================
     // D. 阶段 ② & ③：OAuth 2.1 动态注册、PKCE 授权与并发宽限期刷新
@@ -528,11 +604,34 @@ pub(crate) async fn handle_main_port_request(
     // F. 阶段 ⑤–⑧：MCP Streamable HTTP 核心端点（/mcp）
     // ========================================================================
     if pathname == "/mcp" {
-        let configured_urls = [
-            cfg_snapshot.public_url.as_deref(),
-            cfg_snapshot.tunnel_url.as_deref(),
-            cfg_snapshot.tailscale_url.as_deref(),
-        ];
+        let root_cfg_snap = match state.root_config {
+            Some(ref rc) => Some(rc.read().await.clone()),
+            None => None,
+        };
+        let root_tun_pub = match state.root_tunnels {
+            Some(ref rt) => {
+                let u = rt.active_public_url().await;
+                (!u.trim().is_empty()).then_some(u)
+            }
+            None => None,
+        };
+        let mut configured_urls: Vec<Option<&str>> = if let Some(ref rc) = root_cfg_snap {
+            // 租户空间仅继承根主控权威域名白名单，防止租户自配域名绕过 Host 校验
+            vec![
+                rc.public_url.as_deref(),
+                rc.tunnel_url.as_deref(),
+                rc.tailscale_url.as_deref(),
+            ]
+        } else {
+            vec![
+                cfg_snapshot.public_url.as_deref(),
+                cfg_snapshot.tunnel_url.as_deref(),
+                cfg_snapshot.tailscale_url.as_deref(),
+            ]
+        };
+        if let Some(ref rtu) = root_tun_pub {
+            configured_urls.push(Some(rtu.as_str()));
+        }
         if let Some(host_err) = state.ingress.enforce_mcp_host_and_origin(
             Some(remote_addr),
             &headers,
@@ -614,7 +713,18 @@ pub(crate) async fn handle_main_port_request(
             bytes::Bytes::new()
         };
 
-        let active_media_origin = state.tunnels.active_media_url().await;
+        let active_media_origin = {
+            let base_media = match state.root_tunnels {
+                Some(ref rt) => rt.active_media_url().await,
+                None => state.tunnels.active_media_url().await,
+            };
+            match (base_media, state.tenant_slug.as_deref()) {
+                (Some(orig), Some(slug)) => {
+                    Some(format!("{}/t/{slug}", orig.trim_end_matches('/')))
+                }
+                (other, _) => other,
+            }
+        };
         return handle_authenticated_mcp(
             &mcp_deps,
             method,
@@ -670,6 +780,9 @@ async fn serve_ephemeral_media(state: &MainHttpState, token: &str, is_pub: bool)
             expected_bytes,
         } => {
             if node_id == "local" {
+                if !state.router.is_local_enabled() {
+                    return stealth_404_response();
+                }
                 const MAX_LOCAL_MEDIA_BYTES: u64 = 40 * 1024 * 1024;
                 let verify_res = tokio::task::spawn_blocking(move || {
                     nexus_executor::open_verified_file_for_stream(&root, &target_path, None, None)

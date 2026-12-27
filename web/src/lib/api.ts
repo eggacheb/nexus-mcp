@@ -220,7 +220,50 @@ export interface StatusPayload {
   pendingApprovalSummary?: string;
   pendingApprovalRule?: string;
   remoteAdminMode?: boolean;
+  localExecutorDisabled?: boolean;
+  tenantSlug?: string | null;
+  tenantsEnabled?: boolean;
   oauthRecoveryWarning?: string | null;
+}
+
+export interface TenantSummaryItem {
+  slug: string;
+  label: string;
+  note?: string | null;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  mcpUrl: string;
+  remoteUrl: string;
+  ingressMode: string;
+  pairingLocked: boolean;
+  pairingOpenUntil?: number | null;
+  authorizedClients: number;
+  nodeCount: number;
+  onlineNodeCount: number;
+  targetCount: number;
+  activeSessions: number;
+  pendingApprovalsCount: number;
+}
+
+export interface TenantsListResponse {
+  hubBaseUrl: string;
+  localExecutorDisabled: boolean;
+  tenants: TenantSummaryItem[];
+}
+
+export interface TenantCredentialsBundle {
+  mcpUrl: string;
+  mcpToken?: string | null;
+  remoteUrl: string;
+  remoteAdminToken?: string | null;
+}
+
+export interface TenantCreateResponse {
+  ok: boolean;
+  tenant: TenantSummaryItem;
+  credentials: TenantCredentialsBundle;
+  pairCode?: PairCodePayload | null;
 }
 
 export interface NodeGrantItem {

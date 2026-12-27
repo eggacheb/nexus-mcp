@@ -82,6 +82,7 @@ export function parseRouteFromPathname(pathname: string, search = ""): ParsedRou
     const sub = segs[1];
     const settingsTab: SettingsSubTab =
       sub === "access" ||
+      sub === "tenants" ||
       sub === "advanced" ||
       sub === "nodes" ||
       sub === "userscript"

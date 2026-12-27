@@ -47,6 +47,7 @@ export interface WorkspaceFolderPageProps {
   selectedProject: TargetItem | null;
   defaultRoot: string;
   remoteAdminMode?: boolean;
+  localExecutorDisabled?: boolean;
   onDefaultRootUpdated?: () => void;
   sessions: LogicalSession[];
   globalRunningJobs: BackgroundJobItem[];
@@ -67,6 +68,7 @@ export function WorkspaceFolderPage({
   selectedProject,
   defaultRoot,
   remoteAdminMode = false,
+  localExecutorDisabled = false,
   onDefaultRootUpdated,
   sessions,
   globalRunningJobs,
@@ -214,7 +216,7 @@ export function WorkspaceFolderPage({
               </button>
             )}
             {selectedProject ? (
-              !remoteAdminMode && (
+              (!remoteAdminMode || localExecutorDisabled) && (
                 <>
                   <Button onClick={() => onEditProject(selectedProject)}>
                     <IconEdit size={15} />
@@ -231,7 +233,8 @@ export function WorkspaceFolderPage({
                 </>
               )
             ) : (
-              !remoteAdminMode && (
+              !remoteAdminMode &&
+              !localExecutorDisabled && (
                 <Button onClick={openDefaultRootModal}>
                   <IconEdit size={15} />
                   修改目录
