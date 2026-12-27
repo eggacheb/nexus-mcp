@@ -2,7 +2,7 @@
 // @name         Gemini 额度进度条
 // @name:en      Gemini Usage Bar
 // @namespace    https://github.com/local/gemini-usage-bar
-// @version      1.8.2
+// @version      1.8.3
 // @description  Gemini 额度监控卡片，支持悬停丝滑展开、位置自适应方向、实时倒计时、Chat 模式前置判定自动同步 High（保留手动按钮）、确认卡自动放行与会话自动注入 @Nexus MCP（支持自定义名称）
 // @description:en  Material 3 usage monitor for Gemini with smooth hover expansion, live countdown, mode-aware auto High thinking-level sync, consent auto-approve, and customizable @Nexus MCP auto-mention injection
 // @author       local
@@ -2654,15 +2654,96 @@
     }, ms);
   }
 
+  function normalizeSnippetText(str) {
+    if (typeof str !== "string") return "";
+    return str.replace(/\s+/g, " ").trim().slice(0, 160);
+  }
+
+  function captureLastModelReplySnippet() {
+    if (typeof document === "undefined" || !document) return "";
+    try {
+      var nodes = document.querySelectorAll(
+        "model-response, response-container, .model-response-text, message-content"
+      );
+      for (var i = nodes.length - 1; i >= 0; i--) {
+        var n = nodes[i];
+        if (!n || (state.wrap && state.wrap.contains(n))) continue;
+        var norm = normalizeSnippetText(n.textContent || "");
+        if (norm.length >= 12) return norm;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return "";
+  }
+
+  function isGeminiGeneratingInDom() {
+    if (typeof document === "undefined" || !document) return false;
+    try {
+      var stopBtn = document.querySelector(
+        'button[aria-label*="停止"], button[aria-label*="Stop" i], button.stop-button, mat-icon[fonticon="stop"]'
+      );
+      if (stopBtn && (!state.wrap || !state.wrap.contains(stopBtn))) {
+        var rect =
+          typeof stopBtn.getBoundingClientRect === "function"
+            ? stopBtn.getBoundingClientRect()
+            : null;
+        if (rect && rect.width > 0 && rect.height > 0) return true;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return false;
+  }
+
+  function isStaleHistoryProbeResult(wd, latest) {
+    if (!latest || !latest.found) return true;
+    if (wd && wd.baselineTurnIds && latest.turnId && wd.baselineTurnIds[latest.turnId]) {
+      return true;
+    }
+    if (wd && wd.baselineLastReplySnippet) {
+      var probedNorm = normalizeSnippetText(latest.replyText);
+      if (
+        probedNorm &&
+        (probedNorm === wd.baselineLastReplySnippet ||
+          probedNorm.indexOf(wd.baselineLastReplySnippet) === 0 ||
+          wd.baselineLastReplySnippet.indexOf(probedNorm) === 0)
+      ) {
+        return true;
+      }
+    }
+    // 已有会话若开局未采集到任何历史基线，无法区分 hNvQHb 返回的是上一轮还是本轮新回复，严禁误判完成并自动刷新
+    if (wd && wd.sessionId && !wd.hasBaselineTurnIds && !wd.baselineLastReplySnippet) {
+      return true;
+    }
+    return false;
+  }
+
   function startStallWatchdogForTurn(gen) {
     stopStallWatchdog();
     updateStallBannerUi("", false);
     var now = Date.now();
+    var sid = state.turnSessionId || state.currentSessionId || null;
+    var existingMap = sid && state.historyTurnMap ? state.historyTurnMap[sid] : null;
+    var baselineTurnIds = {};
+    var baselineTurnCount = 0;
+    if (existingMap) {
+      var existKeys = Object.keys(existingMap);
+      for (var k = 0; k < existKeys.length; k++) {
+        baselineTurnIds[existKeys[k]] = true;
+        baselineTurnCount += 1;
+      }
+    }
     state.watchdogState = {
       generation: gen,
+      sessionId: sid,
       phase: "awaiting_first_frame",
       probesUsed: 0,
       firstTextDeadline: now + WATCHDOG_FIRST_TEXT_MAX_WAIT_MS,
+      lastChunkAt: 0,
+      baselineTurnIds: baselineTurnIds,
+      hasBaselineTurnIds: baselineTurnCount > 0,
+      baselineLastReplySnippet: captureLastModelReplySnippet(),
       frames: 0,
       contentFrames: 0,
       hasExtractedText: false,
@@ -2686,6 +2767,7 @@
       return;
     }
     wd.frames += 1;
+    wd.lastChunkAt = Date.now();
     if (delta && (delta.hasText || delta.hasThought)) {
       wd.contentFrames += 1;
     }
@@ -2699,20 +2781,30 @@
       var idx = Math.min(wd.probesUsed, WATCHDOG_STREAMING_BACKOFF_MS.length - 1);
       scheduleWatchdogTimer(wd.generation, WATCHDOG_STREAMING_BACKOFF_MS[idx]);
     } else if (wd.phase !== "streaming_text") {
-      // 收到握手帧或思考帧尚未吐首正文：切入 awaiting_first_text（180s 起步，总等待封顶 300s）
+      // 收到流式分片/思考帧/工具调用心跳：按静默超时 180s 重新喂狗，避免长 MCP 工具链被硬上限误杀
       wd.phase = "awaiting_first_text";
-      var remCap = wd.firstTextDeadline - Date.now();
-      var nextWait = Math.min(WATCHDOG_AWAITING_FIRST_TEXT_MS, Math.max(1000, remCap));
-      scheduleWatchdogTimer(wd.generation, nextWait);
+      scheduleWatchdogTimer(wd.generation, WATCHDOG_AWAITING_FIRST_TEXT_MS);
     }
   }
 
   function extractLatestReplyFromHnvQHb(text) {
     var inner = parseBatchexecuteRpcInner(text, HISTORY_RPCID);
     if (!Array.isArray(inner) || !Array.isArray(inner[0]) || !inner[0].length) {
-      return { found: false, replyText: "" };
+      return { found: false, turnId: null, replyText: "" };
     }
     var latestTurn = inner[0][0];
+    var turnId =
+      Array.isArray(latestTurn) &&
+      Array.isArray(latestTurn[0]) &&
+      typeof latestTurn[0][1] === "string" &&
+      latestTurn[0][1]
+        ? latestTurn[0][1]
+        : Array.isArray(latestTurn) &&
+          Array.isArray(latestTurn[1]) &&
+          typeof latestTurn[1][1] === "string" &&
+          latestTurn[1][1]
+        ? latestTurn[1][1]
+        : null;
     var resp0 =
       Array.isArray(latestTurn) &&
       Array.isArray(latestTurn[3]) &&
@@ -2721,12 +2813,12 @@
         ? latestTurn[3][0][0]
         : null;
     if (!resp0 || !Array.isArray(resp0[1])) {
-      return { found: false, replyText: "" };
+      return { found: false, turnId: turnId, replyText: "" };
     }
     var parts = [];
     collectStringsFromNode(resp0[1], parts);
     var combined = parts.join("\n").trim();
-    return { found: combined.length > 0, replyText: combined };
+    return { found: combined.length > 0, turnId: turnId, replyText: combined };
   }
 
   function fetchReadOnlyHistoryProbe() {
@@ -2883,6 +2975,11 @@
       return;
     }
 
+    if (wd.lastChunkAt && Date.now() - wd.lastChunkAt < WATCHDOG_AWAITING_FIRST_FRAME_MS) {
+      scheduleWatchdogTimer(expectedGen, WATCHDOG_AWAITING_FIRST_FRAME_MS);
+      return;
+    }
+
     if (wd.phase === "awaiting_first_text") {
       // 慢推理超时独立计数，严禁污染 Protocol Drift Alert
       state.idleCutBeforeTextCount = (state.idleCutBeforeTextCount || 0) + 1;
@@ -2914,7 +3011,7 @@
 
       if (res && res.ok && res.text) {
         var latest = extractLatestReplyFromHnvQHb(res.text);
-        if (latest.found) {
+        if (latest.found && !isStaleHistoryProbeResult(wd, latest)) {
           var isSoft = detectSoftError(latest.replyText);
           var isAsyncPh = isAsyncPlaceholderFrame(latest.replyText);
 
@@ -2948,12 +3045,14 @@
             settleTurn: true,
           });
           updateStallBannerUi("后台已跑完，点此刷新", true);
-          tryAutoReloadSafely(wd);
+          if (!isGeminiGeneratingInDom()) {
+            tryAutoReloadSafely(wd);
+          }
           return;
         }
       }
 
-      // 检查页面是否存在挂起待批 Consent Card（只读探测不点击）
+      // 检查页面是否存在挂起待批 Consent Card（只读提示，不自动刷新以免冲掉待点确认卡）
       var pendingConsent =
         typeof document !== "undefined" && document.body
           ? findConsentApprovalTarget(document.body, {
@@ -2969,8 +3068,7 @@
           hasExtractedText: false,
           settleTurn: false,
         });
-        updateStallBannerUi("存在待批确认卡，点此刷新", true);
-        tryAutoReloadSafely(wd);
+        updateStallBannerUi("存在待批确认卡，请确认或点此刷新", true);
         return;
       }
 
@@ -3002,7 +3100,7 @@
   var DIAG_RING_CAPACITY = 200;
   var DIAG_FREEZE_WINDOW_MS = 30 * 1000;
   var TURN_DIFF_LIMIT = 20;
-  var SCRIPT_VERSION = "1.7.0";
+  var SCRIPT_VERSION = "1.8.3";
 
   function createDiagRingBuffer(capacity) {
     var cap = isFiniteNum(capacity) && capacity > 0 ? Math.floor(capacity) : DIAG_RING_CAPACITY;
@@ -5093,18 +5191,76 @@
     var originSid = state.currentSessionId;
     var originEpoch = state.draftEpoch;
     var originGen = state.turnGeneration;
+    var isStreamTap = url.indexOf(STREAM_GENERATE_MARKER) !== -1;
     try {
       promise
         .then(function (resp) {
-          if (resp && typeof resp.clone === "function") {
-            resp
-              .clone()
-              .text()
-              .then(function (txt) {
-                observePassiveResponse(url, txt, originSid, originEpoch, originGen);
-              })
-              .catch(function () {});
+          if (!resp || typeof resp.clone !== "function") return;
+          var cloned = resp.clone();
+          if (
+            isStreamTap &&
+            cloned.body &&
+            typeof cloned.body.getReader === "function" &&
+            typeof TextDecoder !== "undefined"
+          ) {
+            var reader = cloned.body.getReader();
+            var decoder = new TextDecoder("utf-8");
+            var chunks = [];
+            var lastParseAt = 0;
+            var pump = function () {
+              return reader
+                .read()
+                .then(function (res) {
+                  if (res && res.done) {
+                    var tail = decoder.decode();
+                    if (tail) chunks.push(tail);
+                    observePassiveResponse(
+                      url,
+                      chunks.join(""),
+                      originSid,
+                      originEpoch,
+                      originGen
+                    );
+                    return;
+                  }
+                  if (res && res.value && res.value.byteLength > 0) {
+                    var piece = decoder.decode(res.value, { stream: true });
+                    if (piece) chunks.push(piece);
+                    var nowMs = Date.now();
+                    if (piece && nowMs - lastParseAt >= 400) {
+                      lastParseAt = nowMs;
+                      var parsed = extractStreamContextDelta(url, piece);
+                      recordStreamTurnTiming(
+                        parsed
+                          ? {
+                              hasChunk: true,
+                              hasThought: parsed.hasThought,
+                              hasText: parsed.hasText,
+                              replyText: parsed.replyText,
+                            }
+                          : { hasChunk: true, hasThought: false, hasText: false },
+                        originGen
+                      );
+                    } else {
+                      notifyWatchdogStreamProgress(
+                        { hasChunk: true, hasThought: false, hasText: false },
+                        originGen
+                      );
+                    }
+                  }
+                  return pump();
+                })
+                .catch(function () {});
+            };
+            pump();
+            return;
           }
+          cloned
+            .text()
+            .then(function (txt) {
+              observePassiveResponse(url, txt, originSid, originEpoch, originGen);
+            })
+            .catch(function () {});
         })
         .catch(function () {});
     } catch (e) {
@@ -5414,6 +5570,43 @@
               var xhrOriginSid = state.currentSessionId;
               var xhrOriginEpoch = state.draftEpoch;
               var xhrOriginGen = state.turnGeneration;
+              var isXhrStreamTap = tapUrl.indexOf(STREAM_GENERATE_MARKER) !== -1;
+              var xhrLastProgressLen = 0;
+              var xhrLastParseAt = 0;
+              if (isXhrStreamTap) {
+                this.addEventListener("progress", function () {
+                  try {
+                    if (xhrSelf.responseType && xhrSelf.responseType !== "text") return;
+                    var curText = xhrSelf.responseText || "";
+                    if (curText.length <= xhrLastProgressLen) return;
+                    var piece = curText.slice(xhrLastProgressLen);
+                    xhrLastProgressLen = curText.length;
+                    var nowMs = Date.now();
+                    if (nowMs - xhrLastParseAt >= 400) {
+                      xhrLastParseAt = nowMs;
+                      var parsed = extractStreamContextDelta(tapUrl, piece);
+                      recordStreamTurnTiming(
+                        parsed
+                          ? {
+                              hasChunk: true,
+                              hasThought: parsed.hasThought,
+                              hasText: parsed.hasText,
+                              replyText: parsed.replyText,
+                            }
+                          : { hasChunk: true, hasThought: false, hasText: false },
+                        xhrOriginGen
+                      );
+                    } else {
+                      notifyWatchdogStreamProgress(
+                        { hasChunk: true, hasThought: false, hasText: false },
+                        xhrOriginGen
+                      );
+                    }
+                  } catch (eProg) {
+                    /* fail-open */
+                  }
+                });
+              }
               this.addEventListener(
                 "load",
                 function () {
@@ -8028,7 +8221,7 @@
         /* ignore */
       }
       state.wrap = buildPanel();
-      state.wrap.setAttribute("data-gub-version", "1.8.2");
+      state.wrap.setAttribute("data-gub-version", "1.8.3");
       document.body.appendChild(state.wrap);
       state.sizesDirty = true;
       applyCurrent(false);
