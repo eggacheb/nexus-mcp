@@ -2,7 +2,7 @@
 // @name         Gemini 额度进度条
 // @name:en      Gemini Usage Bar
 // @namespace    https://github.com/local/gemini-usage-bar
-// @version      1.8.1
+// @version      1.8.2
 // @description  Gemini 额度监控卡片，支持悬停丝滑展开、位置自适应方向、实时倒计时、Chat 模式前置判定自动同步 High（保留手动按钮）、确认卡自动放行与会话自动注入 @Nexus MCP（支持自定义名称）
 // @description:en  Material 3 usage monitor for Gemini with smooth hover expansion, live countdown, mode-aware auto High thinking-level sync, consent auto-approve, and customizable @Nexus MCP auto-mention injection
 // @author       local
@@ -5934,6 +5934,8 @@
     "button:hover{color:var(--gem-sys-color--on-surface,#1f1f1f);" +
     "background:color-mix(in srgb,var(--gem-sys-color--on-surface,#1f1f1f) 9%,transparent)}" +
     "button:active{transform:scale(.92)}" +
+    "button.peek-pin{color:#1a73e8;background:color-mix(in srgb,#4285f4 14%,transparent)}" +
+    "button.peek-pin:hover{color:#1a73e8;background:color-mix(in srgb,#4285f4 22%,transparent)}" +
     "button.spinning svg{animation:gub-spin .75s linear infinite}" +
     "button.spinning{pointer-events:none;opacity:.65}" +
     "button[disabled]{opacity:.4;pointer-events:none}" +
@@ -6290,6 +6292,23 @@
     box.classList.remove("no-anim");
   }
 
+  function syncToggleButtonUi() {
+    if (!state.btnToggle) return;
+    var isPeeking = !!state.collapsed && !!state.expanded && !!state.peeking;
+    if (state.iconTogglePath) {
+      state.iconTogglePath.setAttribute(
+        "d",
+        state.collapsed ? PATH_EXPAND : PATH_COLLAPSE
+      );
+    }
+    state.btnToggle.classList.toggle("peek-pin", isPeeking);
+    state.btnToggle.title = state.collapsed
+      ? isPeeking
+        ? "固定展开详情面板（当前仅悬停预览）"
+        : "展开详情面板"
+      : "收起为迷你胶囊";
+  }
+
   // 展开/收起时，类切换与尺寸过渡同时发生。
   function applyExpanded(expanded, opts) {
     opts = opts || {};
@@ -6299,7 +6318,11 @@
       clearTimeout(state.peekLeaveTimer);
       state.peekLeaveTimer = null;
     }
+    if (opts.persist) {
+      state.collapsed = !expanded;
+    }
     if (state.expanded === !!expanded && box.classList.contains("min") === !expanded) {
+      syncToggleButtonUi();
       if (opts.persist) savePrefs({ collapsed: !expanded });
       return;
     }
@@ -6308,14 +6331,21 @@
     state.sizesDirty = true; // 标题/概览互换后宽度不同，重新量
     applyCurrent(true);
 
-    if (state.iconTogglePath) {
-      state.iconTogglePath.setAttribute(
-        "d",
-        state.expanded ? PATH_COLLAPSE : PATH_EXPAND
-      );
-    }
-    state.btnToggle.title = state.expanded ? "收起为迷你胶囊" : "展开详情面板";
+    syncToggleButtonUi();
     if (opts.persist) savePrefs({ collapsed: !state.expanded });
+  }
+
+  // 用户主动点击展开/收起（或双击顶栏）一律基于持久化折叠态翻转，
+  // 避免悬停临时预览（peeking）提前将 state.expanded 置 true 导致无法切回常驻展开。
+  function toggleCollapsed() {
+    var nextExpanded = !!state.collapsed;
+    state.peeking = false;
+    state.collapsed = !nextExpanded;
+    state.collapseCooldownUntil = nextExpanded ? 0 : Date.now() + ANIM_MS + 80;
+    applyExpanded(nextExpanded, { persist: true });
+    if (nextExpanded) {
+      flashFootHint("已固定展开详情面板");
+    }
   }
 
   function schedulePeekCollapse() {
@@ -6336,7 +6366,10 @@
         clearTimeout(state.peekLeaveTimer);
         state.peekLeaveTimer = null;
       }
-      if (state.expanded || state.dragging) return;
+      if (!state.collapsed || state.expanded || state.dragging) return;
+      if (state.collapseCooldownUntil && Date.now() < state.collapseCooldownUntil) {
+        return;
+      }
       state.peeking = true;
       applyExpanded(true, { persist: false });
     });
@@ -6623,7 +6656,10 @@
     var anchorY = window.innerHeight - 96;
     state.vAnchor = "bottom";
     state.pendingPos = null;
-    state.expanded = !prefs.collapsed;
+    state.collapsed = !!prefs.collapsed;
+    state.expanded = !state.collapsed;
+    state.peeking = false;
+    state.collapseCooldownUntil = 0;
     if (
       (prefs.vAnchor === "top" || prefs.vAnchor === "bottom") &&
       typeof prefs.anchorY === "number"
@@ -6706,10 +6742,7 @@
       y: anchorY,
     });
 
-    btnToggle.title = state.expanded ? "收起为迷你胶囊" : "展开详情面板";
-    if (!state.expanded) {
-      toggleIcon.path.setAttribute("d", PATH_EXPAND);
-    }
+    syncToggleButtonUi();
 
     lockSwitch.addEventListener("click", function (e) {
       e.stopPropagation();
@@ -6864,13 +6897,11 @@
     });
     btnToggle.addEventListener("click", function (e) {
       e.stopPropagation();
-      state.peeking = false;
-      applyExpanded(!state.expanded, { persist: true });
+      toggleCollapsed();
     });
     head.addEventListener("dblclick", function (e) {
       if (e.target && e.target.closest && e.target.closest("button")) return;
-      state.peeking = false;
-      applyExpanded(!state.expanded, { persist: true });
+      toggleCollapsed();
     });
 
     makeDraggable(box, head);
@@ -7997,7 +8028,7 @@
         /* ignore */
       }
       state.wrap = buildPanel();
-      state.wrap.setAttribute("data-gub-version", "1.8.1");
+      state.wrap.setAttribute("data-gub-version", "1.8.2");
       document.body.appendChild(state.wrap);
       state.sizesDirty = true;
       applyCurrent(false);
@@ -8804,6 +8835,8 @@
     peeking: false,
     dragging: false,
     peekLeaveTimer: null,
+    collapseCooldownUntil: 0,
+    collapsed: false,
     expanded: true,
     vAnchor: "bottom",
     minW: 0,

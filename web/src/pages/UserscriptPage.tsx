@@ -296,7 +296,7 @@ export function UserscriptPage({
                       恢复默认
                     </Button>
                   )}
-                  <Badge tone="brand">v1.8.1</Badge>
+                  <Badge tone="brand">v1.8.2</Badge>
                 </div>
               }
             />
