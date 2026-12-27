@@ -86,23 +86,34 @@ export function DesktopApprovalWindow({
     : -1;
   const current = resolvedIdx >= 0 ? (pending[resolvedIdx] ?? null) : null;
 
-  // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时点击穿透误批下一条
+  const currentId = current?.id ?? null;
+
   useEffect(() => {
-    if (!current) {
+    if (currentId && selectedId !== currentId) {
+      setSelectedId(currentId);
+    }
+  }, [currentId, selectedId]);
+
+  // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时点击穿透误批下一条；
+  // 严格仅依赖 currentId 字符串，避免轮询刷新对象引用或 selectedId 同步触发 cleanup 清掉解锁定时器导致按钮永久禁用
+  useEffect(() => {
+    if (!currentId) {
       prevShownIdRef.current = null;
+      setSwitchGuard(false);
       return;
     }
-    if (selectedId !== current.id) {
-      setSelectedId(current.id);
-    }
-    if (prevShownIdRef.current && prevShownIdRef.current !== current.id) {
+    const prevId = prevShownIdRef.current;
+    prevShownIdRef.current = currentId;
+    if (prevId && prevId !== currentId) {
       setSwitchGuard(true);
       const t = window.setTimeout(() => setSwitchGuard(false), 350);
-      prevShownIdRef.current = current.id;
-      return () => window.clearTimeout(t);
+      return () => {
+        window.clearTimeout(t);
+        setSwitchGuard(false);
+      };
     }
-    prevShownIdRef.current = current.id;
-  }, [current, selectedId]);
+    setSwitchGuard(false);
+  }, [currentId]);
 
   // 默认聚焦「拒绝执行」按钮，防止盲按回车或空格误放行高危命令
   useEffect(() => {

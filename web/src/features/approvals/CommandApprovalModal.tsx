@@ -56,23 +56,34 @@ export function CommandApprovalModal({
   }
   const current = activeItem ?? lastActiveRef.current;
 
+  const activeId = activeItem?.id ?? null;
+
   useEffect(() => {
-    if (!activeItem) {
+    if (activeId && selectedId !== activeId) {
+      setSelectedId(activeId);
+    }
+  }, [activeId, selectedId]);
+
+  // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时鼠标点击穿透误批下一条；
+  // 严格仅依赖 activeId 字符串，避免轮询刷新对象引用或 selectedId 同步触发 cleanup 清掉解锁定时器导致永久禁用
+  useEffect(() => {
+    if (!activeId) {
       prevShownIdRef.current = null;
+      setSwitchGuard(false);
       return;
     }
-    if (selectedId !== activeItem.id) {
-      setSelectedId(activeItem.id);
-    }
-    // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时鼠标点击穿透误批下一条
-    if (prevShownIdRef.current && prevShownIdRef.current !== activeItem.id) {
+    const prevId = prevShownIdRef.current;
+    prevShownIdRef.current = activeId;
+    if (prevId && prevId !== activeId) {
       setSwitchGuard(true);
       const t = window.setTimeout(() => setSwitchGuard(false), 350);
-      prevShownIdRef.current = activeItem.id;
-      return () => window.clearTimeout(t);
+      return () => {
+        window.clearTimeout(t);
+        setSwitchGuard(false);
+      };
     }
-    prevShownIdRef.current = activeItem.id;
-  }, [activeItem, selectedId]);
+    setSwitchGuard(false);
+  }, [activeId]);
 
   useEffect(() => {
     if (!activeItem || minimized) return;
