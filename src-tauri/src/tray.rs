@@ -26,6 +26,7 @@ use crate::state::DesktopSharedState;
 
 const TRAY_ID: &str = "nexus-main";
 const ICON_SIZE: u32 = 32;
+static BRAND_LOGO: Image<'static> = tauri::include_image!("icons/128x128.png");
 
 const MENU_OPEN_WORKBENCH: &str = "tray-open-workbench";
 const MENU_RESTART_SERVICE: &str = "tray-restart-service";
@@ -327,69 +328,80 @@ fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32,
     outside + inside - radius
 }
 
-fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let vx = bx - ax;
-    let vy = by - ay;
-    let wx = px - ax;
-    let wy = py - ay;
-    let len_sq = vx * vx + vy * vy;
-    let t = if len_sq > 0.0 {
-        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = px - (ax + t * vx);
-    let dy = py - (ay + t * vy);
-    (dx * dx + dy * dy).sqrt()
-}
-
-fn is_inside_n_glyph(px: f32, py: f32) -> bool {
-    if !(7.8..=21.6).contains(&py) {
-        return false;
+fn sample_brand_logo_alpha(u: f32, v: f32) -> f32 {
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return 0.0;
     }
-    let left_bar = (8.0..=10.8).contains(&px);
-    let right_bar = (18.6..=21.4).contains(&px);
-    let diag = dist_to_segment(px, py, 9.5, 8.8, 19.9, 20.6) <= 1.38;
-    left_bar || right_bar || diag
+    let width = BRAND_LOGO.width() as usize;
+    let height = BRAND_LOGO.height() as usize;
+    if width < 2 || height < 2 {
+        return 0.0;
+    }
+    let rgba = BRAND_LOGO.rgba();
+    let fx = u * (width - 1) as f32;
+    let fy = v * (height - 1) as f32;
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let alpha_at = |x: usize, y: usize| -> f32 {
+        rgba[(y * width + x) * 4 + 3] as f32 / 255.0
+    };
+    let top = alpha_at(x0, y0) * (1.0 - tx) + alpha_at(x1, y0) * tx;
+    let bottom = alpha_at(x0, y1) * (1.0 - tx) + alpha_at(x1, y1) * tx;
+    top * (1.0 - ty) + bottom * ty
 }
 
 fn sample_icon_subpixel(px: f32, py: f32, dot_rgb: (f32, f32, f32)) -> (f32, f32, f32, f32) {
-    // 右下角三色状态圆点（圆心 24.5, 24.5）：带深色外环分隔底板与系统任务栏
+    // 右下角三色状态圆点（圆心 24.5, 24.5）：亮白护环 + 细冷灰外缘，亮/暗任务栏均清晰分明
     let dot_dx = px - 24.5;
     let dot_dy = py - 24.5;
     let dot_dist = (dot_dx * dot_dx + dot_dy * dot_dy).sqrt();
-    if dot_dist <= 4.7 {
+    if dot_dist <= 4.6 {
         return (dot_rgb.0, dot_rgb.1, dot_rgb.2, 1.0);
     }
-    if dot_dist <= 6.4 {
-        return (13.0, 16.0, 23.0, 1.0);
+    if dot_dist <= 5.7 {
+        return (255.0, 255.0, 255.0, 1.0);
+    }
+    if dot_dist <= 6.2 {
+        return (194.0, 202.0, 218.0, 1.0);
     }
 
-    // 圆角品牌底板（范围 2..27.4，圆角半径 6.4）
-    let box_sdf = sdf_rounded_box(px, py, 14.7, 14.7, 12.7, 12.7, 6.4);
+    // 亮白圆角徽章底板（范围 2..27.4，圆角半径 6.6）
+    let box_sdf = sdf_rounded_box(px, py, 14.7, 14.7, 12.7, 12.7, 6.6);
     if box_sdf > 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
 
-    if is_inside_n_glyph(px, py) {
-        return (244.0, 246.0, 251.0, 1.0);
+    // 1.15px 细腻冷灰蓝描边，确保浅色任务栏也有 crisp 轮廓
+    if box_sdf >= -1.15 {
+        return (192.0, 200.0, 218.0, 1.0);
     }
 
-    // 1px 内描边高光与深色渐变底板
-    if box_sdf >= -1.05 {
-        return (46.0, 53.0, 72.0, 1.0);
-    }
     let grad = ((py - 2.0) / 25.4).clamp(0.0, 1.0);
-    let r = 26.0 - 8.0 * grad;
-    let g = 30.0 - 9.0 * grad;
-    let b = 42.0 - 11.0 * grad;
+    let mut r = 255.0 - 12.0 * grad;
+    let mut g = 255.0 - 10.0 * grad;
+    let mut b = 255.0 - 5.0 * grad;
+
+    // 居中略偏左上（中心 14.3, 14.3，边长 18.8）贴合正式三叶结 Logo，与右下状态灯留出舒适呼吸感
+    let u = (px - 4.9) / 18.8;
+    let v = (py - 4.9) / 18.8;
+    let logo_alpha = sample_brand_logo_alpha(u, v);
+    if logo_alpha > 0.0 {
+        r = r * (1.0 - logo_alpha) + 24.0 * logo_alpha;
+        g = g * (1.0 - logo_alpha) + 32.0 * logo_alpha;
+        b = b * (1.0 - logo_alpha) + 52.0 * logo_alpha;
+    }
     (r, g, b, 1.0)
 }
 
-/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿圆角品牌底板 + 右下角三色状态灯 RGBA 图标。
+/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿亮白圆角徽章 + 正式三叶结 Logo + 右下角三色状态灯 RGBA 图标。
 pub fn render_status_icon(color: LightColor) -> Image<'static> {
     let dot_rgb = match color {
-        LightColor::Green => (34.0, 197.0, 94.0),
+        LightColor::Green => (31.0, 185.0, 92.0),
         LightColor::Yellow => (245.0, 158.0, 11.0),
         LightColor::Red => (239.0, 68.0, 68.0),
     };
@@ -530,8 +542,11 @@ mod tests {
         assert_ne!(yellow.rgba(), red.rgba());
         assert_ne!(green.rgba(), red.rgba());
 
-        // 四角留白应完全透明，右下角状态灯中心 (24, 24) 应不透明且呈现对应主色
+        // 四角留白应完全透明，徽章内左上留白应为亮白底板，右下角状态灯中心 (24, 24) 应不透明且呈现对应主色
         assert_eq!(green.rgba()[3], 0);
+        let bg_idx = ((6 * 32 + 6) * 4) as usize;
+        assert_eq!(green.rgba()[bg_idx + 3], 255);
+        assert!(green.rgba()[bg_idx] > 230 && green.rgba()[bg_idx + 1] > 230 && green.rgba()[bg_idx + 2] > 230);
         let dot_idx = ((24 * 32 + 24) * 4) as usize;
         assert_eq!(green.rgba()[dot_idx + 3], 255);
         assert!(green.rgba()[dot_idx + 1] > green.rgba()[dot_idx]);

@@ -3,6 +3,8 @@
 ; 传参路径不能带空格——NSIS 的 /D 不认引号。
 
 Unicode true
+ManifestDPIAware true
+XPStyle on
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
@@ -27,8 +29,9 @@ Unicode true
 !define APP_ID "nexus-mcp"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 
-Name "${APP_NAME} ${APP_VERSION}"
+Name "Nexus MCP ${APP_VERSION}"
 OutFile "${OUT_FILE}"
+BrandingText "Nexus MCP ${APP_VERSION}"
 ; 按用户安装：不弹 UAC，装进 %LOCALAPPDATA%（与 Nexus 的 installMode=currentUser 一致）
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
@@ -46,18 +49,36 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 !define MUI_ABORTWARNING
 !define MUI_ICON "..\..\assets\nexus-mcp.ico"
 !define MUI_UNICON "..\..\assets\nexus-mcp.ico"
-!define MUI_WELCOMEPAGE_TEXT "nexus-mcp 是给云端 AI 用的本地 MCP 服务。$\r$\n$\r$\n只装到当前用户目录，不需要管理员权限。首次启动会在安装目录生成 config.json 与 workspace。"
+!define MUI_BGCOLOR "FFFFFF"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "wizard-header.bmp"
+!define MUI_HEADERIMAGE_BITMAP_STRETCH "AspectFitHeight"
+!define MUI_HEADERIMAGE_UNBITMAP "wizard-header.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH "AspectFitHeight"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "wizard-sidebar.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH "FitControl"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "wizard-sidebar.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH "FitControl"
+
+!define MUI_WELCOMEPAGE_TITLE_3LINES
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 Nexus MCP ${APP_VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "给云端 AI 用的纯 Rust 多节点沙箱 MCP 服务与跨平台桌面工作台。$\r$\n$\r$\n· 仅安装至当前用户目录，无需管理员权限$\r$\n· 覆盖升级自动保留 config.json、OAuth 凭据与工作区数据$\r$\n· 支持托盘常驻守护与无感热切换$\r$\n$\r$\n点击「下一步」继续安装。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE_3LINES
+!define MUI_FINISHPAGE_TITLE "Nexus MCP ${APP_VERSION} 安装完成"
+!define MUI_FINISHPAGE_TEXT "Nexus MCP 已安装到当前用户目录，首次启动会自动生成配置与默认工作区。$\r$\n$\r$\n点击「完成」即可打开桌面工作台，关闭窗口将最小化至右下角系统托盘继续运行。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "现在启动 nexus-mcp（打开桌面工作台并常驻右下角托盘）"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 Nexus MCP"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
+SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
 
 ; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道，且兼容旧实例以高权限运行时的跨权限自退），轮询等待进程释放文件锁后再用 taskkill 兜底
 ; 注意：NSIS 3.11 默认 NSIS_MAX_STRLEN=1024，整条命令展开后须严格控制在 900 字符以内，防止被静默截断。
