@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -97,9 +97,25 @@ impl ServiceController {
             (cfg.port, !cfg.token.trim().is_empty())
         };
 
-        let listener = match prebound {
-            Some(l) => l,
-            None if has_token => match TcpListener::bind(format!("0.0.0.0:{desired_port}")).await {
+        let explicit_host = match std::env::var("NEXUS_MCP_HOST") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let ip = raw.trim().parse::<IpAddr>().map_err(|_| {
+                    format!("环境变量 NEXUS_MCP_HOST 非法（必须是合法 IPv4/IPv6 地址）: {raw:?}")
+                })?;
+                Some(ip)
+            }
+            _ => None,
+        };
+
+        let listener = if let Some(l) = prebound {
+            l
+        } else if let Some(ip) = explicit_host {
+            let addr = SocketAddr::new(ip, desired_port);
+            TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("MCP 地址 {addr} 绑定失败: {e}"))?
+        } else if has_token {
+            match TcpListener::bind(format!("0.0.0.0:{desired_port}")).await {
                 Ok(l) => l,
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     TcpListener::bind(format!("127.0.0.1:{desired_port}"))
@@ -107,10 +123,11 @@ impl ServiceController {
                         .map_err(|e2| format!("MCP 端口 {desired_port} 绑定失败: {e2}"))?
                 }
                 Err(e) => return Err(format!("MCP 端口 {desired_port} 绑定失败: {e}")),
-            },
-            None => TcpListener::bind(format!("127.0.0.1:{desired_port}"))
+            }
+        } else {
+            TcpListener::bind(format!("127.0.0.1:{desired_port}"))
                 .await
-                .map_err(|e| format!("MCP 端口 {desired_port} 绑定失败: {e}"))?,
+                .map_err(|e| format!("MCP 端口 {desired_port} 绑定失败: {e}"))?
         };
 
         let actual_port = listener

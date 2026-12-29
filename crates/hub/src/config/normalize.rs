@@ -240,11 +240,19 @@ pub fn normalize_public_url(raw: Option<&str>) -> Result<Option<String>, String>
     Ok(Some(parsed.origin().ascii_serialization()))
 }
 
-pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<AppConfig, String> {
-    let env_root = std::env::var("NEXUS_MCP_ROOT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+pub(super) fn parse_config_map(
+    raw: &Map<String, Value>,
+    file: &Path,
+    apply_env_overrides: bool,
+) -> Result<AppConfig, String> {
+    let env_root = if apply_env_overrides {
+        std::env::var("NEXUS_MCP_ROOT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let file_root = match raw.get("root") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(_) => return Err("config.json 的 root 必须是非空字符串".to_string()),
@@ -285,17 +293,21 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         }
         Some(_) => return Err("config.json 的 token 必须是字符串".to_string()),
     };
-    let token = match std::env::var("NEXUS_MCP_TOKEN") {
-        Ok(env_tok) if !env_tok.is_empty() => {
-            if env_tok.chars().any(char::is_whitespace) {
-                return Err("环境变量 NEXUS_MCP_TOKEN 不能包含空白字符".to_string());
+    let token = if apply_env_overrides {
+        match std::env::var("NEXUS_MCP_TOKEN") {
+            Ok(env_tok) if !env_tok.is_empty() => {
+                if env_tok.chars().any(char::is_whitespace) {
+                    return Err("环境变量 NEXUS_MCP_TOKEN 不能包含空白字符".to_string());
+                }
+                env_tok
             }
-            env_tok
+            _ => file_token,
         }
-        _ => file_token,
+    } else {
+        file_token
     };
 
-    let remote_admin_token = match raw.get("remoteAdminToken") {
+    let file_remote_admin_token = match raw.get("remoteAdminToken") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             if s.is_empty() {
@@ -308,8 +320,22 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         }
         Some(_) => return Err("config.json 的 remoteAdminToken 必须是字符串".to_string()),
     };
+    let remote_admin_token = if apply_env_overrides {
+        match std::env::var("NEXUS_REMOTE_ADMIN_TOKEN") {
+            Ok(env_tok) if !env_tok.is_empty() => {
+                if env_tok.chars().any(char::is_whitespace) {
+                    return Err("环境变量 NEXUS_REMOTE_ADMIN_TOKEN 不能包含空白字符".to_string());
+                }
+                Some(env_tok)
+            }
+            _ => file_remote_admin_token,
+        }
+    } else {
+        file_remote_admin_token
+    };
 
-    let port: u16 = if let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
+    let port: u16 = if apply_env_overrides
+        && let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
         && !env_p.trim().is_empty()
     {
         env_p
@@ -379,7 +405,8 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         })?,
         Some(other) => return Err(format!("config.json 的 logLevel 非法: {other}")),
     };
-    let log_level = if let Ok(env_lvl) = std::env::var("NEXUS_MCP_LOG_LEVEL")
+    let log_level = if apply_env_overrides
+        && let Ok(env_lvl) = std::env::var("NEXUS_MCP_LOG_LEVEL")
         && !env_lvl.trim().is_empty()
     {
         LogLevel::parse_str(&env_lvl)
@@ -388,10 +415,19 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         file_log_level
     };
 
-    let ingress_mode = match raw.get("ingressMode") {
+    let file_ingress_mode = match raw.get("ingressMode") {
         None => IngressMode::Google,
         Some(Value::String(s)) => IngressMode::parse_str(s)?,
         Some(other) => return Err(format!("config.json 的 ingressMode 非法: {other}")),
+    };
+    let ingress_mode = if apply_env_overrides
+        && let Ok(env_im) = std::env::var("NEXUS_INGRESS_MODE")
+        && !env_im.trim().is_empty()
+    {
+        IngressMode::parse_str(env_im.trim())
+            .map_err(|e| format!("环境变量 NEXUS_INGRESS_MODE 非法: {e}"))?
+    } else {
+        file_ingress_mode
     };
 
     let tool_annotation_mode = match raw.get("toolAnnotationMode") {
@@ -461,11 +497,22 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
 
     let tunnel_url = norm_opt_url("tunnelUrl")?;
     let tailscale_url = norm_opt_url("tailscaleUrl")?;
-    let tunnel_mode = match raw.get("tunnelMode") {
+    let file_tunnel_mode = match raw.get("tunnelMode") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(TunnelMode::parse_str(s)?),
         Some(other) => return Err(format!("config.json 的 tunnelMode 非法: {other}")),
+    };
+    let tunnel_mode = if apply_env_overrides
+        && let Ok(env_tm) = std::env::var("NEXUS_TUNNEL_MODE")
+        && !env_tm.trim().is_empty()
+    {
+        Some(
+            TunnelMode::parse_str(env_tm.trim())
+                .map_err(|e| format!("环境变量 NEXUS_TUNNEL_MODE 非法: {e}"))?,
+        )
+    } else {
+        file_tunnel_mode
     };
 
     let tunnel: Option<TunnelConfig> = match raw.get("tunnel") {
@@ -570,19 +617,23 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err("config.json 的 disableLocalExecutor 必须是布尔值".to_string()),
     };
-    let disable_local_executor = match std::env::var("NEXUS_DISABLE_LOCAL_EXECUTOR") {
-        Ok(env_val) if !env_val.trim().is_empty() => {
-            match env_val.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                _ => {
-                    return Err(format!(
-                        "环境变量 NEXUS_DISABLE_LOCAL_EXECUTOR 非法（仅支持 1/0/true/false），收到 {env_val:?}"
-                    ));
+    let disable_local_executor = if apply_env_overrides {
+        match std::env::var("NEXUS_DISABLE_LOCAL_EXECUTOR") {
+            Ok(env_val) if !env_val.trim().is_empty() => {
+                match env_val.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => {
+                        return Err(format!(
+                            "环境变量 NEXUS_DISABLE_LOCAL_EXECUTOR 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                        ));
+                    }
                 }
             }
+            _ => file_disable_local,
         }
-        _ => file_disable_local,
+    } else {
+        file_disable_local
     };
 
     let file_disable_node_dist = match raw.get("disableNodeDist") {
@@ -590,19 +641,23 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err("config.json 的 disableNodeDist 必须是布尔值".to_string()),
     };
-    let disable_node_dist = match std::env::var("NEXUS_DISABLE_NODE_DIST") {
-        Ok(env_val) if !env_val.trim().is_empty() => {
-            match env_val.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                _ => {
-                    return Err(format!(
-                        "环境变量 NEXUS_DISABLE_NODE_DIST 非法（仅支持 1/0/true/false），收到 {env_val:?}"
-                    ));
+    let disable_node_dist = if apply_env_overrides {
+        match std::env::var("NEXUS_DISABLE_NODE_DIST") {
+            Ok(env_val) if !env_val.trim().is_empty() => {
+                match env_val.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => {
+                        return Err(format!(
+                            "环境变量 NEXUS_DISABLE_NODE_DIST 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                        ));
+                    }
                 }
             }
+            _ => file_disable_node_dist,
         }
-        _ => file_disable_node_dist,
+    } else {
+        file_disable_node_dist
     };
 
     let mut trusted_proxies: Vec<String> = match raw.get("trustedProxies") {
@@ -619,7 +674,8 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         }
         Some(_) => return Err("config.json 的 trustedProxies 必须是字符串数组".to_string()),
     };
-    if let Ok(env_tp) = std::env::var("NEXUS_TRUSTED_PROXIES")
+    if apply_env_overrides
+        && let Ok(env_tp) = std::env::var("NEXUS_TRUSTED_PROXIES")
         && !env_tp.trim().is_empty()
     {
         for raw_item in env_tp.split([',', ';', ' ', '\t', '\r', '\n']) {
@@ -640,10 +696,19 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(_) => return Err("config.json 的 lanDiscovery 必须是布尔值".to_string()),
     };
 
-    let public_url = match raw.get("publicUrl") {
+    let file_public_url = match raw.get("publicUrl") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => normalize_public_url(Some(s))?,
         Some(_) => return Err("config.json 的 publicUrl 必须是字符串".to_string()),
+    };
+    let public_url = if apply_env_overrides
+        && let Ok(env_pub) = std::env::var("NEXUS_PUBLIC_URL")
+        && !env_pub.trim().is_empty()
+    {
+        normalize_public_url(Some(env_pub.trim()))
+            .map_err(|e| format!("环境变量 NEXUS_PUBLIC_URL 非法: {e}"))?
+    } else {
+        file_public_url
     };
 
     let mut nodes = BTreeMap::new();

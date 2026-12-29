@@ -17,7 +17,8 @@ use tokio::sync::RwLock;
 
 use crate::approvals::ApprovalBroker;
 use crate::config::{
-    AppConfig, IngressMode, load_config_from_path, save_config_to_path, write_private_file_atomic,
+    AppConfig, IngressMode, load_config_from_path_without_env, save_config_to_path,
+    write_private_file_atomic,
 };
 use crate::history_db::HistoryDb;
 use crate::http_dispatch::MainHttpState;
@@ -300,7 +301,7 @@ impl PanelServiceControl for TenantServiceControl {
     fn reload_runtime_config(&self) -> BoxFuture<'_, Result<u16, String>> {
         Box::pin(async move {
             let _lock = self.config_write_lock.lock().await;
-            let mut loaded = load_config_from_path(&self.config_path)?;
+            let mut loaded = load_config_from_path_without_env(&self.config_path)?;
             loaded.disable_local_executor = Some(true);
             loaded.require_target_binding = Some(true);
             loaded.lan_discovery = Some(false);
@@ -480,9 +481,10 @@ impl TenantManager {
         let cfg_path = tenant_dir.join("config.json");
         let log_dir = tenant_dir.join("logs");
 
-        let mut cfg = load_config_from_path(&cfg_path)?;
+        let mut cfg = load_config_from_path_without_env(&cfg_path)?;
         // 强制覆盖安全基线：租户永远禁用本机执行器、强制目标绑定、关闭局域网广播
         cfg.disable_local_executor = Some(true);
+        cfg.disable_node_dist = Some(self.disable_node_dist);
         cfg.require_target_binding = Some(true);
         cfg.lan_discovery = Some(false);
 
@@ -680,7 +682,9 @@ impl TenantManager {
                 "pendingApprovalsCount": approval_digest.pending_count,
             })
         } else {
-            let cfg_opt = load_config_from_path(&self.tenant_dir(&rec.slug).join("config.json")).ok();
+            let cfg_opt =
+                load_config_from_path_without_env(&self.tenant_dir(&rec.slug).join("config.json"))
+                    .ok();
             let ingress_mode = cfg_opt
                 .as_ref()
                 .map(|c| c.ingress_mode.as_str())
@@ -925,7 +929,7 @@ impl TenantManager {
                 save_config_to_path(&cfg_path, &next)?;
                 *cfg = next;
             } else {
-                let mut cfg = load_config_from_path(&cfg_path)?;
+                let mut cfg = load_config_from_path_without_env(&cfg_path)?;
                 cfg.ingress_mode = next_ingress;
                 save_config_to_path(&cfg_path, &cfg)?;
             }
@@ -1094,7 +1098,7 @@ impl TenantManager {
             }
             (new_mcp.clone(), new_remote.clone())
         } else {
-            let mut cfg = load_config_from_path(&cfg_path)?;
+            let mut cfg = load_config_from_path_without_env(&cfg_path)?;
             if let Some(ref m) = new_mcp {
                 cfg.token = m.clone();
             }

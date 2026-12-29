@@ -135,7 +135,7 @@ pub(super) fn generate_hex_token(bytes_len: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
+fn load_config_from_path_inner(file: &Path, apply_env_overrides: bool) -> Result<AppConfig, String> {
     let raw_map: Map<String, Value> = if file.exists() {
         let content = fs::read_to_string(file)
             .map_err(|e| format!("读取 config.json 失败 ({}): {e}", file.display()))?;
@@ -170,7 +170,16 @@ pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
         initial.as_object().cloned().unwrap_or_default()
     };
 
-    parse_config_map(&raw_map, file)
+    parse_config_map(&raw_map, file, apply_env_overrides)
+}
+
+pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
+    load_config_from_path_inner(file, true)
+}
+
+/// 严格按文件加载配置（不套用进程级环境变量覆盖），供多租户隔离空间使用以防根级密钥或入口变量污染租户。
+pub fn load_config_from_path_without_env(file: &Path) -> Result<AppConfig, String> {
+    load_config_from_path_inner(file, false)
 }
 
 pub fn load_config() -> Result<AppConfig, String> {
