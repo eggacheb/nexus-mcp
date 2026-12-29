@@ -2,7 +2,7 @@
 // @name         Gemini 额度进度条
 // @name:en      Gemini Usage Bar
 // @namespace    https://github.com/local/gemini-usage-bar
-// @version      1.8.3
+// @version      1.8.4
 // @description  Gemini 额度监控卡片，支持悬停丝滑展开、位置自适应方向、实时倒计时、Chat 模式前置判定自动同步 High（保留手动按钮）、确认卡自动放行与会话自动注入 @Nexus MCP（支持自定义名称）
 // @description:en  Material 3 usage monitor for Gemini with smooth hover expansion, live countdown, mode-aware auto High thinking-level sync, consent auto-approve, and customizable @Nexus MCP auto-mention injection
 // @author       local
@@ -81,7 +81,9 @@
   var DEFAULT_NEXUS_MENTION = "@Nexus MCP";
   var MENTION_SCOPE_SESSION = "session";
   var MENTION_SCOPE_EVERY = "every";
-  var MENTION_INJECT_REPLAY_DELAY_MS = 35;
+  var MENTION_INJECT_REPLAY_DELAY_MS = 60;
+  var MENTION_REPLAY_GUARD_TTL_MS = 1500;
+  var MENTION_DRAFT_RECENT_WINDOW_MS = 2500;
 
   function normalizeMentionName(raw) {
     var trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -3100,7 +3102,7 @@
   var DIAG_RING_CAPACITY = 200;
   var DIAG_FREEZE_WINDOW_MS = 30 * 1000;
   var TURN_DIFF_LIMIT = 20;
-  var SCRIPT_VERSION = "1.8.3";
+  var SCRIPT_VERSION = "1.8.4";
 
   function createDiagRingBuffer(capacity) {
     var cap = isFiniteNum(capacity) && capacity > 0 ? Math.floor(capacity) : DIAG_RING_CAPACITY;
@@ -4675,28 +4677,57 @@
   }
 
   function installHistoryHooks() {
-    if (typeof history === "undefined" || !history) return;
-    function wrapHistoryMethod(name) {
-      try {
-        var orig = history[name];
-        if (typeof orig !== "function" || orig.__gubHooked) return;
-        var wrapped = function () {
-          var ret = orig.apply(this, arguments);
+    if (typeof history !== "undefined" && history) {
+      function wrapHistoryMethod(target, name) {
+        try {
+          if (!target) return false;
+          var orig = target[name];
+          if (typeof orig !== "function" || orig.__gubHooked) return false;
+          var wrapped = function () {
+            var ret = orig.apply(this, arguments);
+            try {
+              syncSessionFromLocation();
+            } catch (e) {
+              /* fail-open */
+            }
+            return ret;
+          };
+          wrapped.__gubHooked = true;
+          target[name] = wrapped;
+          return true;
+        } catch (e) {
+          /* 只读或受限 history 方法静默降级 */
+          return false;
+        }
+      }
+      var proto = typeof History !== "undefined" && History && History.prototype ? History.prototype : null;
+      if (!wrapHistoryMethod(proto, "pushState")) {
+        wrapHistoryMethod(history, "pushState");
+      }
+      if (!wrapHistoryMethod(proto, "replaceState")) {
+        wrapHistoryMethod(history, "replaceState");
+      }
+    }
+    try {
+      if (
+        typeof window !== "undefined" &&
+        window.navigation &&
+        typeof window.navigation.addEventListener === "function" &&
+        !window.navigation.__gubNavHooked
+      ) {
+        window.navigation.__gubNavHooked = true;
+        window.navigation.addEventListener("navigatesuccess", function () {
           try {
             syncSessionFromLocation();
+            scheduleChatUiSync(400);
           } catch (e) {
             /* fail-open */
           }
-          return ret;
-        };
-        wrapped.__gubHooked = true;
-        history[name] = wrapped;
-      } catch (e) {
-        /* 只读或受限 history 方法静默降级 */
+        });
       }
+    } catch (e) {
+      /* ignore */
     }
-    wrapHistoryMethod("pushState");
-    wrapHistoryMethod("replaceState");
   }
 
   function nowPerf() {
@@ -7569,6 +7600,11 @@
   }
 
   function tickCountdowns() {
+    try {
+      syncSessionFromLocation();
+    } catch (e) {
+      /* ignore */
+    }
     if (document.visibilityState !== "visible" || !state.lastOk) return;
     var nowMs = Date.now();
     var anyExpired = false;
@@ -8221,7 +8257,7 @@
         /* ignore */
       }
       state.wrap = buildPanel();
-      state.wrap.setAttribute("data-gub-version", "1.8.3");
+      state.wrap.setAttribute("data-gub-version", "1.8.4");
       document.body.appendChild(state.wrap);
       state.sizesDirty = true;
       applyCurrent(false);
@@ -8545,38 +8581,32 @@
     if (state.wrap && state.wrap.contains(node)) return false;
     var tag = node.tagName ? node.tagName.toUpperCase() : "";
     if (tag === "TEXTAREA") return true;
-    if (node.getAttribute && node.getAttribute("contenteditable") === "true") {
+    var ceAttr = node.getAttribute ? node.getAttribute("contenteditable") : null;
+    var isEditable =
+      node.isContentEditable === true ||
+      ceAttr === "true" ||
+      ceAttr === "" ||
+      ceAttr === "plaintext-only";
+    if (isEditable) {
       if (node.classList && node.classList.contains("ql-editor")) return true;
-      if (node.getAttribute("role") === "textbox") return true;
+      if (node.getAttribute && node.getAttribute("role") === "textbox") return true;
       if (typeof node.closest === "function" && node.closest("rich-textarea")) return true;
     }
     return false;
   }
 
-  function findActiveComposerEditor(preferredTarget) {
-    if (preferredTarget && preferredTarget.nodeType === 1) {
-      var direct = preferredTarget;
-      if (isComposerEditorNode(direct) && isElementVisibleForMention(direct)) return direct;
-      if (typeof direct.closest === "function") {
-        var closestEd = direct.closest(
-          'rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea'
-        );
-        if (closestEd && isComposerEditorNode(closestEd) && isElementVisibleForMention(closestEd)) {
-          return closestEd;
-        }
-      }
-    }
-    if (document.activeElement && isComposerEditorNode(document.activeElement)) {
-      if (isElementVisibleForMention(document.activeElement)) return document.activeElement;
-    }
+  function findComposerEditorInRoot(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return null;
     var selectors = [
       'rich-textarea .ql-editor[contenteditable="true"]',
+      "rich-textarea .ql-editor",
       '.ql-editor[contenteditable="true"]',
       '[role="textbox"][contenteditable="true"]',
+      'rich-textarea [role="textbox"]',
       "textarea",
     ];
     for (var s = 0; s < selectors.length; s++) {
-      var nodes = document.querySelectorAll(selectors[s]);
+      var nodes = root.querySelectorAll(selectors[s]);
       for (var i = 0; i < nodes.length; i++) {
         if (isComposerEditorNode(nodes[i]) && isElementVisibleForMention(nodes[i])) {
           return nodes[i];
@@ -8586,6 +8616,32 @@
     return null;
   }
 
+  function findActiveComposerEditor(preferredTarget, clickedSendBtn) {
+    if (preferredTarget && preferredTarget.nodeType === 1) {
+      var direct = preferredTarget;
+      if (isComposerEditorNode(direct) && isElementVisibleForMention(direct)) return direct;
+      if (typeof direct.closest === "function") {
+        var closestEd = direct.closest(
+          'rich-textarea .ql-editor, .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea'
+        );
+        if (closestEd && isComposerEditorNode(closestEd) && isElementVisibleForMention(closestEd)) {
+          return closestEd;
+        }
+      }
+    }
+    if (clickedSendBtn && typeof clickedSendBtn.closest === "function") {
+      var inputHost = clickedSendBtn.closest(
+        "input-area-v2, .input-area-container, .input-area, .text-input-field, form, chat-window"
+      );
+      var scopedEd = findComposerEditorInRoot(inputHost);
+      if (scopedEd) return scopedEd;
+    }
+    if (document.activeElement && isComposerEditorNode(document.activeElement)) {
+      if (isElementVisibleForMention(document.activeElement)) return document.activeElement;
+    }
+    return findComposerEditorInRoot(document);
+  }
+
   function getComposerText(editor) {
     if (!editor) return "";
     if (typeof editor.value === "string") return editor.value;
@@ -8593,13 +8649,23 @@
     return typeof editor.textContent === "string" ? editor.textContent : "";
   }
 
-  function isAutocompletePopupVisible() {
+  function isAutocompletePopupVisible(editor) {
     try {
+      if (editor && editor.nodeType === 1 && typeof editor.getAttribute === "function") {
+        if (editor.getAttribute("aria-expanded") === "true") return true;
+        var activeDesc = editor.getAttribute("aria-activedescendant");
+        if (activeDesc && document.getElementById(activeDesc)) return true;
+      }
       var popups = document.querySelectorAll(
-        '.mat-mdc-autocomplete-panel, [role="listbox"], .cdk-overlay-pane [role="option"]'
+        '.cdk-overlay-container .mat-mdc-autocomplete-panel, .cdk-overlay-container .cdk-overlay-pane [role="listbox"], .mat-mdc-autocomplete-panel'
       );
       for (var i = 0; i < popups.length; i++) {
-        if (isElementVisibleForMention(popups[i])) return true;
+        var panel = popups[i];
+        if (!isElementVisibleForMention(panel)) continue;
+        var opts = panel.querySelectorAll('[role="option"], mat-option, .mat-mdc-option');
+        for (var j = 0; j < opts.length; j++) {
+          if (isElementVisibleForMention(opts[j])) return true;
+        }
       }
     } catch (e) {
       /* ignore */
@@ -8620,35 +8686,111 @@
       " " +
       (btn.className && typeof btn.className === "string" ? btn.className : "")
     ).toLowerCase();
-    if (label.indexOf("stop") !== -1 || label.indexOf("停止") !== -1) return false;
-    return (
+    if (
+      label.indexOf("stop") !== -1 ||
+      label.indexOf("停止") !== -1 ||
+      label.indexOf("microphone") !== -1 ||
+      label.indexOf("麦克风") !== -1
+    ) {
+      return false;
+    }
+    if (
       label.indexOf("send-button") !== -1 ||
       label.indexOf("send message") !== -1 ||
       label.indexOf("submit") !== -1 ||
       label.indexOf("发送") !== -1 ||
       label.indexOf("傳送") !== -1 ||
       /^send(\s|$)/.test((btn.getAttribute("aria-label") || "").trim().toLowerCase())
-    );
+    ) {
+      return true;
+    }
+    try {
+      if (
+        btn.querySelector &&
+        btn.querySelector(
+          'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], .send-button-icon'
+        )
+      ) {
+        return true;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return false;
   }
 
-  function findVisibleSendButton() {
+  function findClosestSendButtonFromEvent(ev) {
+    if (!ev) return null;
+    try {
+      var target = ev.target;
+      if (target && target.nodeType === 1 && typeof target.closest === "function") {
+        var directBtn = target.closest("button");
+        if (directBtn && isSendButtonNode(directBtn)) return directBtn;
+      }
+      if (typeof ev.composedPath === "function") {
+        var path = ev.composedPath();
+        for (var i = 0; i < path.length; i++) {
+          var node = path[i];
+          if (
+            node &&
+            node.nodeType === 1 &&
+            node.tagName &&
+            node.tagName.toUpperCase() === "BUTTON" &&
+            isSendButtonNode(node)
+          ) {
+            return node;
+          }
+        }
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function findVisibleSendButton(editor) {
     var selectors = [
-      'button.send-button',
+      "button.send-button",
       'button[data-test-id="send-button"]',
       'button[aria-label*="发送"]',
       'button[aria-label*="傳送"]',
       'button[aria-label*="Send"]',
       'button[aria-label*="send"]',
     ];
-    for (var s = 0; s < selectors.length; s++) {
-      var list = document.querySelectorAll(selectors[s]);
-      for (var i = 0; i < list.length; i++) {
-        if (isSendButtonNode(list[i]) && isElementVisibleForMention(list[i])) {
-          return list[i];
+    var roots = [];
+    if (editor && typeof editor.closest === "function") {
+      var host = editor.closest(
+        "input-area-v2, .input-area-container, .input-area, form, chat-window"
+      );
+      if (host) roots.push(host);
+    }
+    roots.push(document);
+    for (var r = 0; r < roots.length; r++) {
+      for (var s = 0; s < selectors.length; s++) {
+        var list = roots[r].querySelectorAll(selectors[s]);
+        for (var i = 0; i < list.length; i++) {
+          if (isSendButtonNode(list[i]) && isElementVisibleForMention(list[i])) {
+            return list[i];
+          }
         }
       }
     }
     return null;
+  }
+
+  function countUserQueriesInDom() {
+    try {
+      var queries = document.querySelectorAll(
+        'user-query, [data-test-id="user-query"], .query-text'
+      );
+      var count = 0;
+      for (var i = 0; i < queries.length; i++) {
+        if (queries[i] && isElementVisibleForMention(queries[i])) count += 1;
+      }
+      return count;
+    } catch (e) {
+      return 0;
+    }
   }
 
   function sessionAlreadyHasMentionInDom(mention) {
@@ -8675,7 +8817,17 @@
     var sid = state.currentSessionId;
     var mention = normalizeMentionName(state.mentionName);
     if (!sid) {
-      return state.draftMentionInjectedEpoch !== state.draftEpoch;
+      if (countUserQueriesInDom() === 0) {
+        if (
+          state.lastDraftMentionInjectedAt &&
+          Date.now() - state.lastDraftMentionInjectedAt < MENTION_DRAFT_RECENT_WINDOW_MS
+        ) {
+          return false;
+        }
+        return true;
+      }
+      if (state.draftMentionInjectedEpoch === state.draftEpoch) return false;
+      return !sessionAlreadyHasMentionInDom(mention);
     }
     if (state.mentionInjectedSessions[sid]) return false;
     if (sessionAlreadyHasMentionInDom(mention)) {
@@ -8692,6 +8844,7 @@
       state.mentionInjectedSessions[sid] = true;
     } else {
       state.draftMentionInjectedEpoch = state.draftEpoch;
+      state.lastDraftMentionInjectedAt = Date.now();
     }
   }
 
@@ -8737,11 +8890,19 @@
         return true;
       }
 
+      var blocks = editor.querySelectorAll("p, div");
+      var firstBlock = null;
+      for (var b = 0; b < blocks.length; b++) {
+        if ((blocks[b].textContent || "").trim()) {
+          firstBlock = blocks[b];
+          break;
+        }
+      }
+      var anchorNode = firstBlock || editor.querySelector("p, div") || editor;
+
       var sel = window.getSelection();
       if (sel) {
         var startRange = document.createRange();
-        var firstParagraph = editor.querySelector("p, div");
-        var anchorNode = firstParagraph || editor;
         if (anchorNode.firstChild && anchorNode.firstChild.nodeType === 3) {
           startRange.setStart(anchorNode.firstChild, 0);
         } else {
@@ -8762,7 +8923,7 @@
       }
 
       if (!execOk || !hasMentionPrefix(getComposerText(editor), mention)) {
-        var targetBlock = editor.querySelector("p") || editor;
+        var targetBlock = firstBlock || editor.querySelector("p") || editor;
         targetBlock.insertBefore(document.createTextNode(prefix), targetBlock.firstChild);
         try {
           editor.dispatchEvent(
@@ -8786,10 +8947,13 @@
   }
 
   function tryInterceptAndInjectMention(ev, triggerKind, clickedSendBtn) {
-    if (state.mentionReplaying) return;
+    if (Date.now() < state.mentionReplayingUntil) return;
     if (!shouldInjectMentionForCurrentSession()) return;
 
-    var editor = findActiveComposerEditor(triggerKind === "keydown" ? ev.target : null);
+    var editor = findActiveComposerEditor(
+      triggerKind === "keydown" ? ev.target : null,
+      clickedSendBtn
+    );
     if (!editor) return;
     var rawText = getComposerText(editor);
     var mention = normalizeMentionName(state.mentionName);
@@ -8809,13 +8973,15 @@
       flashFootHint("已注入 " + mention);
     }
 
-    state.mentionReplaying = true;
-    setTimeout(function () {
+    state.mentionReplayingUntil = Date.now() + MENTION_REPLAY_GUARD_TTL_MS;
+    var runReplay = function () {
       try {
         var sendBtn =
-          clickedSendBtn && isSendButtonNode(clickedSendBtn)
+          clickedSendBtn &&
+          document.contains(clickedSendBtn) &&
+          isSendButtonNode(clickedSendBtn)
             ? clickedSendBtn
-            : findVisibleSendButton();
+            : findVisibleSendButton(editor);
         if (sendBtn) {
           sendBtn.click();
         } else {
@@ -8832,10 +8998,20 @@
         }
       } finally {
         setTimeout(function () {
-          state.mentionReplaying = false;
-        }, 60);
+          state.mentionReplayingUntil = 0;
+        }, 80);
       }
-    }, MENTION_INJECT_REPLAY_DELAY_MS);
+    };
+    if (
+      typeof requestAnimationFrame === "function" &&
+      document.visibilityState === "visible"
+    ) {
+      requestAnimationFrame(function () {
+        setTimeout(runReplay, MENTION_INJECT_REPLAY_DELAY_MS);
+      });
+    } else {
+      setTimeout(runReplay, MENTION_INJECT_REPLAY_DELAY_MS);
+    }
   }
 
   function installMentionAutoInjector() {
@@ -8846,11 +9022,15 @@
       try {
         if (!ev || ev.key !== "Enter") return;
         if (ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-        if (ev.isComposing || state.isComposing || ev.keyCode === 229) return;
-        if (isAutocompletePopupVisible()) return;
+        // 以原生键盘事件的 isComposing / keyCode=229 为权威信号，避免 Windows 中文输入法
+        // 在切标签或失焦时漏发 compositionend 导致 state.isComposing 永久卡死
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (state.isComposing) state.isComposing = false;
         var target = ev.target;
         if (!target || target.nodeType !== 1) return;
-        if (!findActiveComposerEditor(target)) return;
+        var editor = findActiveComposerEditor(target, null);
+        if (!editor) return;
+        if (isAutocompletePopupVisible(editor)) return;
         tryInterceptAndInjectMention(ev, "keydown", null);
       } catch (e) {
         /* fail-open */
@@ -8859,28 +9039,27 @@
 
     state.mentionClickHandler = function (ev) {
       try {
-        if (!ev || !ev.target || typeof ev.target.closest !== "function") return;
-        var btn = ev.target.closest("button");
-        if (!btn || !isSendButtonNode(btn)) return;
+        var btn = findClosestSendButtonFromEvent(ev);
+        if (!btn) return;
         tryInterceptAndInjectMention(ev, "click", btn);
       } catch (e) {
         /* fail-open */
       }
     };
 
-    document.addEventListener("keydown", state.mentionKeydownHandler, true);
-    document.addEventListener("click", state.mentionClickHandler, true);
+    window.addEventListener("keydown", state.mentionKeydownHandler, true);
+    window.addEventListener("click", state.mentionClickHandler, true);
   }
 
   function stopMentionAutoInjector() {
     if (!state.mentionListenersInstalled) return;
     state.mentionListenersInstalled = false;
     if (state.mentionKeydownHandler) {
-      document.removeEventListener("keydown", state.mentionKeydownHandler, true);
+      window.removeEventListener("keydown", state.mentionKeydownHandler, true);
       state.mentionKeydownHandler = null;
     }
     if (state.mentionClickHandler) {
-      document.removeEventListener("click", state.mentionClickHandler, true);
+      window.removeEventListener("click", state.mentionClickHandler, true);
       state.mentionClickHandler = null;
     }
   }
@@ -9003,7 +9182,8 @@
     mentionScope: MENTION_SCOPE_SESSION,
     mentionInjectedSessions: {},
     draftMentionInjectedEpoch: 0,
-    mentionReplaying: false,
+    lastDraftMentionInjectedAt: 0,
+    mentionReplayingUntil: 0,
     mentionListenersInstalled: false,
     mentionKeydownHandler: null,
     mentionClickHandler: null,
@@ -9109,6 +9289,14 @@
 
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible") {
+        state.isComposing = false;
+        state.mentionReplayingUntil = 0;
+        try {
+          syncSessionFromLocation();
+          installMentionAutoInjector();
+        } catch (e) {
+          /* ignore */
+        }
         tickCountdowns();
         scheduleChatUiSync(300);
         if (
@@ -9117,6 +9305,62 @@
         ) {
           render(false);
         }
+      } else {
+        state.isComposing = false;
+      }
+    });
+
+    window.addEventListener("pageshow", function (ev) {
+      state.isComposing = false;
+      state.mentionReplayingUntil = 0;
+      try {
+        syncSessionFromLocation();
+        installMentionAutoInjector();
+        if (ev && ev.persisted) {
+          if (!state.refreshTimer) {
+            state.refreshTimer = setInterval(function () {
+              if (document.visibilityState === "visible") render(false);
+            }, REFRESH_MS);
+          }
+          if (!state.tickTimer) {
+            state.tickTimer = setInterval(tickCountdowns, TICK_MS);
+          }
+          if (state.lockHigh && typeof startUiSyncWatch === "function") {
+            startUiSyncWatch();
+          }
+          if (state.autoApprove && typeof startConsentAutoApprove === "function") {
+            startConsentAutoApprove();
+          }
+        }
+      } catch (e) {
+        /* ignore */
+      }
+    });
+
+    window.addEventListener("focus", function () {
+      state.isComposing = false;
+      try {
+        syncSessionFromLocation();
+        installMentionAutoInjector();
+      } catch (e) {
+        /* ignore */
+      }
+    });
+
+    window.addEventListener("blur", function () {
+      state.isComposing = false;
+    });
+
+    window.addEventListener("storage", function (ev) {
+      if (!ev || ev.key !== STORAGE_KEY) return;
+      try {
+        var nextPrefs = loadPrefs();
+        state.autoInjectMention = nextPrefs.autoInjectMention !== false;
+        state.mentionName = normalizeMentionName(nextPrefs.mentionName);
+        state.mentionScope = normalizeMentionScope(nextPrefs.mentionScope);
+        syncMentionUi();
+      } catch (e) {
+        /* ignore */
       }
     });
 
@@ -9174,6 +9418,12 @@
       state.isComposing = true;
     });
     document.addEventListener("compositionend", function () {
+      state.isComposing = false;
+    });
+    document.addEventListener("compositioncancel", function () {
+      state.isComposing = false;
+    });
+    document.addEventListener("focusout", function () {
       state.isComposing = false;
     });
     window.addEventListener("popstate", function () {
