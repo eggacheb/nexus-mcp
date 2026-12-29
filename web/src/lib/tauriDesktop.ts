@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useState } from "react";
 import {
   FOLDER_PICKER_BUSY_PREFIX,
@@ -90,6 +90,7 @@ export interface TauriWindowChromeController {
   hideToTray: () => void;
   focusMainWindow: () => void;
   notifyApprovalQueueEmpty: () => void;
+  resizeWindow: (width: number, height: number) => void;
   syncBackgroundTheme: (theme: "light" | "dark") => void;
 }
 
@@ -480,13 +481,30 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     void invoke("desktop_dismiss_approval_if_empty").catch(() => {});
   }, [inTauri]);
 
+  const resizeWindow = useCallback(
+    (width: number, height: number) => {
+      if (!inTauri) return;
+      void getCurrentWindow()
+        .setSize(new LogicalSize(width, height))
+        .catch(() => {});
+    },
+    [inTauri]
+  );
+
   const syncBackgroundTheme = useCallback(
     (theme: "light" | "dark") => {
       if (!inTauri) return;
-      const color = theme === "dark" ? "#0f131d" : "#f4f5f8";
+      const color =
+        role === "approval"
+          ? theme === "dark"
+            ? "#12141a"
+            : "#ffffff"
+          : theme === "dark"
+            ? "#0f131d"
+            : "#f4f5f8";
       void getCurrentWindow().setBackgroundColor(color).catch(() => {});
     },
-    [inTauri]
+    [inTauri, role]
   );
 
   if (!inTauri) return null;
@@ -510,6 +528,7 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     hideToTray,
     focusMainWindow,
     notifyApprovalQueueEmpty,
+    resizeWindow,
     syncBackgroundTheme,
   };
 }

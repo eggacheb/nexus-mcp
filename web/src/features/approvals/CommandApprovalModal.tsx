@@ -1,21 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PendingApprovalItem } from "../../lib/api";
+import { IconChevronDown } from "../../components/Icons";
+import { Modal } from "../../components/ui";
 import {
-  IconChevronDown,
-  IconFolder,
-  IconShieldAlert,
-  IconTerminal,
-} from "../../components/Icons";
-import { ShellCode } from "../../components/ShellCode";
-import {
-  Badge,
-  Button,
-  CodeTag,
-  Modal,
-  TextInput,
-} from "../../components/ui";
-import { formatPath } from "../workspace/workspaceUtils";
+  ApprovalPromptContent,
+  splitApprovalReason,
+} from "./ApprovalPromptContent";
 import type { ApprovalAttentionController } from "./useApprovalAttention";
 
 export function CommandApprovalModal({
@@ -34,12 +25,7 @@ export function CommandApprovalModal({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
-  const [notesById, setNotesById] = useState<Record<string, string>>({});
-  const [notifPerm, setNotifPerm] = useState<string>(() =>
-    typeof window !== "undefined" && "Notification" in window
-      ? Notification.permission
-      : "unsupported"
-  );
+  const [expanded, setExpanded] = useState(false);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
   const lastActiveRef = useRef<PendingApprovalItem | null>(null);
   const prevShownIdRef = useRef<string | null>(null);
@@ -55,7 +41,6 @@ export function CommandApprovalModal({
     lastActiveRef.current = activeItem;
   }
   const current = activeItem ?? lastActiveRef.current;
-
   const activeId = activeItem?.id ?? null;
 
   useEffect(() => {
@@ -64,9 +49,9 @@ export function CommandApprovalModal({
     }
   }, [activeId, selectedId]);
 
-  // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时鼠标点击穿透误批下一条；
-  // 严格仅依赖 activeId 字符串，避免轮询刷新对象引用或 selectedId 同步触发 cleanup 清掉解锁定时器导致永久禁用
+  // 队列切换条目时重置折叠态并加 350ms 防误触保护（严格仅依赖 activeId 字符串）
   useEffect(() => {
+    setExpanded(false);
     if (!activeId) {
       prevShownIdRef.current = null;
       setSwitchGuard(false);
@@ -93,17 +78,15 @@ export function CommandApprovalModal({
     return () => window.cancelAnimationFrame(raf);
   }, [activeItem?.id, minimized]);
 
-  const totalWindowMs = current
-    ? Math.max(15_000, current.expiresAtMs - current.createdAtMs)
-    : 120_000;
   const liveRemainingMs = current
     ? Math.max(0, current.expiresAtMs - nowMs)
     : 0;
   const remainingSec = Math.ceil(liveRemainingMs / 1000);
-  const pct = Math.max(0, Math.min(100, (liveRemainingMs / totalWindowMs) * 100));
   const isUrgent = remainingSec <= 20;
   const busy = Boolean(current && decidingId === current.id);
-  const currentNote = current ? (notesById[current.id] ?? "") : "";
+  const headerCopy = current
+    ? splitApprovalReason(current.matchedRule, current.reason)
+    : null;
 
   return (
     <>
@@ -114,23 +97,20 @@ export function CommandApprovalModal({
             className={`appr-float-pill ${isUrgent ? "is-urgent" : ""}`.trim()}
             onClick={() => setMinimized(false)}
           >
-            <span className="appr-float-pill__icon">
-              <IconShieldAlert size={16} />
-            </span>
             <span className="appr-float-pill__text">
-              <strong>{pending.length} 项高危命令待授权</strong>
-              <small>
-                {current.matchedRule} · 剩余 {remainingSec}s（超时自动拒绝）
-              </small>
+              <strong>
+                {current.matchedRule}
+                {pending.length > 1 ? ` (+${pending.length - 1})` : ""}
+              </strong>
+              <small>{remainingSec}s</small>
             </span>
-            <span className="appr-float-pill__cta">点击处理</span>
           </button>,
           document.body
         )}
 
       <Modal
         open={pending.length > 0 && !minimized}
-        width={620}
+        width={416}
         zIndex={9300}
         closeOnBackdrop={false}
         hideCloseButton
@@ -139,21 +119,19 @@ export function CommandApprovalModal({
         className="appr-dialog"
         title={
           <span className="appr-title">
-            <span className="appr-title__badge">
-              <IconShieldAlert size={18} />
-            </span>
-            <span>高危命令执行授权请求</span>
+            {headerCopy ? headerCopy.title : "命令授权"}
           </span>
         }
         headerExtra={
           current ? (
-            <div className="nx-row" style={{ gap: 8 }}>
-              {pending.length > 1 && (
-                <div className="appr-queue-nav">
+            <div className="appr-modal-head-right">
+              {pending.length > 1 ? (
+                <div className="dt-appr-pager">
                   <button
                     type="button"
-                    className="appr-queue-nav__btn"
+                    className="dt-appr-pager__btn"
                     disabled={resolvedIdx <= 0}
+                    aria-label="上一条"
                     onClick={() => {
                       const prev = pending[Math.max(0, resolvedIdx - 1)];
                       if (prev) setSelectedId(prev.id);
@@ -162,12 +140,13 @@ export function CommandApprovalModal({
                     ‹
                   </button>
                   <span>
-                    {Math.max(1, resolvedIdx + 1)} / {pending.length}
+                    {Math.max(1, resolvedIdx + 1)}/{pending.length}
                   </span>
                   <button
                     type="button"
-                    className="appr-queue-nav__btn"
+                    className="dt-appr-pager__btn"
                     disabled={resolvedIdx >= pending.length - 1}
+                    aria-label="下一条"
                     onClick={() => {
                       const nxt = pending[Math.min(pending.length - 1, resolvedIdx + 1)];
                       if (nxt) setSelectedId(nxt.id);
@@ -175,160 +154,76 @@ export function CommandApprovalModal({
                   >
                     ›
                   </button>
+                  <span className="dt-appr-pager__dot" aria-hidden="true">·</span>
                 </div>
-              )}
-              <Badge tone={isUrgent ? "danger" : "warning"}>
-                {remainingSec}s 后自动拒绝
-              </Badge>
+              ) : null}
+
+              <span
+                className={`dt-appr-timer ${isUrgent ? "is-urgent" : ""}`.trim()}
+                title="超时未响应将自动拒绝"
+              >
+                {remainingSec}s
+              </span>
+
               <button
                 type="button"
-                className="appr-min-btn"
-                title="暂时收起至右下角悬浮条（Esc）"
+                className="dt-appr-close"
+                aria-label="收起授权弹窗"
+                title="收起至右下角（Esc）"
                 onClick={() => setMinimized(true)}
               >
                 <IconChevronDown size={14} />
-                <span>收起</span>
               </button>
             </div>
           ) : null
         }
-        footer={
-          current ? (
-            <div className="appr-footer">
-              <div className="appr-footer__left">
-                {notifPerm === "default" && (
-                  <button
-                    type="button"
-                    className="st-cell-link"
-                    onClick={() => {
-                      void Notification.requestPermission().then((p) => setNotifPerm(p));
-                    }}
-                  >
-                    开启后台浏览器提醒
-                  </button>
-                )}
-              </div>
-              <div className="appr-footer__actions">
-                <Button
+      >
+        {current ? (
+          <div className="appr-modal-stack">
+            {headerCopy?.detail ? (
+              <p className="appr-modal-sub">{headerCopy.detail}</p>
+            ) : null}
+
+            <ApprovalPromptContent
+              item={current}
+              expanded={expanded}
+              onExpandedChange={setExpanded}
+              codeMaxHeight={190}
+            />
+
+            <div className="dt-appr-actions">
+              <div className="appr-btn-duo">
+                <button
                   ref={denyBtnRef}
-                  size="sm"
-                  variant="danger"
+                  type="button"
+                  className="appr-pill appr-pill--deny"
                   disabled={busy || !activeItem}
-                  onClick={() => void handleDecide(current.id, "deny", currentNote)}
+                  onClick={() => void handleDecide(current.id, "deny")}
                 >
-                  {busy ? "处理中…" : "拒绝执行"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="tonal"
-                  disabled={busy || switchGuard || !activeItem}
-                  title="在当前节点与当前工作区目录 30 分钟内自动放行命中的同类规则（不会跨工作区或跨规则放行）"
-                  onClick={() => void handleDecide(current.id, "allow_session")}
-                >
-                  本工作区 30 分钟允许同类
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
+                  {busy ? "处理中…" : "拒绝"}
+                </button>
+                <button
+                  type="button"
+                  className="appr-pill appr-pill--ink"
                   disabled={busy || switchGuard || !activeItem}
                   onClick={() => void handleDecide(current.id, "allow_once")}
                 >
-                  仅允许这一次
-                </Button>
-              </div>
-            </div>
-          ) : null
-        }
-      >
-        {current && (
-          <div className="appr-body">
-            <div className="appr-progress" aria-hidden="true">
-              <div
-                className={`appr-progress__fill ${isUrgent ? "is-urgent" : ""}`.trim()}
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-
-            <div className="appr-alert-box">
-              <div className="appr-alert-box__head">
-                <Badge tone="warning">拦截规则：{current.matchedRule}</Badge>
-                <span className="appr-alert-box__why">{current.reason}</span>
-              </div>
-              {(current.hits?.length ?? 0) > 1 && (
-                <div className="appr-hits">
-                  {(current.hits ?? []).map((h, idx) => (
-                    <span key={idx} className="appr-hit-chip" title={h.why}>
-                      <code>{h.executable}</code> · {h.rule}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="appr-meta-grid">
-              <div className="appr-meta-item">
-                <span className="appr-meta-item__k">调用工具 / 解释器</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>
-                    <IconTerminal size={12} />
-                    <span>
-                      {current.toolName} · {current.shellKind}
-                    </span>
-                  </CodeTag>
-                </span>
+                  允许
+                </button>
               </div>
 
-              <div className="appr-meta-item">
-                <span className="appr-meta-item__k">执行节点 / 发起方</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>{current.nodeLabel || current.nodeId}</CodeTag>
-                  <Badge tone={current.isSubagent ? "brand" : "neutral"}>
-                    {current.isSubagent
-                      ? `子代理${current.agentRole ? ` · ${current.agentRole}` : ""} (#${current.sid})`
-                      : `主控会话 (#${current.sid})`}
-                  </Badge>
-                </span>
-              </div>
-
-              <div className="appr-meta-item appr-meta-item--full">
-                <span className="appr-meta-item__k">执行目录 (Working Directory)</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>
-                    <IconFolder size={12} />
-                    <span>
-                      {current.targetLabel ? `${current.targetLabel} · ` : ""}
-                      {formatPath(current.cwd)}
-                    </span>
-                  </CodeTag>
-                </span>
-              </div>
-            </div>
-
-            <div className="appr-cmd-section">
-              <ShellCode
-                frameless
-                code={current.command}
-                label="待确认的完整命令（敏感凭据已脱敏）"
-                copyable
-                maxHeight={220}
-              />
-            </div>
-
-            <div className="appr-note-row">
-              <TextInput
-                size="sm"
-                value={currentNote}
-                onChange={(val) =>
-                  setNotesById((prev) => ({
-                    ...prev,
-                    [current.id]: val,
-                  }))
-                }
-                placeholder="拒绝原因备注（可选，拒绝时将一并回传给 AI 引导其改用安全替代方案）…"
-              />
+              <button
+                type="button"
+                className="appr-session-link"
+                disabled={busy || switchGuard || !activeItem}
+                title="在当前节点与当前工作区 30 分钟内自动放行同类规则"
+                onClick={() => void handleDecide(current.id, "allow_session")}
+              >
+                30 分钟内允许同类
+              </button>
             </div>
           </div>
-        )}
+        ) : null}
       </Modal>
     </>
   );

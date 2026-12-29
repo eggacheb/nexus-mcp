@@ -19,36 +19,20 @@ import {
   type UserscriptPreviewTab,
 } from "../features/userscript/UserscriptPreviewCard";
 import {
-  IconCheck,
+  IconChevronDown,
   IconCopy,
-  IconExternalLink,
-  IconShieldAlert,
+  IconGlobe,
+  IconPlug,
+  IconShield,
 } from "../components/Icons";
-import {
-  Badge,
-  Button,
-  Card,
-  CardHead,
-  CodeTag,
-  PageHead,
-  Segmented,
-  StatusIndicator,
-  TextInput,
-  useToast,
-} from "../components/ui";
+import { Button, Collapse, PageHead, useToast } from "../components/ui";
 
 const HTTPS_PROTO = "https:" + "//";
-
-const BROWSER_OPTIONS: { value: UserscriptBrowserKind; label: string }[] = [
-  { value: "chrome", label: "Chrome" },
-  { value: "edge", label: "Edge" },
-];
 
 const BROWSER_META: Record<
   UserscriptBrowserKind,
   {
     name: string;
-    storeLabel: string;
     storeUrl: string;
     settingsTarget: BrowserExtensionSettingsTarget;
     extDetailUrl: string;
@@ -56,14 +40,12 @@ const BROWSER_META: Record<
 > = {
   chrome: {
     name: "Chrome",
-    storeLabel: "前往 Chrome 商店",
     storeUrl: `${HTTPS_PROTO}chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo`,
     settingsTarget: "chrome-tampermonkey",
     extDetailUrl: "chrome://extensions/?id=dhdgffkkebhmkfjojejmpbldmpobfkfo",
   },
   edge: {
     name: "Edge",
-    storeLabel: "前往 Edge 商店",
     storeUrl: `${HTTPS_PROTO}microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd`,
     settingsTarget: "edge-tampermonkey",
     extDetailUrl: "edge://extensions/?id=iikmkjmpaadaobahmlepeloendndfphd",
@@ -99,9 +81,9 @@ export function UserscriptPage({
   const remoteAdminMode = Boolean(status?.remoteAdminMode);
   const [browser, setBrowser] = useState<UserscriptBrowserKind>("chrome");
   const [previewTab, setPreviewTab] = useState<UserscriptPreviewTab>("widget");
+  const [guideOpen, setGuideOpen] = useState(false);
   const [mentionInput, setMentionInput] = useState<string>(() => {
-    const saved = loadConnectorMention();
-    return saved === DEFAULT_CONNECTOR_MENTION ? "" : saved;
+    return loadConnectorMention();
   });
   const [installing, setInstalling] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -117,8 +99,14 @@ export function UserscriptPage({
     saveConnectorMention(undefined, val);
   };
 
+  const handleMentionBlur = () => {
+    const norm = normalizeConnectorMention(mentionInput);
+    setMentionInput(norm);
+    saveConnectorMention(undefined, norm);
+  };
+
   const handleResetMention = () => {
-    setMentionInput("");
+    setMentionInput(DEFAULT_CONNECTOR_MENTION);
     saveConnectorMention(undefined, "");
     toast(`已恢复默认连接器名称 ${DEFAULT_CONNECTOR_MENTION}`, "success");
   };
@@ -144,6 +132,7 @@ export function UserscriptPage({
   };
 
   const handleOpenExtensionSettings = async () => {
+    setPreviewTab("permission");
     const target = currentBrowser.settingsTarget;
     setOpeningSettings(target);
     try {
@@ -234,9 +223,13 @@ export function UserscriptPage({
     }
   };
 
-  const headMetaContent = (
-    <StatusIndicator tone="success" label={`自动前置 ${effectiveMention}`} />
-  );
+  const handleToggleGuide = () => {
+    const next = !guideOpen;
+    setGuideOpen(next);
+    if (next) {
+      setPreviewTab("permission");
+    }
+  };
 
   const headActionsContent = (
     <>
@@ -266,128 +259,176 @@ export function UserscriptPage({
       style={!useExternalHead && !active ? { display: "none" } : undefined}
     >
       {active &&
-        headMetaSlot &&
-        createPortal(
-          <div className="nx-row nx-fade-in">{headMetaContent}</div>,
-          headMetaSlot
-        )}
-      {active &&
         headActionsSlot &&
         createPortal(
           <div className="nx-row nx-fade-in">{headActionsContent}</div>,
           headActionsSlot
         )}
 
-      {!useExternalHead && (
-        <PageHead meta={headMetaContent} actions={headActionsContent} />
-      )}
+      {!useExternalHead && <PageHead actions={headActionsContent} />}
 
-      <div className="us-grid">
-        {/* 左侧主栏：连接器配置 + 纵向轨道三步向导 */}
-        <div className="us-col">
-          <Card tile>
-            <CardHead
-              title="连接器自动注入"
-              meta="发消息时自动前置 @连接器名称，并与「新建会话」页同步"
-              trailing={
-                <div className="nx-row">
-                  {isCustomMention && (
-                    <Button size="xs" variant="ghost" onClick={handleResetMention}>
-                      恢复默认
-                    </Button>
-                  )}
-                  <Badge tone="brand">v1.8.4</Badge>
+      <div className="us-sheet">
+        <div className="us-layout">
+          {/* 左侧主栏：纯白画布 + 无边框柔灰岛屿 */}
+          <div className="us-main">
+            <div className="us-hero">
+              <div className="us-hero__copy">
+                <div className="us-hero__title-row">
+                  <h2 className="us-hero__title">Gemini 油猴脚本</h2>
+                  <span className="us-hero__ver">v1.8.4</span>
                 </div>
-              }
-            />
+                <p className="us-hero__sub">
+                  自动前置连接器、额度监控与 High 锁定
+                </p>
+              </div>
 
-            <div className="us-mention-bar">
-              <div className="us-mention-bar__input">
-                <TextInput
-                  size="md"
-                  value={mentionInput}
-                  onChange={handleMentionChange}
-                  placeholder={`输入自定义连接器名称，留空默认 ${DEFAULT_CONNECTOR_MENTION}`}
-                />
-              </div>
-              <div className="us-mention-pill" title="写入脚本的默认连接器前缀">
-                <span className="us-mention-pill__label">生效前缀</span>
-                <CodeTag>{effectiveMention}</CodeTag>
-              </div>
+              <button
+                type="button"
+                className="us-install-pill"
+                disabled={installing || remoteAdminMode}
+                title={
+                  remoteAdminMode
+                    ? "远程模式请点右上角「导出脚本」手动导入"
+                    : "唤起浏览器油猴确认页一键安装或覆盖更新"
+                }
+                onClick={() => void handleOneClickInstall()}
+              >
+                {installing
+                  ? "正在拉起…"
+                  : remoteAdminMode
+                    ? "仅本机一键安装"
+                    : "一键安装脚本"}
+              </button>
             </div>
 
-            <p className="us-mention-note">
-              安装后也可在 Gemini 悬浮卡里随时修改名称，或切换「每会话首条 / 每条消息」。
-            </p>
-          </Card>
+            {/* 岛屿 1：连接器自动注入名称（就地编辑，去掉冗余重复胶囊） */}
+            <section className="us-group">
+              <div className="us-eyebrow">自动注入</div>
+              <div className="us-island">
+                <div className="us-row">
+                  <label className="us-row__left" htmlFor="us-mention-input">
+                    <span className="us-at-glyph" aria-hidden="true">@</span>
+                    <span className="us-row__label">连接器名称</span>
+                  </label>
 
-          <Card className="us-steps-card">
-            <CardHead
-              title="安装与首次配置"
-              meta="选择你的浏览器，按 1 → 2 → 3 完成配置"
-              trailing={
-                <Segmented
-                  size="sm"
-                  value={browser}
-                  options={BROWSER_OPTIONS}
-                  onChange={(v) => setBrowser(v)}
-                />
-              }
-            />
-
-            <ol className="us-stepper">
-              <li className="us-stepper__item">
-                <div className="us-stepper__rail" aria-hidden="true">
-                  <span className="us-stepper__num">1</span>
-                  <span className="us-stepper__line" />
-                </div>
-                <div className="us-stepper__content">
-                  <div className="us-stepper__row">
-                    <div className="us-stepper__heading">
-                      <h3 className="us-stepper__title">安装 Tampermonkey 扩展</h3>
-                      <p className="us-stepper__desc">
-                        尚未安装油猴时前往商店添加；已安装直接看第 2 步。
-                      </p>
-                    </div>
-                    <div className="us-stepper__act">
-                      <Button size="xs" onClick={() => void handleOpenStore()}>
-                        <IconExternalLink size={13} />
-                        {currentBrowser.storeLabel}
-                      </Button>
-                    </div>
+                  <div className="us-mention-editor">
+                    <input
+                      id="us-mention-input"
+                      type="text"
+                      className="us-mention-input"
+                      value={mentionInput}
+                      onChange={(e) => handleMentionChange(e.target.value)}
+                      onBlur={handleMentionBlur}
+                      placeholder={DEFAULT_CONNECTOR_MENTION}
+                      aria-label="自定义连接器名称"
+                    />
+                    {isCustomMention ? (
+                      <button
+                        type="button"
+                        className="us-reset-link"
+                        onClick={handleResetMention}
+                      >
+                        默认
+                      </button>
+                    ) : null}
                   </div>
                 </div>
-              </li>
+              </div>
+            </section>
 
-              <li className="us-stepper__item">
-                <div className="us-stepper__rail" aria-hidden="true">
-                  <span className="us-stepper__num is-warn">2</span>
-                  <span className="us-stepper__line" />
+            {/* 岛屿 2：首次配置（低频风险说明默认折叠） */}
+            <section className="us-group">
+              <div className="us-eyebrow">首次配置</div>
+              <div className="us-island">
+                <div className="us-row">
+                  <span className="us-row__left">
+                    <IconGlobe size={16} className="us-row__icon" />
+                    <span className="us-row__label">浏览器</span>
+                  </span>
+                  <div className="us-seg" role="tablist" aria-label="选择浏览器">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={browser === "chrome"}
+                      className={browser === "chrome" ? "is-on" : ""}
+                      onClick={() => setBrowser("chrome")}
+                    >
+                      Chrome
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={browser === "edge"}
+                      className={browser === "edge" ? "is-on" : ""}
+                      onClick={() => setBrowser("edge")}
+                    >
+                      Edge
+                    </button>
+                  </div>
                 </div>
-                <div className="us-stepper__content">
-                  <div className="us-stepper__row">
-                    <div className="us-stepper__heading">
-                      <div className="us-stepper__title-line">
-                        <h3 className="us-stepper__title">开启「允许运行用户脚本」</h3>
-                        <Badge tone="warning">首次必做</Badge>
-                      </div>
-                      <p className="us-stepper__desc">
-                        打开 {currentBrowser.name} 油猴扩展详情页勾选该项并重启浏览器。
-                      </p>
-                    </div>
-                    <div className="us-stepper__act">
-                      <Button
-                        size="xs"
-                        variant="tonal"
-                        disabled={openingSettings !== null}
-                        onClick={() => void handleOpenExtensionSettings()}
-                      >
-                        打开油猴设置
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        title={`复制 ${currentBrowser.extDetailUrl}`}
+
+                <div className="us-row">
+                  <span className="us-row__left">
+                    <IconPlug size={16} className="us-row__icon" />
+                    <span className="us-row__label">Tampermonkey 扩展</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="us-teal-link"
+                    onClick={() => void handleOpenStore()}
+                  >
+                    前往商店 ›
+                  </button>
+                </div>
+
+                <div className="us-row">
+                  <button
+                    type="button"
+                    className="us-row__left us-guide-trigger"
+                    aria-expanded={guideOpen}
+                    onClick={handleToggleGuide}
+                  >
+                    <IconShield size={16} className="us-row__icon" />
+                    <span className="us-row__label">允许运行用户脚本</span>
+                    <span className="us-guide-hint">
+                      <span>说明</span>
+                      <IconChevronDown
+                        size={12}
+                        className={`us-guide-chev ${guideOpen ? "is-open" : ""}`.trim()}
+                      />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="us-teal-link"
+                    disabled={openingSettings !== null}
+                    onClick={() => void handleOpenExtensionSettings()}
+                  >
+                    {openingSettings ? "正在打开…" : "打开设置 ›"}
+                  </button>
+                </div>
+
+                <Collapse open={guideOpen} unmountOnExit={false}>
+                  <div className="us-guide-body">
+                    <p className="us-guide-text">
+                      首次安装后在扩展详情页开启「允许运行用户脚本」并重启浏览器
+                      {browser === "chrome"
+                        ? "（旧版 Chrome < 138 改开扩展页「开发者模式」）"
+                        : ""}
+                      ；本机一键安装无需开启「允许访问文件网址」。
+                    </p>
+                    <blockquote className="us-guide-quote">
+                      此扩展程序将能够运行未经 Google
+                      审核的代码。这可能不安全，仅在您清楚了解相关风险并确认操作安全的情况下，才应启用此功能。
+                    </blockquote>
+                    <div className="us-guide-url-row">
+                      <code className="us-guide-url" title={currentBrowser.extDetailUrl}>
+                        {currentBrowser.extDetailUrl}
+                      </code>
+                      <button
+                        type="button"
+                        className="us-teal-link is-sm"
                         onClick={() =>
                           void handleCopyText(
                             currentBrowser.extDetailUrl,
@@ -395,91 +436,24 @@ export function UserscriptPage({
                           )
                         }
                       >
-                        <IconCopy size={13} />
-                        复制地址
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* 单层扁平警示块：无框套框、无重复文案，可一键联动右侧开关示意图 */}
-                  <div className="us-notice">
-                    <div className="us-notice__top">
-                      <span className="us-notice__label">
-                        <IconShieldAlert size={14} />
-                        认准下方提示对应的开关（开启后重启生效）
-                      </span>
-                      <button
-                        type="button"
-                        className={`us-notice__link ${previewTab === "permission" ? "is-active" : ""}`.trim()}
-                        onClick={() => setPreviewTab("permission")}
-                      >
-                        {previewTab === "permission"
-                          ? "✓ 右侧已切至开关图"
-                          : "对照右侧开关图 →"}
+                        复制
                       </button>
                     </div>
-
-                    <p className="us-notice__quote">
-                      此扩展程序将能够运行未经 Google
-                      审核的代码。这可能不安全，仅在您清楚了解相关风险并确认操作安全的情况下，才应启用此功能。
-                    </p>
-
-                    <div className="us-notice__meta">
-                      <span className="us-notice__meta-item is-ok">
-                        <IconCheck size={12} />
-                        无需开启「允许访问文件网址」
-                      </span>
-                      {browser === "chrome" && (
-                        <span className="us-notice__meta-item">
-                          <i className="us-notice__dot" />
-                          旧版 Chrome（&lt; 138）改开扩展页「开发者模式」
-                        </span>
-                      )}
-                    </div>
                   </div>
-                </div>
-              </li>
+                </Collapse>
+              </div>
+            </section>
+          </div>
 
-              <li className="us-stepper__item is-last">
-                <div className="us-stepper__rail" aria-hidden="true">
-                  <span className="us-stepper__num is-primary">3</span>
-                </div>
-                <div className="us-stepper__content">
-                  <div className="us-stepper__row">
-                    <div className="us-stepper__heading">
-                      <h3 className="us-stepper__title">一键安装或覆盖更新脚本</h3>
-                      <p className="us-stepper__desc">
-                        {remoteAdminMode
-                          ? "远程模式请点右上角「导出脚本」或「复制源码」在油猴面板手动导入。"
-                          : "自动唤起油猴确认页完成安装，刷新（F5）Gemini 页面即刻生效。"}
-                      </p>
-                    </div>
-                    <div className="us-stepper__act">
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={installing || remoteAdminMode}
-                        onClick={() => void handleOneClickInstall()}
-                      >
-                        <IconExternalLink size={14} />
-                        {installing ? "生成链接…" : "一键安装脚本"}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </li>
-            </ol>
-          </Card>
-        </div>
-
-        {/* 右侧栏：高保真仿真浏览器效果图，与左栏等高齐平并联动浏览器选择 */}
-        <div className="us-col us-col--preview">
-          <UserscriptPreviewCard
-            effectiveMention={effectiveMention}
-            previewTab={previewTab}
-            onPreviewTabChange={setPreviewTab}
-            browser={browser}
-          />
+          {/* 右侧：纯净无框柔灰示意岛 */}
+          <div className="us-side">
+            <UserscriptPreviewCard
+              effectiveMention={effectiveMention}
+              previewTab={previewTab}
+              onPreviewTabChange={setPreviewTab}
+              browser={browser}
+            />
+          </div>
         </div>
       </div>
     </div>

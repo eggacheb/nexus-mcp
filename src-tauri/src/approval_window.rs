@@ -16,10 +16,10 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const APPROVAL_LABEL: &str = "approval";
 
-const APPROVAL_WIDTH: f64 = 620.0;
-const APPROVAL_HEIGHT: f64 = 470.0;
-const APPROVAL_MIN_WIDTH: f64 = 500.0;
-const APPROVAL_MIN_HEIGHT: f64 = 370.0;
+const APPROVAL_WIDTH: f64 = 416.0;
+const APPROVAL_HEIGHT: f64 = 256.0;
+const APPROVAL_MIN_WIDTH: f64 = 380.0;
+const APPROVAL_MIN_HEIGHT: f64 = 220.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalIntent {
@@ -100,7 +100,7 @@ pub fn present(app: &AppHandle) {
         .focused(true)
         .maximizable(false)
         .minimizable(false)
-        .background_color(Color(0xf4, 0xf5, 0xf8, 0xff));
+        .background_color(Color(0xff, 0xff, 0xff, 0xff));
 
         #[cfg(windows)]
         let builder = builder.additional_browser_args(crate::state::BROWSER_ARGS);
