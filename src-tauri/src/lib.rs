@@ -56,7 +56,7 @@ fn format_approval_notification_body(mapped: &MappedStatus) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("检测到高危命令执行请求");
+        .unwrap_or("检测到待确认的安全授权请求");
     let rule_tag = mapped
         .pending_approval_rule
         .as_deref()

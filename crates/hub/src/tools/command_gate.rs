@@ -11,7 +11,7 @@ use nexus_executor::{
 };
 use serde_json::json;
 
-use crate::approvals::{ApprovalCreateParams, ApprovalOutcome, normalize_scope_key};
+use crate::approvals::{ApprovalCreateParams, ApprovalKind, ApprovalOutcome, normalize_scope_key};
 use crate::config::resolve_shell_spec;
 
 use super::{BuiltinToolsEnv, ResolvedTarget};
@@ -148,6 +148,7 @@ pub(super) async fn enforce_hub_command_gate(
             let outcome = broker
                 .wait_for_approval(
                     ApprovalCreateParams {
+                        kind: ApprovalKind::Command,
                         tool_name: tool_name.to_string(),
                         session_id: sid_full,
                         agent_role: meta.agent_role,
@@ -163,6 +164,10 @@ pub(super) async fn enforce_hub_command_gate(
                         matched_rule: matched_rule.clone(),
                         reason: reason.clone(),
                         hits,
+                        target_path: None,
+                        grant_scope: None,
+                        write_required: false,
+                        exact_scope_only: false,
                     },
                     timeout_sec,
                 )

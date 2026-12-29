@@ -16,10 +16,10 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const APPROVAL_LABEL: &str = "approval";
 
-const APPROVAL_WIDTH: f64 = 416.0;
-const APPROVAL_HEIGHT: f64 = 256.0;
-const APPROVAL_MIN_WIDTH: f64 = 380.0;
-const APPROVAL_MIN_HEIGHT: f64 = 220.0;
+const APPROVAL_WIDTH: f64 = 560.0;
+const APPROVAL_HEIGHT: f64 = 296.0;
+const APPROVAL_MIN_WIDTH: f64 = 500.0;
+const APPROVAL_MIN_HEIGHT: f64 = 248.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalIntent {
@@ -92,7 +92,7 @@ pub fn present(app: &AppHandle) {
             APPROVAL_LABEL,
             WebviewUrl::App("index.html?desktop_mode=approval".into()),
         )
-        .title("Nexus MCP 命令授权")
+        .title("Nexus MCP 安全授权")
         .inner_size(APPROVAL_WIDTH, APPROVAL_HEIGHT)
         .min_inner_size(APPROVAL_MIN_WIDTH, APPROVAL_MIN_HEIGHT)
         .center()

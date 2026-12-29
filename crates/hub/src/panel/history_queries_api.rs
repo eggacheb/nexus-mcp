@@ -588,6 +588,7 @@ pub(super) async fn handle_tool_calls_query(
                 "hasMore": has_more,
                 "nextBeforeSeq": next_before_seq,
                 "scannedCount": db_page.scanned_count,
+                "counts": db_page.counts,
             }),
         )
     } else {

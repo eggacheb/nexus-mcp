@@ -6,9 +6,10 @@ use serde_json::{Map, Value, json};
 use super::BuiltinToolsEnv;
 use super::formatting::{
     check_allowed_keys, fail_result, lexical_resolve_cross_os, ok_result, opt_bool, opt_str,
-    opt_u64_range, req_str, resolve_access_root, resolve_execution_target_required,
-    unwrap_exec_response, validate_tool_path_input,
+    opt_u64_range, req_str, resolve_execution_target_required, unwrap_exec_response,
+    validate_tool_path_input,
 };
+use super::sandbox_gate::{PathTargetHint, resolve_or_approve_access_root};
 use super::schemas::{MAX_GREP_CONTEXT, MAX_SEARCH_LIMIT};
 
 fn has_regex_meta(pat: &str) -> bool {
@@ -57,13 +58,16 @@ pub(super) async fn exec_glob(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         };
     let tid = resolved.target_id.clone();
     let dir = lexical_resolve_cross_os(&resolved.root, search_path.as_deref().unwrap_or("."));
-    let effective_root = match resolve_access_root(
-        &resolved.root,
+    let effective_root = match resolve_or_approve_access_root(
+        env,
+        "glob",
+        &resolved,
         &dir,
-        &resolved.node_id,
-        &env.config.allowed_paths,
         false,
-    ) {
+        PathTargetHint::Directory,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),
     };
@@ -203,13 +207,16 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         };
     let tid = resolved.target_id.clone();
     let dir = lexical_resolve_cross_os(&resolved.root, search_path.as_deref().unwrap_or("."));
-    let effective_root = match resolve_access_root(
-        &resolved.root,
+    let effective_root = match resolve_or_approve_access_root(
+        env,
+        "grep",
+        &resolved,
         &dir,
-        &resolved.node_id,
-        &env.config.allowed_paths,
         false,
-    ) {
+        PathTargetHint::FileOrDir,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),
     };

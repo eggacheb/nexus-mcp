@@ -1,5 +1,6 @@
-//! Tauri 2 跨平台系统托盘宿主：纯 Rust 内存合成 32x32 抗锯齿三色状态图标、
-//! 快捷管控菜单、轮询状态同步与跨平台待授权系统通知。
+//! Tauri 2 跨平台系统托盘宿主：纯 Rust 内存合成 32x32 无框透明三叶结图标
+//! （正常态与任务栏完全一致，仅异常/待授权态附加克制透明切口角标）、快捷管控菜单、
+//! 轮询状态同步与跨平台待授权系统通知。
 
 use std::fs;
 use std::sync::Arc;
@@ -320,14 +321,6 @@ pub fn install(app: &AppHandle, state: &Arc<DesktopSharedState>) -> tauri::Resul
     Ok(())
 }
 
-fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
-    let qx = (px - cx).abs() - (half_w - radius);
-    let qy = (py - cy).abs() - (half_h - radius);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let inside = qx.max(qy).min(0.0);
-    outside + inside - radius
-}
-
 fn sample_brand_logo_alpha(u: f32, v: f32) -> f32 {
     if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
         return 0.0;
@@ -355,57 +348,45 @@ fn sample_brand_logo_alpha(u: f32, v: f32) -> f32 {
     top * (1.0 - ty) + bottom * ty
 }
 
-fn sample_icon_subpixel(px: f32, py: f32, dot_rgb: (f32, f32, f32)) -> (f32, f32, f32, f32) {
-    // 右下角三色状态圆点（圆心 24.5, 24.5）：亮白护环 + 细冷灰外缘，亮/暗任务栏均清晰分明
-    let dot_dx = px - 24.5;
-    let dot_dy = py - 24.5;
-    let dot_dist = (dot_dx * dot_dx + dot_dy * dot_dy).sqrt();
-    if dot_dist <= 4.6 {
-        return (dot_rgb.0, dot_rgb.1, dot_rgb.2, 1.0);
-    }
-    if dot_dist <= 5.7 {
-        return (255.0, 255.0, 255.0, 1.0);
-    }
-    if dot_dist <= 6.2 {
-        return (194.0, 202.0, 218.0, 1.0);
-    }
-
-    // 亮白圆角徽章底板（范围 2..27.4，圆角半径 6.6）
-    let box_sdf = sdf_rounded_box(px, py, 14.7, 14.7, 12.7, 12.7, 6.6);
-    if box_sdf > 0.0 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-
-    // 1.15px 细腻冷灰蓝描边，确保浅色任务栏也有 crisp 轮廓
-    if box_sdf >= -1.15 {
-        return (192.0, 200.0, 218.0, 1.0);
-    }
-
-    let grad = ((py - 2.0) / 25.4).clamp(0.0, 1.0);
-    let mut r = 255.0 - 12.0 * grad;
-    let mut g = 255.0 - 10.0 * grad;
-    let mut b = 255.0 - 5.0 * grad;
-
-    // 居中略偏左上（中心 14.3, 14.3，边长 18.8）贴合正式三叶结 Logo，与右下状态灯留出舒适呼吸感
-    let u = (px - 4.9) / 18.8;
-    let v = (py - 4.9) / 18.8;
-    let logo_alpha = sample_brand_logo_alpha(u, v);
-    if logo_alpha > 0.0 {
-        r = r * (1.0 - logo_alpha) + 24.0 * logo_alpha;
-        g = g * (1.0 - logo_alpha) + 32.0 * logo_alpha;
-        b = b * (1.0 - logo_alpha) + 52.0 * logo_alpha;
-    }
-    (r, g, b, 1.0)
-}
-
-/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿亮白圆角徽章 + 正式三叶结 Logo + 右下角三色状态灯 RGBA 图标。
-pub fn render_status_icon(color: LightColor) -> Image<'static> {
-    let dot_rgb = match color {
-        LightColor::Green => (31.0, 185.0, 92.0),
-        LightColor::Yellow => (245.0, 158.0, 11.0),
-        LightColor::Red => (239.0, 68.0, 68.0),
+fn sample_icon_subpixel(px: f32, py: f32, color: LightColor) -> (f32, f32, f32, f32) {
+    // 仅待授权/告警（Yellow）或停止/离线（Red）时在右下角绘制克制状态点，并用 1.4px 透明切口与主体隔开；
+    // 正常运行（Green）保持与桌面任务栏完全一致的纯净无框三叶结，不叠加白底、边框或绿点。
+    let badge_rgb = match color {
+        LightColor::Green => None,
+        LightColor::Yellow => Some((245.0, 158.0, 11.0)),
+        LightColor::Red => Some((220.0, 38.0, 38.0)),
     };
 
+    if let Some((br, bg, bb)) = badge_rgb {
+        let dot_dx = px - 26.2;
+        let dot_dy = py - 26.2;
+        let dot_dist = (dot_dx * dot_dx + dot_dy * dot_dy).sqrt();
+        if dot_dist <= 4.0 {
+            return (br, bg, bb, 1.0);
+        }
+        if dot_dist <= 5.4 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // 居中铺满无框透明三叶结（1.5..30.5，边长 29px），与桌面任务栏图标观感统一
+    let u = (px - 1.5) / 29.0;
+    let v = (py - 1.5) / 29.0;
+    let logo_opacity = if matches!(color, LightColor::Red) {
+        0.52
+    } else {
+        1.0
+    };
+    let alpha = sample_brand_logo_alpha(u, v) * logo_opacity;
+    if alpha <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    // 温润黑墨 (#17151A)，与任务栏三叶结和 Auri 主墨色一致
+    (23.0, 21.0, 26.0, alpha)
+}
+
+/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿无框透明三叶结 RGBA 图标（正常态纯净无点，异常态右下透明切口角标）。
+pub fn render_status_icon(color: LightColor) -> Image<'static> {
     let mut rgba = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
     let grid = 4u32;
     let samples = (grid * grid) as f32;
@@ -421,7 +402,7 @@ pub fn render_status_icon(color: LightColor) -> Image<'static> {
                 for sx in 0..grid {
                     let px = x as f32 + (sx as f32 + 0.5) / grid as f32;
                     let py = y as f32 + (sy as f32 + 0.5) / grid as f32;
-                    let (r, g, b, a) = sample_icon_subpixel(px, py, dot_rgb);
+                    let (r, g, b, a) = sample_icon_subpixel(px, py, color);
                     sum_r += r * a;
                     sum_g += g * a;
                     sum_b += b * a;
@@ -542,15 +523,16 @@ mod tests {
         assert_ne!(yellow.rgba(), red.rgba());
         assert_ne!(green.rgba(), red.rgba());
 
-        // 四角留白应完全透明，徽章内左上留白应为亮白底板，右下角状态灯中心 (24, 24) 应不透明且呈现对应主色
+        // 无白底无描边：四角与左上留白区域 (4, 4) 应完全透明；正常态不叠加绿点，告警/离线态在 (26, 26) 呈现对应角标
         assert_eq!(green.rgba()[3], 0);
-        let bg_idx = ((6 * 32 + 6) * 4) as usize;
-        assert_eq!(green.rgba()[bg_idx + 3], 255);
-        assert!(green.rgba()[bg_idx] > 230 && green.rgba()[bg_idx + 1] > 230 && green.rgba()[bg_idx + 2] > 230);
-        let dot_idx = ((24 * 32 + 24) * 4) as usize;
-        assert_eq!(green.rgba()[dot_idx + 3], 255);
-        assert!(green.rgba()[dot_idx + 1] > green.rgba()[dot_idx]);
-        assert!(red.rgba()[dot_idx] > red.rgba()[dot_idx + 1]);
+        let bg_idx = ((4 * 32 + 4) * 4) as usize;
+        assert_eq!(green.rgba()[bg_idx + 3], 0);
+        let dot_idx = ((26 * 32 + 26) * 4) as usize;
+        assert!(green.rgba()[dot_idx + 1] <= green.rgba()[dot_idx] + 5);
+        assert_eq!(yellow.rgba()[dot_idx + 3], 255);
+        assert!(yellow.rgba()[dot_idx] > 220 && yellow.rgba()[dot_idx + 1] > 120);
+        assert_eq!(red.rgba()[dot_idx + 3], 255);
+        assert!(red.rgba()[dot_idx] > 200 && red.rgba()[dot_idx + 1] < 80);
     }
 
     #[test]
