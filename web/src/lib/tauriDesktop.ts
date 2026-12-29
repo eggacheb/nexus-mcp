@@ -497,11 +497,11 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
       const color =
         role === "approval"
           ? theme === "dark"
-            ? "#12141a"
+            ? "#0b0b0d"
             : "#ffffff"
           : theme === "dark"
-            ? "#0f131d"
-            : "#f4f5f8";
+            ? "#0b0b0d"
+            : "#ffffff";
       void getCurrentWindow().setBackgroundColor(color).catch(() => {});
     },
     [inTauri, role]

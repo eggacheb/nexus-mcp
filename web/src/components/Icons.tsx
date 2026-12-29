@@ -11,7 +11,7 @@ const base = (size: number, className?: string): React.SVGProps<SVGSVGElement> =
   viewBox: "0 0 24 24",
   fill: "none",
   stroke: "currentColor",
-  strokeWidth: 1.65,
+  strokeWidth: 1.35,
   strokeLinecap: "round",
   strokeLinejoin: "round",
   className,
@@ -356,6 +356,14 @@ export const IconRestore = ({ size = 16, className }: IconProps) => (
   <svg {...base(size, className)}>
     <path d="M4 9.5h10.5a5 5 0 0 1 0 10H9" />
     <path d="M8 5.5 4 9.5l4 4" />
+  </svg>
+);
+
+export const IconHelpCircle = ({ size = 15, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.9c0 1.6-2.4 2.1-2.4 3.4" />
+    <circle cx="12" cy="17.1" r="0.65" fill="currentColor" stroke="none" />
   </svg>
 );
 

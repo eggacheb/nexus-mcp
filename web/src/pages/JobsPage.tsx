@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatByteSize, formatLiveElapsed } from "../lib/api";
 import type { BackgroundJobItem, ToolCallRecord } from "../lib/api";
 import {
@@ -8,22 +8,18 @@ import {
   IconSearch,
   IconStop,
 } from "../components/Icons";
-import { AnsiText, stripAnsi } from "../components/AnsiText";
-import { ShellCode } from "../components/ShellCode";
+import { stripAnsi } from "../components/AnsiText";
 import {
   Badge,
   Button,
-  CodeTag,
-  Collapse,
+  Card,
   CopyButton,
   EmptyState,
   PageHead,
   Segmented,
-  StatusIndicator,
-  TableCard,
   TextInput,
-  useToast,
 } from "../components/ui";
+import { JobConsoleStream } from "../features/jobs/JobConsoleStream";
 import {
   resolveSubagentDisplayInfo,
   type SubagentLookupMap,
@@ -31,7 +27,6 @@ import {
 import type { JobStreamsController } from "../features/workspace/useJobStreams";
 import {
   computeJobLiveElapsed,
-  formatHHMMSS,
   formatPath,
   shortSid,
 } from "../features/workspace/workspaceUtils";
@@ -47,11 +42,67 @@ export interface JobsPageProps {
   onReloadAll: (silent?: boolean) => Promise<void>;
 }
 
-function formatTerminatedReason(reason?: string | null): string {
-  if (!reason) return "异常退出";
-  if (reason === "killed") return "已终止";
-  if (reason === "server_restarted") return "服务重启中断";
-  return reason;
+type JobsFilter = "all" | "running" | "exited";
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function formatLocalStart(ms?: number): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function resolveJobMeta(
+  job: BackgroundJobItem,
+  stream?: JobStreamsController["jobStreams"][string]
+) {
+  const effStatus = stream?.status === "exited" ? "exited" : job.status;
+  const isRunning = effStatus === "running";
+  const effExitCode = stream?.exitCode !== undefined ? stream.exitCode : job.exitCode;
+  const effReason =
+    stream?.terminatedReason !== undefined ? stream.terminatedReason : job.terminatedReason;
+  const isKilled = effReason === "killed";
+  const isRestarted = effReason === "server_restarted";
+  const isErr =
+    !isRunning &&
+    (isKilled ||
+      isRestarted ||
+      (effExitCode !== null && effExitCode !== undefined && effExitCode !== 0) ||
+      Boolean(effReason && effExitCode === null));
+
+  let stateTone: "running" | "ok" | "warn" | "error" = "ok";
+  let stateText = "已完成";
+  if (isRunning) {
+    stateTone = "running";
+    stateText = "运行中";
+  } else if (isKilled) {
+    stateTone = "warn";
+    stateText = "已终止";
+  } else if (isRestarted) {
+    stateTone = "warn";
+    stateText = "服务重启中断";
+  } else if (isErr) {
+    stateTone = "error";
+    stateText =
+      effExitCode !== null && effExitCode !== undefined
+        ? `退出码 ${effExitCode}`
+        : effReason || "异常退出";
+  }
+
+  const fullCommand = stream?.command || job.command || job.commandSummary || "(后台进程)";
+  const totalBytes = stream ? Math.max(stream.totalBytes, job.totalBytes) : job.totalBytes;
+
+  return {
+    isRunning,
+    isErr,
+    stateTone,
+    stateText,
+    fullCommand,
+    totalBytes,
+  };
 }
 
 export function JobsPage({
@@ -64,31 +115,35 @@ export function JobsPage({
   jobsFetchedAt,
   onReloadAll,
 }: JobsPageProps) {
-  const toast = useToast();
-  const [jobsStatusFilter, setJobsStatusFilter] = useState<"all" | "running">("all");
-  const [jobsSearchQuery, setJobsSearchQuery] = useState("");
-  const [jobsRefreshing, setJobsRefreshing] = useState(false);
+  const [filter, setFilter] = useState<JobsFilter>("all");
+  const [search, setSearch] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [cmdExpanded, setCmdExpanded] = useState(false);
+  const [localSelectedId, setLocalSelectedId] = useState<string | null>(
+    jobController.focusedJobId
+  );
 
-  const {
-    expandedJobs,
-    jobStreams,
-    killingJobs,
-    jobPreRefs,
-    pullJobOutput,
-    toggleJobExpand,
-    handleKillJob,
-    setJobFollowBottom,
-  } = jobController;
+  const consoleInteractingRef = useRef<() => boolean>(() => false);
+  const { focusedJobId, jobStreams, killingJobs, pullJobOutput, selectJob, handleKillJob } =
+    jobController;
+  const jobStreamsRef = useRef(jobStreams);
+  jobStreamsRef.current = jobStreams;
 
-  const visibleGlobalStageJobs = useMemo(() => {
-    const base =
-      jobsStatusFilter === "running"
-        ? bgJobs.filter((j) => (jobStreams[j.jobId]?.status ?? j.status) === "running")
-        : bgJobs;
-    const kw = jobsSearchQuery.trim().toLowerCase();
-    if (!kw) return base;
-    return base.filter(
-      (j) =>
+  // Sync external focus jumps (e.g. clicking the sidebar running-jobs indicator)
+  useEffect(() => {
+    if (focusedJobId) {
+      setLocalSelectedId(focusedJobId);
+    }
+  }, [focusedJobId]);
+
+  const sortedJobs = useMemo(() => {
+    const kw = search.trim().toLowerCase();
+    const filtered = bgJobs.filter((j) => {
+      const effStatus = jobStreams[j.jobId]?.status === "exited" ? "exited" : j.status;
+      if (filter === "running" && effStatus !== "running") return false;
+      if (filter === "exited" && effStatus === "running") return false;
+      if (!kw) return true;
+      return (
         (j.command ?? j.commandSummary).toLowerCase().includes(kw) ||
         j.commandSummary.toLowerCase().includes(kw) ||
         j.jobId.toLowerCase().includes(kw) ||
@@ -97,367 +152,395 @@ export function JobsPage({
         (j.targetLabel ?? "").toLowerCase().includes(kw) ||
         (j.cwd ?? "").toLowerCase().includes(kw) ||
         String(j.pid ?? "").includes(kw)
+      );
+    });
+
+    return [...filtered].sort((a, b) => {
+      const aRun = (jobStreams[a.jobId]?.status === "exited" ? "exited" : a.status) === "running";
+      const bRun = (jobStreams[b.jobId]?.status === "exited" ? "exited" : b.status) === "running";
+      if (aRun !== bRun) return aRun ? -1 : 1;
+      return (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0);
+    });
+  }, [bgJobs, jobStreams, filter, search]);
+
+  const runningList = useMemo(
+    () =>
+      sortedJobs.filter(
+        (j) => (jobStreams[j.jobId]?.status === "exited" ? "exited" : j.status) === "running"
+      ),
+    [sortedJobs, jobStreams]
+  );
+
+  const exitedList = useMemo(
+    () =>
+      sortedJobs.filter(
+        (j) => (jobStreams[j.jobId]?.status === "exited" ? "exited" : j.status) !== "running"
+      ),
+    [sortedJobs, jobStreams]
+  );
+
+  const selectedJob = useMemo(() => {
+    if (sortedJobs.length === 0) return null;
+    if (localSelectedId) {
+      const found = sortedJobs.find((j) => j.jobId === localSelectedId);
+      if (found) return found;
+    }
+    return sortedJobs[0];
+  }, [sortedJobs, localSelectedId]);
+
+  const selectedJobId = selectedJob?.jobId ?? null;
+  const selectedStream = selectedJobId ? jobStreams[selectedJobId] : undefined;
+  const selectedMeta = selectedJob ? resolveJobMeta(selectedJob, selectedStream) : null;
+
+  const handleChooseJob = useCallback(
+    (jobId: string) => {
+      setLocalSelectedId(jobId);
+      selectJob(jobId);
+      setCmdExpanded(false);
+    },
+    [selectJob]
+  );
+
+  // Pull output immediately on selection change
+  useEffect(() => {
+    if (!selectedJobId) return;
+    const existing = jobStreamsRef.current[selectedJobId];
+    void pullJobOutput(selectedJobId, existing ? existing.nextOffset : 0);
+  }, [selectedJobId, pullJobOutput]);
+
+  // Live incremental pull for the selected job, respecting mouse/selection pause
+  const pullSelectedLatest = useCallback(() => {
+    if (!selectedJobId) return;
+    const st = jobStreamsRef.current[selectedJobId];
+    if (st?.loading) return;
+    void pullJobOutput(selectedJobId, st ? st.nextOffset : 0);
+  }, [selectedJobId, pullJobOutput]);
+
+  const selectedRunning = Boolean(selectedMeta?.isRunning);
+  useEffect(() => {
+    if (!selectedJobId) return;
+    const timer = window.setInterval(() => {
+      if (consoleInteractingRef.current()) return;
+      const st = jobStreamsRef.current[selectedJobId];
+      if (!st) {
+        void pullJobOutput(selectedJobId, 0);
+      } else if (!st.loading && (st.status === "running" || st.nextOffset < st.totalBytes)) {
+        void pullJobOutput(selectedJobId, st.nextOffset);
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [selectedJobId, selectedRunning, pullJobOutput]);
+
+  const handleListKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (sortedJobs.length === 0) return;
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const idx = sortedJobs.findIndex((j) => j.jobId === selectedJobId);
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? idx < sortedJobs.length - 1
+            ? idx + 1
+            : 0
+          : idx > 0
+            ? idx - 1
+            : sortedJobs.length - 1;
+      const target = sortedJobs[nextIdx];
+      if (target) handleChooseJob(target.jobId);
+    },
+    [sortedJobs, selectedJobId, handleChooseJob]
+  );
+
+  const renderJobRow = (job: BackgroundJobItem) => {
+    const stream = jobStreams[job.jobId];
+    const meta = resolveJobMeta(job, stream);
+    const active = job.jobId === selectedJobId;
+    const liveMs = computeJobLiveElapsed(job, nowTick, jobsFetchedAt);
+    const timerLabel = formatLiveElapsed(liveMs, meta.isRunning);
+    const killing = Boolean(killingJobs[job.jobId]);
+    const subParts = [
+      job.jobId,
+      job.targetLabel || null,
+      job.nodeId !== "local" ? job.nodeLabel || job.nodeId : null,
+    ].filter(Boolean);
+
+    return (
+      <div
+        key={`${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
+        role="option"
+        aria-selected={active}
+        tabIndex={active ? 0 : -1}
+        className={`jb-item ${active ? "is-selected" : ""} ${meta.isRunning ? "is-running" : ""}`.trim()}
+        onClick={() => handleChooseJob(job.jobId)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleChooseJob(job.jobId);
+          }
+        }}
+      >
+        <div className="jb-item__top">
+          <span className={`jb-dot is-${meta.stateTone}`} aria-hidden="true" />
+          <span className="jb-item__cmd" title={meta.fullCommand}>
+            {meta.fullCommand}
+          </span>
+          <span className={`jb-item__time ${meta.isRunning ? "is-running" : ""}`.trim()}>
+            {timerLabel}
+          </span>
+        </div>
+
+        <div className="jb-item__sub">
+          <span className="jb-item__meta">{subParts.join(" · ")}</span>
+          {meta.isRunning ? (
+            <button
+              type="button"
+              className="jb-item__stop"
+              disabled={killing}
+              title="终止进程"
+              aria-label={`终止 ${job.jobId}`}
+              onClick={(e) => {
+                void handleKillJob(job, e);
+              }}
+            >
+              <IconStop size={11} />
+            </button>
+          ) : meta.isErr ? (
+            <span className={`jb-item__state is-${meta.stateTone}`}>{meta.stateText}</span>
+          ) : null}
+        </div>
+      </div>
     );
-  }, [bgJobs, jobStreams, jobsStatusFilter, jobsSearchQuery]);
+  };
+
+  const selectedSubMatch =
+    selectedJob?.sessionId
+      ? subagentLookup.get(selectedJob.sessionId) ??
+        subagentLookup.get(shortSid(selectedJob.sessionId))
+      : undefined;
+  const selectedSubDisplay = selectedSubMatch
+    ? resolveSubagentDisplayInfo(selectedSubMatch.sa, bgJobs, toolCalls)
+    : null;
+  const selectedLiveMs = selectedJob
+    ? computeJobLiveElapsed(selectedJob, nowTick, jobsFetchedAt)
+    : 0;
+  const selectedTimer = selectedJob
+    ? formatLiveElapsed(selectedLiveMs, Boolean(selectedMeta?.isRunning))
+    : "";
+  const selectedFacts = selectedJob && selectedMeta
+    ? [
+        selectedJob.pid ? `PID ${selectedJob.pid}` : null,
+        selectedJob.nodeId !== "local"
+          ? selectedJob.nodeLabel || selectedJob.nodeId
+          : null,
+        selectedJob.cwd ? formatPath(selectedJob.cwd) : null,
+        selectedJob.startedAtMs ? formatLocalStart(selectedJob.startedAtMs) : null,
+        selectedMeta.totalBytes > 0 ? formatByteSize(selectedMeta.totalBytes) : null,
+      ].filter(Boolean)
+    : [];
+
+  const exitedCount = Math.max(0, bgJobs.length - globalRunningJobs.length);
+  const showGroupLabels = filter === "all" && runningList.length > 0 && exitedList.length > 0;
 
   return (
-    <div className="st-page-container">
+    <div className="ws-workbench jb-workbench">
       <PageHead
-        fused
         meta={
-          <>
-            <StatusIndicator
-              tone={globalRunningJobs.length > 0 ? "success" : "neutral"}
-              label={
-                globalRunningJobs.length > 0
-                  ? `${globalRunningJobs.length} 个后台进程运行中`
-                  : "当前无运行中进程"
-              }
+          bgJobs.length > 0 ? (
+            <Segmented
+              equalWidth
+              size="sm"
+              value={filter}
+              onChange={(v) => setFilter(v as JobsFilter)}
+              options={[
+                { value: "all", label: `全部 ${bgJobs.length}` },
+                { value: "running", label: `运行中 ${globalRunningJobs.length}` },
+                { value: "exited", label: `已结束 ${exitedCount}` },
+              ]}
             />
-            {bgJobs.length > 0 && (
-              <span className="nx-muted">
-                共 <strong>{bgJobs.length}</strong> 条任务记录
-              </span>
-            )}
-          </>
+          ) : (
+            <h2 className="st-page-head__title">后台进程</h2>
+          )
         }
         actions={
           <>
             {bgJobs.length > 0 && (
-              <>
-                <Segmented
-                  size="sm"
-                  value={jobsStatusFilter}
-                  onChange={setJobsStatusFilter}
-                  options={[
-                    { value: "all", label: `全部 (${bgJobs.length})` },
-                    { value: "running", label: `运行中 (${globalRunningJobs.length})` },
-                  ]}
-                />
+              <div style={{ width: 204 }}>
                 <TextInput
-                  value={jobsSearchQuery}
-                  onChange={setJobsSearchQuery}
-                  placeholder="搜索完整命令、节点或 PID…"
-                  prefix={<IconSearch size={15} />}
+                  size="sm"
+                  value={search}
+                  onChange={setSearch}
+                  placeholder="筛选命令、节点或 PID…"
+                  prefix={<IconSearch size={14} />}
                 />
-              </>
+              </div>
             )}
             <Button
-              disabled={jobsRefreshing}
+              size="sm"
+              variant="ghost"
+              title="刷新"
+              aria-label="刷新"
+              disabled={refreshing}
               onClick={() => {
-                setJobsRefreshing(true);
-                void onReloadAll(false).finally(() => setJobsRefreshing(false));
+                setRefreshing(true);
+                void onReloadAll(false).finally(() => setRefreshing(false));
               }}
             >
-              <IconRefresh size={15} className={jobsRefreshing ? "is-spinning" : ""} />
-              刷新
+              <IconRefresh size={15} className={refreshing ? "is-spinning" : ""} />
             </Button>
           </>
         }
       />
 
-      <div key="jobs-stage" className="st-stage-body st-stage-in">
-        <TableCard fusedTop>
-          {bgJobs.length === 0 ? (
-            <EmptyState
-              icon={<IconActivity size={20} />}
-              title="当前没有后台进程"
-              desc="长耗时构建、测试或前台超过默认超时自动转入后台的任务会在此实时计时并持久化至 SQLite 历史库，点击进程行即可查看完整高亮命令与输出流。"
-            />
-          ) : visibleGlobalStageJobs.length === 0 ? (
-            <div className="st-table-foot-hint">
-              <span>没有匹配当前筛选条件的后台进程</span>
-              <button
-                type="button"
-                className="st-cell-link"
+      {bgJobs.length === 0 ? (
+        <Card noPad>
+          <EmptyState icon={<IconActivity size={20} />} title="暂无后台进程" />
+        </Card>
+      ) : sortedJobs.length === 0 ? (
+        <Card noPad>
+          <EmptyState
+            icon={<IconActivity size={20} />}
+            title="无匹配进程"
+            action={
+              <Button
+                size="sm"
+                variant="tonal"
                 onClick={() => {
-                  setJobsStatusFilter("all");
-                  setJobsSearchQuery("");
+                  setFilter("all");
+                  setSearch("");
                 }}
               >
-                清除筛选条件
-              </button>
-            </div>
-          ) : (
-            <div className="jobs-table-list">
-              {visibleGlobalStageJobs.map((job) => {
-                const isOpen = !!expandedJobs[job.jobId];
-                const stream = jobStreams[job.jobId];
-                const fullCommand =
-                  stream?.command || job.command || job.commandSummary || "(后台任务)";
-                const effStatus = stream?.status === "exited" ? "exited" : job.status;
-                const isRunning = effStatus === "running";
-                const effExitCode =
-                  stream?.exitCode !== undefined ? stream.exitCode : job.exitCode;
-                const effReason =
-                  stream?.terminatedReason !== undefined
-                    ? stream.terminatedReason
-                    : job.terminatedReason;
-                const isKilled = effReason === "killed";
-                const isRestarted = effReason === "server_restarted";
-                const isErr =
-                  !isRunning &&
-                  (isKilled ||
-                    isRestarted ||
-                    (effExitCode !== null &&
-                      effExitCode !== undefined &&
-                      effExitCode !== 0) ||
-                    Boolean(effReason && effExitCode === null));
-                const liveMs = computeJobLiveElapsed(job, nowTick, jobsFetchedAt);
-                const timerLabel = formatLiveElapsed(liveMs, isRunning);
-                const subMatch = job.sessionId
-                  ? subagentLookup.get(job.sessionId) ??
-                    subagentLookup.get(shortSid(job.sessionId))
-                  : undefined;
-                const subDisplay = subMatch
-                  ? resolveSubagentDisplayInfo(subMatch.sa, bgJobs, toolCalls)
-                  : null;
-                const nodeLabel =
-                  job.nodeId === "local" ? "local" : job.nodeLabel || job.nodeId;
-                const totalBytes = stream
-                  ? Math.max(stream.totalBytes, job.totalBytes)
-                  : job.totalBytes;
-                const killing = Boolean(killingJobs[job.jobId]);
-                const subFacts = [
-                  job.pid ? `PID ${job.pid}` : null,
-                  job.targetLabel || (job.cwd ? formatPath(job.cwd) : null),
-                  job.startedAtMs ? `${formatHHMMSS(job.startedAtMs)} 启动` : null,
-                  totalBytes > 0 ? `输出 ${formatByteSize(totalBytes)}` : null,
-                  job.fromHistory ? "历史归档" : null,
-                ].filter(Boolean);
-
-                return (
-                  <div
-                    key={`${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
-                    className={[
-                      "jobs-row-item",
-                      isRunning ? "is-running" : "",
-                      isErr ? "is-error" : "",
-                      isOpen ? "is-open is-expanded" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                  >
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      aria-expanded={isOpen}
-                      className="jobs-row-item__head"
-                      onClick={() => toggleJobExpand(job)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          toggleJobExpand(job);
-                        }
-                      }}
-                    >
-                      <div className="jobs-card__main">
-                        <span
-                          className={`job-disclose-tri ${isOpen ? "is-open" : ""}`}
-                          aria-hidden="true"
-                        >
-                          ▸
-                        </span>
-                        <span
-                          className={`oauth-state-dot ${
-                            isRunning
-                              ? "is-in_use"
-                              : isKilled || isRestarted
-                                ? "is-never_used"
-                                : isErr
-                                  ? "is-failed"
-                                  : "is-done"
-                          }`}
-                        />
-                        <div className="jobs-card__info">
-                          <div className="jobs-card__title-line">
-                            <CodeTag>{job.jobId}</CodeTag>
-                            <ShellCode
-                              code={fullCommand}
-                              inline
-                              className="jobs-card__cmd"
-                            />
-                            <CodeTag>{nodeLabel}</CodeTag>
-                            {job.origin === "promoted_bash" && <Badge>超时转后台</Badge>}
-                            {subMatch && subDisplay && (
-                              <Badge tone="brand">
-                                子代理 #{subMatch.sa.index} · {subDisplay.roleLabel}
-                              </Badge>
-                            )}
-                          </div>
-                          <div className="jobs-card__sub-line">{subFacts.join(" · ")}</div>
-                        </div>
-                      </div>
-
-                      <div className="jobs-card__aside">
-                        {!isRunning && (
-                          <Badge
-                            tone={
-                              isKilled || isRestarted
-                                ? "warning"
-                                : isErr
-                                  ? "danger"
-                                  : "neutral"
-                            }
-                          >
-                            {isKilled || isRestarted
-                              ? formatTerminatedReason(effReason)
-                              : isErr &&
-                                  effExitCode !== null &&
-                                  effExitCode !== undefined
-                                ? `退出码 ${effExitCode}`
-                                : isErr
-                                  ? formatTerminatedReason(effReason)
-                                  : "已完成"}
-                          </Badge>
-                        )}
-
-                        <span className={`jobs-card__timer ${isRunning ? "is-running" : ""}`}>
-                          {timerLabel}
-                        </span>
-
-                        {isRunning && (
-                          <Button
-                            size="xs"
-                            variant="danger"
-                            disabled={killing}
-                            title="终止该后台进程及其派生子进程树"
-                            onClick={(e) => {
-                              void handleKillJob(job, e);
-                            }}
-                          >
-                            <IconStop size={12} />
-                            {killing ? "终止中…" : "终止"}
-                          </Button>
-                        )}
-
-                        <span className="job-fold-zone">
-                          <span className="job-fold-sep" aria-hidden="true" />
-                          <button
-                            type="button"
-                            className={`job-fold-btn ${isOpen ? "is-open" : ""}`}
-                            aria-expanded={isOpen}
-                            title={isOpen ? "收起任务详情" : "展开查看完整命令与输出流"}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleJobExpand(job);
-                            }}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                            }}
-                          >
-                            <span>{isOpen ? "收起" : "展开"}</span>
-                            <span className="job-fold-btn__caret" aria-hidden="true">
-                              {isOpen ? "▴" : "▾"}
-                            </span>
-                          </button>
-                        </span>
-                      </div>
-                    </div>
-
-                    <Collapse open={isOpen}>
-                      <div className="st-flush-band">
-                        <div className="st-flush-block">
-                          <ShellCode
-                            frameless
-                            code={fullCommand}
-                            label="完整命令"
-                            meta={
-                              job.cwd ? (
-                                <span className="nx-muted nx-mono">
-                                  cwd={formatPath(job.cwd)}
-                                </span>
-                              ) : undefined
-                            }
-                            copyable
-                            maxHeight={200}
-                            onCopy={(txt) => {
-                              void navigator.clipboard.writeText(txt).then(
-                                () => toast("已复制完整命令", "success"),
-                                () => toast("复制失败", "error")
-                              );
-                            }}
-                          />
-                        </div>
-
-                        <div className="st-flush-block">
-                          <div className="st-flush-head">
-                            <div className="st-flush-head__left">
-                              <span className="st-flush-title">标准输出</span>
-                              {totalBytes > 0 && (
-                                <span className="nx-muted nx-mono">
-                                  {formatByteSize(totalBytes)}
-                                </span>
-                              )}
-                              {stream?.spillCapped && (
-                                <Badge tone="warning">已达 10 MB 落盘上限</Badge>
-                              )}
-                            </div>
-
-                            <div className="st-flush-head__acts">
-                              {stream && !stream.followBottom && (
-                                <Button
-                                  size="xs"
-                                  variant="tonal"
-                                  onClick={() => setJobFollowBottom(job.jobId, true, true)}
-                                >
-                                  <IconChevronDown size={13} />
-                                  贴底跟随
-                                </Button>
-                              )}
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                disabled={Boolean(stream?.loading)}
-                                onClick={() => {
-                                  void pullJobOutput(job.jobId, stream?.nextOffset ?? 0);
-                                }}
-                              >
-                                <IconRefresh
-                                  size={13}
-                                  className={stream?.loading ? "is-spinning" : ""}
-                                />
-                                刷新
-                              </Button>
-                              {stream?.text && (
-                                <CopyButton size="xs" text={stripAnsi(stream.text)} label="复制输出" />
-                              )}
-                            </div>
-                          </div>
-
-                          <pre
-                            ref={(el) => {
-                              jobPreRefs.current[job.jobId] = el;
-                            }}
-                            className="st-flush-pre"
-                            style={{ maxHeight: 340 }}
-                            onScroll={(e) => {
-                              const el = e.currentTarget;
-                              const atBottom =
-                                el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-                              setJobFollowBottom(job.jobId, atBottom);
-                            }}
-                          >
-                            {stream?.text ? (
-                              <AnsiText text={stream.text} />
-                            ) : stream?.loading ? (
-                              "正在拉取实时输出…"
-                            ) : isRunning ? (
-                              "进程正在后台运行，暂未产生标准输出…"
-                            ) : (
-                              "该进程未产生文本输出"
-                            )}
-                          </pre>
-                        </div>
-                      </div>
-                    </Collapse>
+                清除筛选
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
+        <div className="jb-split">
+          <aside
+            className="jb-rail"
+            role="listbox"
+            aria-label="后台进程列表"
+            onKeyDown={handleListKeyDown}
+          >
+            {runningList.length > 0 && (
+              <div className="jb-group">
+                {showGroupLabels && (
+                  <div className="jb-group__label">
+                    <span>运行中</span>
+                    <span>{runningList.length}</span>
                   </div>
-                );
-              })}
-            </div>
+                )}
+                {runningList.map(renderJobRow)}
+              </div>
+            )}
+
+            {exitedList.length > 0 && (
+              <div className="jb-group">
+                {showGroupLabels && (
+                  <div className="jb-group__label">
+                    <span>已结束</span>
+                    <span>{exitedList.length}</span>
+                  </div>
+                )}
+                {exitedList.map(renderJobRow)}
+              </div>
+            )}
+          </aside>
+
+          {selectedJob && selectedMeta && (
+            <section className="jb-stage" aria-label="进程输出详情">
+              <div className="jb-stage__head">
+                <div className="jb-stage__identity">
+                  <div className="jb-stage__title-row">
+                    <span className={`jb-dot is-${selectedMeta.stateTone}`} aria-hidden="true" />
+                    <span className="jb-stage__id">{selectedJob.jobId}</span>
+                    <span className={`jb-stage__status is-${selectedMeta.stateTone}`}>
+                      {selectedMeta.stateText} · {selectedTimer}
+                    </span>
+                    {selectedJob.origin === "promoted_bash" && (
+                      <Badge>超时转后台</Badge>
+                    )}
+                    {selectedSubMatch && selectedSubDisplay && (
+                      <Badge tone="brand">
+                        #{selectedSubMatch.sa.index} {selectedSubDisplay.roleLabel}
+                      </Badge>
+                    )}
+                  </div>
+                  {selectedFacts.length > 0 && (
+                    <div className="jb-stage__facts" title={selectedFacts.join(" · ")}>
+                      {selectedFacts.join(" · ")}
+                    </div>
+                  )}
+                </div>
+
+                <div className="jb-stage__actions">
+                  {selectedMeta.isRunning && (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={Boolean(killingJobs[selectedJob.jobId])}
+                      onClick={() => void handleKillJob(selectedJob)}
+                    >
+                      <IconStop size={13} />
+                      {killingJobs[selectedJob.jobId] ? "终止中…" : "终止"}
+                    </Button>
+                  )}
+                  {selectedStream?.text && (
+                    <CopyButton
+                      size="sm"
+                      variant="ghost"
+                      text={stripAnsi(selectedStream.text)}
+                      label="复制"
+                    />
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title="拉取最新输出"
+                    aria-label="拉取最新输出"
+                    disabled={Boolean(selectedStream?.loading)}
+                    onClick={pullSelectedLatest}
+                  >
+                    <IconRefresh
+                      size={14}
+                      className={selectedStream?.loading ? "is-spinning" : ""}
+                    />
+                  </Button>
+                </div>
+              </div>
+
+              <div className={`jb-cmd-strip ${cmdExpanded ? "is-expanded" : ""}`.trim()}>
+                <button
+                  type="button"
+                  className="jb-cmd-strip__toggle"
+                  aria-expanded={cmdExpanded}
+                  onClick={() => setCmdExpanded((v) => !v)}
+                >
+                  <span className="jb-cmd-strip__prompt" aria-hidden="true">$</span>
+                  <code className="jb-cmd-strip__code">{selectedMeta.fullCommand}</code>
+                </button>
+                <CopyButton
+                  size="xs"
+                  variant="ghost"
+                  text={selectedMeta.fullCommand}
+                  label="复制命令"
+                  copiedLabel="已复制"
+                />
+              </div>
+
+              <JobConsoleStream
+                jobId={selectedJob.jobId}
+                text={selectedStream?.text ?? ""}
+                loading={Boolean(selectedStream?.loading)}
+                isRunning={selectedMeta.isRunning}
+                spillCapped={Boolean(selectedStream?.spillCapped)}
+                onUserInteractionRef={consoleInteractingRef}
+                onPullLatest={pullSelectedLatest}
+              />
+            </section>
           )}
-        </TableCard>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

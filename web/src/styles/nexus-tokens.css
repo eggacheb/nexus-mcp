@@ -1,11 +1,11 @@
 /* ============================================================================
- * Nexus MCP — Nexus UI Design System
- * 1. Shell vs. Content material separation: translucent glass sidebar over subtle
- *    dual-circle ambient aurora vs. 100% solid white / midnight-navy data cards
- * 2. Deep navy-ink typography (Inter + HarmonyOS Sans SC) & 5-tier scale
- * 3. Universal Nexus UI page blocks (.st-page-head, .st-table-card, .st-stat-strip,
- *    .st-kv-list, .st-setting-row, .st-code-tag, .st-code-block)
- * 4. Unified 36px / 32px / 28px controls, sliding 40px/36px Segmented, crisp 1px focus
+ * Nexus MCP — Auri Minimalist Monochrome Design System (aligned with sso/mobile)
+ * 1. Pure white (#FFFFFF) / obsidian (#0B0B0D) canvas + borderless shadowless
+ *    matte islands (#F8F8F8 / #141518) with generous 22px / 26px radii
+ * 2. Editorial typography (Inter Variable + LXGW Neo XiHei + JetBrains Mono),
+ *    calm 400/500 weights, warm obsidian ink (#17151A) & alpha-derived grays
+ * 3. Delicate cyan (#0891B2 / #22D3EE) strictly for interactive text, fine
+ *    focus hairlines, copy confirmations, and tiny live status dots
  * ============================================================================ */
 
 @font-face {
@@ -21,32 +21,47 @@
 
 :root {
   --fs-title: 17px;
-  --fs-heading: 15.5px;
-  --fs-nav: 14px;
+  --fs-heading: 15px;
+  --fs-nav: 13.5px;
   --fs-body: 14px;
-  --fs-caption: 13px;
+  --fs-caption: 12.5px;
 
-  --font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  --font-sans: "Inter Variable", "Inter", "LXGW Neo XiHei", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Fira Code", Consolas, "LXGW Neo XiHei", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Nexus UI unified motion tokens */
-  --nx-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Auri-inspired spring & glide motion tokens */
+  --nx-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --nx-ease-soft: cubic-bezier(0.32, 0.72, 0, 1);
   --nx-ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --nx-fast: 160ms;
-  --nx-base: 220ms;
+  --nx-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --nx-fast: 150ms;
+  --nx-base: 200ms;
   --nx-exit: 140ms;
   --nx-ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
-  --nx-thumb-dur: 380ms;
-  --nx-tab-color-dur: 260ms;
-  --nx-stage-dur: 320ms;
+  --nx-thumb-dur: 340ms;
+  --nx-tab-color-dur: 180ms;
+  --nx-stage-dur: 280ms;
 
-  --nx-radius-sm: 8px;
-  --nx-radius-md: 10px;
-  --nx-radius-lg: 16px;
-  --nx-radius-xl: 20px;
+  --nx-radius-sm: 12px;
+  --nx-radius-md: 16px;
+  --nx-radius-lg: 22px;
+  --nx-radius-xl: 26px;
   --nx-radius-pill: 999px;
-  --nx-rail-width: 260px;
+  --nx-rail-width: 256px;
+  --nx-stage-max-w: 1060px;
+  --nx-stage-wide-max-w: 1180px;
+  --nx-stage-max-h: 920px;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    /* Exact damped harmonic spring (w0=20, zeta=0.84, ~0.77% organic settle) */
+    --nx-ease-spring: linear(
+      0, 0.038, 0.1285, 0.2443, 0.3673, 0.486, 0.5938, 0.6874, 0.7659, 0.8297,
+      0.8802, 0.9191, 0.9483, 0.9696, 0.9846, 0.9947, 1.0012, 1.005, 1.007,
+      1.0077, 1.0076, 1.007, 1.0061, 1.0052, 1
+    );
+  }
 }
 
 html, body, #root {
@@ -64,6 +79,7 @@ body {
   line-height: 1.5;
   color: var(--nx-text);
   background: var(--nx-bg);
+  font-feature-settings: "cv11", "ss01";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -82,7 +98,7 @@ button, input, textarea, select {
 }
 
 :where(button, [role="button"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], a, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--nx-accent);
+  outline: 2px solid var(--nx-cyan);
   outline-offset: 2px;
 }
 
@@ -145,18 +161,21 @@ button, input, textarea, select {
 
 /* Applied ONLY to content stage below PageHead so PageHead never jumps */
 @keyframes nx-tab-in-forward {
-  from { opacity: 0; transform: translate3d(10px, 0, 0); }
-  to { opacity: 1; transform: none; }
+  0% { opacity: 0; transform: translate3d(24px, 0, 0); }
+  55% { opacity: 1; }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 @keyframes nx-tab-in-backward {
-  from { opacity: 0; transform: translate3d(-10px, 0, 0); }
-  to { opacity: 1; transform: none; }
+  0% { opacity: 0; transform: translate3d(-24px, 0, 0); }
+  55% { opacity: 1; }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 @keyframes nx-tab-in-initial {
-  from { opacity: 0; transform: translate3d(0, 5px, 0); }
-  to { opacity: 1; transform: none; }
+  0% { opacity: 0; transform: translate3d(0, 6px, 0); }
+  55% { opacity: 1; }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 .nx-tab-stage {
@@ -171,6 +190,47 @@ button, input, textarea, select {
   animation-name: nx-tab-in-backward;
 }
 
+.nx-tab-viewport {
+  position: relative;
+  width: 100%;
+  overflow-x: clip;
+  overflow-y: visible;
+}
+
+.nx-tab-track {
+  position: relative;
+  width: 100%;
+}
+
+.nx-tab-viewport.is-sliding .nx-tab-track {
+  will-change: transform;
+}
+
+.nx-keepalive-panel {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  contain: layout style;
+}
+
+.nx-keepalive-panel.is-exiting-left,
+.nx-keepalive-panel.is-exiting-right {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.nx-keepalive-panel.is-exiting-left {
+  transform: translate3d(calc(-100% - var(--nx-slide-gap, 24px)), 0, 0);
+}
+
+.nx-keepalive-panel.is-exiting-right {
+  transform: translate3d(calc(100% + var(--nx-slide-gap, 24px)), 0, 0);
+}
+
 .win-view-in,
 .st-stage-in {
   animation: nx-tab-in-initial 280ms var(--nx-ease-glide) both;
@@ -182,7 +242,7 @@ button, input, textarea, select {
 }
 
 .nx-fade-in {
-  animation: nx-fade-in 240ms var(--nx-ease-glide) both;
+  animation: nx-fade-in 150ms var(--nx-ease-glide) both;
 }
 
 /* Zero-measurement smooth Grid 0fr <-> 1fr collapsible container */
@@ -205,7 +265,7 @@ button, input, textarea, select {
   min-height: 0;
 }
 
-/* ---------------- Ambient Aurora Desktop Shell Frame ---------------- */
+/* ---------------- Clean Matte Canvas (Zero Colored Aurora Fog) ---------------- */
 .app-canvas {
   position: relative;
   isolation: isolate;
@@ -214,31 +274,6 @@ button, input, textarea, select {
   display: flex;
   overflow: hidden;
   background: var(--nx-bg);
-}
-
-.app-canvas::before,
-.app-canvas::after {
-  content: "";
-  position: fixed;
-  width: 68vw;
-  height: 68vw;
-  min-width: 680px;
-  min-height: 680px;
-  border-radius: 50%;
-  z-index: 0;
-  pointer-events: none;
-}
-
-.app-canvas::before {
-  top: -28vw;
-  left: -16vw;
-  background: radial-gradient(circle, var(--nx-aurora1) 0%, transparent 62%);
-}
-
-.app-canvas::after {
-  right: -20vw;
-  bottom: -32vw;
-  background: radial-gradient(circle, var(--nx-aurora2) 0%, transparent 62%);
 }
 
 
@@ -299,7 +334,7 @@ button, input, textarea, select {
 }
 
 .nx-strong {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--nx-text);
   font-size: var(--fs-body);
 }

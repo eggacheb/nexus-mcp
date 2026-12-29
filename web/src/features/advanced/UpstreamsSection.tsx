@@ -1,10 +1,11 @@
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { apiPost, type UpstreamItem, type UpstreamsSnapshot } from "../../lib/api";
-import { IconPlus, IconRefresh, IconTrash } from "../../components/Icons";
+import { IconPlug, IconPlus, IconRefresh, IconTrash } from "../../components/Icons";
 import {
-  Badge,
   Button,
   CodeTag,
+  EmptyState,
   Modal,
   StatusIndicator,
   Switch,
@@ -63,11 +64,19 @@ function resolveUpstreamStateBadge(u: UpstreamItem): {
 }
 
 export function UpstreamsSection({
+  active = true,
+  loaded = true,
   upstreams,
   setUpstreams,
+  headMetaSlot,
+  headActionsSlot,
 }: {
+  active?: boolean;
+  loaded?: boolean;
   upstreams: UpstreamItem[];
   setUpstreams: (items: UpstreamItem[]) => void;
+  headMetaSlot?: HTMLElement | null;
+  headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
   const [refreshingUpstreams, setRefreshingUpstreams] = useState(false);
@@ -244,64 +253,92 @@ export function UpstreamsSection({
     }
   };
 
+  const useExternalHead = headMetaSlot !== undefined || headActionsSlot !== undefined;
+
+  const headMetaContent =
+    upstreams.length > 0 ? <span className="nx-muted">{upstreams.length}</span> : null;
+
+  const headActionsContent = (
+    <>
+      {upstreams.length > 0 && (
+        <Button
+          size={useExternalHead ? "md" : "xs"}
+          variant="ghost"
+          title="刷新上游"
+          aria-label="刷新上游"
+          disabled={refreshingUpstreams}
+          onClick={async () => {
+            setRefreshingUpstreams(true);
+            try {
+              const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/refresh", {});
+              setUpstreams(res.upstreams ?? res.servers ?? []);
+              toast("已刷新全部上游", "success");
+            } catch (err) {
+              toast((err as Error).message, "error");
+            } finally {
+              setRefreshingUpstreams(false);
+            }
+          }}
+        >
+          <IconRefresh size={useExternalHead ? 15 : 13} className={refreshingUpstreams ? "is-spinning" : ""} />
+        </Button>
+      )}
+      <Button
+        size={useExternalHead ? "md" : "xs"}
+        variant="primary"
+        onClick={() => setUpModal(true)}
+      >
+        <IconPlus size={useExternalHead ? 16 : 14} />
+        添加上游
+      </Button>
+    </>
+  );
+
   return (
     <>
+      {useExternalHead &&
+        active &&
+        headMetaSlot &&
+        headMetaContent &&
+        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
+      {useExternalHead &&
+        active &&
+        headActionsSlot &&
+        createPortal(
+          <div className="nx-row nx-fade-in">{headActionsContent}</div>,
+          headActionsSlot
+        )}
+
       <TableCard
         barLeft={
-          <>
-            <strong>上游 MCP 聚合</strong>
-            <span className="nx-muted">
-              {upstreams.length > 0
-                ? `已配置 ${upstreams.length} 个外部上游`
-                : "未配置外部上游，可将其他 MCP 服务聚合至本主控统一暴露"}
-            </span>
-          </>
+          !useExternalHead ? (
+            <>
+              <strong>上游 MCP</strong>
+              {upstreams.length > 0 && (
+                <span className="nx-muted">{upstreams.length}</span>
+              )}
+            </>
+          ) : undefined
         }
-        barRight={
-          <>
-            {upstreams.length > 0 && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={refreshingUpstreams}
-                onClick={async () => {
-                  setRefreshingUpstreams(true);
-                  try {
-                    const res = await apiPost<UpstreamsSnapshot>("/api/upstreams/refresh", {});
-                    setUpstreams(res.upstreams ?? res.servers ?? []);
-                    toast("已刷新全部上游", "success");
-                  } catch (err) {
-                    toast((err as Error).message, "error");
-                  } finally {
-                    setRefreshingUpstreams(false);
-                  }
-                }}
-              >
-                <IconRefresh size={13} className={refreshingUpstreams ? "is-spinning" : ""} />
-                刷新
-              </Button>
-            )}
-            <Button
-              size="xs"
-              variant={upstreams.length > 0 ? "primary" : "standard"}
-              onClick={() => setUpModal(true)}
-            >
-              <IconPlus size={14} />
-              添加上游
-            </Button>
-          </>
-        }
+        barRight={!useExternalHead ? headActionsContent : undefined}
       >
-        {upstreams.length > 0 && (
+        {upstreams.length === 0 ? (
+          useExternalHead ? (
+            <EmptyState
+              icon={<IconPlug size={20} />}
+              title={loaded ? "暂无上游 MCP" : "正在加载…"}
+            />
+          ) : null
+        ) : (
           <div className="st-table-wrap">
             <table className="st-table">
               <thead>
                 <tr>
-                  <th>上游 ID</th>
-                  <th>连接状态</th>
-                  <th>工具数</th>
-                  <th>端点 URL</th>
-                  <th className="is-right">操作</th>
+                  <th>ID</th>
+                  <th>状态</th>
+                  <th>工具</th>
+                  <th>URL</th>
+                  <th className="is-right" aria-label="操作" />
                 </tr>
               </thead>
               <tbody>
@@ -316,7 +353,9 @@ export function UpstreamsSection({
                         <StatusIndicator tone={stateMeta.tone} label={stateMeta.label} />
                       </td>
                       <td>
-                        <Badge>{u.toolCount ?? 0} 个</Badge>
+                        <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                          {u.toolCount ?? 0}
+                        </span>
                       </td>
                       <td>
                         <CodeTag title={u.url}>{u.url}</CodeTag>
@@ -359,8 +398,8 @@ export function UpstreamsSection({
 
       <Modal
         open={upModal}
-        width={480}
-        title="添加上游 MCP 服务器"
+        width={440}
+        title="添加上游"
         onClose={() => setUpModal(false)}
         footer={
           <>
@@ -379,6 +418,7 @@ export function UpstreamsSection({
         }
       >
         <form
+          className="nx-stack"
           onSubmit={(e) => {
             e.preventDefault();
             void handleCreateUpstream();
@@ -386,7 +426,7 @@ export function UpstreamsSection({
         >
           <div className="nx-field">
             <label className="nx-field-label" htmlFor="up-id-input">
-              上游 ID
+              ID
             </label>
             <TextInput
               id="up-id-input"
@@ -400,7 +440,7 @@ export function UpstreamsSection({
           </div>
           <div className="nx-field">
             <label className="nx-field-label" htmlFor="up-url-input">
-              端点 URL
+              URL
             </label>
             <TextInput
               id="up-url-input"
@@ -412,9 +452,15 @@ export function UpstreamsSection({
             />
           </div>
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-prefix-input">
-              工具名前缀（留空默认使用上游 ID）
-            </label>
+            <div className="nx-row-between">
+              <label className="nx-field-label" htmlFor="up-prefix-input">
+                工具前缀
+              </label>
+              <div className="nx-row" style={{ gap: 6 }}>
+                <span className="nx-muted" style={{ fontSize: 12 }}>免前缀</span>
+                <Switch checked={upNoPrefix} onChange={setUpNoPrefix} label="免前缀" />
+              </div>
+            </div>
             <TextInput
               id="up-prefix-input"
               size="sm"
@@ -422,18 +468,8 @@ export function UpstreamsSection({
               disabled={upNoPrefix}
               value={upNoPrefix ? "" : upPrefix}
               onChange={setUpPrefix}
-              placeholder={upNoPrefix ? "已启用显式免前缀（不加前缀）" : "留空则默认使用上游 ID"}
+              placeholder={upNoPrefix ? "原始工具名" : "默认同 ID"}
             />
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
-              <Switch
-                checked={upNoPrefix}
-                onChange={setUpNoPrefix}
-                label="显式免前缀"
-              />
-              <span className="nx-muted" style={{ fontSize: 12 }}>
-                显式免前缀（直接暴露上游原始工具名，仍自动避让内置工具）
-              </span>
-            </div>
           </div>
           <button type="submit" hidden aria-hidden="true" />
         </form>
@@ -441,8 +477,8 @@ export function UpstreamsSection({
 
       <Modal
         open={Boolean(editTarget)}
-        width={540}
-        title={editTarget ? `编辑上游 MCP · ${editTarget.id}` : "编辑上游 MCP"}
+        width={500}
+        title={editTarget ? `编辑上游 · ${editTarget.id}` : "编辑上游"}
         onClose={() => setEditTarget(null)}
         footer={
           <>
@@ -461,6 +497,7 @@ export function UpstreamsSection({
         }
       >
         <form
+          className="nx-stack"
           onSubmit={(e) => {
             e.preventDefault();
             void handleSaveEdit();
@@ -468,7 +505,7 @@ export function UpstreamsSection({
         >
           <div className="nx-field">
             <label className="nx-field-label" htmlFor="up-edit-url">
-              端点 URL（未修改时保留原配置）
+              URL
             </label>
             <TextInput
               id="up-edit-url"
@@ -480,181 +517,176 @@ export function UpstreamsSection({
             />
           </div>
 
-          <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-edit-prefix">
-              工具名前缀（留空恢复默认使用上游 ID）
-            </label>
-            <TextInput
-              id="up-edit-prefix"
-              size="sm"
-              mono
-              disabled={editNoPrefix}
-              value={editNoPrefix ? "" : editPrefix}
-              onChange={setEditPrefix}
-              placeholder={editNoPrefix ? "已启用显式免前缀（不加前缀）" : "留空则默认使用上游 ID"}
-            />
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
-              <Switch
-                checked={editNoPrefix}
-                onChange={setEditNoPrefix}
-                label="显式免前缀"
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 140px", gap: 10 }}>
+            <div className="nx-field">
+              <div className="nx-row-between">
+                <label className="nx-field-label" htmlFor="up-edit-prefix">
+                  工具前缀
+                </label>
+                <div className="nx-row" style={{ gap: 6 }}>
+                  <span className="nx-muted" style={{ fontSize: 12 }}>免前缀</span>
+                  <Switch checked={editNoPrefix} onChange={setEditNoPrefix} label="免前缀" />
+                </div>
+              </div>
+              <TextInput
+                id="up-edit-prefix"
+                size="sm"
+                mono
+                disabled={editNoPrefix}
+                value={editNoPrefix ? "" : editPrefix}
+                onChange={setEditPrefix}
+                placeholder={editNoPrefix ? "原始工具名" : "默认同 ID"}
               />
-              <span className="nx-muted" style={{ fontSize: 12 }}>
-                显式免前缀（直接暴露上游原始工具名，仍自动避让内置工具）
-              </span>
+            </div>
+
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="up-edit-timeout">
+                超时 (ms)
+              </label>
+              <TextInput
+                id="up-edit-timeout"
+                size="sm"
+                mono
+                value={editTimeoutMs}
+                onChange={setEditTimeoutMs}
+                placeholder="30000"
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="up-edit-allow">
+                工具白名单
+              </label>
+              <TextInput
+                id="up-edit-allow"
+                size="sm"
+                mono
+                value={editAllow}
+                onChange={setEditAllow}
+                placeholder="search_*, get_*"
+              />
+            </div>
+
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="up-edit-deny">
+                工具黑名单
+              </label>
+              <TextInput
+                id="up-edit-deny"
+                size="sm"
+                mono
+                value={editDeny}
+                onChange={setEditDeny}
+                placeholder="delete_*, force_*"
+              />
             </div>
           </div>
 
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-edit-timeout">
-              调用超时（毫秒，不小于 500，留空使用默认值）
-            </label>
-            <TextInput
-              id="up-edit-timeout"
-              size="sm"
-              mono
-              value={editTimeoutMs}
-              onChange={setEditTimeoutMs}
-              placeholder="例如 30000"
-            />
-          </div>
-
-          <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-edit-allow">
-              工具白名单 allow（逗号分隔，支持通配符，留空不限制）
-            </label>
-            <TextInput
-              id="up-edit-allow"
-              size="sm"
-              mono
-              value={editAllow}
-              onChange={setEditAllow}
-              placeholder="例如 search_*, get_issue"
-            />
-          </div>
-
-          <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-edit-deny">
-              工具黑名单 deny（逗号分隔，支持通配符，留空不屏蔽）
-            </label>
-            <TextInput
-              id="up-edit-deny"
-              size="sm"
-              mono
-              value={editDeny}
-              onChange={setEditDeny}
-              placeholder="例如 delete_*, force_*"
-            />
-          </div>
-
-          <div className="nx-field">
             <label className="nx-field-label" htmlFor="up-edit-desc">
-              描述提示 descriptionHint（可选，附加到该上游工具说明）
+              描述提示
             </label>
             <TextInput
               id="up-edit-desc"
               size="sm"
               value={editDescriptionHint}
               onChange={setEditDescriptionHint}
-              placeholder="例如 GitHub 生产仓库只读查询"
+              placeholder="可选"
             />
           </div>
 
           <div className="nx-field">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-              <label className="nx-field-label" style={{ marginBottom: 0 }}>
-                自定义请求头 headers（仅显示键名，不回显密文；留空保留原值）
-              </label>
+            <div className="nx-row-between">
+              <label className="nx-field-label">请求头</label>
               <Button
                 size="xs"
                 variant="ghost"
                 onClick={() => setEditNewHeaders((prev) => [...prev, { key: "", value: "" }])}
               >
                 <IconPlus size={12} />
-                添加请求头
+                添加
               </Button>
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {editExistingHeaders.map((h, idx) => (
-                <div
-                  key={h.key}
-                  style={{ display: "flex", alignItems: "center", gap: 8, opacity: h.deleted ? 0.55 : 1 }}
-                >
-                  <CodeTag>{h.key}</CodeTag>
-                  <div style={{ flex: 1 }}>
-                    <TextInput
-                      size="sm"
-                      mono
-                      disabled={h.deleted}
-                      value={h.value}
-                      onChange={(val) =>
+            {(editExistingHeaders.length > 0 || editNewHeaders.length > 0) && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {editExistingHeaders.map((h, idx) => (
+                  <div
+                    key={h.key}
+                    style={{ display: "flex", alignItems: "center", gap: 8, opacity: h.deleted ? 0.55 : 1 }}
+                  >
+                    <CodeTag>{h.key}</CodeTag>
+                    <div style={{ flex: 1 }}>
+                      <TextInput
+                        size="sm"
+                        mono
+                        disabled={h.deleted}
+                        value={h.value}
+                        onChange={(val) =>
+                          setEditExistingHeaders((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                          )
+                        }
+                        placeholder={h.deleted ? "将删除" : "留空不变"}
+                      />
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className={h.deleted ? "" : "nx-btn--hover-danger"}
+                      onClick={() =>
                         setEditExistingHeaders((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                          prev.map((item, i) => (i === idx ? { ...item, deleted: !item.deleted } : item))
                         )
                       }
-                      placeholder={h.deleted ? "保存后将删除此请求头" : "留空保留原值，输入新值覆盖"}
-                    />
+                    >
+                      {h.deleted ? "撤销" : "删除"}
+                    </Button>
                   </div>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className={h.deleted ? "" : "nx-btn--hover-danger"}
-                    onClick={() =>
-                      setEditExistingHeaders((prev) =>
-                        prev.map((item, i) => (i === idx ? { ...item, deleted: !item.deleted } : item))
-                      )
-                    }
-                  >
-                    {h.deleted ? "撤销删除" : "删除"}
-                  </Button>
-                </div>
-              ))}
-              {editNewHeaders.map((h, idx) => (
-                <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <div style={{ width: 150 }}>
-                    <TextInput
-                      size="sm"
-                      mono
-                      value={h.key}
-                      onChange={(val) =>
-                        setEditNewHeaders((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, key: val } : item))
-                        )
+                ))}
+                {editNewHeaders.map((h, idx) => (
+                  <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ width: 140 }}>
+                      <TextInput
+                        size="sm"
+                        mono
+                        value={h.key}
+                        onChange={(val) =>
+                          setEditNewHeaders((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, key: val } : item))
+                          )
+                        }
+                        placeholder="Key"
+                      />
+                    </div>
+                    <div style={{ flex: 1 }}>
+                      <TextInput
+                        size="sm"
+                        mono
+                        value={h.value}
+                        onChange={(val) =>
+                          setEditNewHeaders((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                          )
+                        }
+                        placeholder="Value"
+                      />
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="nx-btn--hover-danger"
+                      onClick={() =>
+                        setEditNewHeaders((prev) => prev.filter((_, i) => i !== idx))
                       }
-                      placeholder="Header 键名"
-                    />
+                    >
+                      移除
+                    </Button>
                   </div>
-                  <div style={{ flex: 1 }}>
-                    <TextInput
-                      size="sm"
-                      mono
-                      value={h.value}
-                      onChange={(val) =>
-                        setEditNewHeaders((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
-                        )
-                      }
-                      placeholder="Header 值"
-                    />
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="nx-btn--hover-danger"
-                    onClick={() =>
-                      setEditNewHeaders((prev) => prev.filter((_, i) => i !== idx))
-                    }
-                  >
-                    移除
-                  </Button>
-                </div>
-              ))}
-              {editExistingHeaders.length === 0 && editNewHeaders.length === 0 && (
-                <span className="nx-muted" style={{ fontSize: 12 }}>
-                  当前未配置自定义请求头
-                </span>
-              )}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <button type="submit" hidden aria-hidden="true" />

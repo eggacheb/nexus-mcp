@@ -16,6 +16,7 @@ import {
   Card,
   CardHead,
   ConfirmDialog,
+  InfoTip,
   Select,
   SettingRow,
   useToast,
@@ -32,13 +33,14 @@ export interface HistoryRetentionSectionProps {
   onChangePolicy?: (patch: Partial<HistoryGovernancePolicy>) => void;
   onPolicySaved?: (saved: HistoryGovernancePolicy) => void;
   onAfterHistoryMutate?: () => void;
+  onOpenHistory?: () => void;
 }
 
 const AUTO_ARCHIVE_OPTIONS = [
   { value: "0", label: "关闭" },
   { value: "6", label: "6 小时" },
   { value: "12", label: "12 小时" },
-  { value: "24", label: "24 小时（默认）" },
+  { value: "24", label: "24 小时" },
   { value: "72", label: "3 天" },
   { value: "168", label: "7 天" },
 ];
@@ -46,7 +48,7 @@ const AUTO_ARCHIVE_OPTIONS = [
 const LOG_RETENTION_OPTIONS = [
   { value: "1", label: "1 天" },
   { value: "3", label: "3 天" },
-  { value: "7", label: "7 天（默认）" },
+  { value: "7", label: "7 天" },
   { value: "14", label: "14 天" },
   { value: "30", label: "30 天" },
   { value: "90", label: "90 天" },
@@ -55,7 +57,7 @@ const LOG_RETENTION_OPTIONS = [
 const HISTORY_RETENTION_OPTIONS = [
   { value: "0", label: "永久保留" },
   { value: "3", label: "3 天" },
-  { value: "7", label: "7 天（默认）" },
+  { value: "7", label: "7 天" },
   { value: "14", label: "14 天" },
   { value: "30", label: "30 天" },
   { value: "90", label: "90 天" },
@@ -94,6 +96,7 @@ export function HistoryRetentionSection({
   onChangePolicy,
   onPolicySaved,
   onAfterHistoryMutate,
+  onOpenHistory,
 }: HistoryRetentionSectionProps) {
   const toast = useToast();
   const [stats, setStats] = useState<HistoryStatsData | null>(null);
@@ -220,16 +223,21 @@ export function HistoryRetentionSection({
   const totalDiskLogBytes =
     (diskLogs?.diskLogBytes ?? 0) + (diskLogs?.spillOutputBytes ?? 0);
   const summaryMeta = stats
-    ? `历史库 ${formatByteSize(stats.totalBytes ?? 0)} · 日志 ${formatByteSize(totalDiskLogBytes)} · ${stats.archivedSessionsCount ?? 0} 归档 / ${stats.sessionsCount ?? 0} 会话`
+    ? `${formatByteSize((stats.totalBytes ?? 0) + totalDiskLogBytes)} · ${stats.sessionsCount ?? 0} 会话`
     : undefined;
 
   return (
     <Card>
       <CardHead
-        title="存储与自动清理"
+        title="存储与清理"
         meta={summaryMeta}
         trailing={
           <div className="nx-row" style={{ gap: 6 }}>
+            {onOpenHistory && (
+              <Button size="xs" variant="tonal" onClick={onOpenHistory}>
+                查看归档
+              </Button>
+            )}
             <Button
               size="xs"
               variant="standard"
@@ -263,8 +271,25 @@ export function HistoryRetentionSection({
 
       <div className="st-setting-list">
         <SettingRow
-          title="空闲会话自动归档"
-          desc="超时未活动的未置顶会话自动移入归档，不删除历史记录"
+          title={
+            <>
+              <span>空闲自动归档</span>
+              <InfoTip
+                label="空闲自动归档"
+                summary="会话连续无新调用超过该时长后，自动从左侧工作区移入「历史归档」"
+                items={[
+                  {
+                    label: "自动保护",
+                    desc: "已置顶或仍有后台进程运行中的会话不会被自动归档",
+                  },
+                  {
+                    label: "关闭",
+                    desc: "永不自动归档，仅支持手动归档",
+                  },
+                ]}
+              />
+            </>
+          }
         >
           <Select
             size="sm"
@@ -275,10 +300,7 @@ export function HistoryRetentionSection({
           />
         </SettingRow>
 
-        <SettingRow
-          title="服务日志保留期"
-          desc="自动清理超期日志与输出缓存，超大 .log 自动截断保留尾部"
-        >
+        <SettingRow title="日志保留期">
           <Select
             size="sm"
             minWidth={168}
@@ -289,8 +311,15 @@ export function HistoryRetentionSection({
         </SettingRow>
 
         <SettingRow
-          title="历史记录保留期"
-          desc="自动清理超期会话与工具调用记录，置顶会话永久保留"
+          title={
+            <>
+              <span>历史保留期</span>
+              <InfoTip
+                label="历史保留期"
+                summary="已归档会话、工具调用记录与历史任务在本地数据库的最长保留天数，超期自动清理回收，置顶与活跃会话不受影响"
+              />
+            </>
+          }
         >
           <Select
             size="sm"

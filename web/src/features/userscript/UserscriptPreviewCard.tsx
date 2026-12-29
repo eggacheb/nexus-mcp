@@ -18,7 +18,6 @@ export function UserscriptPreviewCard({
   return (
     <div className="us-preview">
       <div className="us-preview__head">
-        <span className="us-eyebrow us-eyebrow--flush">实时示意</span>
         <div className="us-seg" role="tablist" aria-label="切换示意视图">
           <button
             type="button"

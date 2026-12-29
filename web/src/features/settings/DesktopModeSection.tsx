@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { IconEye, IconEyeOff } from "../../components/Icons";
-import { Badge, Button, Switch, useToast } from "../../components/ui";
+import { Button, Switch, useToast } from "../../components/ui";
 import {
   getDesktopConnectionConfig,
   isTauriDesktop,
@@ -161,26 +161,16 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
       <div className="dm-card__head">
         <div className="dm-card__head-left">
           <h2 className="dm-card__title">桌面运行模式</h2>
-          <Badge tone={savedMode === "remote" ? "brand" : "neutral"}>
-            {savedMode === "remote" ? "远程纯客户端" : "本地一体化"}
-          </Badge>
         </div>
-        <span className="dm-card__meta">
-          {loading
-            ? "读取桌面连接配置…"
-            : "切换本机内置服务或远程服务端连接"}
-        </span>
+        {loading ? <span className="dm-card__meta">读取中…</span> : null}
       </div>
 
       <div className="dm-row">
         <div className="dm-row__info">
           <div className="dm-row__title">运行模式</div>
-          <div className="dm-row__desc">
-            本地一体化直接在本机运行完整引擎；远程纯客户端连接已部署的远程服务端
-          </div>
           {!localEngineAvailable ? (
             <div className="dm-row__warn">
-              当前桌面安装包未检测到内置本地引擎，仅支持远程纯客户端模式
+              当前安装包不含本地主控，仅支持远程纯客户端模式
             </div>
           ) : null}
         </div>
@@ -220,11 +210,8 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
           <div className="dm-row">
             <div className="dm-row__info">
               <label className="dm-row__title" htmlFor="dm-remote-url">
-                远程服务端地址
+                无头服务端地址
               </label>
-              <div className="dm-row__desc">
-                支持公网域名（如 https://mcp.example.com）或局域网服务地址
-              </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
               <div className="nx-input-wrap dm-input">
@@ -247,13 +234,8 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
           <div className="dm-row">
             <div className="dm-row__info">
               <label className="dm-row__title" htmlFor="dm-remote-token">
-                访问密钥 (Bearer Token)
+                远程管理令牌
               </label>
-              <div className="dm-row__desc">
-                {tokenConfigured
-                  ? "用于远程鉴权的 Bearer Token，留空将沿用已保存的密钥"
-                  : "填写远程服务端配置的 Bearer Token"}
-              </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
               <div className="nx-input-wrap dm-input">
@@ -265,7 +247,7 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
                   value={remoteToken}
                   disabled={saving}
                   placeholder={
-                    tokenConfigured ? "已保存密钥（留空保持不变）" : "输入访问密钥"
+                    tokenConfigured ? "已保存（留空保持不变）" : "输入远程管理令牌"
                   }
                   onChange={(e) => {
                     setRemoteToken(e.target.value);
@@ -275,8 +257,8 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
                 <button
                   type="button"
                   className="dm-eye-btn"
-                  aria-label={showToken ? "隐藏访问密钥" : "显示访问密钥"}
-                  title={showToken ? "隐藏访问密钥" : "显示访问密钥"}
+                  aria-label={showToken ? "隐藏令牌" : "显示令牌"}
+                  title={showToken ? "隐藏令牌" : "显示令牌"}
                   onClick={() => setShowToken((v) => !v)}
                 >
                   {showToken ? <IconEyeOff size={15} /> : <IconEye size={15} />}
@@ -287,10 +269,7 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
 
           <div className="dm-row">
             <div className="dm-row__info">
-              <div className="dm-row__title">同时将本机作为工作节点接入该服务端</div>
-              <div className="dm-row__desc">
-                开启后，远程服务端可调度本机工作区执行文件读写与终端命令
-              </div>
+              <div className="dm-row__title">本机作为工作节点接入</div>
             </div>
             <div className="dm-row__ctrl">
               <Switch
@@ -326,14 +305,8 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
               </span>
             )
           ) : isDirty ? (
-            <span className="dm-test-msg is-hint">
-              配置已修改，点击右侧「保存并切换」立即生效
-            </span>
-          ) : (
-            <span className="dm-test-msg is-hint">
-              切换模式后将自动重连并刷新工作台数据
-            </span>
-          )}
+            <span className="dm-test-msg is-hint">未保存更改</span>
+          ) : null}
         </div>
 
         <div className="dm-card__actions">

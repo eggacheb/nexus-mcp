@@ -8,28 +8,27 @@
   50% { opacity: 0.42; transform: scale(0.88); }
 }
 
-/* 1. Sidebar Quick-Nav Live Job Pill */
+/* 1. Bare Sidebar Quick-Nav Counter & Live Status (Zero Box Clutter) */
 .ws-rail-job-pill {
   margin-left: auto;
   height: 20px;
-  padding: 0 7px;
+  padding: 0 2px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--nx-text) 7%, transparent);
+  background: transparent;
   color: var(--nx-text3);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  font-weight: 560;
+  font-weight: 400;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
-.ws-rail-job-pill.is-running { background: rgba(16, 185, 129, 0.13); color: #059669; border: 1px solid rgba(16, 185, 129, 0.24); }
-[data-theme="dark"] .ws-rail-job-pill.is-running { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.28); }
-.ws-rail-job-pill__dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; animation: ws-live-breathe 1.3s ease-in-out infinite; }
+.ws-rail-job-pill.is-running { background: transparent; color: var(--nx-cyan); font-weight: 500; border: 0; }
+.ws-rail-job-pill__dot { width: 5.5px; height: 5.5px; border-radius: 999px; background: var(--nx-cyan-bright); animation: ws-live-breathe 1.6s ease-in-out infinite; }
 
-/* 2. Disclosure Triangle, Anti-Misclick Divider & Capsule Fold Trigger */
+/* 2. Disclosure Triangle, Anti-Misclick Divider & Quiet Fold Trigger */
 .job-disclose-tri {
   width: 16px;
   height: 16px;
@@ -41,27 +40,25 @@
   font-size: 11px;
   line-height: 1;
   color: var(--nx-text3);
-  transition: transform var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease), background var(--nx-fast) var(--nx-ease);
+  transition: transform var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease);
 }
 .job-disclose-tri.is-compact { width: 14px; height: 14px; font-size: 10.5px; }
-.job-disclose-tri.is-open { transform: rotate(90deg); color: var(--nx-primary, #5165c2); background: rgba(81, 101, 194, 0.10); }
-[data-theme="dark"] .job-disclose-tri.is-open { color: #9db0ff; background: rgba(81, 101, 194, 0.22); }
+.job-disclose-tri.is-open { transform: rotate(90deg); color: var(--nx-text); background: transparent; }
 
 .job-fold-zone { display: inline-flex; align-items: center; gap: 10px; margin-left: 2px; flex-shrink: 0; }
 .job-fold-zone.is-compact { margin-left: 3px; }
-.job-fold-sep { width: 1px; height: 14px; background: rgba(26, 36, 64, 0.14); flex-shrink: 0; }
-[data-theme="dark"] .job-fold-sep { background: rgba(255, 255, 255, 0.16); }
+.job-fold-sep { width: 1px; height: 14px; background: var(--nx-border); flex-shrink: 0; }
 
 .job-fold-btn {
   height: 26px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid rgba(26, 36, 64, 0.13);
-  background: #f1f3f9;
-  color: #3d4a66;
+  border: 0;
+  background: transparent;
+  color: var(--nx-text3);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 400;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -69,19 +66,14 @@
   cursor: pointer;
   flex-shrink: 0;
   white-space: nowrap;
-  transition: background var(--nx-fast) var(--nx-ease), border-color var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease);
+  transition: background var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease);
 }
-.job-fold-btn.is-compact { height: 24px; padding: 0 9px; font-size: 11.5px; }
-.job-fold-btn:hover { background: #e6ebf6; border-color: rgba(81, 101, 194, 0.25); color: #243152; }
-.job-fold-btn.is-open { background: rgba(81, 101, 194, 0.10); color: var(--nx-primary, #5165c2); border-color: rgba(81, 101, 194, 0.28); }
-.job-fold-btn.is-open:hover { background: rgba(81, 101, 194, 0.16); border-color: rgba(81, 101, 194, 0.40); }
-.job-fold-btn:focus-visible { outline: 2px solid var(--nx-primary, #5165c2); outline-offset: 1px; }
+.job-fold-btn.is-compact { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.job-fold-btn:hover { background: var(--nx-hover); color: var(--nx-text); }
+.job-fold-btn.is-open { background: var(--nx-primary-fill); color: var(--nx-inverse); font-weight: 500; }
+.job-fold-btn.is-open:hover { background: var(--nx-primary-fill-hover); color: var(--nx-inverse); }
+.job-fold-btn:focus-visible { outline: 2px solid var(--nx-cyan); outline-offset: 1px; }
 .job-fold-btn__caret { font-size: 11px; line-height: 1; }
-
-[data-theme="dark"] .job-fold-btn { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.14); color: var(--nx-text2); }
-[data-theme="dark"] .job-fold-btn:hover { background: rgba(255, 255, 255, 0.10); border-color: rgba(130, 150, 235, 0.30); color: var(--nx-text); }
-[data-theme="dark"] .job-fold-btn.is-open { background: rgba(81, 101, 194, 0.20); border-color: rgba(122, 144, 238, 0.38); color: #9db0ff; }
-[data-theme="dark"] .job-fold-btn.is-open:hover { background: rgba(81, 101, 194, 0.28); border-color: rgba(122, 144, 238, 0.50); }
 
 /* 3. Scheme A — Aggregated Hairline Job List Containers & Rows (Zero Nested Boxes) */
 .jobs-table-list,
@@ -157,73 +149,74 @@
 
 .jobs-row-item__head:hover,
 .ws-tool-card__head.ws-job-card__head:hover {
-  background: var(--nx-surface2);
+  background: var(--nx-hover);
 }
 
 .jobs-row-item__head:focus-visible,
 .ws-job-card__head:focus-visible {
-  outline: 2px solid var(--nx-accent);
+  outline: 2px solid var(--nx-cyan);
   outline-offset: -2px;
 }
 
-/* 4. Inspector Session Background Job Badges & Controls (SessionJobsPanel) */
+/* 4. Inspector Session Background Job Badges & Controls (Zero Pill Clutter) */
 .ws-job-id-chip {
-  padding: 1px 8px;
-  border-radius: 6px;
-  background: var(--nx-accent-soft);
-  color: var(--nx-accent);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--nx-text);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   flex-shrink: 0;
 }
-.ws-job-cmd { color: var(--nx-text); font-weight: 500; }
-.ws-job-meta { gap: 7px; }
+.ws-job-cmd { color: var(--nx-text2); font-weight: 400; }
+.ws-job-meta { gap: 10px; }
 .ws-job-badge {
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: var(--nx-surface3);
-  color: var(--nx-text2);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--nx-text3);
   font-family: var(--font-mono);
   font-size: 11.5px;
   white-space: nowrap;
 }
 .ws-job-badge.is-origin {
   font-family: var(--font-sans);
-  background: var(--nx-accent-soft);
-  color: var(--nx-accent);
+  background: transparent;
+  color: var(--nx-text3);
 }
 .ws-job-exit {
-  padding: 1px 7px;
-  border-radius: 5px;
+  padding: 0;
+  border-radius: 0;
   font-family: var(--font-mono);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
-.ws-job-exit.is-ok { background: var(--nx-success-soft); color: var(--nx-success); }
-.ws-job-exit.is-warn { background: var(--nx-warning-soft); color: var(--nx-warning); }
-.ws-job-exit.is-err { background: var(--nx-danger-soft); color: var(--nx-danger); }
+.ws-job-exit.is-ok { background: transparent; color: var(--nx-text3); }
+.ws-job-exit.is-warn { background: transparent; color: var(--nx-warning); }
+.ws-job-exit.is-err { background: transparent; color: var(--nx-danger); }
 .ws-job-timer {
-  padding: 1px 8px;
-  border-radius: 6px;
-  background: var(--nx-surface3);
-  color: var(--nx-text2);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--nx-text3);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .ws-job-timer.is-running,
 .jobs-card__timer.is-running {
-  background: var(--nx-success-soft);
-  color: var(--nx-success);
+  background: transparent;
+  color: var(--nx-cyan);
+  font-weight: 500;
 }
 .ws-job-kill-btn {
   height: 25px;
-  padding: 0 9px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: var(--nx-radius-pill);
   border: none;
   background: var(--nx-danger-soft);
   color: var(--nx-danger);
@@ -268,8 +261,8 @@
 }
 .jobs-card__cmd {
   font-family: var(--font-mono);
-  font-size: 13.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 400;
   color: var(--nx-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -277,23 +270,415 @@
   max-width: 100%;
 }
 .jobs-card__sub-line {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--nx-text3);
   line-height: 1.45;
   word-break: break-word;
 }
-.jobs-card__aside { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.jobs-card__aside { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .jobs-card__timer {
   height: 24px;
-  padding: 0 9px;
-  border-radius: 6px;
-  background: var(--nx-surface3);
-  color: var(--nx-text2);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--nx-text3);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
+}
+
+/* ============================================================================
+ * 6. Rewritten /jobs Master-Detail Process Workbench (Auri Monochrome)
+ * ============================================================================ */
+
+.jb-workbench {
+  gap: 14px;
+}
+
+.jb-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 14px;
+}
+
+/* Left Process Rail Island */
+.jb-rail {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px;
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.jb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.jb-group__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--nx-text3);
+  font-variant-numeric: tabular-nums;
+}
+
+.jb-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background var(--nx-fast) var(--nx-ease),
+    box-shadow var(--nx-fast) var(--nx-ease);
+}
+
+.jb-item:hover {
+  background: var(--nx-hover);
+}
+
+.jb-item.is-selected {
+  background: var(--nx-nav-active-bg);
+  box-shadow: var(--nx-nav-active-shadow);
+}
+
+.jb-item:focus-visible {
+  outline: 2px solid var(--nx-cyan);
+  outline-offset: -2px;
+}
+
+.jb-item__top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.jb-item__cmd {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--nx-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jb-item.is-selected .jb-item__cmd {
+  font-weight: 500;
+}
+
+.jb-item__time {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--nx-text3);
+  font-variant-numeric: tabular-nums;
+}
+
+.jb-item__time.is-running {
+  color: var(--nx-cyan);
+  font-weight: 500;
+}
+
+.jb-item__sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-left: 14px;
+  min-height: 18px;
+}
+
+.jb-item__meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--nx-text3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.jb-item__state {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.jb-item__state.is-warn { color: var(--nx-warning); }
+.jb-item__state.is-error { color: var(--nx-danger); }
+
+.jb-item__stop {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition:
+    opacity var(--nx-fast) var(--nx-ease),
+    background var(--nx-fast) var(--nx-ease),
+    transform 100ms var(--nx-ease);
+}
+
+.jb-item:hover .jb-item__stop,
+.jb-item:focus-within .jb-item__stop {
+  opacity: 1;
+}
+
+.jb-item__stop:hover:not(:disabled) {
+  background: var(--nx-danger-soft-hover);
+}
+
+.jb-item__stop:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+.jb-item__stop:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Status Dots */
+.jb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.jb-dot.is-running {
+  background: var(--nx-cyan-bright);
+  animation: ws-live-breathe 1.6s ease-in-out infinite;
+}
+
+.jb-dot.is-ok { background: var(--nx-text3); opacity: 0.55; }
+.jb-dot.is-warn { background: var(--nx-warning); }
+.jb-dot.is-error { background: var(--nx-danger); }
+
+/* Right Live Process Stage Island */
+.jb-stage {
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.jb-stage__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--nx-border);
+  flex-shrink: 0;
+}
+
+.jb-stage__identity {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.jb-stage__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.jb-stage__id {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--nx-text);
+}
+
+.jb-stage__status {
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.jb-stage__status.is-running { color: var(--nx-cyan); }
+.jb-stage__status.is-ok { color: var(--nx-text3); font-weight: 400; }
+.jb-stage__status.is-warn { color: var(--nx-warning); }
+.jb-stage__status.is-error { color: var(--nx-danger); }
+
+.jb-stage__facts {
+  font-size: 12px;
+  color: var(--nx-text3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jb-stage__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Compact Collapsible Command Strip */
+.jb-cmd-strip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px 7px 20px;
+  border-bottom: 1px solid var(--nx-border);
+  background: color-mix(in srgb, var(--nx-text) 2.5%, transparent);
+  flex-shrink: 0;
+}
+
+.jb-cmd-strip__toggle {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 4px 0;
+  background: transparent;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--nx-text2);
+}
+
+.jb-cmd-strip__toggle:hover .jb-cmd-strip__code {
+  color: var(--nx-text);
+}
+
+.jb-cmd-strip__prompt {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--nx-text3);
+  user-select: none;
+  flex-shrink: 0;
+  line-height: 1.5;
+}
+
+.jb-cmd-strip__code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--nx-text2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--nx-fast) var(--nx-ease);
+}
+
+.jb-cmd-strip.is-expanded .jb-cmd-strip__code {
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--nx-text);
+}
+
+/* Virtualized Live ANSI Console */
+.jb-console-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.jb-console-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: 10px 0 16px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--nx-text);
+  user-select: text;
+  contain: strict;
+}
+
+.jb-console-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.jb-console-row {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  padding: 1px 10px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+
+.jb-console-row:hover {
+  background: var(--nx-hover);
+}
+
+.jb-console-empty {
+  padding: 56px 20px;
+  text-align: center;
+  font-family: var(--font-sans);
+  font-size: var(--fs-caption);
+  color: var(--nx-text3);
+}
+
+.jb-console-cap {
+  flex-shrink: 0;
+  padding: 6px 20px;
+  border-top: 1px solid var(--nx-border);
+  font-size: 11.5px;
+  color: var(--nx-warning);
+}
+
+@media (max-width: 860px) {
+  .jb-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 220px minmax(340px, 1fr);
+  }
 }

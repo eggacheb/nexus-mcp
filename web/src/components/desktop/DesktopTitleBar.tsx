@@ -107,7 +107,7 @@ export function DesktopTitleBar({
             viewBox="0 0 16 16"
             fill="none"
             stroke="currentColor"
-            strokeWidth="1.6"
+            strokeWidth="1.35"
             strokeLinecap="round"
             strokeLinejoin="round"
             aria-hidden="true"

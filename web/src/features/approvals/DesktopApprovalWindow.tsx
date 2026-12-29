@@ -11,13 +11,15 @@ import {
 } from "../../lib/approvalWindowState.mjs";
 import {
   ApprovalPromptContent,
+  getApprovalSessionActionCopy,
+  getApprovalSourceMeta,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
 import { useApprovalAttention } from "./useApprovalAttention";
 
-const APPROVAL_WINDOW_WIDTH = 416;
-const APPROVAL_MIN_HEIGHT = 220;
-const APPROVAL_MAX_HEIGHT = 480;
+const APPROVAL_WINDOW_WIDTH = 560;
+const APPROVAL_MIN_HEIGHT = 240;
+const APPROVAL_MAX_HEIGHT = 560;
 
 export interface DesktopApprovalWindowProps {
   chrome: TauriWindowChromeController | null;
@@ -59,6 +61,7 @@ export function DesktopApprovalWindow({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [confirmSession, setConfirmSession] = useState(false);
   const [wakeEpoch, setWakeEpoch] = useState(0);
 
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -89,9 +92,10 @@ export function DesktopApprovalWindow({
     }
   }, [currentId, selectedId]);
 
-  // 切换条目时重置折叠态并施加 350ms 防误触保护（严格仅依赖 currentId 字符串）
+  // 切换条目时重置折叠态与二步确认，并施加 350ms 防误触保护（严格仅依赖 currentId 字符串）
   useEffect(() => {
     setExpanded(false);
+    setConfirmSession(false);
     if (!currentId) {
       prevShownIdRef.current = null;
       setSwitchGuard(false);
@@ -109,6 +113,12 @@ export function DesktopApprovalWindow({
     }
     setSwitchGuard(false);
   }, [currentId]);
+
+  useEffect(() => {
+    if (!confirmSession) return;
+    const t = window.setTimeout(() => setConfirmSession(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmSession]);
 
   // 默认聚焦「拒绝」按钮，防止盲按回车或空格误放行高危命令
   useEffect(() => {
@@ -239,6 +249,11 @@ export function DesktopApprovalWindow({
   const headerCopy = current
     ? splitApprovalReason(current.matchedRule, current.reason)
     : null;
+  const sourceMeta = current ? getApprovalSourceMeta(current) : null;
+  const sessionActionCopy = current
+    ? getApprovalSessionActionCopy(current)
+    : null;
+  const isSandbox = sourceMeta?.tone === "sandbox";
 
   return (
     <div className="dt-appr-window" data-theme={resolvedTheme}>
@@ -248,111 +263,139 @@ export function DesktopApprovalWindow({
           className={`dt-appr-sheet ${isMac ? "is-mac" : ""}`.trim()}
           onMouseDown={handleDragMouseDown}
         >
-          {/* 顶部：标题 + 极轻右侧秒数/翻页/关闭 */}
-          <header className="dt-appr-head" data-tauri-drag-region>
-            <div className="dt-appr-head__copy" data-tauri-drag-region>
-              <h1 className="dt-appr-head__title" data-tauri-drag-region>
-                {headerCopy?.title}
-              </h1>
-              {headerCopy?.detail ? (
-                <p className="dt-appr-head__sub" data-tauri-drag-region>
-                  {headerCopy.detail}
-                </p>
-              ) : null}
-            </div>
-
-            <div className="dt-appr-head__right" data-no-drag>
-              {pending.length > 1 ? (
-                <div className="dt-appr-pager">
-                  <button
-                    type="button"
-                    className="dt-appr-pager__btn"
-                    disabled={resolvedIdx <= 0}
-                    aria-label="上一条"
-                    onClick={() => {
-                      const prev = pending[Math.max(0, resolvedIdx - 1)];
-                      if (prev) setSelectedId(prev.id);
-                    }}
-                  >
-                    ‹
-                  </button>
-                  <span>
-                    {Math.max(1, resolvedIdx + 1)}/{pending.length}
-                  </span>
-                  <button
-                    type="button"
-                    className="dt-appr-pager__btn"
-                    disabled={resolvedIdx >= pending.length - 1}
-                    aria-label="下一条"
-                    onClick={() => {
-                      const nxt = pending[Math.min(pending.length - 1, resolvedIdx + 1)];
-                      if (nxt) setSelectedId(nxt.id);
-                    }}
-                  >
-                    ›
-                  </button>
-                  <span className="dt-appr-pager__dot" aria-hidden="true">·</span>
-                </div>
-              ) : null}
-
-              <span
-                className={`dt-appr-timer ${isUrgent ? "is-urgent" : ""}`.trim()}
-                title="超时未响应将自动拒绝"
-              >
-                {remainingSec}s
+          <div className="dt-appr-head-block" data-tauri-drag-region>
+            <header className="dt-appr-topbar" data-tauri-drag-region>
+              <span className="appr-title-row" data-tauri-drag-region>
+                <span
+                  className={`appr-title-dot ${
+                    isUrgent
+                      ? "is-urgent"
+                      : isSandbox
+                        ? "is-sandbox"
+                        : "is-danger"
+                  }`.trim()}
+                  aria-hidden="true"
+                />
+                <h1 className="appr-headline" data-tauri-drag-region>
+                  {headerCopy?.title}
+                </h1>
               </span>
 
-              <button
-                type="button"
-                className="dt-appr-close"
-                aria-label="隐藏授权窗口"
-                title="隐藏至托盘（Esc）"
-                onClick={() => hideToTray?.()}
-              >
-                <IconX size={13} />
-              </button>
-            </div>
-          </header>
+              <div className="dt-appr-head__right" data-no-drag>
+                {pending.length > 1 ? (
+                  <div className="dt-appr-pager">
+                    <button
+                      type="button"
+                      className="dt-appr-pager__btn"
+                      disabled={resolvedIdx <= 0}
+                      aria-label="上一条"
+                      onClick={() => {
+                        const prev = pending[Math.max(0, resolvedIdx - 1)];
+                        if (prev) setSelectedId(prev.id);
+                      }}
+                    >
+                      ‹
+                    </button>
+                    <span>
+                      {Math.max(1, resolvedIdx + 1)} / {pending.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="dt-appr-pager__btn"
+                      disabled={resolvedIdx >= pending.length - 1}
+                      aria-label="下一条"
+                      onClick={() => {
+                        const nxt = pending[Math.min(pending.length - 1, resolvedIdx + 1)];
+                        if (nxt) setSelectedId(nxt.id);
+                      }}
+                    >
+                      ›
+                    </button>
+                  </div>
+                ) : null}
 
-          {/* 中段：唯一一个 Auri 柔灰岛屿（默认折叠命令） */}
+                <span
+                  className={`dt-appr-timer ${isUrgent ? "is-urgent" : ""}`.trim()}
+                  title="超时未响应将自动拒绝"
+                >
+                  {remainingSec}s
+                </span>
+
+                <button
+                  type="button"
+                  className="dt-appr-close"
+                  aria-label="隐藏授权窗口"
+                  title="隐藏至托盘（Esc）"
+                  onClick={() => hideToTray?.()}
+                >
+                  <IconX size={14} />
+                </button>
+              </div>
+            </header>
+
+            {headerCopy?.detail ? (
+              <p className="appr-subline" data-tauri-drag-region>
+                {headerCopy.detail}
+              </p>
+            ) : null}
+          </div>
+
           <ApprovalPromptContent
             item={current}
             expanded={expanded}
             onExpandedChange={setExpanded}
-            codeMaxHeight={168}
+            codeMaxHeight={220}
           />
 
-          {/* 底部：极简双胶囊 + 轻文字 30m 放行 */}
-          <footer className="dt-appr-actions" data-no-drag>
-            <div className="appr-btn-duo">
+          <footer className="appr-foot" data-no-drag>
+            <button
+              type="button"
+              className={`appr-session-pill ${confirmSession ? "is-confirming" : ""}`.trim()}
+              disabled={busy || switchGuard}
+              title={
+                confirmSession
+                  ? "再次点击确认 30 分钟内自动放行"
+                  : sessionActionCopy?.title
+              }
+              onClick={() => {
+                if (!confirmSession) {
+                  setConfirmSession(true);
+                  return;
+                }
+                setConfirmSession(false);
+                void handleDecide(current.id, "allow_session");
+              }}
+            >
+              {confirmSession
+                ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
+                : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
+            </button>
+
+            <div className="appr-foot__btns">
               <button
                 ref={denyBtnRef}
                 type="button"
-                className="appr-pill appr-pill--deny"
+                className="appr-btn appr-btn--deny"
                 disabled={busy}
-                onClick={() => void handleDecide(current.id, "deny")}
+                onClick={() => {
+                  setConfirmSession(false);
+                  void handleDecide(current.id, "deny");
+                }}
               >
                 {busy ? "处理中…" : "拒绝"}
               </button>
               <button
                 type="button"
-                className="appr-pill appr-pill--ink"
+                className="appr-btn appr-btn--allow"
                 disabled={busy || switchGuard}
-                onClick={() => void handleDecide(current.id, "allow_once")}
+                onClick={() => {
+                  setConfirmSession(false);
+                  void handleDecide(current.id, "allow_once");
+                }}
               >
                 允许
               </button>
             </div>
-
-            <button
-              type="button"
-              className="appr-session-link"
-              disabled={busy || switchGuard}
-              title="在当前节点与当前工作区 30 分钟内自动放行同类规则"
-              onClick={() => void handleDecide(current.id, "allow_session")}
-            >
-              30 分钟内允许同类
-            </button>
           </footer>
         </div>
       ) : (
@@ -361,7 +404,7 @@ export function DesktopApprovalWindow({
             {windowState === "disconnected"
               ? "连接暂时中断，正在重试同步…"
               : windowState === "connected_empty"
-                ? "当前无待授权命令"
+                ? "当前无待授权请求"
                 : "正在同步待授权队列…"}
           </span>
           {windowState === "disconnected" ? (
@@ -373,8 +416,7 @@ export function DesktopApprovalWindow({
               ) : null}
               <button
                 type="button"
-                className="appr-pill appr-pill--deny"
-                style={{ height: 32, padding: "0 16px" }}
+                className="appr-btn appr-btn--deny"
                 onClick={() => {
                   void refreshApprovals();
                   onRefreshStatusRef.current();

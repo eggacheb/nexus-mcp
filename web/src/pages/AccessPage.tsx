@@ -16,6 +16,7 @@ import {
   CodeTag,
   ConfirmDialog,
   CopyButton,
+  InfoTip,
   KvList,
   KvRow,
   PageHead,
@@ -296,39 +297,28 @@ export function AccessPage({
   const tunnelShortLabel = tunnelView.shortLabel;
 
   const pairingOpenUntil = status?.security?.openUntil ?? null;
-  const headMetaContent = (
-    <StatusIndicator
-      tone={locked ? "success" : "warning"}
-      label={
-        locked
-          ? "配对门禁已锁定"
-          : pairingOpenUntil
-            ? "配对窗口开放中（5 分钟）"
-            : "首次配对开放中（暂无已授权客户端）"
-      }
-    />
-  );
+  const selectedModeLabel =
+    TUNNEL_OPTIONS.find((o) => o.value === currentTunnelMode)?.label ?? "";
+  const showTunnelStatus =
+    currentTunnelMode !== "none" &&
+    (tunnelTone !== "success" ||
+      (Boolean(tunnelShortLabel) && tunnelShortLabel !== selectedModeLabel));
 
-  const headActionsContent = (
-    <>
-      {cleanableClients.length > 0 && (
-        <Button
-          disabled={pruningClients}
-          onClick={() => void handlePruneInvalid()}
-        >
-          {pruningClients ? "清理中…" : `清理失效 (${cleanableClients.length})`}
-        </Button>
-      )}
-      {locked ? (
-        <Button variant="primary" onClick={() => void handlePairing(true)}>
-          开启配对
-        </Button>
-      ) : (
-        <Button variant="tonal" onClick={() => void handlePairing(false)}>
-          锁定配对
-        </Button>
-      )}
-    </>
+  const headMetaContent = !locked ? (
+    <StatusIndicator
+      tone="warning"
+      label={pairingOpenUntil ? "配对开放中" : "首次配对开放"}
+    />
+  ) : null;
+
+  const headActionsContent = locked ? (
+    <Button variant="primary" onClick={() => void handlePairing(true)}>
+      开启配对
+    </Button>
+  ) : (
+    <Button variant="tonal" onClick={() => void handlePairing(false)}>
+      锁定配对
+    </Button>
   );
 
   const useExternalHead = headMetaSlot !== undefined || headActionsSlot !== undefined;
@@ -369,13 +359,10 @@ export function AccessPage({
 
       {/* 统一端点、隧道与令牌键值卡 */}
       <Card>
-        <CardHead
-          title="接入端点与访问凭据"
-          meta="供网页 AI 连接器或远程 MCP 客户端调用"
-        />
+        <CardHead title="MCP 入口" />
         <KvList>
           <KvRow
-            label="当前 MCP 地址"
+            label="MCP 地址"
             actions={
               activeMcpUrl ? <CopyButton size="xs" text={activeMcpUrl} label="复制" /> : undefined
             }
@@ -388,22 +375,50 @@ export function AccessPage({
           </KvRow>
 
           <KvRow
-            label="公网隧道模式"
+            label={
+              <>
+                <span>公网隧道</span>
+                <InfoTip
+                  label="公网隧道"
+                  items={[
+                    {
+                      label: "外部中转",
+                      desc: "复用自建 SSH 隧道或反代入口，需转发 /mcp、/.well-known/、/oauth/ 与 /media/，填好公网 URL 后可点「探测」验活",
+                    },
+                    {
+                      label: "临时隧道",
+                      desc: "Cloudflare Quick Tunnel 随机公网域名，免配置即开即用，重启后地址会变化",
+                    },
+                    {
+                      label: "Tailscale",
+                      desc: "通过 Tailscale Funnel 暴露到固定 tailnet 域名",
+                    },
+                    {
+                      label: "命名隧道",
+                      desc: "绑定 Cloudflare Named Tunnel 自定义固定域名",
+                    },
+                  ]}
+                />
+              </>
+            }
             actions={
               <div className="nx-row" style={{ gap: 6 }}>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={tunnelBusy}
-                  onClick={() =>
-                    void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
-                  }
-                >
-                  探测 Tailscale
-                </Button>
+                {currentTunnelMode === "tailscale" && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={tunnelBusy}
+                    onClick={() =>
+                      void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
+                    }
+                  >
+                    探测 Tailscale
+                  </Button>
+                )}
                 {currentTunnelMode !== "none" && (
                   <Button
                     size="xs"
+                    variant="ghost"
                     disabled={tunnelBusy}
                     onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
                   >
@@ -445,7 +460,7 @@ export function AccessPage({
                 void handleTunnelAction({ action: "mode", mode }, labels[mode]);
               }}
             />
-            {currentTunnelMode !== "none" && (
+            {showTunnelStatus && (
               <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
             )}
             {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
@@ -472,18 +487,22 @@ export function AccessPage({
                 </Button>
               </>
             )}
-            {currentTunnelMode !== "none" && tunnelAssignedUrl && !tailscaleApprovalUrl && (
-              <CodeTag
-                title={`${tunnelAssignedUrl}（点击复制）`}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(tunnelAssignedUrl);
-                  toast("已复制隧道分配地址", "success");
-                }}
-              >
-                {tunnelAssignedUrl}
-              </CodeTag>
-            )}
-            {status?.tunnel?.detail && (
+            {currentTunnelMode !== "none" &&
+              tunnelAssignedUrl &&
+              !tailscaleApprovalUrl &&
+              !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
+              tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
+                <CodeTag
+                  title={`${tunnelAssignedUrl}（点击复制）`}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(tunnelAssignedUrl);
+                    toast("已复制隧道分配地址", "success");
+                  }}
+                >
+                  {tunnelAssignedUrl}
+                </CodeTag>
+              )}
+            {tunnelTone !== "success" && status?.tunnel?.detail && (
               <span className="nx-muted">{status.tunnel.detail}</span>
             )}
             {currentTunnelMode === "named" &&
@@ -498,7 +517,7 @@ export function AccessPage({
                       disabled={tunnelBusy}
                       onClick={() => setConfirmNamedRoute(true)}
                     >
-                      一键写入配置并配 DNS
+                      写入配置并配 DNS
                     </Button>
                   )}
                 </>
@@ -506,28 +525,35 @@ export function AccessPage({
           </KvRow>
 
           <KvRow
-            label="自定义公网 URL"
-            actions={
+            label={
               <>
-                {Boolean(savedPublicUrl) && (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={savingUrl}
-                    onClick={() => void handleSavePublicUrl("")}
-                  >
-                    清空
-                  </Button>
-                )}
+                <span>公网 URL</span>
+                <InfoTip
+                  label="公网 URL"
+                  summary="对外生成 MCP 地址、OAuth 回调与临时媒体链的公网基址，外部中转或命名隧道模式下必填，留空则沿用本机或隧道自动分配的地址"
+                />
+              </>
+            }
+            actions={
+              urlDirty ? (
                 <Button
                   size="xs"
-                  variant={urlDirty ? "primary" : "standard"}
-                  disabled={savingUrl || !urlDirty}
+                  variant="primary"
+                  disabled={savingUrl}
                   onClick={() => void handleSavePublicUrl(publicUrlInput)}
                 >
                   {savingUrl ? "保存中…" : "保存"}
                 </Button>
-              </>
+              ) : savedPublicUrl ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={savingUrl}
+                  onClick={() => void handleSavePublicUrl("")}
+                >
+                  清空
+                </Button>
+              ) : undefined
             }
           >
             <TextInput
@@ -536,7 +562,7 @@ export function AccessPage({
               className="st-url-input"
               value={publicUrlInput}
               onChange={setPublicUrlInput}
-              placeholder="mcp.yourdomain.com（支持裸域名，自动补 https://；SSH 反向隧道 / 自建反代请填此处）"
+              placeholder="mcp.yourdomain.com"
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
                   e.preventDefault();
@@ -561,7 +587,7 @@ export function AccessPage({
             }
           >
             {creds?.tokenHidden || !status || Boolean(status.remoteAdminMode) ? (
-              <span className="nx-muted">远程管理模式已隐藏 MCP 令牌，请在服务端本机面板查看</span>
+              <span className="nx-muted">远程模式已隐藏</span>
             ) : (
               <CodeTag>
                 {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
@@ -575,37 +601,53 @@ export function AccessPage({
       <TableCard
         barLeft={
           <>
-            <strong>OAuth 授权客户端</strong>
-            <span className="nx-muted">共 {classifiedClients.length} 条记录</span>
+            <strong>OAuth 客户端</strong>
+            {classifiedClients.length > 0 && (
+              <span className="nx-muted">{classifiedClients.length}</span>
+            )}
           </>
         }
         barRight={
-          classifiedClients.length > 1 ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="nx-btn--hover-danger"
-              onClick={() => setConfirmRevokeAll(true)}
-            >
-              全部吊销
-            </Button>
+          cleanableClients.length > 0 || classifiedClients.length > 1 ? (
+            <div className="nx-row" style={{ gap: 6 }}>
+              {cleanableClients.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={pruningClients}
+                  onClick={() => void handlePruneInvalid()}
+                >
+                  {pruningClients ? "清理中…" : `清理失效 (${cleanableClients.length})`}
+                </Button>
+              )}
+              {classifiedClients.length > 1 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="nx-btn--hover-danger"
+                  onClick={() => setConfirmRevokeAll(true)}
+                >
+                  全部吊销
+                </Button>
+              )}
+            </div>
           ) : undefined
         }
       >
         {classifiedClients.length === 0 ? (
           <div className="st-table-foot-hint">
-            <span>暂无已授权客户端，点击右上角「开启配对」后在 AI 客户端完成连接。</span>
+            <span>暂无已授权连接器</span>
           </div>
         ) : (
           <div className="st-table-wrap">
             <table className="st-table">
               <thead>
                 <tr>
-                  <th>客户端名称</th>
-                  <th>使用状态</th>
-                  <th>活跃与握手详情</th>
-                  <th>客户端 ID</th>
-                  <th className="is-right">操作</th>
+                  <th>客户端</th>
+                  <th>状态</th>
+                  <th>最近活跃</th>
+                  <th>ID</th>
+                  <th className="is-right" aria-label="操作" />
                 </tr>
               </thead>
               <tbody>
@@ -621,7 +663,9 @@ export function AccessPage({
                         <Badge tone={item.badgeTone}>{item.badgeLabel}</Badge>
                       </td>
                       <td>
-                        <span className="nx-muted">{item.detailText}</span>
+                        <span className="nx-muted" title={item.tooltipText}>
+                          {item.detailText}
+                        </span>
                       </td>
                       <td>
                         <CodeTag title={c.clientId}>{shortClientId(c.clientId)}</CodeTag>

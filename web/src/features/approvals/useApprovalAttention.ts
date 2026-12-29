@@ -24,6 +24,203 @@ export interface ApprovalAttentionController {
   refreshApprovals: () => Promise<void>;
 }
 
+export type ApprovalPreviewMode = "1" | "urgent" | "sandbox" | "single" | "all";
+
+export function getApprovalPreviewMode(): ApprovalPreviewMode | null {
+  if (!import.meta.env.DEV || typeof window === "undefined") return null;
+  try {
+    const val = new URLSearchParams(window.location.search).get("preview_approval");
+    if (
+      val === "1" ||
+      val === "urgent" ||
+      val === "sandbox" ||
+      val === "single" ||
+      val === "all"
+    ) {
+      return val;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isApprovalPreviewMode(): boolean {
+  return getApprovalPreviewMode() !== null;
+}
+
+function createPreviewApprovals(): PendingApprovalItem[] {
+  const now = Date.now();
+  const mode = getApprovalPreviewMode() ?? "1";
+  const urgent = mode === "urgent";
+  const ttl1 = urgent ? 15_000 : 114_000;
+  const ttl2 = urgent ? 18_000 : 96_000;
+
+  const cmdLongSubagent: PendingApprovalItem = {
+    id: "preview-appr-1",
+    seq: 1,
+    createdAtMs: now - 6_000,
+    expiresAtMs: now + ttl1,
+    remainingMs: ttl1,
+    toolName: "bash",
+    sessionId: "preview-session-1",
+    sid: "8c316a0d",
+    agentRole: "visual-mathml-css",
+    isSubagent: true,
+    nodeId: "local",
+    nodeLabel: "本机主控",
+    targetId: "prj_electron",
+    targetLabel: "electron",
+    cwd: "D:/Github/electron",
+    shellKind: "git-bash",
+    command:
+      "python dist/cr161/src/third_party/blink/renderer/build/scripts/make_settings.py dist/cr161/src/third_party/blink/renderer/core/frame/settings.json5 --output_dir /tmp/wv3_ms_v && ls -l /tmp/wv3_ms_v && rm -rf /tmp/wv3_ms_v",
+    commandSummary: "rm -rf /tmp/wv3_ms_v",
+    matchedRule: "递归强制删除 (rm -rf)",
+    reason: "递归强制删除 (rm -rf)（rm 同时携带递归与强制标记，将无确认删除目标目录树或文件。）",
+    hits: [
+      {
+        rule: "递归强制删除 (rm -rf)",
+        executable: "rm",
+        why: "rm 同时携带递归与强制标记",
+        segment: "rm -rf /tmp/wv3_ms_v",
+      },
+    ],
+  };
+
+  const cmdShortMain: PendingApprovalItem = {
+    id: "preview-appr-2",
+    seq: 2,
+    createdAtMs: now - 2_000,
+    expiresAtMs: now + ttl2,
+    remainingMs: ttl2,
+    toolName: "bash",
+    sessionId: "preview-session-2",
+    sid: "f4ed676e",
+    isSubagent: false,
+    nodeId: "local",
+    nodeLabel: "本机主控",
+    targetId: "prj_nexus",
+    targetLabel: "nexus-mcp",
+    cwd: "D:/Github/nexus-mcp",
+    shellKind: "git-bash",
+    command: "git reset --hard HEAD~2",
+    commandSummary: "git reset --hard HEAD~2",
+    matchedRule: "强制重置工作树 (git reset --hard)",
+    reason: "强制重置工作树 (git reset --hard)（将永久丢弃未提交的本地修改。）",
+    hits: [
+      {
+        rule: "强制重置工作树 (git reset --hard)",
+        executable: "git",
+        why: "丢弃未提交更改",
+        segment: "git reset --hard HEAD~2",
+      },
+    ],
+  };
+
+  const sandboxReadShort: PendingApprovalItem = {
+    id: "preview-sandbox-1",
+    seq: 3,
+    kind: "sandbox_access",
+    createdAtMs: now - 4_000,
+    expiresAtMs: now + ttl1,
+    remainingMs: ttl1,
+    toolName: "read",
+    sessionId: "preview-session-sandbox",
+    sid: "6040c26e",
+    isSubagent: false,
+    nodeId: "local",
+    nodeLabel: "本机主控",
+    targetId: "demo",
+    targetLabel: "demo",
+    cwd: "D:/workspace/demo",
+    shellKind: "read",
+    command: "read D:/projects/docs/README.md",
+    commandSummary: "read D:/projects/docs/README.md",
+    matchedRule: "跨目录读取授权",
+    reason: "目标路径超出当前工作区沙箱",
+    hits: [],
+    targetPath: "D:/projects/docs/README.md",
+    grantScope: "D:/projects/docs",
+    writeRequired: false,
+    exactScopeOnly: false,
+  };
+
+  const sandboxWriteLong: PendingApprovalItem = {
+    id: "preview-sandbox-2",
+    seq: 4,
+    kind: "sandbox_access",
+    createdAtMs: now - 2_000,
+    expiresAtMs: now + ttl2,
+    remainingMs: ttl2,
+    toolName: "write",
+    sessionId: "preview-session-sandbox-2",
+    sid: "8c316a0d",
+    agentRole: "code-refactor",
+    isSubagent: true,
+    nodeId: "local",
+    nodeLabel: "本机主控",
+    targetId: "nexus-mcp",
+    targetLabel: "nexus-mcp",
+    cwd: "D:/projects/nexus-mcp",
+    shellKind: "write",
+    command: "write D:/projects/docs/src/components/editor/toolbar.tsx",
+    commandSummary: "write D:/projects/docs/src/components/editor/toolbar.tsx",
+    matchedRule: "跨目录写入授权",
+    reason: "写入目标超出当前工作区沙箱",
+    hits: [],
+    targetPath: "D:/projects/docs/src/components/editor/toolbar.tsx",
+    grantScope: "D:/projects/docs",
+    writeRequired: true,
+    exactScopeOnly: false,
+  };
+
+  const sandboxExactRemote: PendingApprovalItem = {
+    id: "preview-sandbox-3",
+    seq: 5,
+    kind: "sandbox_access",
+    createdAtMs: now - 1_000,
+    expiresAtMs: now + ttl2,
+    remainingMs: ttl2,
+    toolName: "bash",
+    sessionId: "preview-session-sandbox-3",
+    sid: "19af7c02",
+    isSubagent: false,
+    nodeId: "node-win-02",
+    nodeLabel: "办公机 · Win11",
+    targetId: "prj_ops",
+    targetLabel: "ops-scripts",
+    cwd: "D:/ops/scripts",
+    shellKind: "bash",
+    command: "bash C:/",
+    commandSummary: "bash C:/",
+    matchedRule: "跨目录执行授权",
+    reason: "磁盘根目录仅支持精准路径放行",
+    hits: [],
+    targetPath: "C:/",
+    grantScope: "C:/",
+    writeRequired: true,
+    exactScopeOnly: true,
+  };
+
+  if (mode === "all") {
+    return [
+      cmdLongSubagent,
+      cmdShortMain,
+      sandboxReadShort,
+      sandboxWriteLong,
+      sandboxExactRemote,
+    ];
+  }
+  if (mode === "sandbox") {
+    return [sandboxReadShort, sandboxWriteLong, sandboxExactRemote];
+  }
+  if (mode === "single") {
+    return [cmdLongSubagent];
+  }
+  return [cmdLongSubagent, cmdShortMain];
+}
+
 export function useApprovalAttention({
   status,
   toast,
@@ -33,9 +230,12 @@ export function useApprovalAttention({
   toast: (msg: string, tone?: "info" | "success" | "error") => void;
   onAfterDecision?: () => void;
 }): ApprovalAttentionController {
-  const [pending, setPending] = useState<PendingApprovalItem[]>([]);
+  const previewMode = isApprovalPreviewMode();
+  const [pending, setPending] = useState<PendingApprovalItem[]>(() =>
+    previewMode ? createPreviewApprovals() : []
+  );
   const [activeGrants, setActiveGrants] = useState(0);
-  const [approvalsOk, setApprovalsOk] = useState(false);
+  const [approvalsOk, setApprovalsOk] = useState(previewMode);
   const [approvalsError, setApprovalsError] = useState<string | null>(null);
   const [minimized, setMinimized] = useState(false);
   const [decidingId, setDecidingId] = useState<string | null>(null);
@@ -44,6 +244,8 @@ export function useApprovalAttention({
   const lastSeenSeqRef = useRef<number>(0);
   const lastInstanceKeyRef = useRef<string>("");
   const savedTitleRef = useRef<string>("");
+  const pendingRef = useRef<PendingApprovalItem[]>(pending);
+  pendingRef.current = pending;
 
   // 服务端原地热更新或重启后内存序号从 1 重新递增，检测到实例变更立即归零游标
   const serverInstanceKey = status ? `${status.pid ?? 0}:${status.startedAt ?? ""}` : "";
@@ -60,6 +262,12 @@ export function useApprovalAttention({
 
   const refreshSeqRef = useRef(0);
   const refreshApprovals = useCallback(async () => {
+    if (previewMode) {
+      setApprovalsOk(true);
+      setApprovalsError(null);
+      setNowMs(Date.now());
+      return;
+    }
     const seq = ++refreshSeqRef.current;
     try {
       const snap = await fetchApprovals();
@@ -91,7 +299,11 @@ export function useApprovalAttention({
           newest
         ) {
           try {
-            const n = new Notification("Nexus MCP 高危命令待授权", {
+            const notifTitle =
+              newest.kind === "sandbox_access"
+                ? "Nexus MCP 跨目录访问待授权"
+                : "Nexus MCP 高危命令待授权";
+            const n = new Notification(notifTitle, {
               body: `${newest.commandSummary}（${newest.matchedRule}）`,
               tag: `nexus-approval-${newest.seq}`,
             });
@@ -157,7 +369,7 @@ export function useApprovalAttention({
       document.title =
         tick % 8 < 4
           ? `【待授权 · ${pending.length}】${base}`
-          : `⚠️ 请确认高危命令 · ${base}`;
+          : `⚠️ 请确认授权请求 · ${base}`;
     }, 250);
 
     return () => {
@@ -173,14 +385,39 @@ export function useApprovalAttention({
 
   const handleDecide = useCallback(
     async (id: string, decision: ApprovalDecisionKind, note?: string) => {
+      const targetItem = pendingRef.current.find((item) => item.id === id);
+      const isSandbox = targetItem?.kind === "sandbox_access";
+
+      if (previewMode) {
+        setPending((prev) => prev.filter((item) => item.id !== id));
+        setNowMs(Date.now());
+        const msg = isSandbox
+          ? decision === "allow_once"
+            ? "预览：已模拟批准本次跨目录访问"
+            : decision === "allow_session"
+              ? "预览：已模拟 30 分钟内允许该目录"
+              : "预览：已模拟拒绝跨目录访问"
+          : decision === "allow_once"
+            ? "预览：已模拟批准本次执行"
+            : decision === "allow_session"
+              ? "预览：已模拟 30 分钟内允许同类"
+              : "预览：已模拟拒绝执行";
+        toast(msg, decision === "deny" ? "info" : "success");
+        return;
+      }
       setDecidingId(id);
       try {
         const snap = await decideApproval(id, decision, note);
         setPending(snap.pending ?? []);
         setActiveGrants(snap.activeGrants ?? 0);
         setNowMs(Date.now());
-        const msg =
-          decision === "allow_once"
+        const msg = isSandbox
+          ? decision === "allow_once"
+            ? "已批准本次跨目录访问"
+            : decision === "allow_session"
+              ? "已批准，30 分钟内允许访问该目录"
+              : "已拒绝该跨目录访问"
+          : decision === "allow_once"
             ? "已批准本次命令执行"
             : decision === "allow_session"
               ? "已批准，并在当前工作区 30 分钟内放行同类规则"

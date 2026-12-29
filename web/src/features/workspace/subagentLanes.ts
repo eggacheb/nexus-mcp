@@ -21,6 +21,107 @@ export function buildSubagentLookup(logicalSessions: LogicalSession[]): Subagent
   return map;
 }
 
+export interface SubagentDisplayInfo {
+  roleLabel: string;
+  actionHint: string;
+  hasRunningJob: boolean;
+}
+
+/**
+ * O(N + S) batch computation of display metadata for all subagents in a session,
+ * replacing O(S * N log N) per-subagent scanning & sorting.
+ */
+export function buildSubagentDisplayInfoMap(
+  subagents: readonly SubagentMember[],
+  bgJobs: readonly BackgroundJobItem[],
+  toolCalls: readonly ToolCallRecord[]
+): Map<string, SubagentDisplayInfo> {
+  const result = new Map<string, SubagentDisplayInfo>();
+  if (subagents.length === 0) return result;
+
+  const sidToSa = new Map<string, SubagentMember>();
+  const runningJobBySa = new Map<string, BackgroundJobItem>();
+  for (const sa of subagents) {
+    for (const sid of sa.sids) {
+      sidToSa.set(sid, sa);
+      sidToSa.set(shortSid(sid), sa);
+    }
+  }
+
+  for (const j of bgJobs) {
+    if (j.status !== "running" || !j.sessionId) continue;
+    const sa = sidToSa.get(j.sessionId) ?? sidToSa.get(shortSid(j.sessionId));
+    if (sa && !runningJobBySa.has(sa.sessionId)) {
+      runningJobBySa.set(sa.sessionId, j);
+    }
+  }
+
+  const firstCallBySa = new Map<string, ToolCallRecord>();
+  const firstWorkCallBySa = new Map<string, ToolCallRecord>();
+  const latestCallBySa = new Map<string, ToolCallRecord>();
+  const latestRunningBySa = new Map<string, ToolCallRecord>();
+
+  const isEarlier = (a: ToolCallRecord, b: ToolCallRecord) =>
+    a.startedAt !== b.startedAt ? a.startedAt < b.startedAt : (a.seq ?? 0) < (b.seq ?? 0);
+
+  for (const c of toolCalls) {
+    const sa =
+      sidToSa.get(c.sessionId) ??
+      sidToSa.get(c.sid) ??
+      sidToSa.get(shortSid(c.sessionId));
+    if (!sa) continue;
+    const key = sa.sessionId;
+    const curFirst = firstCallBySa.get(key);
+    if (!curFirst || isEarlier(c, curFirst)) firstCallBySa.set(key, c);
+
+    if (c.tool !== "target_bind") {
+      const curFirstWork = firstWorkCallBySa.get(key);
+      if (!curFirstWork || isEarlier(c, curFirstWork)) firstWorkCallBySa.set(key, c);
+    }
+
+    const curLatest = latestCallBySa.get(key);
+    if (!curLatest || !isEarlier(c, curLatest)) latestCallBySa.set(key, c);
+
+    if (c.status === "running") {
+      const curRun = latestRunningBySa.get(key);
+      if (!curRun || !isEarlier(c, curRun)) latestRunningBySa.set(key, c);
+    }
+  }
+
+  for (const sa of subagents) {
+    const key = sa.sessionId;
+    const runningJob = runningJobBySa.get(key);
+    let roleLabel = sa.agentRole?.trim() ?? "";
+    if (!roleLabel) {
+      const firstWorkCall = firstWorkCallBySa.get(key) ?? firstCallBySa.get(key);
+      if (firstWorkCall) {
+        const argBrief = summarizeToolArgs(firstWorkCall.tool, firstWorkCall.args);
+        const concise = argBrief.length > 18 ? `${argBrief.slice(0, 18)}…` : argBrief;
+        roleLabel = `${firstWorkCall.tool} ${concise}`.trim();
+      } else {
+        roleLabel = `子代理 #${sa.index}`;
+      }
+    }
+    let actionHint = "";
+    if (runningJob) {
+      actionHint = `后台: ${runningJob.commandSummary}`;
+    } else {
+      const latestCall = latestRunningBySa.get(key) ?? latestCallBySa.get(key);
+      if (latestCall) {
+        actionHint = `${latestCall.status === "running" ? "执行中: " : ""}${latestCall.tool} ${summarizeToolArgs(latestCall.tool, latestCall.args)}`;
+      }
+    }
+    const info: SubagentDisplayInfo = {
+      roleLabel,
+      actionHint,
+      hasRunningJob: Boolean(runningJob),
+    };
+    result.set(sa.sessionId, info);
+    result.set(sa.shortId, info);
+  }
+  return result;
+}
+
 export function resolveSubagentDisplayInfo(
   sa: SubagentMember,
   bgJobs: BackgroundJobItem[],

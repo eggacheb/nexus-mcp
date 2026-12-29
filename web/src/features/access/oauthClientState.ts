@@ -10,6 +10,7 @@ export interface ClassifiedOAuthClient {
   badgeLabel: string;
   badgeTone: "success" | "neutral" | "warning" | "danger";
   detailText: string;
+  tooltipText: string;
   createdAtMs: number;
   lastUsedAtMs: number;
 }
@@ -77,9 +78,10 @@ export function classifyOAuthClient(
     return {
       raw: c,
       state,
-      badgeLabel: "正在使用",
+      badgeLabel: "活跃",
       badgeTone: "success",
-      detailText: [usedText ? `${usedText}活跃` : "正在通信", createdText]
+      detailText: usedText || "刚刚",
+      tooltipText: [usedText ? `${usedText}活跃` : "正在通信", createdText]
         .filter(Boolean)
         .join(" · "),
       createdAtMs,
@@ -91,9 +93,10 @@ export function classifyOAuthClient(
     return {
       raw: c,
       state,
-      badgeLabel: "暂未使用",
+      badgeLabel: "闲置",
       badgeTone: "neutral",
-      detailText: [usedText ? `上次活跃 ${usedText}` : "当前闲置", createdText]
+      detailText: usedText || "—",
+      tooltipText: [usedText ? `上次活跃 ${usedText}` : "当前闲置", createdText]
         .filter(Boolean)
         .join(" · "),
       createdAtMs,
@@ -105,9 +108,10 @@ export function classifyOAuthClient(
     return {
       raw: c,
       state,
-      badgeLabel: "从未使用",
+      badgeLabel: "未使用",
       badgeTone: "warning",
-      detailText: [reason || "尚未发起调用", createdText].filter(Boolean).join(" · "),
+      detailText: reason || "尚未调用",
+      tooltipText: [reason || "尚未发起调用", createdText].filter(Boolean).join(" · "),
       createdAtMs,
       lastUsedAtMs,
     };
@@ -119,7 +123,8 @@ export function classifyOAuthClient(
       state,
       badgeLabel: "已过期",
       badgeTone: "neutral",
-      detailText: [usedText ? `上次活跃 ${usedText}` : "凭证已过期", createdText]
+      detailText: usedText || "已过期",
+      tooltipText: [usedText ? `上次活跃 ${usedText}` : "凭证已过期", createdText]
         .filter(Boolean)
         .join(" · "),
       createdAtMs,
@@ -130,9 +135,10 @@ export function classifyOAuthClient(
   return {
     raw: c,
     state: "failed",
-    badgeLabel: "配对失败",
+    badgeLabel: "失败",
     badgeTone: "danger",
-    detailText: [reason || "未完成握手", createdText].filter(Boolean).join(" · "),
+    detailText: reason || "未完成握手",
+    tooltipText: [reason || "未完成握手", createdText].filter(Boolean).join(" · "),
     createdAtMs,
     lastUsedAtMs,
   };

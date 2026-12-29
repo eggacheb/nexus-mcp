@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiGet } from "../lib/api";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
@@ -11,32 +11,26 @@ import {
   IconCheck,
   IconChevronDown,
   IconCopy,
+  IconEdit,
   IconExternalLink,
 } from "../components/Icons";
 import {
-  Button,
-  CodeTag,
   Collapse,
-  PageHead,
   StatusIndicator,
-  TextInput,
   useToast,
 } from "../components/ui";
 import {
   DEFAULT_CONNECTOR_MENTION,
   loadConnectorMention,
+  normalizeConnectorMention,
   saveConnectorMention,
 } from "../lib/connectorMention.mjs";
 import { WorkspaceTargetPicker } from "../features/workspace/WorkspaceTargetPicker";
-import {
-  DEFAULT_WORKSPACE_ID,
-  type SettingsSubTab,
-} from "../features/workspace/workspaceTypes";
+import type { SettingsSubTab } from "../features/workspace/workspaceTypes";
 import {
   buildNewDefaultChatPrompt,
   buildNewProjectChatPrompt,
   formatPath,
-  projectDisplayName,
   writeClipboardText,
 } from "../features/workspace/workspaceUtils";
 
@@ -70,26 +64,25 @@ const TASK_PRESETS: readonly TaskPreset[] = [
 ];
 
 const HTTPS_PROTO = "https:" + "//";
-const HTTP_PROTO = "http:" + "//";
 
 const AI_PLATFORMS = [
   {
     id: "gemini",
     name: "Gemini",
     url: `${HTTPS_PROTO}gemini.google.com/app`,
-    dotColor: "var(--nx-brand-gemini)",
+    brandColor: "#2563eb",
   },
   {
     id: "claude",
     name: "Claude",
     url: `${HTTPS_PROTO}claude.ai/new`,
-    dotColor: "var(--nx-brand-claude)",
+    brandColor: "#d97757",
   },
   {
     id: "chatgpt",
     name: "ChatGPT",
     url: `${HTTPS_PROTO}chatgpt.com/`,
-    dotColor: "var(--nx-brand-chatgpt)",
+    brandColor: "#10a37f",
   },
 ] as const;
 
@@ -124,12 +117,17 @@ export function NewChatPage({
     const saved = loadConnectorMention();
     return saved === DEFAULT_CONNECTOR_MENTION ? "" : saved;
   });
+  const [editingMention, setEditingMention] = useState(false);
+  const [mentionDraft, setMentionDraft] = useState("");
   const [showRawPrompt, setShowRawPrompt] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedDir, setCopiedDir] = useState(false);
   const [creds, setCreds] = useState<CredentialsPayload | null>(null);
   const toast = useToast();
   const copyTimerRef = useRef<number | null>(null);
+  const dirTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mentionInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -141,6 +139,7 @@ export function NewChatPage({
     return () => {
       alive = false;
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (dirTimerRef.current) window.clearTimeout(dirTimerRef.current);
     };
   }, []);
 
@@ -148,10 +147,35 @@ export function NewChatPage({
     setCopied(false);
   }, [selectedProject?.id, composeTargetId]);
 
-  const basePrompt = selectedProject
-    ? buildNewProjectChatPrompt(selectedProject, connectorMentionInput)
-    : buildNewDefaultChatPrompt(connectorMentionInput);
-  const fullPrompt = taskText.trim() ? `${basePrompt}${taskText.trim()}` : basePrompt;
+  useEffect(() => {
+    if (!editingMention) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = mentionInputRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingMention]);
+
+  const effectiveMention = useMemo(
+    () => normalizeConnectorMention(connectorMentionInput),
+    [connectorMentionInput]
+  );
+  const isCustomMention = effectiveMention !== DEFAULT_CONNECTOR_MENTION;
+
+  const basePrompt = useMemo(
+    () =>
+      selectedProject
+        ? buildNewProjectChatPrompt(selectedProject, connectorMentionInput)
+        : buildNewDefaultChatPrompt(connectorMentionInput),
+    [selectedProject, connectorMentionInput]
+  );
+  const trimmedTask = taskText.trim();
+  const fullPrompt = trimmedTask ? `${basePrompt}${trimmedTask}` : basePrompt;
+  const handshakeTail = basePrompt.startsWith(effectiveMention)
+    ? basePrompt.slice(effectiveMention.length)
+    : basePrompt;
 
   const currentDir = formatPath(selectedProject ? selectedProject.path : defaultRoot);
   const publicMcpUrl =
@@ -159,23 +183,40 @@ export function NewChatPage({
     status?.publicUrl?.trim() ||
     status?.tunnel?.publicUrl?.trim() ||
     "";
-  const localMcpUrl =
-    creds?.url?.trim() || `${HTTP_PROTO}127.0.0.1:${status?.service?.port ?? 8787}/mcp`;
   const svcLoading = status === null;
   const svcRunning = status?.service?.state === "running";
 
-  const pageTitle = selectedProject
-    ? `新建会话 · ${projectDisplayName(selectedProject)}`
-    : composeTargetId === DEFAULT_WORKSPACE_ID
-      ? "新建会话 · 默认工作区"
-      : "新建会话";
-
-  const triggerCopy = async (toastMsg = "已复制对话启动指令") => {
-    const res = await onCopyText(fullPrompt, toastMsg);
-    if (res === false) return;
+  const flashCopied = () => {
     setCopied(true);
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const triggerCopy = async (toastMsg = "已复制启动指令") => {
+    const res = await onCopyText(fullPrompt, toastMsg);
+    if (res === false) return;
+    flashCopied();
+  };
+
+  const handleCopyDir = async () => {
+    if (!currentDir) return;
+    const res = await onCopyText(currentDir, "已复制工作路径");
+    if (res === false) return;
+    setCopiedDir(true);
+    if (dirTimerRef.current) window.clearTimeout(dirTimerRef.current);
+    dirTimerRef.current = window.setTimeout(() => setCopiedDir(false), 1200);
+  };
+
+  const startEditMention = () => {
+    setMentionDraft(effectiveMention);
+    setEditingMention(true);
+  };
+
+  const commitMention = () => {
+    const normalized = saveConnectorMention(undefined, mentionDraft);
+    setConnectorMentionInput(normalized === DEFAULT_CONNECTOR_MENTION ? "" : normalized);
+    setEditingMention(false);
+    if (copied) setCopied(false);
   };
 
   const handleTogglePreset = (preset: TaskPreset) => {
@@ -197,124 +238,117 @@ export function NewChatPage({
     });
   };
 
-  const stripProtocol = (u: string) => u.replace(/^[a-z]+:\/\//i, "");
+  const handleLaunchPlatform = (plat: (typeof AI_PLATFORMS)[number]) => {
+    void (async () => {
+      const copyOk = await writeClipboardText(fullPrompt);
+      if (copyOk) flashCopied();
+      const opened = await openExternalUrl(plat.url);
+      if (opened && copyOk) {
+        toast(`已复制启动指令，正在打开 ${plat.name}…`, "success");
+      } else if (opened) {
+        toast(`已打开 ${plat.name}，但复制指令失败，请点击右侧按钮手动复制`, "error");
+      } else if (copyOk) {
+        toast(`已复制启动指令，但未能拉起系统浏览器，请手动打开 ${plat.name}`, "error");
+      } else {
+        toast(`未能复制指令且未能打开 ${plat.name}`, "error");
+      }
+    })();
+  };
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(136, Math.min(280, el.scrollHeight))}px`;
+  }, [taskText]);
+
+  const showStatusNotice = !svcLoading && (!svcRunning || !publicMcpUrl);
 
   return (
-    <div className="st-page-container">
-      <PageHead
-        meta={
-          <>
-            <h2 className="st-page-head__title">{pageTitle}</h2>
+    <div className="st-page-container nc-page">
+      <div className="nc-stage st-stage-in">
+        {showStatusNotice && (
+          <div className="nc-notice">
             <StatusIndicator
-              tone={
-                svcLoading
-                  ? "neutral"
-                  : !svcRunning
-                    ? "error"
-                    : publicMcpUrl
-                      ? "success"
-                      : "warning"
-              }
-              label={
-                svcLoading
-                  ? "检测服务中…"
-                  : !svcRunning
-                    ? "服务未运行"
-                    : publicMcpUrl
-                      ? "公网与本地就绪"
-                      : "仅本机直连"
-              }
+              tone={!svcRunning ? "error" : "warning"}
+              label={!svcRunning ? "服务未运行" : "仅本机直连"}
             />
-          </>
-        }
-        actions={
-          publicMcpUrl ? (
-            <CodeTag
-              title="点击复制公网 MCP 接入地址"
-              onClick={() => void onCopyText(publicMcpUrl, "已复制公网 MCP 地址")}
-            >
-              {stripProtocol(publicMcpUrl)}
-            </CodeTag>
-          ) : (
-            <div className="nx-row" style={{ gap: 10 }}>
-              <CodeTag
-                title="点击复制本机直连 MCP 地址"
-                onClick={() => void onCopyText(localMcpUrl, "已复制本机直连 MCP 地址")}
-              >
-                {stripProtocol(localMcpUrl)}
-              </CodeTag>
+            {svcRunning && !publicMcpUrl && (
               <button
                 type="button"
-                className="st-cell-link"
+                className="nc-head-link"
                 onClick={() => onOpenSettingsTab("access")}
               >
                 配置公网入口 →
               </button>
-            </div>
-          )
-        }
-      />
+            )}
+          </div>
+        )}
 
-      <div className="st-stage-body st-stage-in">
-        <div className="nc-stage">
-          <div className="nc-card">
-            <div className="nc-card__top">
-              <div className="nc-card__target">
-                <WorkspaceTargetPicker
-                  targets={targets}
-                  selectedProject={selectedProject}
-                  defaultRoot={defaultRoot}
-                  nodeMap={nodeMap}
-                  onSelectTarget={(tid) => onSelectTarget(tid)}
-                  onOpenCreateProject={onOpenCreateProject}
-                />
-                {currentDir && (
-                  <CodeTag
-                    title={`点击复制工作区目录：${currentDir}`}
-                    onClick={() => void onCopyText(currentDir, "已复制工作路径")}
-                  >
-                    {currentDir}
-                  </CodeTag>
-                )}
-              </div>
-
-              <button
-                type="button"
-                aria-expanded={showRawPrompt}
-                className={`nc-preview-toggle ${showRawPrompt ? "is-open" : ""}`.trim()}
-                onClick={() => setShowRawPrompt((v) => !v)}
-              >
-                <span>{showRawPrompt ? "收起指令" : "预览指令"}</span>
-                <IconChevronDown size={13} />
-              </button>
+        <section className="nc-composer" aria-label="新建对话作曲器">
+          <div className="nc-composer__head">
+            <div className="nc-composer__target">
+              <WorkspaceTargetPicker
+                targets={targets}
+                selectedProject={selectedProject}
+                defaultRoot={defaultRoot}
+                nodeMap={nodeMap}
+                onSelectTarget={(tid) => onSelectTarget(tid)}
+                onOpenCreateProject={onOpenCreateProject}
+              />
+              {currentDir && (
+                <button
+                  type="button"
+                  className={`nc-path-btn ${copiedDir ? "is-copied" : ""}`.trim()}
+                  title={`点击复制目录 ${currentDir}`}
+                  onClick={() => void handleCopyDir()}
+                >
+                  <span className="nc-path-btn__text">{currentDir}</span>
+                  {copiedDir ? (
+                    <IconCheck size={12} />
+                  ) : (
+                    <IconCopy size={11} className="nc-path-btn__icon" />
+                  )}
+                </button>
+              )}
             </div>
 
-            <div
-              className="nx-row"
-              style={{
-                padding: "8px 14px",
-                borderBottom: "1px solid var(--nx-border)",
-                gap: 8,
-                alignItems: "center",
-              }}
-            >
-              <span className="nx-muted" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
-                连接器名称
-              </span>
-              <div style={{ flex: 1, maxWidth: 280 }}>
-                <TextInput
-                  size="sm"
-                  value={connectorMentionInput}
-                  onChange={(val) => {
-                    setConnectorMentionInput(val);
-                    saveConnectorMention(undefined, val);
-                    if (copied) setCopied(false);
+            <div className="nc-composer__mention">
+              {editingMention ? (
+                <input
+                  ref={mentionInputRef}
+                  type="text"
+                  className="nc-mention-input"
+                  aria-label="自定义连接器名称"
+                  value={mentionDraft}
+                  placeholder={DEFAULT_CONNECTOR_MENTION}
+                  onChange={(e) => setMentionDraft(e.target.value)}
+                  onBlur={commitMention}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      commitMention();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingMention(false);
+                    }
                   }}
-                  placeholder={`默认 ${DEFAULT_CONNECTOR_MENTION}（清空回退默认）`}
                 />
-              </div>
+              ) : (
+                <button
+                  type="button"
+                  className={`nc-mention-pill ${isCustomMention ? "is-custom" : ""}`.trim()}
+                  title="点击自定义自动注入的连接器名称"
+                  onClick={startEditMention}
+                >
+                  <span>{effectiveMention}</span>
+                  <IconEdit size={11} className="nc-mention-pill__edit" />
+                </button>
+              )}
             </div>
+          </div>
 
+          <div className="nc-composer__body">
             <textarea
               ref={textareaRef}
               aria-label="任务描述"
@@ -323,6 +357,12 @@ export function NewChatPage({
               value={taskText}
               onChange={(e) => {
                 setTaskText(e.target.value);
+                if (activePreset) {
+                  const matched = TASK_PRESETS.find((p) => p.id === activePreset);
+                  if (matched && e.target.value !== matched.template) {
+                    setActivePreset(null);
+                  }
+                }
                 if (copied) setCopied(false);
               }}
               onKeyDown={(e) => {
@@ -331,7 +371,7 @@ export function NewChatPage({
                   void triggerCopy();
                 }
               }}
-              placeholder="输入要交给 AI 的具体需求（留空则直接复制干净的工作区握手指令，Ctrl + Enter 快捷复制）…"
+              placeholder="描述你的任务需求，留空将直接复制握手指令"
             />
 
             <div className="nc-presets-bar">
@@ -348,6 +388,7 @@ export function NewChatPage({
                   </button>
                 ))}
               </div>
+
               {taskText && (
                 <button
                   type="button"
@@ -362,61 +403,68 @@ export function NewChatPage({
                 </button>
               )}
             </div>
+          </div>
 
-            <Collapse open={showRawPrompt}>
-              <pre className="nc-raw-preview">{fullPrompt}</pre>
-            </Collapse>
+          <div className="nc-composer__foot">
+            <div className="nc-plat-row" aria-label="复制并打开 AI 对话页">
+              {AI_PLATFORMS.map((plat) => (
+                <button
+                  key={plat.id}
+                  type="button"
+                  className="nc-plat-pill"
+                  style={{ ["--plat-accent" as string]: plat.brandColor }}
+                  title={`复制启动指令并打开 ${plat.name}`}
+                  onClick={() => handleLaunchPlatform(plat)}
+                >
+                  <span className="nc-brand-dot" aria-hidden="true" />
+                  <span>{plat.name}</span>
+                  <IconExternalLink size={11} className="nc-plat-pill__ext" />
+                </button>
+              ))}
+            </div>
 
-            <div className="nc-card__foot">
-              <div className="nc-plat-row" aria-label="复制并打开 AI 对话页">
-                <span className="nc-plat-row__hint">复制并前往</span>
-                {AI_PLATFORMS.map((plat) => (
-                  <button
-                    key={plat.id}
-                    type="button"
-                    className="nc-plat-pill"
-                    onClick={() => {
-                      void (async () => {
-                        const copyOk = await writeClipboardText(fullPrompt);
-                        if (copyOk) {
-                          setCopied(true);
-                          if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-                          copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
-                        }
-                        const opened = await openExternalUrl(plat.url);
-                        if (opened && copyOk) {
-                          toast(`已复制启动指令，正在打开 ${plat.name}…`, "success");
-                        } else if (opened) {
-                          toast(`已打开 ${plat.name}，但复制指令失败，请点击右侧按钮手动复制`, "error");
-                        } else if (copyOk) {
-                          toast(`已复制启动指令，但未能拉起系统浏览器，请手动打开 ${plat.name}`, "error");
-                        } else {
-                          toast(`未能复制指令且未能打开 ${plat.name}`, "error");
-                        }
-                      })();
-                    }}
-                  >
-                    <span
-                      className="nc-brand-dot"
-                      style={{ background: plat.dotColor }}
-                    />
-                    <span>{plat.name}</span>
-                    <IconExternalLink size={12} />
-                  </button>
-                ))}
-              </div>
+            <div className="nc-foot-acts">
+              <button
+                type="button"
+                aria-expanded={showRawPrompt}
+                className={`nc-preview-toggle ${showRawPrompt ? "is-open" : ""}`.trim()}
+                title={showRawPrompt ? "收起完整指令" : "查看即将复制的完整指令"}
+                onClick={() => setShowRawPrompt((v) => !v)}
+              >
+                <span>指令</span>
+                <IconChevronDown size={12} />
+              </button>
 
-              <Button
-                size="sm"
-                variant="primary"
+              <button
+                type="button"
+                className={`nc-copy-cta ${copied ? "is-copied" : ""}`.trim()}
+                title="复制启动指令 (Ctrl+Enter)"
                 onClick={() => void triggerCopy()}
               >
-                {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
-                {copied ? "已复制指令" : "复制启动指令"}
-              </Button>
+                {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                <span>{copied ? "已复制" : "复制指令"}</span>
+              </button>
             </div>
           </div>
-        </div>
+        </section>
+
+        <Collapse open={showRawPrompt}>
+          <section className="nc-preview-island" aria-label="完整启动指令预览">
+            <div className="nc-preview-island__head">
+              <span className="nc-preview-island__title">启动指令预览</span>
+              <span className="nc-preview-island__meta">
+                {fullPrompt.length} 字 · Ctrl+Enter 复制
+              </span>
+            </div>
+            <div className="nc-preview-code">
+              <span className="nc-preview-mention">{effectiveMention}</span>
+              <span className="nc-preview-handshake">{handshakeTail}</span>
+              {trimmedTask && (
+                <span className="nc-preview-task">{trimmedTask}</span>
+              )}
+            </div>
+          </section>
+        </Collapse>
       </div>
     </div>
   );

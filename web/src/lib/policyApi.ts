@@ -9,6 +9,8 @@ export interface CommandPolicyConfig {
   approvalTimeoutSec: number;
 }
 
+export type ApprovalKind = "command" | "sandbox_access";
+
 export type ApprovalDecisionKind = "allow_once" | "allow_session" | "deny";
 
 export interface AskHitItem {
@@ -23,6 +25,7 @@ export interface AskHitItem {
 export interface PendingApprovalItem {
   id: string;
   seq: number;
+  kind?: ApprovalKind;
   createdAtMs: number;
   expiresAtMs: number;
   remainingMs: number;
@@ -42,6 +45,10 @@ export interface PendingApprovalItem {
   matchedRule: string;
   reason: string;
   hits: AskHitItem[];
+  targetPath?: string;
+  grantScope?: string;
+  writeRequired?: boolean;
+  exactScopeOnly?: boolean;
 }
 
 export interface ResolvedApprovalItem {

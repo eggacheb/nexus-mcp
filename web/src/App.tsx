@@ -13,6 +13,11 @@ import { DesktopResizeHandles } from "./components/desktop/DesktopResizeHandles"
 import { DesktopTitleBar } from "./components/desktop/DesktopTitleBar";
 import { ToastProvider, useToast } from "./components/ui";
 import { DesktopApprovalWindow } from "./features/approvals/DesktopApprovalWindow";
+import {
+  getApprovalPreviewMode,
+  isApprovalPreviewMode,
+  type ApprovalPreviewMode,
+} from "./features/approvals/useApprovalAttention";
 import { WorkspacePage } from "./pages/WorkspacePage";
 
 function Shell() {
@@ -139,7 +144,7 @@ function Shell() {
   };
 
   if (approvalMode) {
-    return (
+    const win = (
       <DesktopApprovalWindow
         key={connectionEpoch}
         chrome={desktopChrome}
@@ -149,6 +154,62 @@ function Shell() {
         onRefreshStatus={() => void loadStatus()}
       />
     );
+    if (import.meta.env.DEV && isApprovalPreviewMode() && !desktopChrome) {
+      const currentPreview = getApprovalPreviewMode() ?? "1";
+      const switchPreview = (next: ApprovalPreviewMode) => {
+        const u = new URL(window.location.href);
+        u.searchParams.set("preview_approval", next);
+        window.history.replaceState(null, "", u.toString());
+        setConnectionEpoch((n) => n + 1);
+      };
+      const modes: Array<{ key: ApprovalPreviewMode; label: string }> = [
+        { key: "all", label: "全场景 (5)" },
+        { key: "1", label: "高危命令" },
+        { key: "sandbox", label: "跨目录授权" },
+        { key: "single", label: "单条" },
+        { key: "urgent", label: "紧急倒计时" },
+      ];
+      return (
+        <div className="appr-dev-stage">
+          <div className="appr-dev-bar">
+            {modes.map((m) => (
+              <button
+                key={m.key}
+                type="button"
+                className={`nx-btn nx-btn--sm ${
+                  currentPreview === m.key ? "nx-btn--primary" : "nx-btn--ghost"
+                }`}
+                onClick={() => switchPreview(m.key)}
+              >
+                {m.label}
+              </button>
+            ))}
+            <span className="appr-dev-bar__sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="nx-btn nx-btn--ghost nx-btn--sm"
+              onClick={(e) =>
+                setMode(resolved === "dark" ? "light" : "dark", {
+                  x: e.clientX,
+                  y: e.clientY,
+                })
+              }
+            >
+              {resolved === "dark" ? "浅色" : "深色"}
+            </button>
+            <button
+              type="button"
+              className="nx-btn nx-btn--ghost nx-btn--sm"
+              onClick={() => setConnectionEpoch((n) => n + 1)}
+            >
+              重置
+            </button>
+          </div>
+          <div className="appr-dev-frame">{win}</div>
+        </div>
+      );
+    }
+    return win;
   }
 
   const workspaceNode = (

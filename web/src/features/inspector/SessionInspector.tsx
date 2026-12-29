@@ -59,11 +59,12 @@ export interface SessionInspectorProps {
   initialAgentFilter?: AgentLaneFilter;
   onAgentFilterChange?: (lane: AgentLaneFilter) => void;
   onBackToHistory?: () => void;
+  backToHistoryLabel?: string;
   onRestoreSession?: () => void;
   onDeletePermanent?: () => void;
 }
 
-export function SessionInspector(props: SessionInspectorProps) {
+export const SessionInspector = React.memo(function SessionInspector(props: SessionInspectorProps) {
   const {
     selectedSession, selectedWorkspaceProject, inspectorTab, setInspectorTab,
     jobsScope, setJobsScope, effectiveAgentFilter, setAgentFilter,
@@ -73,7 +74,7 @@ export function SessionInspector(props: SessionInspectorProps) {
     resolveSessionWorkspacePath, onCopyText, openRenameSession, openWebLinkModal,
     openAnchorMenu, jumpToRunningJobs, onTerminateSubagent, onRefreshInspector,
     onMouseEngagedChange, replayMode = false, initialAgentFilter,
-    onAgentFilterChange, onBackToHistory, onRestoreSession, onDeletePermanent,
+    onAgentFilterChange, onBackToHistory, backToHistoryLabel, onRestoreSession, onDeletePermanent,
   } = props;
 
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("ALL");
@@ -268,6 +269,7 @@ export function SessionInspector(props: SessionInspectorProps) {
         jumpToRunningJobs={jumpToRunningJobs}
         replayMode={replayMode}
         onBackToHistory={onBackToHistory}
+        backToHistoryLabel={backToHistoryLabel}
         onRestoreSession={onRestoreSession}
         onDeletePermanent={onDeletePermanent}
       />
@@ -277,6 +279,7 @@ export function SessionInspector(props: SessionInspectorProps) {
           <div className="ws-terminal__bar">
             <div className="nx-row" style={{ gap: 12 }}>
               <Segmented
+                size="sm"
                 value={inspectorTab}
                 onChange={(next) => {
                   if (!replayMode && next === "jobs" && sessionAllJobs.length === 0 && bgJobs.length > 0) {
@@ -285,17 +288,26 @@ export function SessionInspector(props: SessionInspectorProps) {
                   setInspectorTab(next as InspectorTab);
                 }}
                 options={[
-                  { value: "tools", label: `工具调用 (${visibleToolCalls.length})` },
+                  {
+                    value: "tools",
+                    label: visibleToolCalls.length > 0 ? `工具调用 ${visibleToolCalls.length}` : "工具调用",
+                  },
                   {
                     value: "jobs",
-                    label: `后台进程 (${jobsScope === "global" ? bgJobs.length : sessionLaneJobs.length})`,
+                    label:
+                      (jobsScope === "global" ? bgJobs.length : sessionLaneJobs.length) > 0
+                        ? `后台进程 ${jobsScope === "global" ? bgJobs.length : sessionLaneJobs.length}`
+                        : "后台进程",
                     icon:
                       sessionRunningJobs.length > 0 ||
                       (jobsScope === "global" && globalRunningJobs.length > 0) ? (
                         <span className="ws-term-tab__live-dot" />
                       ) : undefined,
                   },
-                  { value: "logs", label: `服务日志 (${structuredTerminalRows.length})` },
+                  {
+                    value: "logs",
+                    label: structuredTerminalRows.length > 0 ? `服务日志 ${structuredTerminalRows.length}` : "服务日志",
+                  },
                 ]}
               />
 
@@ -306,14 +318,14 @@ export function SessionInspector(props: SessionInspectorProps) {
                     className={`ws-lvl-pill ${jobsScope === "session" ? "is-active" : ""}`}
                     onClick={() => setJobsScope("session")}
                   >
-                    当前会话 ({sessionLaneJobs.length})
+                    本会话 {sessionLaneJobs.length}
                   </button>
                   <button
                     type="button"
                     className={`ws-lvl-pill ${jobsScope === "global" ? "is-active" : ""}`}
                     onClick={() => setJobsScope("global")}
                   >
-                    全部节点 ({bgJobs.length})
+                    全部 {bgJobs.length}
                   </button>
                 </div>
               )}
@@ -335,11 +347,6 @@ export function SessionInspector(props: SessionInspectorProps) {
             </div>
 
             <div className="nx-row">
-              {!replayMode && inspectorTab !== "jobs" && (mouseEngaged || !pinnedToBottom) && (
-                <span className="ws-term-paused nx-fade-in">
-                  {mouseEngaged ? "鼠标悬停 · 已暂停滚动" : "已暂停自动跟随"}
-                </span>
-              )}
               <div className="ws-terminal__filter">
                 <TextInput
                   size="sm"
@@ -350,7 +357,7 @@ export function SessionInspector(props: SessionInspectorProps) {
                       ? "筛选工具、路径或命令…"
                       : inspectorTab === "jobs"
                         ? "筛选命令、节点或 PID…"
-                        : "筛选日志内容…"
+                        : "筛选日志…"
                   }
                   prefix={<IconSearch size={14} />}
                 />
@@ -449,4 +456,4 @@ export function SessionInspector(props: SessionInspectorProps) {
       </div>
     </div>
   );
-}
+});

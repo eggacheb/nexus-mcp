@@ -3,7 +3,15 @@
  * ============================================================================ */
 
 .st-page-container,
-.nx-container,
+.nx-container {
+  width: 100%;
+  max-width: var(--nx-stage-max-w, 1060px);
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .st-stage-body {
   width: 100%;
   display: flex;
@@ -11,21 +19,19 @@
   gap: 16px;
 }
 
-/* 1. Page Toolbar Card (.st-page-head) — exact 64px height aligns with 64px sidebar brand
-      Math: 1px top border + 11px top pad + 40px Segmented (or 36px Button) + 11px bottom pad + 1px bottom border = 64px */
+/* 1. Frameless Top Page Bar (.st-page-head) — breathes directly on pure canvas like Auri Mobile */
 .st-page-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
-  min-height: 64px;
-  transition: border-radius 240ms var(--nx-ease-glide), box-shadow 240ms var(--nx-ease-glide);
-  padding: 11px 20px;
-  background: var(--nx-surface);
-  border: 1px solid var(--nx-glass-border);
-  border-radius: var(--nx-radius-lg);
-  box-shadow: var(--nx-shadow);
+  min-height: 54px;
+  padding: 6px 4px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
   flex-shrink: 0;
 }
 
@@ -48,61 +54,60 @@
 }
 
 .st-page-head__meta strong {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--nx-text);
   font-variant-numeric: tabular-nums;
 }
 
 .st-page-head__title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.025em;
   color: var(--nx-text);
-  line-height: 1.35;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 280px;
+  max-width: 320px;
 }
 
 .st-page-head__actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-/* Automatic or explicit card fusion when PageHead connects to TableCard
-   Compensate removed 1px bottom border with 12px bottom padding so height stays locked at 64px! */
+.st-page-head .nx-segmented__item {
+  min-width: 52px;
+  padding: 0 11.5px;
+}
+
+/* Keep cards cleanly rounded even when paired with a frameless PageHead */
 .st-page-head.is-fused,
 .st-page-head:has(+ .st-table-card) {
-  margin-bottom: -16px;
-  padding-bottom: 12px;
-  border-bottom: 0;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-  box-shadow: none;
+  margin-bottom: 0;
+  padding-bottom: 4px;
 }
 
 .st-page-head + .st-table-card,
 .st-table-card.is-fused-top {
-  border-top-color: var(--nx-border);
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
+  border-radius: var(--nx-radius-lg);
 }
 
-/* 2. Solid Surface Cards (.app-card) & Clean Typography Titles (.st-card-title) */
+/* 2. Auri Matte Borderless Islands (.app-card) & Editorial Typography Titles */
 .app-card {
   background: var(--nx-surface);
-  border: 1px solid var(--nx-glass-border);
+  border: 0;
   border-radius: var(--nx-radius-lg);
-  box-shadow: var(--nx-shadow);
-  padding: 20px 24px;
+  box-shadow: none;
+  padding: 20px 22px;
 }
 
 .app-card--tile {
-  padding: 16px 24px;
+  padding: 16px 22px;
 }
 
 .app-card--nopad {
@@ -116,7 +121,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .app-card--tile .st-card-title:last-child,
@@ -128,7 +133,8 @@
 .nx-card-head__title {
   margin: 0;
   font-size: var(--fs-heading);
-  font-weight: 600;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--nx-text);
   line-height: 1.35;
 }
@@ -187,6 +193,9 @@
 .st-kv-k {
   flex: none;
   width: 112px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: var(--fs-caption);
   color: var(--nx-text3);
 }
@@ -216,12 +225,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 20px;
-  padding: 13px 0;
+  min-height: 50px;
+  padding: 12px 0;
   border-bottom: 1px solid var(--nx-border);
 }
 
 .st-setting-row:first-child {
-  padding-top: 4px;
+  padding-top: 2px;
 }
 
 .st-setting-row:last-child {
@@ -236,7 +246,7 @@
 
 .st-setting-row__title {
   font-size: var(--fs-body);
-  font-weight: 600;
+  font-weight: 400;
   color: var(--nx-text);
   display: flex;
   align-items: center;
@@ -285,11 +295,12 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px 16px;
-  padding: 12px 20px;
-  border: 1px solid color-mix(in srgb, var(--nx-warning) 26%, transparent);
+  padding: 13px 20px;
+  border: 0;
   border-radius: var(--nx-radius-lg);
-  background: var(--nx-warning-soft);
-  color: var(--nx-warning);
+  background: var(--nx-surface);
+  box-shadow: none;
+  color: var(--nx-text);
   font-size: var(--fs-body);
 }
 

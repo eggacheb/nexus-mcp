@@ -4,7 +4,6 @@ import {
   apiDelete,
   apiGet,
   apiPost,
-  formatRelativeTime,
   type PairCodePayload,
   type StatusPayload,
   type TenantCreateResponse,
@@ -13,11 +12,9 @@ import {
   type TenantsListResponse,
 } from "../lib/api";
 import {
-  IconCheck,
   IconKey,
   IconPlus,
   IconRefresh,
-  IconShield,
   IconTrash,
 } from "../components/Icons";
 import {
@@ -26,11 +23,12 @@ import {
   CodeTag,
   ConfirmDialog,
   CopyButton,
+  InfoTip,
   Modal,
   NumberStepper,
   PageHead,
-  Select,
-  StatusIndicator,
+  Segmented,
+  SettingRow,
   Switch,
   TableCard,
   TextInput,
@@ -322,20 +320,23 @@ export function TenantsPage({
 
   const enabledCount = snapshot.tenants.filter((t) => t.enabled).length;
   const totalOnlineNodes = snapshot.tenants.reduce((sum, t) => sum + (t.onlineNodeCount || 0), 0);
-  const localDisabled = Boolean(snapshot.localExecutorDisabled || status?.localExecutorDisabled);
   const previewBase = (snapshot.hubBaseUrl || status?.publicUrl || "https://your-domain.example").replace(/\/+$/, "");
   const previewSlug = createSlug.trim().toLowerCase() || "alice";
 
-  const headMetaContent = (
-    <span className="nx-muted">
-      共 <strong>{snapshot.tenants.length}</strong> 个空间（<strong>{enabledCount}</strong> 个启用 ·{" "}
-      <strong>{totalOnlineNodes}</strong> 台同伴节点在线）
-    </span>
-  );
+  const headMetaContent =
+    snapshot.tenants.length > 0 ? (
+      <span className="nx-muted">
+        <strong>{enabledCount}</strong>/{snapshot.tenants.length} ·{" "}
+        <strong>{totalOnlineNodes}</strong> 节点
+      </span>
+    ) : null;
 
   const headActionsContent = (
     <>
       <Button
+        variant="ghost"
+        title="刷新"
+        aria-label="刷新"
         disabled={loading}
         onClick={() => {
           onRefresh();
@@ -343,11 +344,10 @@ export function TenantsPage({
         }}
       >
         <IconRefresh size={15} className={loading ? "is-spinning" : ""} />
-        刷新
       </Button>
       <Button variant="primary" onClick={handleOpenCreate}>
         <IconPlus size={16} />
-        新建同伴空间
+        新建空间
       </Button>
     </>
   );
@@ -376,32 +376,17 @@ export function TenantsPage({
         />
       )}
 
-      <div className="st-banner">
-        <div className="nx-row" style={{ gap: 10 }}>
-          <IconShield size={17} />
-          <span className="nx-strong">
-            {localDisabled ? "宿主机零访问隔离已开启" : "所有同伴空间强制禁用本机执行器"}
-          </span>
-          <Badge tone={localDisabled ? "brand" : "neutral"}>单域名路径路由 /t/&lt;slug&gt;/*</Badge>
-          <span className="nx-muted">
-            {localDisabled
-              ? "当前主控为纯云端中继，严禁读写宿主机文件或执行宿主命令；每位同伴仅能操作自己电脑接入的远端工作节点。"
-              : "每个租户空间拥有完全独立的令牌、OAuth、节点、工作目标与会话历史，且无法访问主控宿主机。Docker 部署建议同时设置 NEXUS_DISABLE_LOCAL_EXECUTOR=1。"}
-          </span>
-        </div>
-      </div>
-
       <TableCard>
         <div className="st-table-wrap">
           <table className="st-table">
             <thead>
               <tr>
-                <th>同伴空间</th>
-                <th>启停状态</th>
-                <th>在线节点 / 会话</th>
-                <th>OAuth 配对</th>
-                <th>单域名 MCP 入口</th>
-                <th className="is-right">操作</th>
+                <th>空间</th>
+                <th>启用</th>
+                <th>节点</th>
+                <th>配对</th>
+                <th>MCP 地址</th>
+                <th className="is-right" aria-label="操作" />
               </tr>
             </thead>
             <tbody>
@@ -410,63 +395,45 @@ export function TenantsPage({
                 return (
                   <tr key={t.slug} className={t.enabled ? "" : "is-muted"}>
                     <td>
-                      <div className="nx-col" style={{ gap: 4 }}>
-                        <div className="nx-row" style={{ gap: 8 }}>
+                      <div className="nx-col" style={{ gap: 2 }}>
+                        <div className="nx-row" style={{ gap: 6 }}>
                           <span className="nx-strong">{t.label}</span>
-                          <CodeTag>{`/t/${t.slug}`}</CodeTag>
-                          <Badge tone={t.ingressMode === "google" ? "brand" : "neutral"}>
-                            {t.ingressMode === "google" ? "仅 Google" : "开放门禁"}
-                          </Badge>
+                          {t.ingressMode === "any" && <Badge tone="neutral">开放</Badge>}
                         </div>
                         {t.note && <span className="nx-muted" style={{ fontSize: 12 }}>{t.note}</span>}
                       </div>
                     </td>
                     <td>
-                      <div className="nx-row" style={{ gap: 8 }}>
-                        <Switch
-                          checked={t.enabled}
-                          busy={isBusy}
-                          label={`切换空间 ${t.label} 启停状态`}
-                          onChange={(next) => void handleToggleEnabled(t, next)}
-                        />
-                        <StatusIndicator
-                          tone={t.enabled ? "success" : "neutral"}
-                          label={t.enabled ? "运行中" : "已停用"}
-                        />
-                      </div>
+                      <Switch
+                        checked={t.enabled}
+                        busy={isBusy}
+                        label={`切换空间 ${t.label} 启停状态`}
+                        onChange={(next) => void handleToggleEnabled(t, next)}
+                      />
                     </td>
                     <td>
-                      <div className="nx-col" style={{ gap: 2 }}>
-                        <span>
-                          <strong>{t.onlineNodeCount}</strong> / {t.nodeCount} 台节点 ·{" "}
-                          <strong>{t.targetCount}</strong> 个项目
-                        </span>
-                        <span className="nx-muted" style={{ fontSize: 12 }}>
-                          {t.activeSessions} 活跃会话 · 创建于 {formatRelativeTime(t.createdAt)}
-                        </span>
-                      </div>
+                      <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {t.onlineNodeCount}/{t.nodeCount} · {t.activeSessions} 会话
+                      </span>
                     </td>
                     <td>
-                      <div className="nx-row" style={{ gap: 8 }}>
+                      <div className="nx-row" style={{ gap: 6 }}>
                         <Badge tone={t.pairingLocked ? "neutral" : "warning"}>
-                          {t.pairingLocked ? "已锁定" : "配对开放"}
+                          {t.pairingLocked ? `${t.authorizedClients} 已授权` : "配对开放"}
                         </Badge>
-                        <span className="nx-muted" style={{ fontSize: 12 }}>
-                          {t.authorizedClients} 已授权
-                        </span>
                         <Button
                           size="xs"
                           variant="ghost"
                           disabled={!t.enabled || isBusy}
                           onClick={() => void handleTogglePairing(t)}
                         >
-                          {t.pairingLocked ? "开放 15m" : "锁定"}
+                          {t.pairingLocked ? "开放" : "锁定"}
                         </Button>
                       </div>
                     </td>
                     <td>
                       <div className="nx-row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                        <CodeTag>{t.mcpUrl}</CodeTag>
+                        <CodeTag title={t.mcpUrl}>{t.mcpUrl}</CodeTag>
                         <CopyButton text={t.mcpUrl} size="xs" variant="ghost" label="复制" />
                       </div>
                     </td>
@@ -478,13 +445,13 @@ export function TenantsPage({
                           disabled={!t.enabled || isBusy}
                           onClick={() => void handleIssuePairCode(t)}
                         >
-                          节点配对码
+                          配对码
                         </Button>
                         <Button
                           size="xs"
                           variant="ghost"
                           disabled={isBusy}
-                          title="轮换该空间的 MCP 与远程管理令牌"
+                          title="轮换密钥"
                           onClick={() => {
                             setRotateMcp(true);
                             setRotateRemote(true);
@@ -493,14 +460,14 @@ export function TenantsPage({
                           }}
                         >
                           <IconKey size={13} />
-                          轮换密钥
+                          轮换
                         </Button>
                         <Button
                           size="xs"
                           variant="ghost"
                           className="nx-btn--hover-danger"
                           disabled={isBusy}
-                          title="删除此租户空间"
+                          title="删除空间"
                           onClick={() => setDeleteTarget(t)}
                         >
                           <IconTrash size={14} />
@@ -516,134 +483,134 @@ export function TenantsPage({
 
         {snapshot.tenants.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>
-              尚未创建同伴空间 · 点击「新建同伴空间」即可一键生成专属单域名入口、独立密钥与 10 分钟节点配对码
-            </span>
-            <button type="button" className="st-cell-link" onClick={handleOpenCreate}>
-              创建第一个同伴空间
-            </button>
+            <span>暂无隔离空间</span>
           </div>
         )}
       </TableCard>
 
-      {/* 1. 新建同伴空间弹窗 */}
+      {/* 1. 新建隔离空间弹窗 */}
       <Modal
         open={createOpen}
-        title="新建同伴隔离空间"
-        width={520}
+        title="新建空间"
+        width={460}
         onClose={() => !creating && setCreateOpen(false)}
         footer={
           <>
-            <Button disabled={creating} onClick={() => setCreateOpen(false)}>
+            <Button size="sm" disabled={creating} onClick={() => setCreateOpen(false)}>
               取消
             </Button>
-            <Button variant="primary" disabled={creating} onClick={() => void handleCreate()}>
-              <IconCheck size={16} />
-              {creating ? "创建中…" : "一键创建并生成凭据"}
+            <Button size="sm" variant="primary" disabled={creating} onClick={() => void handleCreate()}>
+              {creating ? "创建中…" : "创建"}
             </Button>
           </>
         }
       >
         <form
+          className="nx-stack"
           onSubmit={(e) => {
             e.preventDefault();
             if (!creating) void handleCreate();
           }}
         >
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="tenant-slug-input">
-              路径标识（slug，2-32 位小写字母/数字/连字符）
-            </label>
+            <div className="nx-row-between">
+              <label className="nx-field-label" htmlFor="tenant-slug-input">
+                路径标识
+              </label>
+              <CodeTag title={`${previewBase}/t/${previewSlug}/mcp`}>
+                {`/t/${previewSlug}/mcp`}
+              </CodeTag>
+            </div>
             <TextInput
               id="tenant-slug-input"
               autoFocus
+              size="sm"
               mono
               value={createSlug}
               onChange={(v) => setCreateSlug(v.replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase())}
-              placeholder="例如：alice 或 team-dev"
-            />
-            <span className="nx-muted" style={{ fontSize: 12, marginTop: 4, display: "block" }}>
-              生成的专属 MCP 入口：<CodeTag>{`${previewBase}/t/${previewSlug}/mcp`}</CodeTag>
-            </span>
-          </div>
-
-          <div className="nx-field">
-            <label className="nx-field-label" htmlFor="tenant-label-input">
-              显示名称（可选）
-            </label>
-            <TextInput
-              id="tenant-label-input"
-              value={createLabel}
-              onChange={setCreateLabel}
-              placeholder="例如：小明的开发机"
+              placeholder="alice"
             />
           </div>
 
-          <div className="nx-field">
-            <label className="nx-field-label" htmlFor="tenant-note-input">
-              备注（可选）
-            </label>
-            <TextInput
-              id="tenant-note-input"
-              value={createNote}
-              onChange={setCreateNote}
-              placeholder="例如：用于前端联调"
-            />
-          </div>
-
-          <div className="nx-field">
-            <label className="nx-field-label">公网入口门禁策略</label>
-            <Select
-              value={createIngress}
-              onChange={(v) => setCreateIngress(v as "google" | "any")}
-              options={[
-                {
-                  value: "google",
-                  label: "仅放行 Google 云端（推荐 Gemini 网页版）",
-                  hint: "IP + UA 校验，非授权扫描回隐身 404",
-                },
-                {
-                  value: "any",
-                  label: "开放任意 MCP 客户端（需持有效令牌）",
-                  hint: "兼容 Claude / ChatGPT / 自定义客户端",
-                },
-              ]}
-            />
-          </div>
-
-          <div className="nx-row" style={{ justifyContent: "space-between", marginTop: 12 }}>
-            <div>
-              <div className="nx-strong" style={{ fontSize: 13 }}>
-                自动开放 OAuth 配对窗口（分钟）
-              </div>
-              <div className="nx-muted" style={{ fontSize: 12 }}>
-                设为 0 表示创建后保持锁定，稍后再手动开放
-              </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="tenant-label-input">
+                名称
+              </label>
+              <TextInput
+                id="tenant-label-input"
+                size="sm"
+                value={createLabel}
+                onChange={setCreateLabel}
+                placeholder="可选"
+              />
             </div>
-            <NumberStepper
-              value={createPairingMinutes}
-              onChange={setCreatePairingMinutes}
-              min={0}
-              max={120}
-              step={5}
-              unit="分钟"
-            />
+
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="tenant-note-input">
+                备注
+              </label>
+              <TextInput
+                id="tenant-note-input"
+                size="sm"
+                value={createNote}
+                onChange={setCreateNote}
+                placeholder="可选"
+              />
+            </div>
           </div>
 
-          <div className="nx-row" style={{ justifyContent: "space-between", marginTop: 12 }}>
-            <div>
-              <div className="nx-strong" style={{ fontSize: 13 }}>
-                同时签发 10 分钟节点配对码
-              </div>
-              <div className="nx-muted" style={{ fontSize: 12 }}>
-                同伴可直接复制一行命令把自己的电脑接入该空间
-              </div>
-            </div>
-            <Switch
-              checked={createIssuePairCode}
-              onChange={setCreateIssuePairCode}
-              label="同时签发 10 分钟节点配对码"
-            />
+          <div className="st-setting-list st-dlg-divider-list">
+            <SettingRow title="入口门禁">
+              <Segmented
+                size="sm"
+                value={createIngress}
+                onChange={(v) => setCreateIngress(v as "google" | "any")}
+                options={[
+                  { value: "google", label: "仅 Google" },
+                  { value: "any", label: "任意客户端" },
+                ]}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title={
+                <>
+                  <span>OAuth 配对窗口</span>
+                  <InfoTip
+                    label="OAuth 配对窗口"
+                    summary="创建后自动开放 OAuth 配对的时长，设为 0 表示创建后保持锁定，稍后再手动临时开放"
+                  />
+                </>
+              }
+            >
+              <NumberStepper
+                value={createPairingMinutes}
+                onChange={setCreatePairingMinutes}
+                min={0}
+                max={120}
+                step={5}
+                unit="分钟"
+              />
+            </SettingRow>
+
+            <SettingRow
+              title={
+                <>
+                  <span>签发节点配对码</span>
+                  <InfoTip
+                    label="签发节点配对码"
+                    summary="创建空间时同步生成 10 分钟有效的一次性节点配对命令，同伴可直接在自己电脑接入该空间"
+                  />
+                </>
+              }
+            >
+              <Switch
+                checked={createIssuePairCode}
+                onChange={setCreateIssuePairCode}
+                label="签发节点配对码"
+              />
+            </SettingRow>
           </div>
           <button type="submit" hidden aria-hidden="true" />
         </form>
@@ -653,7 +620,7 @@ export function TenantsPage({
       <Modal
         open={bundleModal.open}
         title={bundleModal.title}
-        width={620}
+        width={560}
         onClose={() =>
           setBundleModal((prev) => ({
             ...prev,
@@ -666,11 +633,12 @@ export function TenantsPage({
           <>
             <CopyButton
               text={buildOnboardingSummaryText(bundleModal)}
-              label="复制完整接入说明"
-              copiedLabel="已复制全文"
+              label="复制全部"
+              copiedLabel="已复制"
               variant="tonal"
             />
             <Button
+              size="sm"
               variant="primary"
               onClick={() =>
                 setBundleModal((prev) => ({
@@ -681,35 +649,33 @@ export function TenantsPage({
                 }))
               }
             >
-              我已发给同伴，关闭
+              完成
             </Button>
           </>
         }
       >
         <div className="nx-col" style={{ gap: 14 }}>
           {bundleModal.credentials && (
-            <div className="st-banner" style={{ margin: 0 }}>
-              <span className="nx-muted" style={{ fontSize: 12 }}>
-                以下独立密钥仅在本次创建或轮换时明文展示一次，关闭后后台不再明文回显；如同伴遗失，可随时点击「轮换密钥」重新签发。
-              </span>
-            </div>
+            <span className="nx-muted" style={{ fontSize: 12 }}>
+              密钥仅本次明文展示，遗失可随时「轮换」。
+            </span>
           )}
 
           {bundleModal.credentials && (
             <div className="nx-col" style={{ gap: 8 }}>
               <div className="nx-strong" style={{ fontSize: 13 }}>
-                1. Gemini 自定义 MCP 连接器配置
+                MCP 连接
               </div>
-              <div className="nx-row" style={{ justifyContent: "space-between", gap: 8 }}>
-                <span className="nx-muted" style={{ fontSize: 12 }}>MCP 地址</span>
+              <div className="nx-row-between">
+                <span className="nx-muted" style={{ fontSize: 12 }}>地址</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CodeTag>{bundleModal.credentials.mcpUrl}</CodeTag>
                   <CopyButton text={bundleModal.credentials.mcpUrl} size="xs" variant="ghost" />
                 </div>
               </div>
               {bundleModal.credentials.mcpToken && (
-                <div className="nx-row" style={{ justifyContent: "space-between", gap: 8 }}>
-                  <span className="nx-muted" style={{ fontSize: 12 }}>MCP 令牌</span>
+                <div className="nx-row-between">
+                  <span className="nx-muted" style={{ fontSize: 12 }}>令牌</span>
                   <div className="nx-row" style={{ gap: 6 }}>
                     <CodeTag>{bundleModal.credentials.mcpToken}</CodeTag>
                     <CopyButton text={bundleModal.credentials.mcpToken} size="xs" variant="ghost" />
@@ -718,18 +684,18 @@ export function TenantsPage({
               )}
 
               <div className="nx-strong" style={{ fontSize: 13, marginTop: 8 }}>
-                2. 同伴桌面客户端远程连接（审批弹窗 & 管理自己的项目）
+                桌面端远程连接
               </div>
-              <div className="nx-row" style={{ justifyContent: "space-between", gap: 8 }}>
-                <span className="nx-muted" style={{ fontSize: 12 }}>远程地址</span>
+              <div className="nx-row-between">
+                <span className="nx-muted" style={{ fontSize: 12 }}>地址</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CodeTag>{bundleModal.credentials.remoteUrl}</CodeTag>
                   <CopyButton text={bundleModal.credentials.remoteUrl} size="xs" variant="ghost" />
                 </div>
               </div>
               {bundleModal.credentials.remoteAdminToken && (
-                <div className="nx-row" style={{ justifyContent: "space-between", gap: 8 }}>
-                  <span className="nx-muted" style={{ fontSize: 12 }}>远程管理令牌</span>
+                <div className="nx-row-between">
+                  <span className="nx-muted" style={{ fontSize: 12 }}>令牌</span>
                   <div className="nx-row" style={{ gap: 6 }}>
                     <CodeTag>{bundleModal.credentials.remoteAdminToken}</CodeTag>
                     <CopyButton
@@ -746,17 +712,17 @@ export function TenantsPage({
           {bundleModal.pairCode && (
             <div className="nx-col" style={{ gap: 8 }}>
               <div className="nx-strong" style={{ fontSize: 13 }}>
-                {bundleModal.credentials ? "3. " : ""}同伴电脑工作节点一键接入（10 分钟内有效）
+                节点接入（10 分钟有效）
               </div>
               {bundleModal.pairCode.installWin && (
                 <div className="nx-col" style={{ gap: 4 }}>
-                  <div className="nx-row" style={{ justifyContent: "space-between" }}>
-                    <span className="nx-muted" style={{ fontSize: 12 }}>Windows PowerShell</span>
+                  <div className="nx-row-between">
+                    <span className="nx-muted" style={{ fontSize: 12 }}>PowerShell</span>
                     <CopyButton
                       text={bundleModal.pairCode.installWin}
                       size="xs"
                       variant="ghost"
-                      label="复制命令"
+                      label="复制"
                     />
                   </div>
                   <CodeTag>{bundleModal.pairCode.installWin}</CodeTag>
@@ -764,20 +730,20 @@ export function TenantsPage({
               )}
               {bundleModal.pairCode.installUnix && (
                 <div className="nx-col" style={{ gap: 4 }}>
-                  <div className="nx-row" style={{ justifyContent: "space-between" }}>
+                  <div className="nx-row-between">
                     <span className="nx-muted" style={{ fontSize: 12 }}>macOS / Linux</span>
                     <CopyButton
                       text={bundleModal.pairCode.installUnix}
                       size="xs"
                       variant="ghost"
-                      label="复制命令"
+                      label="复制"
                     />
                   </div>
                   <CodeTag>{bundleModal.pairCode.installUnix}</CodeTag>
                 </div>
               )}
-              <div className="nx-row" style={{ justifyContent: "space-between", gap: 8 }}>
-                <span className="nx-muted" style={{ fontSize: 12 }}>一次性配对码</span>
+              <div className="nx-row-between">
+                <span className="nx-muted" style={{ fontSize: 12 }}>配对码</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CodeTag>{bundleModal.pairCode.code}</CodeTag>
                   <CopyButton text={bundleModal.pairCode.code} size="xs" variant="ghost" />
@@ -792,55 +758,38 @@ export function TenantsPage({
       <Modal
         open={Boolean(rotateTarget)}
         title={rotateTarget ? `轮换密钥 · ${rotateTarget.label}` : "轮换密钥"}
-        width={460}
+        width={400}
         onClose={() => !rotating && setRotateTarget(null)}
         footer={
           <>
-            <Button disabled={rotating} onClick={() => setRotateTarget(null)}>
+            <Button size="sm" disabled={rotating} onClick={() => setRotateTarget(null)}>
               取消
             </Button>
             <Button
+              size="sm"
               variant="primary"
               disabled={rotating || (!rotateMcp && !rotateRemote)}
               onClick={() => void handleConfirmRotate()}
             >
-              {rotating ? "轮换中…" : "确认轮换并展示新密钥"}
+              {rotating ? "轮换中…" : "确认轮换"}
             </Button>
           </>
         }
       >
-        <div className="nx-col" style={{ gap: 12 }}>
-          <div className="nx-row" style={{ justifyContent: "space-between" }}>
-            <div>
-              <div className="nx-strong" style={{ fontSize: 13 }}>轮换 MCP 令牌</div>
-              <div className="nx-muted" style={{ fontSize: 12 }}>
-                旧静态 Bearer 与浏览器授权密码立即失效
-              </div>
-            </div>
+        <div className="st-setting-list">
+          <SettingRow title="MCP 令牌">
             <Switch checked={rotateMcp} onChange={setRotateMcp} label="轮换 MCP 令牌" />
-          </div>
-          <div className="nx-row" style={{ justifyContent: "space-between" }}>
-            <div>
-              <div className="nx-strong" style={{ fontSize: 13 }}>轮换远程管理令牌</div>
-              <div className="nx-muted" style={{ fontSize: 12 }}>
-                同伴桌面客户端需改填新令牌重新连接
-              </div>
-            </div>
+          </SettingRow>
+          <SettingRow title="远程管理令牌">
             <Switch checked={rotateRemote} onChange={setRotateRemote} label="轮换远程管理令牌" />
-          </div>
-          <div className="nx-row" style={{ justifyContent: "space-between" }}>
-            <div>
-              <div className="nx-strong" style={{ fontSize: 13 }}>同时吊销已授权的 OAuth 连接器</div>
-              <div className="nx-muted" style={{ fontSize: 12 }}>
-                勾选后同伴在 Gemini 中需重新 OAuth 授权
-              </div>
-            </div>
+          </SettingRow>
+          <SettingRow title="吊销已授权 OAuth">
             <Switch
               checked={rotateRevokeOAuth}
               onChange={setRotateRevokeOAuth}
-              label="同时吊销已授权的 OAuth 连接器"
+              label="吊销已授权 OAuth"
             />
-          </div>
+          </SettingRow>
         </div>
       </Modal>
 

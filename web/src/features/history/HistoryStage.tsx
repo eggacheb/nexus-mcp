@@ -16,7 +16,8 @@ import {
   ConfirmDialog,
   PageHead,
   Segmented,
-  TabStage,
+  TabSlidePanel,
+  TabSlideViewport,
   useToast,
 } from "../../components/ui";
 import { buildLogicalSessions, buildSubagentLookup } from "../workspace/sessionClustering";
@@ -61,9 +62,25 @@ function purgeLocalPinnedCache(sids: string[]): void {
   }
 }
 
+const HISTORY_TAB_LABELS: Record<HistorySubTab, string> = {
+  sessions: "历史会话",
+  agents: "历史总代理",
+  tools: "历史工具调用",
+  jobs: "任务与自动治理",
+};
+
+const HISTORY_BACK_LABELS: Record<HistorySubTab, string> = {
+  sessions: "历史会话",
+  agents: "总代理",
+  tools: "工具调用",
+  jobs: "历史任务",
+};
+
 export interface HistoryStageProps {
+  initialHistoryTab: HistorySubTab;
   historyTab: HistorySubTab;
-  setHistoryTab: (tab: HistorySubTab) => void;
+  historyNavEpoch: number;
+  onSyncHistoryTab: (tab: HistorySubTab) => void;
   historyReplaySid: string | null;
   historyLane: AgentLaneFilter;
   setHistoryLane: (lane: AgentLaneFilter) => void;
@@ -102,9 +119,14 @@ export interface HistoryStageProps {
   refreshEpoch: number;
 }
 
-export function HistoryStage(props: HistoryStageProps) {
+const INITIAL_HISTORY_SESSION_LIMIT = 150;
+const HISTORY_SESSION_LOAD_STEP = 200;
+const EMPTY_TARGET_IDS = new Set<string>();
+
+export const HistoryStage = React.memo(function HistoryStage(props: HistoryStageProps) {
   const {
-    historyTab, setHistoryTab, historyReplaySid, historyLane, setHistoryLane,
+    initialHistoryTab, historyTab, historyNavEpoch, onSyncHistoryTab,
+    historyReplaySid, historyLane, setHistoryLane,
     onOpenReplay, onBackFromReplay, inspectorTab, setInspectorTab,
     targets, targetMap, validTargetIds, customTitles, pinnedSet,
     bgJobs, globalRunningJobs, longestGlobalRunningMs, nowTick, jobsFetchedAt,
@@ -114,12 +136,56 @@ export function HistoryStage(props: HistoryStageProps) {
   } = props;
 
   const toast = useToast();
+  const [activeTab, setActiveTab] = useState<HistorySubTab>(initialHistoryTab);
+  const lastNavEpochRef = useRef(historyNavEpoch);
+  const [visitedTabs, setVisitedTabs] = useState<Record<HistorySubTab, boolean>>(() => ({
+    sessions: initialHistoryTab === "sessions",
+    agents: initialHistoryTab === "agents",
+    tools: initialHistoryTab === "tools",
+    jobs: initialHistoryTab === "jobs",
+  }));
+
+  useEffect(() => {
+    if (historyNavEpoch === lastNavEpochRef.current) return;
+    lastNavEpochRef.current = historyNavEpoch;
+    setActiveTab(historyTab);
+    setVisitedTabs((prev) => (prev[historyTab] ? prev : { ...prev, [historyTab]: true }));
+  }, [historyTab, historyNavEpoch]);
+
+  useEffect(() => {
+    if (historyReplaySid) return;
+    onSyncHistoryTab(activeTab);
+    if (typeof window !== "undefined") {
+      const curPath = window.location.pathname;
+      const isHistoryListPath =
+        curPath === "/history" ||
+        curPath === "/history/sessions" ||
+        curPath === "/history/agents" ||
+        curPath === "/history/tools" ||
+        curPath === "/history/jobs";
+      const targetUrl = `/history#${activeTab}`;
+      const curFull = `${curPath}${window.location.search}${window.location.hash}`;
+      if (isHistoryListPath && curFull !== targetUrl) {
+        window.history.replaceState(null, "", targetUrl);
+      }
+    }
+    document.title = `${HISTORY_TAB_LABELS[activeTab]} · 历史归档 · Nexus`;
+  }, [activeTab, historyReplaySid, onSyncHistoryTab]);
+
+  const handleSelectTab = useCallback((next: HistorySubTab) => {
+    setActiveTab((cur) => (cur === next ? cur : next));
+    setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  }, []);
   const [rawHistorySessions, setRawHistorySessions] = useState<SessionItem[]>([]);
+  const [sessionLimit, setSessionLimit] = useState(INITIAL_HISTORY_SESSION_LIMIT);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
   const [mutatingSid, setMutatingSid] = useState<string | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<LogicalSession | null>(null);
   const [purgedLocalPinKeys, setPurgedLocalPinKeys] = useState<Set<string>>(() => new Set());
   const firstSeenRef = useRef<Map<string, number>>(new Map());
+  const sessionLimitRef = useRef(sessionLimit);
+  sessionLimitRef.current = sessionLimit;
 
   const effectivePinnedSet = useMemo(() => {
     if (purgedLocalPinKeys.size === 0) return pinnedSet;
@@ -133,10 +199,11 @@ export function HistoryStage(props: HistoryStageProps) {
   }, [pinnedSet, purgedLocalPinKeys]);
 
   const loadHistory = useCallback(
-    async (silent = false) => {
+    async (silent = false, overrideLimit?: number) => {
+      const targetLimit = overrideLimit ?? sessionLimitRef.current;
       if (!silent) setLoadingHistory(true);
       try {
-        const res = await fetchHistorySessions({ limit: 800 });
+        const res = await fetchHistorySessions({ limit: targetLimit });
         setRawHistorySessions(Array.isArray(res?.sessions) ? res.sessions : []);
       } catch (err) {
         if (!silent) toast((err as Error).message, "error");
@@ -146,6 +213,22 @@ export function HistoryStage(props: HistoryStageProps) {
     },
     [toast]
   );
+
+  const hasMoreServerSessions =
+    rawHistorySessions.length >= sessionLimit && sessionLimit < 1200;
+
+  const handleLoadMoreServerSessions = useCallback(async () => {
+    if (loadingMoreSessions) return;
+    const nextLimit = Math.min(1200, sessionLimitRef.current + HISTORY_SESSION_LOAD_STEP);
+    setSessionLimit(nextLimit);
+    sessionLimitRef.current = nextLimit;
+    setLoadingMoreSessions(true);
+    try {
+      await loadHistory(true, nextLimit);
+    } finally {
+      setLoadingMoreSessions(false);
+    }
+  }, [loadHistory, loadingMoreSessions]);
 
   useEffect(() => {
     void loadHistory(refreshEpoch > 0);
@@ -162,13 +245,13 @@ export function HistoryStage(props: HistoryStageProps) {
     }
     return buildLogicalSessions(
       rawHistorySessions,
-      validTargetIds,
+      EMPTY_TARGET_IDS,
       customTitles,
       effectivePinnedSet,
       map,
       { preserveHistoricalTargets: true }
     );
-  }, [rawHistorySessions, validTargetIds, customTitles, effectivePinnedSet]);
+  }, [rawHistorySessions, customTitles, effectivePinnedSet]);
 
   const archivedLogicalCount = useMemo(
     () => logicalHistory.filter((s) => s.archived).length,
@@ -294,19 +377,33 @@ export function HistoryStage(props: HistoryStageProps) {
     />
   );
 
-  if (historyReplaySid) {
-    return (
-      <>
+  const handleChangeReplayLane = useCallback(
+    (lane: AgentLaneFilter, canonicalSid?: string) => {
+      if (canonicalSid && canonicalSid !== historyReplaySid) {
+        onOpenReplay(canonicalSid, { lane, tab: inspectorTab });
+      } else {
+        setHistoryLane(lane);
+      }
+    },
+    [historyReplaySid, inspectorTab, onOpenReplay, setHistoryLane]
+  );
+
+  const handleRestoreFromReplay = useCallback(
+    (s: LogicalSession) => {
+      void handleRestore(s);
+    },
+    [handleRestore]
+  );
+
+  const backLabel = HISTORY_BACK_LABELS[activeTab] ?? "历史归档";
+
+  return (
+    <>
+      {historyReplaySid && (
         <HistoryReplayView
           historyReplaySid={historyReplaySid}
           historyLane={historyLane}
-          onChangeReplayLane={(lane, canonicalSid) => {
-            if (canonicalSid && canonicalSid !== historyReplaySid) {
-              onOpenReplay(canonicalSid, { lane, tab: inspectorTab });
-            } else {
-              setHistoryLane(lane);
-            }
-          }}
+          onChangeReplayLane={handleChangeReplayLane}
           logicalHistory={logicalHistory}
           loadingHistory={loadingHistory}
           validTargetIds={validTargetIds}
@@ -318,7 +415,7 @@ export function HistoryStage(props: HistoryStageProps) {
           bgJobs={bgJobs}
           globalRunningJobs={globalRunningJobs}
           longestGlobalRunningMs={longestGlobalRunningMs}
-          nowTick={nowTick}
+          nowTick={globalRunningJobs.length > 0 ? nowTick : 0}
           jobsFetchedAt={jobsFetchedAt}
           subagentLookup={historySubagentLookup}
           jobController={jobController}
@@ -332,107 +429,128 @@ export function HistoryStage(props: HistoryStageProps) {
           openAnchorMenu={openAnchorMenu}
           onTerminateSubagent={onTerminateSubagent}
           onBackFromReplay={onBackFromReplay}
-          onRestoreSession={(s) => void handleRestore(s)}
+          backToHistoryLabel={backLabel}
+          onRestoreSession={handleRestoreFromReplay}
           onRequestDeleteSession={setConfirmDeleteTarget}
         />
-        {deleteDialog}
-      </>
-    );
-  }
+      )}
 
-  return (
-    <div className="st-page-container">
-      <PageHead
-        meta={
-          <>
+      <div
+        className="st-page-container"
+        style={historyReplaySid ? { display: "none" } : undefined}
+        aria-hidden={Boolean(historyReplaySid)}
+      >
+        <PageHead
+          meta={
             <Segmented
-              value={historyTab}
-              onChange={setHistoryTab}
+              equalWidth
+              value={activeTab}
+              onChange={(v) => handleSelectTab(v as HistorySubTab)}
               options={[
-                { value: "sessions", label: "历史会话" },
-                { value: "agents", label: "历史总代理" },
-                { value: "tools", label: "历史工具调用" },
-                { value: "jobs", label: "自动清理与任务" },
+                { value: "sessions", label: "会话" },
+                { value: "agents", label: "总代理" },
+                { value: "tools", label: "工具调用" },
+                { value: "jobs", label: "任务" },
               ]}
             />
-            {logicalHistory.length > 0 && (
-              <span className="nx-muted">
-                共 <strong>{logicalHistory.length}</strong> 个会话
-                {archivedLogicalCount > 0 ? (
-                  <> · <strong>{archivedLogicalCount}</strong> 个已归档</>
-                ) : null}
-              </span>
-            )}
-          </>
-        }
-        actions={
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={loadingHistory}
-            onClick={() => void loadHistory(false)}
-          >
-            <IconRefresh size={14} className={loadingHistory ? "is-spinning" : ""} />
-            刷新
-          </Button>
-        }
-      />
+          }
+          actions={
+            <Button
+              size="sm"
+              variant="ghost"
+              title="刷新"
+              aria-label="刷新"
+              disabled={loadingHistory}
+              onClick={() => void loadHistory(false)}
+            >
+              <IconRefresh size={14} className={loadingHistory ? "is-spinning" : ""} />
+            </Button>
+          }
+        />
 
-      <TabStage activeKey={historyTab} order={HISTORY_TAB_ORDER} className="st-stage-body">
-        {historyTab === "sessions" ? (
-          <HistorySessionsPanel
-            sessions={logicalHistory}
-            loading={loadingHistory}
-            targets={targets}
-            targetMap={targetMap}
-            busySid={mutatingSid || busySid}
-            resolveSessionTitle={resolveSessionTitle}
-            isSessionPinned={(s) => s.pinned}
-            onTogglePin={handleTogglePin}
-            onOpenReplay={(sid, lane) =>
-              onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "sessions" })
-            }
-            onArchiveSession={handleArchive}
-            onRestoreSession={handleRestore}
-            onRequestPermanentDelete={setConfirmDeleteTarget}
-          />
-        ) : historyTab === "agents" ? (
-          <HistoryAgentsPanel
-            sessions={logicalHistory}
-            loading={loadingHistory}
-            targetMap={targetMap}
-            nowTick={nowTick}
-            resolveSessionTitle={resolveSessionTitle}
-            onOpenReplay={(sid, lane) =>
-              onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "agents" })
-            }
-          />
-        ) : historyTab === "tools" ? (
-          <HistoryToolsTab
-            sessions={logicalHistory}
-            targets={targets}
-            targetMap={targetMap}
-            copiedKey={copiedKey}
-            onCopyText={onCopyText}
-            onJumpToReplay={(sid, lane) => onOpenReplay(sid, { lane, fromTab: "tools" })}
-          />
-        ) : (
-          <HistoryLifecyclePanel
-            bgJobs={bgJobs}
-            sessions={logicalHistory}
-            jobController={jobController}
-            nowTick={nowTick}
-            jobsFetchedAt={jobsFetchedAt}
-            resolveSessionTitle={resolveSessionTitle}
-            onOpenReplay={(sid, lane) =>
-              onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "jobs" })
-            }
-            onAfterLifecycleMutate={() => void syncAll()}
-          />
-        )}
-      </TabStage>
+        <TabSlideViewport activeKey={activeTab} order={HISTORY_TAB_ORDER}>
+          {(visitedTabs.sessions || activeTab === "sessions") && (
+            <TabSlidePanel tabKey="sessions">
+              <div className="st-stage-body">
+                <HistorySessionsPanel
+                  sessions={logicalHistory}
+                  loading={loadingHistory}
+                  hasMoreServer={hasMoreServerSessions}
+                  loadingMoreServer={loadingMoreSessions}
+                  onLoadMoreServer={() => void handleLoadMoreServerSessions()}
+                  targets={targets}
+                  targetMap={targetMap}
+                  busySid={mutatingSid || busySid}
+                  resolveSessionTitle={resolveSessionTitle}
+                  isSessionPinned={(s) => s.pinned}
+                  onTogglePin={handleTogglePin}
+                  onOpenReplay={(sid, lane) =>
+                    onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "sessions" })
+                  }
+                  onArchiveSession={handleArchive}
+                  onRestoreSession={handleRestore}
+                  onRequestPermanentDelete={setConfirmDeleteTarget}
+                />
+              </div>
+            </TabSlidePanel>
+          )}
+
+          {(visitedTabs.agents || activeTab === "agents") && (
+            <TabSlidePanel tabKey="agents">
+              <div className="st-stage-body">
+                <HistoryAgentsPanel
+                  sessions={logicalHistory}
+                  loading={loadingHistory}
+                  hasMoreServer={hasMoreServerSessions}
+                  loadingMoreServer={loadingMoreSessions}
+                  onLoadMoreServer={() => void handleLoadMoreServerSessions()}
+                  targetMap={targetMap}
+                  resolveSessionTitle={resolveSessionTitle}
+                  onOpenReplay={(sid, lane) =>
+                    onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "agents" })
+                  }
+                />
+              </div>
+            </TabSlidePanel>
+          )}
+
+          {(visitedTabs.tools || activeTab === "tools") && (
+            <TabSlidePanel tabKey="tools">
+              <div className="st-stage-body">
+                <HistoryToolsTab
+                  sessions={logicalHistory}
+                  targets={targets}
+                  targetMap={targetMap}
+                  copiedKey={copiedKey}
+                  onCopyText={onCopyText}
+                  onJumpToReplay={(sid, lane) => onOpenReplay(sid, { lane, fromTab: "tools" })}
+                />
+              </div>
+            </TabSlidePanel>
+          )}
+
+          {(visitedTabs.jobs || activeTab === "jobs") && (
+            <TabSlidePanel tabKey="jobs">
+              <div className="st-stage-body">
+                <HistoryLifecyclePanel
+                  bgJobs={bgJobs}
+                  sessions={logicalHistory}
+                  jobController={jobController}
+                  nowTick={!historyReplaySid && activeTab === "jobs" ? nowTick : 0}
+                  jobsFetchedAt={jobsFetchedAt}
+                  resolveSessionTitle={resolveSessionTitle}
+                  onOpenReplay={(sid, lane) =>
+                    onOpenReplay(sid, { lane: lane ?? "ALL", fromTab: "jobs" })
+                  }
+                  onAfterLifecycleMutate={() => void syncAll()}
+                />
+              </div>
+            </TabSlidePanel>
+          )}
+        </TabSlideViewport>
+      </div>
 
       {deleteDialog}
-    </div>
+    </>
   );
-}
+});

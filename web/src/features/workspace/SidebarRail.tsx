@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ThemeMode } from "../../design/theme";
-import { archiveSessions, formatLiveElapsed } from "../../lib/api";
+import { formatLiveElapsed } from "../../lib/api";
 import type {
   BackgroundJobItem,
   NodeItem,
@@ -10,8 +10,6 @@ import type {
 } from "../../lib/api";
 import {
   IconActivity,
-  IconArchive,
-  IconHistory,
   IconMonitor,
   IconMoon,
   IconNavDashboard,
@@ -20,7 +18,6 @@ import {
   IconNexusLogo,
   IconSun,
 } from "../../components/Icons";
-import { useToast } from "../../components/ui";
 import { SidebarSessionTree } from "./SidebarSessionTree";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -33,7 +30,7 @@ import {
   type Selection,
   type SettingsSubTab,
 } from "./workspaceTypes";
-import { formatPath, projectDisplayName, shortSid } from "./workspaceUtils";
+import { formatPath, projectDisplayName } from "./workspaceUtils";
 import { isTauriDesktop, useDesktopConnectionInfo } from "../../lib/tauriDesktop";
 
 function extractRemoteHost(remoteUrl: string): string {
@@ -99,7 +96,7 @@ export interface SidebarRailProps {
   onSelectAgentFilter?: (filter: AgentLaneFilter) => void;
 }
 
-export function SidebarRail({
+export const SidebarRail = React.memo(function SidebarRail({
   loading,
   status,
   themeMode,
@@ -122,7 +119,6 @@ export function SidebarRail({
   defaultRoot,
   logicalSessions,
   activeLogicalCount,
-  dormantSessions,
   bgJobs,
   globalRunningJobs,
   longestGlobalRunningMs,
@@ -139,19 +135,15 @@ export function SidebarRail({
   openContextMenu,
   openAnchorMenu,
   onExpandTopRunningJob,
-  onReloadAll,
   archivedSessionsCount,
   busySid,
   onOpenHistory,
   onArchiveSession,
-  onAfterSessionLifecycleMutate,
   onSelectAgentFilter,
 }: SidebarRailProps) {
-  const toast = useToast();
   const desktopConn = useDesktopConnectionInfo();
   const [showSearch, setShowSearch] = useState(false);
   const [search, setSearch] = useState("");
-  const [pruning, setPruning] = useState(false);
   const [themePop, setThemePop] = useState(false);
   const themePopTimerRef = useRef<number | null>(null);
 
@@ -221,64 +213,6 @@ export function SidebarRail({
     });
   }, [targets, sessionsByFolder, focusActive, search]);
 
-  const handlePruneDormant = async () => {
-    if (dormantSessions.length === 0) return;
-    const count = dormantSessions.length;
-    const archivedLogicalIds = new Set(dormantSessions.map((s) => s.id));
-    const sessionIds = Array.from(new Set(dormantSessions.flatMap((s) => s.allSids)));
-    const archivedSidSet = new Set(sessionIds);
-    const archivedShortSet = new Set(sessionIds.map(shortSid));
-
-    const hitCurrentSession =
-      (selectedSession &&
-      (archivedLogicalIds.has(selectedSession.id) ||
-        selectedSession.allSids.some((sid) => archivedSidSet.has(sid)))
-        ? selectedSession
-        : null) ??
-      (selection?.kind === "session"
-        ? dormantSessions.find(
-            (s) =>
-              s.id === selection.id ||
-              s.allSids.includes(selection.id) ||
-              archivedShortSet.has(shortSid(selection.id))
-          ) ?? null
-        : null);
-
-    setPruning(true);
-    try {
-      await archiveSessions(sessionIds, true);
-      toast(`已归档 ${count} 个休眠会话`, "success");
-      if (hitCurrentSession) {
-        const resolveFolderKey = (s: LogicalSession) =>
-          s.targetId && targetMap.has(s.targetId) ? s.targetId : DEFAULT_WORKSPACE_ID;
-        const folderKey = resolveFolderKey(hitCurrentSession);
-        const remaining = logicalSessions.filter(
-          (s) =>
-            !archivedLogicalIds.has(s.id) &&
-            !s.allSids.some((sid) => archivedSidSet.has(sid))
-        );
-        const nextSession =
-          remaining.find((s) => s.active && resolveFolderKey(s) === folderKey) ??
-          (!focusActive
-            ? remaining.find((s) => resolveFolderKey(s) === folderKey)
-            : undefined);
-        setAgentFilter("ALL");
-        onSelectAgentFilter?.("ALL");
-        setSelection(
-          nextSession
-            ? { kind: "session", id: nextSession.id }
-            : { kind: "workspace", id: folderKey }
-        );
-      }
-      onAfterSessionLifecycleMutate?.();
-      await onReloadAll(true);
-    } catch (err) {
-      toast((err as Error).message, "error");
-    } finally {
-      setPruning(false);
-    }
-  };
-
   const isGlobalComposeSelected =
     mainView === "workspace" && selection?.kind === "compose" && selection.targetId === null;
   const isFolderComposeActive =
@@ -311,12 +245,7 @@ export function SidebarRail({
               onClick={() => {
                 setAgentFilter("ALL");
                 onSelectAgentFilter?.("ALL");
-                setMainView("workspace");
-                if (logicalSessions.length > 0) {
-                  setSelection({ kind: "session", id: logicalSessions[0].id });
-                } else {
-                  setSelection({ kind: "workspace", id: DEFAULT_WORKSPACE_ID });
-                }
+                setMainView("dashboard");
               }}
             >
               <span className="uni-brand__mark">
@@ -345,6 +274,15 @@ export function SidebarRail({
 
           <button
             type="button"
+            className={`ws-row ws-row--nav ${mainView === "dashboard" ? "is-selected" : ""}`}
+            onClick={() => setMainView("dashboard")}
+          >
+            <IconNavDashboard size={17} className="ws-row__icon" />
+            <span className="ws-row__text">面板概览</span>
+          </button>
+
+          <button
+            type="button"
             className={`ws-row ws-row--nav ${mainView === "jobs" ? "is-selected" : ""}`}
             onClick={() => {
               onExpandTopRunningJob();
@@ -363,27 +301,6 @@ export function SidebarRail({
             ) : bgJobs.length > 0 ? (
               <span className="ws-rail-job-pill">{bgJobs.length}</span>
             ) : null}
-          </button>
-
-          <button
-            type="button"
-            className={`ws-row ws-row--nav ${mainView === "history" ? "is-selected" : ""}`}
-            onClick={onOpenHistory}
-          >
-            <IconHistory size={17} className="ws-row__icon" />
-            <span className="ws-row__text">历史归档</span>
-            {archivedSessionsCount > 0 && (
-              <span className="ws-rail-job-pill">{archivedSessionsCount}</span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={`ws-row ws-row--nav ${mainView === "dashboard" ? "is-selected" : ""}`}
-            onClick={() => setMainView("dashboard")}
-          >
-            <IconNavDashboard size={17} className="ws-row__icon" />
-            <span className="ws-row__text">面板概览</span>
           </button>
 
           <button
@@ -430,7 +347,8 @@ export function SidebarRail({
             openNewChatView={openNewChatView} openCreateProject={openCreateProject}
             openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
             remoteAdminMode={(!status || Boolean(status.remoteAdminMode)) && !status?.localExecutorDisabled}
-            busySid={busySid} onArchiveSession={onArchiveSession} pruning={pruning}
+            busySid={busySid} onArchiveSession={onArchiveSession}
+            archivedSessionsCount={archivedSessionsCount} onOpenHistory={onOpenHistory}
           />
         </div>
 
@@ -468,26 +386,13 @@ export function SidebarRail({
               ) : (
                 <>
                   <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
-                  <small>
-                    :{status?.service?.port ?? 8787} · v{status?.version ?? "0.7.0"}
-                  </small>
+                  <small>v{status?.version ?? "0.7.0"}</small>
                 </>
               )}
             </span>
           </button>
 
           <div className="uni-rail__foot-acts">
-            {dormantSessions.length > 0 && (
-              <button
-                type="button"
-                className="ws-tool-btn"
-                disabled={pruning}
-                title={`归档 ${dormantSessions.length} 个未置顶休眠会话`}
-                onClick={() => void handlePruneDormant()}
-              >
-                <IconArchive size={14} />
-              </button>
-            )}
             <button
               type="button"
               className={`uni-dock__theme-btn ${themePop ? "is-pop" : ""}`.trim()}
@@ -513,4 +418,4 @@ export function SidebarRail({
       </div>
     </aside>
   );
-}
+});

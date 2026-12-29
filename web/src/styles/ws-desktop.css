@@ -105,8 +105,8 @@ html[data-desktop-platform="macos"] .dt-bar,
 
 .dt-bar__title {
   font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--nx-text);
   line-height: 1;
   white-space: nowrap;
@@ -115,10 +115,10 @@ html[data-desktop-platform="macos"] .dt-bar,
 .dt-bar__appr-pill {
   pointer-events: auto;
   height: 20px;
-  padding: 0 8px;
+  padding: 0 9px;
   margin-left: 10px;
   border-radius: var(--nx-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--nx-warning) 30%, transparent);
+  border: 1px solid transparent;
   background: var(--nx-warning-soft);
   color: var(--nx-warning);
   font-size: 11.5px;
@@ -131,12 +131,10 @@ html[data-desktop-platform="macos"] .dt-bar,
   cursor: pointer;
   transition:
     background var(--nx-fast) var(--nx-ease),
-    border-color var(--nx-fast) var(--nx-ease),
     color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-bar__appr-pill:hover {
-  border-color: color-mix(in srgb, var(--nx-warning) 52%, transparent);
   background: color-mix(in srgb, var(--nx-warning) 18%, var(--nx-surface));
 }
 
@@ -182,13 +180,13 @@ html[data-desktop-platform="macos"] .dt-bar,
 }
 
 .dt-bar__tool-btn.is-active {
-  background: var(--nx-accent-soft);
-  color: var(--nx-accent);
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
 }
 
 .dt-bar__tool-btn.is-active:hover {
-  background: var(--nx-accent-soft-hover);
-  color: var(--nx-accent-strong);
+  background: var(--nx-primary-fill-hover);
+  color: var(--nx-inverse);
 }
 
 .dt-bar__pin-icon {
@@ -325,21 +323,15 @@ html[data-desktop-platform="macos"] .dt-bar,
 }
 
 /* ---------------- 3. Standalone Always-on-Top Approval Window (.dt-appr-*) ----------------
- * Pure Auri Single-Island Layout (Scheme 2):
- * - Pure white (#ffffff) / matte charcoal (#12141a), zero progress bar, zero borders
- * - Single borderless soft-mist island (.appr-card-island) with collapsed dangerous clause
+ * Pure Auri Single-Island Layout (aligned with sso/mobile ApprovalModal):
+ * - Pure white (#FFFFFF) / deep obsidian (#0B0B0D) canvas, zero progress bar, zero borders
+ * - Single borderless matte island (.appr-card-island) with collapsed dangerous clause
  * - Dynamic window height adapts smoothly when command expands/collapses
  * ------------------------------------------------------------------------------------------ */
 html[data-desktop-shell="1"][data-desktop-role="approval"],
 html[data-desktop-shell="1"][data-desktop-role="approval"] body,
 html[data-desktop-shell="1"][data-desktop-role="approval"] #root {
-  background: #ffffff;
-}
-
-html[data-desktop-shell="1"][data-desktop-role="approval"][data-theme="dark"],
-html[data-desktop-shell="1"][data-desktop-role="approval"][data-theme="dark"] body,
-html[data-desktop-shell="1"][data-desktop-role="approval"][data-theme="dark"] #root {
-  background: #12141a;
+  background: var(--nx-bg);
 }
 
 .dt-appr,
@@ -350,106 +342,78 @@ html[data-desktop-shell="1"][data-desktop-role="approval"][data-theme="dark"] #r
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: #ffffff;
-  color: #141416;
+  background: var(--nx-bg);
+  color: var(--nx-text);
   overflow-x: hidden;
   overflow-y: auto;
-}
-
-.dt-appr-window[data-theme="dark"] {
-  background: #12141a;
-  color: #f3f4f6;
 }
 
 html[data-desktop-shell="1"]:not([data-desktop-maximized="1"]) .dt-appr-window::after {
   content: "";
   position: fixed;
   inset: 0;
-  border: 1px solid rgba(20, 20, 22, 0.08);
+  border: 1px solid var(--nx-border);
   border-radius: inherit;
   pointer-events: none;
   z-index: 9400;
-}
-
-html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]) .dt-appr-window::after {
-  border-color: rgba(255, 255, 255, 0.08);
 }
 
 .dt-appr-sheet {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: 20px 20px 18px;
+  padding: 22px 26px 22px;
   user-select: none;
   -webkit-user-select: none;
 }
 
 .dt-appr-sheet.is-mac {
-  padding-top: 30px;
+  padding-top: 28px;
 }
 
-.dt-appr-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.dt-appr-head__copy {
+.dt-appr-head-block {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   min-width: 0;
-  flex: 1;
 }
 
-.dt-appr-head__title {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.3;
-  color: inherit;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.dt-appr-head__sub {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.48;
-  color: #969aa4;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.dt-appr-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
 }
 
 .dt-appr-head__right {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 7px;
   flex-shrink: 0;
-  padding-top: 1px;
 }
 
 .dt-appr-pager {
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--nx-cyan-soft);
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 3px;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: #969aa4;
+  color: var(--nx-cyan);
 }
 
 .dt-appr-pager__btn {
-  width: 18px;
+  width: 20px;
   height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 999px;
   background: transparent;
   color: inherit;
   font-size: 14px;
@@ -458,16 +422,12 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: background var(--nx-fast) var(--nx-ease), color var(--nx-fast) var(--nx-ease);
 }
 
 .dt-appr-pager__btn:hover:not(:disabled) {
-  background: #f1f2f5;
-  color: #141416;
-}
-
-[data-theme="dark"] .dt-appr-pager__btn:hover:not(:disabled) {
-  background: #222631;
-  color: #f3f4f6;
+  background: color-mix(in srgb, var(--nx-cyan) 16%, transparent);
+  color: var(--nx-cyan);
 }
 
 .dt-appr-pager__btn:disabled {
@@ -475,38 +435,34 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
   cursor: not-allowed;
 }
 
-.dt-appr-pager__dot {
-  margin: 0 3px;
-  opacity: 0.6;
-}
-
 .dt-appr-timer {
-  padding: 0 4px 0 2px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--nx-surface);
+  display: inline-flex;
+  align-items: center;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: #969aa4;
+  color: var(--nx-text2);
   white-space: nowrap;
 }
 
 .dt-appr-timer.is-urgent {
-  color: #d64541;
-  font-weight: 600;
-}
-
-[data-theme="dark"] .dt-appr-timer.is-urgent {
-  color: #f0867c;
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
 }
 
 .dt-appr-close {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: #969aa4;
+  color: var(--nx-text3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -517,32 +473,20 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
 }
 
 .dt-appr-close:hover {
-  background: #f1f2f5;
-  color: #141416;
-}
-
-[data-theme="dark"] .dt-appr-close:hover {
-  background: #222631;
-  color: #f3f4f6;
-}
-
-.dt-appr-actions {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
+  background: var(--nx-hover);
+  color: var(--nx-text);
 }
 
 .dt-appr-empty {
   flex: 1;
-  min-height: 220px;
+  min-height: 248px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 12px;
-  padding: 24px;
-  color: #969aa4;
+  padding: 28px;
+  color: var(--nx-text3);
   font-size: 13px;
   text-align: center;
 }
@@ -579,7 +523,8 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
 .dm-card__title {
   margin: 0;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--nx-text);
   line-height: 1.3;
 }
@@ -606,7 +551,7 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
 .dm-row__title {
   display: block;
   font-size: var(--fs-body, 14px);
-  font-weight: 600;
+  font-weight: 400;
   color: var(--nx-text);
   line-height: 1.4;
 }
@@ -645,21 +590,21 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
   display: inline-flex;
   align-items: center;
   padding: 3px;
-  border-radius: var(--nx-radius-md, 10px);
-  background: var(--nx-surface2);
-  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-pill);
+  background: var(--nx-surface3);
+  border: 0;
   gap: 2px;
 }
 
 .dm-mode-switch__btn {
-  height: 30px;
+  height: 28px;
   padding: 0 13px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
   color: var(--nx-text2);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -673,9 +618,9 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
 }
 
 .dm-mode-switch__btn.is-active {
-  background: var(--nx-accent);
-  color: #ffffff;
-  font-weight: 600;
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
+  font-weight: 500;
 }
 
 .dm-mode-switch__btn:disabled {
@@ -713,7 +658,7 @@ html[data-desktop-shell="1"][data-theme="dark"]:not([data-desktop-maximized="1"]
   gap: 14px;
   flex-wrap: wrap;
   padding: 12px 20px;
-  background: var(--nx-surface-subtle);
+  background: transparent;
 }
 
 .dm-card__status {

@@ -4,7 +4,6 @@ import type { StatusPayload } from "../lib/api";
 import { deriveTunnelView } from "../features/access/tunnelStatus.mjs";
 import { IconPower, IconRefresh } from "../components/Icons";
 import {
-  Badge,
   Button,
   Card,
   CardHead,
@@ -131,11 +130,12 @@ export function DashboardPage({
         actions={
           <>
             <Button
+              variant="ghost"
               disabled={svcBusy}
               onClick={() => onServiceAction("reload")}
             >
               <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
-              重载配置
+              重载
             </Button>
             <Button
               disabled={svcBusy}
@@ -173,104 +173,43 @@ export function DashboardPage({
           <StatItem
             label="活跃会话"
             value={activeSessions}
-            unit="个"
             liveDot={activeSessions > 0}
-            note={
-              dormantSessions > 0
-                ? `${dormantSessions} 个历史会话休眠`
-                : activeSessions > 0
-                  ? "实时连接中"
-                  : "当前空闲"
-            }
+            note={dormantSessions > 0 ? `${dormantSessions} 休眠` : undefined}
             onClick={() => onNavigate("workspace")}
           />
           <StatItem
             label="工作项目"
             value={targetCount}
-            unit="个"
-            note="含默认全局工作区"
             onClick={() => onNavigate("workspace")}
           />
           <StatItem
             label="在线节点"
             value={totalOnlineDevices}
-            unit={`/ ${totalDevices} 台`}
-            note={nodeCount > 0 ? `本机主控 + ${nodeCount} 台远端` : "本机主控进程内直连"}
+            unit={totalDevices > 1 ? `/ ${totalDevices}` : undefined}
             onClick={() => onNavigate("nodes")}
           />
           <StatItem
             label="OAuth 客户端"
             value={authorizedClients}
-            unit="个"
             tone={!locked ? "warning" : "default"}
-            note={locked ? "配对门禁已锁定" : "配对窗口开放中"}
+            note={!locked ? "配对开放中" : undefined}
             onClick={() => onNavigate("access")}
           />
         </StatStrip>
 
-        {/* 3. Nexus UI 十二栅格 7 + 5 双栏明细卡 */}
-        <div className="st-dash-grid">
-          <Card className="st-dash-grid__main">
-            <CardHead
-              title="连接端点与默认目录"
-              trailing={
+        {/* 3. 单卡收敛连接端点、隧道与沙箱根（零重复状态） */}
+        <Card>
+          <CardHead
+            title="连接与目录"
+            trailing={
+              <div className="nx-row" style={{ gap: 14 }}>
                 <button
                   type="button"
                   className="st-cell-link"
                   onClick={() => onNavigate("access")}
                 >
-                  入口与安全设置
+                  入口与安全
                 </button>
-              }
-            />
-            <KvList>
-              <KvRow
-                label="公网 MCP 入口"
-                actions={
-                  publicUrl ? (
-                    <CopyButton size="xs" text={publicUrl} label="复制" />
-                  ) : (
-                    <Button size="xs" onClick={() => onNavigate("access")}>
-                      配置隧道
-                    </Button>
-                  )
-                }
-              >
-                {publicUrl ? (
-                  <CodeTag title={publicUrl}>{publicUrl}</CodeTag>
-                ) : (
-                  <span className="nx-muted">未开启公网隧道，当前仅限本机或局域网访问</span>
-                )}
-              </KvRow>
-
-              <KvRow
-                label="本机直连地址"
-                actions={<CopyButton size="xs" text={localUrl} label="复制" />}
-              >
-                <CodeTag title={localUrl}>{localUrl}</CodeTag>
-              </KvRow>
-
-              <KvRow
-                label="沙箱根"
-                actions={
-                  effectiveRoot ? (
-                    <CopyButton size="xs" text={effectiveRoot} label="复制" />
-                  ) : undefined
-                }
-              >
-                {effectiveRoot ? (
-                  <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
-                ) : (
-                  <span className="nx-muted">-</span>
-                )}
-              </KvRow>
-            </KvList>
-          </Card>
-
-          <Card className="st-dash-grid__side">
-            <CardHead
-              title="运行环境摘要"
-              trailing={
                 <button
                   type="button"
                   className="st-cell-link"
@@ -278,40 +217,67 @@ export function DashboardPage({
                 >
                   运行参数
                 </button>
-              }
-            />
-            <KvList>
-              <KvRow label="本地执行引擎">
-                <StatusIndicator
-                  tone={execOk ? "success" : "error"}
-                  label={execOk ? `Rust 原生直调 (${execLatency ?? 0}ms)` : "离线"}
-                />
-              </KvRow>
-              <KvRow
-                label="公网隧道状态"
-                actions={
-                  tunnelView.canToggle ? (
+              </div>
+            }
+          />
+          <KvList>
+            <KvRow
+              label="公网 MCP 入口"
+              actions={
+                <div className="nx-row" style={{ gap: 6 }}>
+                  {tunnelView.canToggle ? (
                     <Button
                       size="xs"
                       variant={tunnelView.running ? "danger" : "primary"}
                       disabled={tunnelBusy}
                       onClick={() => void handleToggleTunnel()}
                     >
-                      {tunnelBusy ? "处理中…" : tunnelView.running ? "停止" : "启动"}
+                      {tunnelBusy ? "处理中…" : tunnelView.running ? "停止隧道" : "启动隧道"}
                     </Button>
-                  ) : undefined
-                }
-              >
+                  ) : null}
+                  {publicUrl ? (
+                    <CopyButton size="xs" text={publicUrl} label="复制" />
+                  ) : (
+                    <Button size="xs" onClick={() => onNavigate("access")}>
+                      配置隧道
+                    </Button>
+                  )}
+                </div>
+              }
+            >
+              {publicUrl ? (
+                <>
+                  <CodeTag title={publicUrl}>{publicUrl}</CodeTag>
+                  <StatusIndicator tone={tunnelView.tone} label={tunnelView.shortLabel} />
+                </>
+              ) : (
                 <StatusIndicator tone={tunnelView.tone} label={tunnelView.label} />
-              </KvRow>
-              <KvRow label="注册配对门禁">
-                <Badge tone={locked ? "success" : "warning"}>
-                  {locked ? "已锁定 · 拒绝陌生注册" : "开放配对中"}
-                </Badge>
-              </KvRow>
-            </KvList>
-          </Card>
-        </div>
+              )}
+            </KvRow>
+
+            <KvRow
+              label="本机直连"
+              actions={<CopyButton size="xs" text={localUrl} label="复制" />}
+            >
+              <CodeTag title={localUrl}>{localUrl}</CodeTag>
+            </KvRow>
+
+            <KvRow
+              label="沙箱根"
+              actions={
+                effectiveRoot ? (
+                  <CopyButton size="xs" text={effectiveRoot} label="复制" />
+                ) : undefined
+              }
+            >
+              {effectiveRoot ? (
+                <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
+              ) : (
+                <span className="nx-muted">-</span>
+              )}
+            </KvRow>
+          </KvList>
+        </Card>
       </div>
     </div>
   );

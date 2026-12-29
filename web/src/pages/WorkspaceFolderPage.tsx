@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { apiPost, formatLiveElapsed, formatRelativeTime } from "../lib/api";
+import { apiPost, formatRelativeTime } from "../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../lib/api";
 import {
   isFolderPickerBusyError,
@@ -8,7 +8,6 @@ import {
   useDesktopConnectionInfo,
 } from "../lib/tauriDesktop";
 import {
-  IconActivity,
   IconCheck,
   IconCompose,
   IconEdit,
@@ -72,7 +71,6 @@ export function WorkspaceFolderPage({
   onDefaultRootUpdated,
   sessions,
   globalRunningJobs,
-  longestGlobalRunningMs,
   nowTick,
   resolveSessionTitle,
   onCopyText,
@@ -80,7 +78,6 @@ export function WorkspaceFolderPage({
   onDeleteProject,
   onOpenNewChat,
   onEnterSession,
-  onJumpToRunningJobs,
   openContextMenu,
 }: WorkspaceFolderPageProps) {
   const toast = useToast();
@@ -200,25 +197,10 @@ export function WorkspaceFolderPage({
         }
         actions={
           <>
-            {globalRunningJobs.length > 0 && (
-              <button
-                type="button"
-                className="ws-live-jobs-pill"
-                title="存在正在后台运行的进程，点击查看实时输出流"
-                onClick={onJumpToRunningJobs}
-              >
-                <span className="ws-live-jobs-pill__dot" />
-                <IconActivity size={13} />
-                <span>{globalRunningJobs.length} 个后台进程</span>
-                <span className="ws-live-jobs-pill__timer">
-                  {formatLiveElapsed(longestGlobalRunningMs, true)}
-                </span>
-              </button>
-            )}
             {selectedProject ? (
               (!remoteAdminMode || localExecutorDisabled) && (
                 <>
-                  <Button onClick={() => onEditProject(selectedProject)}>
+                  <Button variant="ghost" onClick={() => onEditProject(selectedProject)}>
                     <IconEdit size={15} />
                     编辑
                   </Button>
@@ -235,7 +217,7 @@ export function WorkspaceFolderPage({
             ) : (
               !remoteAdminMode &&
               !localExecutorDisabled && (
-                <Button onClick={openDefaultRootModal}>
+                <Button variant="ghost" onClick={openDefaultRootModal}>
                   <IconEdit size={15} />
                   修改目录
                 </Button>
@@ -257,18 +239,7 @@ export function WorkspaceFolderPage({
           {sessions.length === 0 ? (
             <EmptyState
               icon={<IconMessage size={20} />}
-              title="该工作区暂无会话"
-              desc="点击右上角「新建会话」进入启动台组装绑定指令，即可在此目录开始协作。"
-              action={
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => onOpenNewChat(selectedProject ?? DEFAULT_WORKSPACE_ID)}
-                >
-                  <IconCompose size={14} />
-                  新建会话
-                </Button>
-              }
+              title="暂无会话"
             />
           ) : (
             <div className="st-table-wrap">
@@ -319,17 +290,21 @@ export function WorkspaceFolderPage({
                         </td>
                         <td>
                           {s.subagents.length > 0 ? (
-                            <Badge tone={runningSubs > 0 ? "brand" : "neutral"}>
-                              {runningSubs > 0
-                                ? `${runningSubs} / ${s.subagents.length} 运行中`
-                                : `${s.subagents.length} 个记录`}
-                            </Badge>
+                            runningSubs > 0 ? (
+                              <Badge tone="brand">
+                                {runningSubs}/{s.subagents.length} 运行中
+                              </Badge>
+                            ) : (
+                              <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                                {s.subagents.length}
+                              </span>
+                            )
                           ) : (
-                            <span className="nx-muted">-</span>
+                            <span className="nx-muted">—</span>
                           )}
                         </td>
                         <td>
-                          <Badge>{prov.label}</Badge>
+                          <span className="nx-muted">{prov.label}</span>
                         </td>
                         <td className="is-right">
                           <span className="nx-muted">{formatRelativeTime(s.lastSeen)}</span>

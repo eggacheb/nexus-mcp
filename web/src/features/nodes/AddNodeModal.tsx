@@ -5,8 +5,8 @@ import { openExternalUrl } from "../../lib/tauriDesktop";
 import { isExternalWebUrl } from "../workspace/workspaceUtils";
 import { IconRefresh } from "../../components/Icons";
 import {
-  Badge,
   Button,
+  CodeTag,
   CopyButton,
   Modal,
   Segmented,
@@ -167,15 +167,15 @@ export function AddNodeModal({
     : "正在签发…";
 
   return (
-    <Modal open={open} width={560} title="添加设备节点" onClose={onClose}>
+    <Modal open={open} width={520} title="添加设备" onClose={onClose}>
       <div className="nx-row-between">
         <Segmented
           size="sm"
           value={pairTab}
           onChange={setPairTab}
           options={[
-            { value: "code", label: "跨网配对接入" },
-            { value: "lan", label: "局域网免码接入" },
+            { value: "code", label: "配对码" },
+            { value: "lan", label: "局域网" },
           ]}
         />
         <Segmented
@@ -199,7 +199,7 @@ export function AddNodeModal({
           <>
             <div className="nx-field">
               <label className="nx-field-label" htmlFor="pair-label-input">
-                预设设备备注名（可选）
+                设备名称
               </label>
               <div className="nx-row" style={{ flexWrap: "nowrap" }}>
                 <div className="nx-flex-1">
@@ -209,7 +209,7 @@ export function AddNodeModal({
                     size="sm"
                     value={pairLabel}
                     onChange={setPairLabel}
-                    placeholder="例如：书房台式机 / MacBook Pro"
+                    placeholder="可选"
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                         e.preventDefault();
@@ -221,7 +221,7 @@ export function AddNodeModal({
                 <Button
                   size="sm"
                   disabled={pairLoading}
-                  title="重新签发一次性配对码"
+                  title="重新签发配对码"
                   onClick={() => void issuePairCode(pairLabel)}
                 >
                   <IconRefresh size={14} className={pairLoading ? "is-spinning" : ""} />
@@ -232,16 +232,13 @@ export function AddNodeModal({
 
             <div className="nx-field">
               <div className="nx-row-between">
-                <div className="nx-row" style={{ gap: 6 }}>
-                  <span className="nx-field-label">
-                    {installOs === "windows" ? "PowerShell 一行安装命令" : "终端一行安装命令"}
-                  </span>
-                  <Badge tone="success">推荐</Badge>
-                </div>
+                <span className="nx-field-label">
+                  {installOs === "windows" ? "PowerShell 命令" : "终端命令"}
+                </span>
                 <CopyButton
                   size="xs"
                   variant="tonal"
-                  label="复制命令"
+                  label="复制"
                   text={
                     installOs === "windows"
                       ? pairData?.installWin || ""
@@ -255,21 +252,15 @@ export function AddNodeModal({
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
                 {pairLoading
-                  ? "正在生成安装命令…"
+                  ? "正在生成…"
                   : installOs === "windows"
                     ? pairData?.installWin || "-"
                     : pairData?.installUnix || "-"}
               </pre>
-              <p className="st-dlg-tip">
-                自动拉取客户端（SHA-256 校验）、兑换配对凭证并注册开机静默自启。
-              </p>
             </div>
 
             <div className="st-dlg-divider-list">
-              <SettingRow
-                title="免命令行双击运行"
-                desc="自动复制配对码并下载单文件客户端，双击即可自动识码常驻"
-              >
+              <SettingRow title="单文件客户端">
                 <Segmented
                   size="sm"
                   value={installArch}
@@ -281,7 +272,7 @@ export function AddNodeModal({
                 />
                 {installArch === "aarch64" ? (
                   <Button size="sm" variant="standard" disabled>
-                    暂不支持当前架构
+                    暂不支持
                   </Button>
                 ) : (
                   pairData?.downloadUrl && (
@@ -322,8 +313,9 @@ export function AddNodeModal({
                 )}
               </SettingRow>
 
-              <SettingRow title="已有客户端？" desc={`一次性配对码：${maskedPairCode}`}>
-                <CopyButton size="xs" text={pairData?.code ?? ""} label="仅复制配对码" />
+              <SettingRow title="配对码">
+                <CodeTag>{maskedPairCode}</CodeTag>
+                <CopyButton size="xs" text={pairData?.code ?? ""} label="复制" />
               </SettingRow>
             </div>
           </>
@@ -332,12 +324,12 @@ export function AddNodeModal({
             <div className="nx-field">
               <div className="nx-row-between">
                 <span className="nx-field-label">
-                  {installOs === "windows" ? "PowerShell 局域网免码安装" : "终端局域网免码安装"}
+                  {installOs === "windows" ? "PowerShell 命令" : "终端命令"}
                 </span>
                 <CopyButton
                   size="xs"
                   variant="tonal"
-                  label="复制命令"
+                  label="复制"
                   text={
                     installOs === "windows"
                       ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
@@ -354,16 +346,10 @@ export function AddNodeModal({
                   ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
                   : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`}
               </pre>
-              <p className="st-dlg-tip">
-                在同局域网电脑执行后自动发现主控并敲门，随后在本页顶部点击「允许接入」即可。
-              </p>
             </div>
 
             <div className="st-dlg-divider-list">
-              <SettingRow
-                title="免命令行双击运行"
-                desc="下载单文件客户端放到局域网电脑双击，经 UDP 广播毫秒级自动发现主控"
-              >
+              <SettingRow title="单文件客户端">
                 <Segmented
                   size="sm"
                   value={installArch}
@@ -375,7 +361,7 @@ export function AddNodeModal({
                 />
                 {installArch === "aarch64" ? (
                   <Button size="sm" variant="standard" disabled>
-                    暂不支持当前架构
+                    暂不支持
                   </Button>
                 ) : (
                   <Button
@@ -396,7 +382,7 @@ export function AddNodeModal({
                       })();
                     }}
                   >
-                    下载客户端
+                    下载
                   </Button>
                 )}
               </SettingRow>

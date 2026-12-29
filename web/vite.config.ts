@@ -48,7 +48,9 @@ export default defineConfig({
         changeOrigin: true,
         configure(proxy) {
           proxy.on("proxyReq", (proxyReq) => {
-            proxyReq.setHeader("origin", PANEL_TARGET);
+            const panelOrigin = PANEL_TARGET.replace(/\/+$/, "");
+            proxyReq.setHeader("origin", panelOrigin);
+            proxyReq.setHeader("referer", `${panelOrigin}/`);
             const panelToken = readLocalPanelToken();
             if (panelToken) {
               proxyReq.setHeader("x-nexus-panel-token", panelToken);

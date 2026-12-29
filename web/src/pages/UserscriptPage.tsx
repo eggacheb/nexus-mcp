@@ -277,9 +277,6 @@ export function UserscriptPage({
                   <h2 className="us-hero__title">Gemini 油猴脚本</h2>
                   <span className="us-hero__ver">v1.8.4</span>
                 </div>
-                <p className="us-hero__sub">
-                  自动前置连接器、额度监控与 High 锁定
-                </p>
               </div>
 
               <button
@@ -390,10 +387,9 @@ export function UserscriptPage({
                   >
                     <IconShield size={16} className="us-row__icon" />
                     <span className="us-row__label">允许运行用户脚本</span>
-                    <span className="us-guide-hint">
-                      <span>说明</span>
+                    <span className="us-guide-hint" title={guideOpen ? "收起说明" : "展开说明"}>
                       <IconChevronDown
-                        size={12}
+                        size={13}
                         className={`us-guide-chev ${guideOpen ? "is-open" : ""}`.trim()}
                       />
                     </span>

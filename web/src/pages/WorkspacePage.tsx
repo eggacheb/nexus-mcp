@@ -41,9 +41,11 @@ export function WorkspacePage({
 }: WorkspacePageProps) {
   const toast = useToast();
   const {
-    initialRoute, mainView, setMainView, historyTab, setHistoryTab,
+    initialRoute, mainView, setMainView, historyTab, historyTabRef,
+    historyNavEpoch, setHistoryTab, syncHistoryTabSilent,
     historyReplaySid, historyLane, setHistoryLane, openHistoryTab,
-    openHistoryReplay, backFromHistoryReplay, settingsTab, setSettingsTab,
+    openHistoryReplay, backFromHistoryReplay, settingsTab, settingsTabRef,
+    settingsNavEpoch, setSettingsTab, syncSettingsTabSilent,
     inspectorTab, setInspectorTab, selection, setSelection, skipNextHistoryPushRef,
   } = usePathnameRouter();
 
@@ -126,6 +128,7 @@ export function WorkspacePage({
 
   useWorkspaceAutoSync({
     selectedSidsKey,
+    pollInspector: mainView === "workspace",
     runningJobCount: globalRunningJobs.length,
     hasActiveSubagents,
     setNowTick,
@@ -149,9 +152,11 @@ export function WorkspacePage({
   usePathnameDocumentSync({
     mainView,
     historyTab,
+    historyTabRef,
     historyReplaySid,
     historyLane,
     settingsTab,
+    settingsTabRef,
     inspectorTab,
     selection,
     selectedSession: derived.selectedSession,
@@ -195,7 +200,16 @@ export function WorkspacePage({
     [ctxMenu?.menuKey]
   );
 
+  const handleExpandTopRunningJob = useCallback(() => {
+    if (globalRunningJobs[0]) jobController.expandJobAndPull(globalRunningJobs[0].jobId);
+  }, [globalRunningJobs, jobController]);
+
+  const handleOpenHistorySessions = useCallback(() => {
+    openHistoryTab("sessions");
+  }, [openHistoryTab]);
+
   const isFixedViewportStage =
+    mainView === "jobs" ||
     (mainView === "workspace" && Boolean(derived.selectedSession) && selection?.kind !== "compose") ||
     (mainView === "history" && Boolean(historyReplaySid));
 
@@ -217,19 +231,25 @@ export function WorkspacePage({
         resolveSessionTitle={actions.resolveSessionTitle} isSessionPinned={actions.isSessionPinned}
         openNewChatView={openNewChatView} openCreateProject={actions.openCreateProject}
         openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
-        onExpandTopRunningJob={() => {
-          if (globalRunningJobs[0]) jobController.expandJobAndPull(globalRunningJobs[0].jobId);
-        }}
+        onExpandTopRunningJob={handleExpandTopRunningJob}
         onReloadAll={loadAll} archivedSessionsCount={derived.archivedSessionsCount}
-        busySid={actions.busySid} onOpenHistory={() => openHistoryTab("sessions")}
+        busySid={actions.busySid} onOpenHistory={handleOpenHistorySessions}
         onArchiveSession={actions.handleArchiveSession}
         onAfterSessionLifecycleMutate={bumpHistoryRefresh}
       />
 
       <WorkspaceStageSwitch
         isFixedViewportStage={isFixedViewportStage} mainView={mainView} setMainView={setMainView}
-        initialSettingsTab={initialRoute.settingsTab} settingsTab={settingsTab}
-        setSettingsTab={setSettingsTab} historyTab={historyTab} setHistoryTab={setHistoryTab}
+        initialSettingsTab={settingsTabRef.current || initialRoute.settingsTab}
+        settingsTab={settingsTab}
+        settingsNavEpoch={settingsNavEpoch}
+        setSettingsTab={setSettingsTab}
+        syncSettingsTabSilent={syncSettingsTabSilent}
+        initialHistoryTab={historyTabRef.current || initialRoute.historyTab}
+        historyTab={historyTab}
+        historyNavEpoch={historyNavEpoch}
+        setHistoryTab={setHistoryTab}
+        syncHistoryTabSilent={syncHistoryTabSilent}
         historyReplaySid={historyReplaySid} historyLane={historyLane} setHistoryLane={setHistoryLane}
         openHistoryReplay={openHistoryReplay} backFromHistoryReplay={backFromHistoryReplay}
         inspectorTab={inspectorTab} setInspectorTab={setInspectorTab} jobsScope={jobsScope}
@@ -261,6 +281,7 @@ export function WorkspacePage({
         onTerminateSubagent={actions.handleTerminateSubagent} loadAll={loadAll}
         loadInspectorData={loadInspectorData} onMouseEngagedChange={handleMouseEngagedChange}
         onArchivedCountChange={derived.setArchivedSessionsCount}
+        onOpenHistory={handleOpenHistorySessions}
         historyRefreshEpoch={historyRefreshEpoch}
         loading={loading}
       />

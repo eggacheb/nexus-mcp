@@ -1,7 +1,11 @@
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AskHitItem, PendingApprovalItem } from "../../lib/api";
-import { IconCheck, IconChevronDown, IconCopy } from "../../components/Icons";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconCopy,
+} from "../../components/Icons";
 import { ShellCode } from "../../components/ShellCode";
 import { Collapse } from "../../components/ui";
 import { formatPath, writeClipboardText } from "../workspace/workspaceUtils";
@@ -15,6 +19,13 @@ export interface DangerousClauseResult {
   snippet: string;
   collapsible: boolean;
   segmentCount: number;
+}
+
+export interface ApprovalSourceMeta {
+  kindLabel: string;
+  actorLabel: string;
+  title: string;
+  tone: "danger" | "sandbox";
 }
 
 const DANGER_VERBS = new Set([
@@ -47,7 +58,7 @@ const DANGER_VERBS = new Set([
 ]);
 
 /**
- * 去除 reason 中重复前缀的 matchedRule 及多余外层括号，避免主标题与副说明复读同一段文案。
+ * 清洗标题中的重复英文命令括号并剥离干净的单行副说明（无末尾句号，不复读主标题）。
  */
 export function splitApprovalReason(
   matchedRule: string,
@@ -56,11 +67,20 @@ export function splitApprovalReason(
   const rule = (matchedRule ?? "").trim();
   const rawReason = (reason ?? "").trim();
 
+  const cleanTitle = (raw: string): string => {
+    const stripped = raw
+      .replace(/\s*[（(][A-Za-z0-9_./|:<>&\-~\s]{2,48}[)）]\s*$/, "")
+      .trim();
+    return stripped || raw;
+  };
+
   if (!rule) {
     return { title: rawReason || "命令待确认", detail: null };
   }
+
+  const displayTitle = cleanTitle(rule);
   if (!rawReason || rawReason === rule) {
-    return { title: rule, detail: null };
+    return { title: displayTitle, detail: null };
   }
 
   let rest = rawReason;
@@ -94,10 +114,43 @@ export function splitApprovalReason(
   }
 
   rest = rest.replace(/[。.]$/, "").trim();
-  if (!rest || rest === rule) {
-    return { title: rule, detail: null };
+  if (!rest || rest === rule || rest === displayTitle) {
+    return { title: displayTitle, detail: null };
   }
-  return { title: rule, detail: rest };
+  return { title: displayTitle, detail: rest };
+}
+
+export function getApprovalSourceMeta(
+  item: PendingApprovalItem
+): ApprovalSourceMeta {
+  const nodeName = item.nodeLabel || item.nodeId || "本机主控";
+  const shellLabel = item.shellKind || item.toolName;
+  const isSandbox = item.kind === "sandbox_access";
+  const kindLabel = isSandbox ? "跨目录访问" : "高危命令";
+  const actorLabel = item.isSubagent
+    ? `${nodeName} / ${item.agentRole || "子代理"}`
+    : nodeName;
+  const title = item.isSubagent
+    ? `子代理 ${item.agentRole || ""} (#${item.sid}) · ${shellLabel} · ${nodeName}`
+    : `${nodeName} · ${shellLabel} · #${item.sid}`;
+  return {
+    kindLabel,
+    actorLabel,
+    title,
+    tone: isSandbox ? "sandbox" : "danger",
+  };
+}
+
+function splitPathParts(fullPath: string): { dir: string; base: string } {
+  const clean = fullPath.replace(/\/+$/, "");
+  const slashIdx = clean.lastIndexOf("/");
+  if (slashIdx <= 0) {
+    return { dir: "", base: fullPath };
+  }
+  return {
+    dir: fullPath.slice(0, slashIdx + 1),
+    base: fullPath.slice(slashIdx + 1),
+  };
 }
 
 function splitTopLevelSegments(command: string): string[] {
@@ -198,7 +251,6 @@ export function extractDangerousClause(
   );
 
   if (segments.length > 1) {
-    // 优先匹配后端给出的命中可执行名（反向优先，因为清理/删除常在链路末尾）
     for (let i = segments.length - 1; i >= 0; i -= 1) {
       const seg = segments[i];
       const base = leadingExecBase(seg);
@@ -206,7 +258,6 @@ export function extractDangerousClause(
         return { snippet: seg, collapsible: true, segmentCount: segments.length };
       }
     }
-    // 次优匹配常见高危动词
     for (let i = segments.length - 1; i >= 0; i -= 1) {
       const seg = segments[i];
       const base = leadingExecBase(seg);
@@ -225,7 +276,7 @@ export function extractDangerousClause(
   }
 
   const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
-  const collapsible = trimmed.includes("\n") || trimmed.length > 46;
+  const collapsible = trimmed.includes("\n") || trimmed.length > 56;
   return {
     snippet: firstLine,
     collapsible,
@@ -233,11 +284,33 @@ export function extractDangerousClause(
   };
 }
 
+export interface SessionActionCopy {
+  label: string;
+  title: string;
+}
+
+export function getApprovalSessionActionCopy(
+  item: PendingApprovalItem
+): SessionActionCopy {
+  if (item.kind === "sandbox_access") {
+    return {
+      label: item.exactScopeOnly ? "30 分钟内允许该路径" : "30 分钟内允许该目录",
+      title: item.writeRequired
+        ? "在当前节点 30 分钟内允许对该范围执行读写与命令"
+        : "在当前节点 30 分钟内允许对该范围执行只读访问",
+    };
+  }
+  return {
+    label: "30 分钟内允许同类",
+    title: "在当前节点与当前工作区 30 分钟内自动放行同类规则",
+  };
+}
+
 export function ApprovalPromptContent({
   item,
   expanded,
   onExpandedChange,
-  codeMaxHeight = 170,
+  codeMaxHeight = 220,
 }: {
   item: PendingApprovalItem;
   expanded: boolean;
@@ -257,15 +330,33 @@ export function ApprovalPromptContent({
     };
   }, [item.id]);
 
+  const isSandboxAccess = item.kind === "sandbox_access";
+
   const clause = useMemo(
     () => extractDangerousClause(item.command, item.hits),
     [item.command, item.hits]
   );
 
+  const sandboxTargetPath = useMemo(
+    () => (isSandboxAccess ? formatPath(item.targetPath || item.command) : ""),
+    [isSandboxAccess, item.targetPath, item.command]
+  );
+
+  const sandboxPathParts = useMemo(
+    () => splitPathParts(sandboxTargetPath),
+    [sandboxTargetPath]
+  );
+
+  const sandboxGrantScope = useMemo(
+    () => (isSandboxAccess ? formatPath(item.grantScope || "") : ""),
+    [isSandboxAccess, item.grantScope]
+  );
+
   const handleCopyCommand = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!item.command) return;
-    const ok = await writeClipboardText(item.command);
+    const textToCopy = isSandboxAccess ? sandboxTargetPath : item.command;
+    if (!textToCopy) return;
+    const ok = await writeClipboardText(textToCopy);
     if (!ok) return;
     setCopied(true);
     if (copyTimerRef.current !== null) {
@@ -281,40 +372,150 @@ export function ApprovalPromptContent({
   const cwdDisplay = item.targetLabel
     ? `${item.targetLabel} · ${formattedCwd}`
     : formattedCwd;
-  const nodeName = item.nodeLabel || item.nodeId;
   const shellLabel = item.shellKind || item.toolName;
-  const actorLabel = item.isSubagent
-    ? item.agentRole || "子代理"
+  const nodeName = item.nodeLabel || item.nodeId || "本机主控";
+  const actorDisplay = item.isSubagent
+    ? `${item.agentRole || "子代理"} · ${nodeName}`
     : nodeName;
-  const actorTitle = item.isSubagent
-    ? `子代理 ${item.agentRole || ""} (#${item.sid}) · ${shellLabel} · ${nodeName}`
-    : `${nodeName} · ${shellLabel} · #${item.sid}`;
+
+  if (isSandboxAccess) {
+    const pathCollapsible = sandboxTargetPath.length > 56;
+    const scopeDisplay = sandboxGrantScope || formattedCwd;
+    const accessModeLabel = item.exactScopeOnly
+      ? "精准路径"
+      : item.writeRequired
+        ? "读写与执行"
+        : "仅只读";
+
+    return (
+      <div className="appr-card-island">
+        {pathCollapsible ? (
+          <button
+            type="button"
+            className="appr-subject appr-subject--btn"
+            aria-expanded={expanded}
+            onClick={() => onExpandedChange(!expanded)}
+          >
+            <span className="appr-path-row-main" title={sandboxTargetPath}>
+              <span className="appr-tool-verb">{item.toolName}</span>
+              <span className="appr-path-text">
+                {sandboxPathParts.dir && (
+                  <span className="appr-path-dir">{sandboxPathParts.dir}</span>
+                )}
+                <span className="appr-path-base">{sandboxPathParts.base}</span>
+              </span>
+            </span>
+            <span className="appr-expand-pill">
+              <span>{expanded ? "收起" : "完整路径"}</span>
+              <IconChevronDown
+                size={12}
+                className={`appr-expand-chev ${expanded ? "is-open" : ""}`.trim()}
+              />
+            </span>
+          </button>
+        ) : (
+          <div className="appr-subject">
+            <span className="appr-path-row-main" title={sandboxTargetPath}>
+              <span className="appr-tool-verb">{item.toolName}</span>
+              <span className="appr-path-text">
+                {sandboxPathParts.dir && (
+                  <span className="appr-path-dir">{sandboxPathParts.dir}</span>
+                )}
+                <span className="appr-path-base">{sandboxPathParts.base}</span>
+              </span>
+            </span>
+            <button
+              type="button"
+              className={`appr-inline-copy ${copied ? "is-copied" : ""}`.trim()}
+              aria-label="复制路径"
+              title={copied ? "已复制" : "复制路径"}
+              onClick={(e) => void handleCopyCommand(e)}
+            >
+              {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+            </button>
+          </div>
+        )}
+
+        {pathCollapsible ? (
+          <Collapse open={expanded} unmountOnExit={false}>
+            <div className="appr-full-drawer">
+              <div className="appr-full-path">{sandboxTargetPath}</div>
+              <div className="appr-full-meta">
+                <span className="appr-full-env">
+                  当前工作区 {cwdDisplay} · #{item.sid}
+                </span>
+                <button
+                  type="button"
+                  className={`appr-text-copy ${copied ? "is-copied" : ""}`.trim()}
+                  onClick={(e) => void handleCopyCommand(e)}
+                >
+                  {copied ? "已复制" : "复制路径"}
+                </button>
+              </div>
+            </div>
+          </Collapse>
+        ) : null}
+
+        <div className="appr-meta-grid">
+          <div className="appr-meta-col appr-meta-col--grow">
+            <span className="appr-meta-col__k">授权范围</span>
+            <span className="appr-meta-col__v" title={scopeDisplay}>
+              {scopeDisplay}
+            </span>
+          </div>
+          <div className="appr-meta-col">
+            <span className="appr-meta-col__k">发起方</span>
+            <span className="appr-meta-col__v" title={`${actorDisplay} (#${item.sid})`}>
+              {actorDisplay}
+            </span>
+          </div>
+          <div className="appr-meta-col">
+            <span className="appr-meta-col__k">权限级别</span>
+            <span className="appr-meta-col__v" title={`当前工作区 ${cwdDisplay}`}>
+              {accessModeLabel}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="appr-card-island">
-      {/* Row 1：默认折叠为单行危险片段，点击展开完整命令 */}
       {clause.collapsible ? (
         <button
           type="button"
-          className="appr-island-row appr-island-row--btn"
+          className="appr-subject appr-subject--btn"
           aria-expanded={expanded}
           onClick={() => onExpandedChange(!expanded)}
         >
-          <span className="appr-snippet-wrap" title={clause.snippet}>
-            <ShellCode code={clause.snippet} inline className="appr-snippet" />
+          <span className="appr-cmd-main" title={clause.snippet}>
+            <span className="appr-cmd-prompt" aria-hidden="true">$</span>
+            <span className="appr-snippet-wrap">
+              <ShellCode code={clause.snippet} inline className="appr-snippet" />
+            </span>
           </span>
-          <span className="appr-expand-hint">
-            <span>{expanded ? "收起" : "展开"}</span>
+          <span className="appr-expand-pill">
+            <span>
+              {expanded
+                ? "收起"
+                : clause.segmentCount > 1
+                  ? `完整命令 · ${clause.segmentCount} 段`
+                  : "完整命令"}
+            </span>
             <IconChevronDown
-              size={13}
+              size={12}
               className={`appr-expand-chev ${expanded ? "is-open" : ""}`.trim()}
             />
           </span>
         </button>
       ) : (
-        <div className="appr-island-row">
-          <span className="appr-snippet-wrap" title={item.command}>
-            <ShellCode code={clause.snippet} inline className="appr-snippet" />
+        <div className="appr-subject">
+          <span className="appr-cmd-main" title={item.command}>
+            <span className="appr-cmd-prompt" aria-hidden="true">$</span>
+            <span className="appr-snippet-wrap">
+              <ShellCode code={clause.snippet} inline className="appr-snippet" />
+            </span>
           </span>
           <button
             type="button"
@@ -328,7 +529,6 @@ export function ApprovalPromptContent({
         </div>
       )}
 
-      {/* 折叠展开区：完整命令 + 环境 + 复制 */}
       {clause.collapsible ? (
         <Collapse open={expanded} unmountOnExit={false}>
           <div className="appr-full-drawer">
@@ -349,31 +549,39 @@ export function ApprovalPromptContent({
 
             <div className="appr-full-meta">
               <span className="appr-full-env">
-                {shellLabel} · {nodeName} · #{item.sid}
+                完整执行链路 · 共 {Math.max(1, clause.segmentCount)} 段 · #{item.sid}
               </span>
               <button
                 type="button"
                 className={`appr-text-copy ${copied ? "is-copied" : ""}`.trim()}
                 onClick={(e) => void handleCopyCommand(e)}
               >
-                {copied ? "已复制" : "复制"}
+                {copied ? "已复制" : "复制命令"}
               </button>
             </div>
           </div>
         </Collapse>
       ) : null}
 
-      {/* Row 2：单行极净上下文（左目录，右来源/节点） */}
-      <div className="appr-island-row appr-island-row--ctx">
-        <span className="appr-ctx-path" title={`${cwdDisplay} (${shellLabel})`}>
-          {cwdDisplay}
-        </span>
-        <span
-          className={`appr-ctx-actor ${item.isSubagent ? "is-subagent" : ""}`.trim()}
-          title={actorTitle}
-        >
-          {actorLabel}
-        </span>
+      <div className="appr-meta-grid">
+        <div className="appr-meta-col appr-meta-col--grow">
+          <span className="appr-meta-col__k">工作目录</span>
+          <span className="appr-meta-col__v" title={cwdDisplay}>
+            {cwdDisplay}
+          </span>
+        </div>
+        <div className="appr-meta-col">
+          <span className="appr-meta-col__k">发起方</span>
+          <span className="appr-meta-col__v" title={`${actorDisplay} (#${item.sid})`}>
+            {actorDisplay}
+          </span>
+        </div>
+        <div className="appr-meta-col">
+          <span className="appr-meta-col__k">执行环境</span>
+          <span className="appr-meta-col__v" title={`#${item.sid}`}>
+            {shellLabel}
+          </span>
+        </div>
       </div>
     </div>
   );

@@ -3,10 +3,10 @@ import { formatLiveElapsed } from "../../lib/api";
 import type { BackgroundJobItem, NodeItem, TargetItem, ToolCallRecord } from "../../lib/api";
 import {
   IconArchive, IconCompose, IconFilter, IconFolder, IconFolderOpen,
-  IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSearch, IconSubagent,
+  IconHistory, IconMessage, IconMoreHorizontal, IconPin, IconPlus, IconSearch, IconSubagent,
 } from "../../components/Icons";
 import { Collapse, TextInput } from "../../components/ui";
-import { resolveSubagentDisplayInfo } from "./sessionClustering";
+import { buildSubagentDisplayInfoMap } from "./sessionClustering";
 import {
   DEFAULT_WORKSPACE_ID, MAX_VISIBLE_CHILDREN, type AgentLaneFilter, type ContextMenuState,
   type InspectorTab, type JobsScopeMode, type LogicalSession, type MainView, type Selection,
@@ -26,7 +26,7 @@ function TreeChevron({ size = 11, className }: { size?: number; className?: stri
       <path
         d="M6 3.75L10.25 8L6 12.25"
         stroke="currentColor"
-        strokeWidth="1.85"
+        strokeWidth="1.4"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -72,6 +72,8 @@ export interface SidebarSessionTreeProps {
   remoteAdminMode?: boolean;
   busySid: string | null;
   onArchiveSession: (s: LogicalSession) => Promise<void>;
+  archivedSessionsCount?: number;
+  onOpenHistory?: () => void;
   pruning?: boolean;
 }
 
@@ -82,11 +84,14 @@ export function SidebarSessionTree({
   defaultRoot, activeLogicalCount, focusActive, onToggleFocusActive,
   showSearch, onToggleSearch, search, setSearch, bgJobs, toolCalls, nowTick, ctxMenu,
   resolveSessionTitle, isSessionPinned, openNewChatView, openCreateProject,
-  openContextMenu, openAnchorMenu, remoteAdminMode = false, busySid, onArchiveSession, pruning = false,
+  openContextMenu, openAnchorMenu, remoteAdminMode = false, busySid, onArchiveSession,
+  archivedSessionsCount = 0, onOpenHistory, pruning = false,
 }: SidebarSessionTreeProps) {
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [expandedAllFolders, setExpandedAllFolders] = useState<Record<string, boolean>>({});
   const [collapsedSubTrees, setCollapsedSubTrees] = useState<Record<string, boolean>>({});
+  const [expandedAllSubTrees, setExpandedAllSubTrees] = useState<Record<string, boolean>>({});
+  const [expandedAllPinned, setExpandedAllPinned] = useState(false);
 
   if (loading) {
     return <div className="ws-pane__empty nx-muted">加载中…</div>;
@@ -237,54 +242,104 @@ export function SidebarSessionTree({
         </div>
 
         {subCount > 0 && (
-          <Collapse open={subTreeOpen} unmountOnExit={false}>
+          <Collapse open={subTreeOpen}>
             <div className={`ws-subagent-tree ${mode === "child" ? "is-nested" : ""}`}>
-              {s.subagents.map((sa) => {
-                const isSubSelected =
-                  isSelected &&
-                  (effectiveAgentFilter === sa.sessionId ||
-                    sa.sids.includes(effectiveAgentFilter) ||
-                    (effectiveAgentFilter !== "ALL" &&
-                      effectiveAgentFilter !== "MAIN" &&
-                      sa.sids.some((sid) => shortSid(sid) === shortSid(effectiveAgentFilter))));
-                const { roleLabel, actionHint, hasRunningJob } = resolveSubagentDisplayInfo(
-                  sa,
-                  bgJobs,
-                  toolCalls
-                );
-                const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
-                const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick, isLive), true);
+              {(() => {
+                const subInfoMap = buildSubagentDisplayInfoMap(s.subagents, bgJobs, toolCalls);
+                const orderedSubagents = s.subagents
+                  .map((sa) => {
+                    const info = subInfoMap.get(sa.sessionId);
+                    const hasRunningJob = info?.hasRunningJob ?? subagentHasRunningJob(sa, bgJobs);
+                    const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
+                    return {
+                      sa,
+                      roleLabel: info?.roleLabel ?? sa.agentRole?.trim() ?? `子代理 #${sa.index}`,
+                      actionHint: info?.actionHint ?? "",
+                      hasRunningJob,
+                      isLive,
+                    };
+                  })
+                  .sort((a, b) => {
+                    if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+                    if (a.sa.active !== b.sa.active) return a.sa.active ? -1 : 1;
+                    if (b.sa.lastSeen !== a.sa.lastSeen) return b.sa.lastSeen - a.sa.lastSeen;
+                    if (b.sa.startedAt !== a.sa.startedAt) return b.sa.startedAt - a.sa.startedAt;
+                    return b.sa.index - a.sa.index;
+                  });
+
+                const showAllSubs = Boolean(expandedAllSubTrees[s.id]);
+                const displayedSubagents = showAllSubs
+                  ? orderedSubagents
+                  : orderedSubagents.slice(0, MAX_VISIBLE_CHILDREN);
+                const hiddenSubCount = orderedSubagents.length - displayedSubagents.length;
 
                 return (
-                  <button
-                    key={sa.sessionId}
-                    type="button"
-                    className={`ws-subagent-row ${isSubSelected ? "is-selected" : ""}`}
-                    title={
-                      actionHint
-                        ? `子代理 #${sa.index} (${sa.shortId}) · ${roleLabel}\n${actionHint}`
-                        : `子代理 #${sa.index} (${sa.shortId}) · ${roleLabel}`
-                    }
-                    onClick={() => {
-                      setMainView("workspace");
-                      setSelection({ kind: "session", id: s.id });
-                      setAgentFilter(sa.sessionId);
-                      if (hasRunningJob) {
-                        setJobsScope("session");
-                        setInspectorTab("jobs");
-                      } else if (inspectorTab === "jobs" && !hasRunningJob) {
-                        setInspectorTab("tools");
-                      }
-                    }}
-                  >
-                    <span
-                      className={`ws-subagent-dot hue-${sa.colorIndex} ${isLive ? "is-active" : ""}`}
-                    />
-                    <span className="ws-subagent-row__name">{roleLabel}</span>
-                    <span className="ws-subagent-row__time">{elapsed}</span>
-                  </button>
+                  <>
+                    {displayedSubagents.map(({ sa, roleLabel, actionHint, hasRunningJob, isLive }) => {
+                      const isSubSelected =
+                        isSelected &&
+                        (effectiveAgentFilter === sa.sessionId ||
+                          sa.sids.includes(effectiveAgentFilter) ||
+                          (effectiveAgentFilter !== "ALL" &&
+                            effectiveAgentFilter !== "MAIN" &&
+                            sa.sids.some((sid) => shortSid(sid) === shortSid(effectiveAgentFilter))));
+                      const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick, isLive), true);
+
+                      return (
+                        <button
+                          key={sa.sessionId}
+                          type="button"
+                          className={`ws-subagent-row ${isSubSelected ? "is-selected" : ""}`}
+                          title={
+                            actionHint
+                              ? `子代理 #${sa.index} (${sa.shortId}) · ${roleLabel}\n${actionHint}`
+                              : `子代理 #${sa.index} (${sa.shortId}) · ${roleLabel}`
+                          }
+                          onClick={() => {
+                            setMainView("workspace");
+                            setSelection({ kind: "session", id: s.id });
+                            setAgentFilter(sa.sessionId);
+                            if (hasRunningJob) {
+                              setJobsScope("session");
+                              setInspectorTab("jobs");
+                            } else if (inspectorTab === "jobs" && !hasRunningJob) {
+                              setInspectorTab("tools");
+                            }
+                          }}
+                        >
+                          <span
+                            className={`ws-subagent-dot hue-${sa.colorIndex} ${isLive ? "is-active" : ""}`}
+                          />
+                          <span className="ws-subagent-row__name">{roleLabel}</span>
+                          <span className="ws-subagent-row__time">{elapsed}</span>
+                        </button>
+                      );
+                    })}
+                    {hiddenSubCount > 0 && (
+                      <button
+                        type="button"
+                        className="ws-subagent-row ws-subagent-row--more"
+                        onClick={() =>
+                          setExpandedAllSubTrees((prev) => ({ ...prev, [s.id]: true }))
+                        }
+                      >
+                        <span className="ws-row__more-text">展开显示 ({hiddenSubCount})</span>
+                      </button>
+                    )}
+                    {showAllSubs && orderedSubagents.length > MAX_VISIBLE_CHILDREN && (
+                      <button
+                        type="button"
+                        className="ws-subagent-row ws-subagent-row--more"
+                        onClick={() =>
+                          setExpandedAllSubTrees((prev) => ({ ...prev, [s.id]: false }))
+                        }
+                      >
+                        <span className="ws-row__more-text">收起</span>
+                      </button>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
           </Collapse>
         )}
@@ -491,59 +546,93 @@ export function SidebarSessionTree({
           <div className="ws-section__head">
             <span className="ws-section__label">置顶会话</span>
           </div>
-          {pinnedList.map((s) => renderSessionRow(s, "standalone"))}
+          {(expandedAllPinned ? pinnedList : pinnedList.slice(0, MAX_VISIBLE_CHILDREN)).map((s) =>
+            renderSessionRow(s, "standalone")
+          )}
+          {!expandedAllPinned && pinnedList.length > MAX_VISIBLE_CHILDREN && (
+            <button
+              type="button"
+              className="ws-row ws-row--more"
+              onClick={() => setExpandedAllPinned(true)}
+            >
+              <span className="ws-row__more-text">
+                展开显示 ({pinnedList.length - MAX_VISIBLE_CHILDREN})
+              </span>
+            </button>
+          )}
+          {expandedAllPinned && pinnedList.length > MAX_VISIBLE_CHILDREN && (
+            <button
+              type="button"
+              className="ws-row ws-row--more"
+              onClick={() => setExpandedAllPinned(false)}
+            >
+              <span className="ws-row__more-text">收起</span>
+            </button>
+          )}
         </div>
       )}
 
       <div className="ws-section">
-        <div className="ws-section__head">
-          <span className="ws-section__label">
-            {focusActive ? `活跃项目会话 (${activeLogicalCount})` : "工作区与会话"}
-          </span>
-          <div className="ws-section__tools">
-            <button
-              type="button"
-              className={`ws-section__add ${focusActive ? "is-active" : ""}`}
-              title={focusActive ? "当前仅看活跃 AI（点击显示全部）" : "聚焦当前活跃 AI"}
-              aria-pressed={focusActive}
-              onClick={onToggleFocusActive}
-            >
-              <IconFilter size={13} />
-              {focusActive && <span className="ws-tool-btn__dot" />}
-            </button>
-            <button
-              type="button"
-              className={`ws-section__add ${showSearch ? "is-active" : ""}`}
-              title="搜索项目或会话"
-              onClick={onToggleSearch}
-            >
-              <IconSearch size={13} />
-            </button>
-            {!remoteAdminMode && (
+        <div className="ws-section__sticky">
+          <div className="ws-section__head">
+            <span className="ws-section__label">
+              {focusActive ? `活跃会话 (${activeLogicalCount})` : "工作区"}
+            </span>
+            <div className="ws-section__tools">
               <button
                 type="button"
-                className="ws-section__add"
-                title="新建工作项目"
-                onClick={openCreateProject}
+                className={`ws-section__add ${focusActive ? "is-active is-live-filter" : ""}`.trim()}
+                title={focusActive ? "当前仅看活跃 AI（点击显示全部）" : "聚焦当前活跃 AI"}
+                aria-pressed={focusActive}
+                onClick={onToggleFocusActive}
               >
-                <IconPlus size={14} />
+                <IconFilter size={13} />
               </button>
-            )}
+              <button
+                type="button"
+                className={`ws-section__add ${showSearch ? "is-active" : ""}`}
+                title="搜索项目或会话"
+                onClick={onToggleSearch}
+              >
+                <IconSearch size={13} />
+              </button>
+              {onOpenHistory && (
+                <button
+                  type="button"
+                  className={`ws-section__add ${mainView === "history" ? "is-active" : ""}`}
+                  title={archivedSessionsCount > 0 ? `历史归档 (${archivedSessionsCount})` : "历史归档"}
+                  aria-label="历史归档"
+                  onClick={onOpenHistory}
+                >
+                  <IconHistory size={13} />
+                </button>
+              )}
+              {!remoteAdminMode && (
+                <button
+                  type="button"
+                  className="ws-section__add"
+                  title="新建工作项目"
+                  onClick={openCreateProject}
+                >
+                  <IconPlus size={14} />
+                </button>
+              )}
+            </div>
           </div>
-        </div>
 
-        <Collapse open={showSearch}>
-          <div className="uni-rail__search">
-            <TextInput
-              autoFocus
-              size="sm"
-              value={search}
-              onChange={(val) => setSearch(val)}
-              placeholder="搜索项目或会话…"
-              prefix={<IconSearch size={14} />}
-            />
-          </div>
-        </Collapse>
+          <Collapse open={showSearch}>
+            <div className="uni-rail__search">
+              <TextInput
+                autoFocus
+                size="sm"
+                value={search}
+                onChange={(val) => setSearch(val)}
+                placeholder="搜索项目或会话…"
+                prefix={<IconSearch size={14} />}
+              />
+            </div>
+          </Collapse>
+        </div>
 
         {showDefaultFolder &&
           renderFolderBlock({

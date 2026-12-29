@@ -1,9 +1,8 @@
 import React from "react";
-import { formatLiveElapsed, formatRelativeTime } from "../../lib/api";
+import { formatRelativeTime } from "../../lib/api";
 import type { BackgroundJobItem, TargetItem } from "../../lib/api";
 import { openExternalUrl } from "../../lib/tauriDesktop";
 import {
-  IconActivity,
   IconArrowLeft,
   IconCheck,
   IconEdit,
@@ -28,13 +27,10 @@ import {
   type LogicalSession,
 } from "../workspace/workspaceTypes";
 import {
-  computeJobLiveElapsed,
   isExternalWebUrl,
-  isSubagentLiveRunning,
   projectDisplayName,
   providerDisplayLabel,
   shortSid,
-  subagentHasRunningJob,
 } from "../workspace/workspaceUtils";
 
 export interface SessionInspectorHeadProps {
@@ -58,6 +54,7 @@ export interface SessionInspectorHeadProps {
   jumpToRunningJobs: (preferGlobalStage?: boolean) => void;
   replayMode?: boolean;
   onBackToHistory?: () => void;
+  backToHistoryLabel?: string;
   onRestoreSession?: () => void;
   onDeletePermanent?: () => void;
 }
@@ -65,11 +62,6 @@ export interface SessionInspectorHeadProps {
 export function SessionInspectorHead({
   selectedSession,
   selectedWorkspaceProject,
-  globalRunningJobs,
-  sessionRunningJobs,
-  longestGlobalRunningMs,
-  nowTick,
-  jobsFetchedAt,
   copiedKey,
   resolveSessionTitle,
   resolveSessionWorkspacePath,
@@ -77,9 +69,9 @@ export function SessionInspectorHead({
   openRenameSession,
   openWebLinkModal,
   openAnchorMenu,
-  jumpToRunningJobs,
   replayMode = false,
   onBackToHistory,
+  backToHistoryLabel,
   onRestoreSession,
   onDeletePermanent,
 }: SessionInspectorHeadProps) {
@@ -93,9 +85,6 @@ export function SessionInspectorHead({
     selectedSession.webProvider,
     selectedSession.clientName
   );
-  const activeSubCount = selectedSession.subagents.filter((sa) =>
-    isSubagentLiveRunning(sa, nowTick, subagentHasRunningJob(sa, sessionRunningJobs))
-  ).length;
   const isRemovedProject = Boolean(
     selectedSession.targetId &&
       selectedSession.targetId !== DEFAULT_WORKSPACE_ID &&
@@ -127,7 +116,7 @@ export function SessionInspectorHead({
             {onBackToHistory && (
               <Button size="sm" variant="ghost" onClick={onBackToHistory}>
                 <IconArrowLeft size={14} />
-                <span>历史归档</span>
+                <span>{backToHistoryLabel || "历史归档"}</span>
               </Button>
             )}
             <h2 className="st-page-head__title">{resolveSessionTitle(selectedSession)}</h2>
@@ -145,11 +134,6 @@ export function SessionInspectorHead({
                 {selectedSession.archived ? "归档于 " : "更新于 "}
                 {formatRelativeTime(timeRef)}
               </span>
-            )}
-            {selectedSession.subagents.length > 0 && (
-              <Badge tone={activeSubCount > 0 ? "brand" : "neutral"}>
-                {selectedSession.subagents.length} 子代理
-              </Badge>
             )}
             <CodeTag
               title={
@@ -207,13 +191,6 @@ export function SessionInspectorHead({
             tone={selectedSession.active ? "success" : "neutral"}
             label={selectedSession.active ? "活跃" : "休眠"}
           />
-          {selectedSession.subagents.length > 0 && (
-            <Badge tone={activeSubCount > 0 ? "brand" : "neutral"}>
-              {activeSubCount > 0
-                ? `${activeSubCount}/${selectedSession.subagents.length} 子代理`
-                : `${selectedSession.subagents.length} 子代理`}
-            </Badge>
-          )}
           <CodeTag
             title={
               isRemovedProject
@@ -225,7 +202,7 @@ export function SessionInspectorHead({
             <IconFolder size={13} />
             <span>{workspaceDisplayText}</span>
           </CodeTag>
-          <div className="nx-row" style={{ gap: 2 }}>
+          <div className="nx-row" style={{ gap: 2, flexWrap: "nowrap", flexShrink: 0 }}>
             <button
               type="button"
               className="ws-tool-btn"
@@ -254,37 +231,7 @@ export function SessionInspectorHead({
         </>
       }
       actions={
-        <>
-          {globalRunningJobs.length > 0 && (
-            <button
-              type="button"
-              className="ws-live-jobs-pill"
-              title="存在正在后台运行的进程，点击查看实时输出流"
-              onClick={() => jumpToRunningJobs(false)}
-            >
-              <span className="ws-live-jobs-pill__dot" />
-              <IconActivity size={13} />
-              <span>
-                {sessionRunningJobs.length > 0
-                  ? `${sessionRunningJobs.length} 个后台进程`
-                  : `全局 ${globalRunningJobs.length} 个进程`}
-              </span>
-              <span className="ws-live-jobs-pill__timer">
-                {formatLiveElapsed(
-                  sessionRunningJobs.length > 0
-                    ? Math.max(
-                        ...sessionRunningJobs.map((j) =>
-                          computeJobLiveElapsed(j, nowTick, jobsFetchedAt)
-                        )
-                      )
-                    : longestGlobalRunningMs,
-                  true
-                )}
-              </span>
-            </button>
-          )}
-
-          <div className="ws-web-capsule">
+        <div className="ws-web-capsule">
             <button
               type="button"
               className="ws-web-capsule__main"
@@ -346,7 +293,6 @@ export function SessionInspectorHead({
               <IconExternalLink size={14} />
             </button>
           </div>
-        </>
       }
     />
   );

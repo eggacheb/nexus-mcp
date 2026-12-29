@@ -42,9 +42,14 @@ export interface WorkspaceStageSwitchProps {
   setMainView: (v: MainView) => void;
   initialSettingsTab: SettingsSubTab;
   settingsTab: SettingsSubTab;
+  settingsNavEpoch: number;
   setSettingsTab: (t: SettingsSubTab) => void;
+  syncSettingsTabSilent: (t: SettingsSubTab) => void;
+  initialHistoryTab: HistorySubTab;
   historyTab: HistorySubTab;
+  historyNavEpoch: number;
   setHistoryTab: (t: HistorySubTab) => void;
+  syncHistoryTabSilent: (t: HistorySubTab) => void;
   historyReplaySid: string | null;
   historyLane: AgentLaneFilter;
   setHistoryLane: (lane: AgentLaneFilter) => void;
@@ -110,6 +115,7 @@ export interface WorkspaceStageSwitchProps {
   loadInspectorData: (sids: string[], silent?: boolean) => Promise<void>;
   onMouseEngagedChange: (engaged: boolean) => void;
   onArchivedCountChange: (count: number) => void;
+  onOpenHistory: () => void;
   historyRefreshEpoch: number;
   loading?: boolean;
 }
@@ -128,7 +134,10 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
   } else if (p.mainView === "history") {
     content = (
       <HistoryStage
-        historyTab={p.historyTab} setHistoryTab={p.setHistoryTab}
+        initialHistoryTab={p.initialHistoryTab}
+        historyTab={p.historyTab}
+        historyNavEpoch={p.historyNavEpoch}
+        onSyncHistoryTab={p.syncHistoryTabSilent}
         historyReplaySid={p.historyReplaySid} historyLane={p.historyLane}
         setHistoryLane={p.setHistoryLane} onOpenReplay={p.openHistoryReplay}
         onBackFromReplay={p.backFromHistoryReplay} inspectorTab={p.inspectorTab}
@@ -168,8 +177,13 @@ export function WorkspaceStageSwitch(p: WorkspaceStageSwitchProps) {
   } else if (p.mainView === "settings") {
     content = (
       <SettingsStage
-        initialSettingsTab={p.initialSettingsTab} settingsTab={p.settingsTab}
-        setSettingsTab={p.setSettingsTab} status={p.status} onRefreshStatus={p.onRefreshStatus}
+        initialSettingsTab={p.initialSettingsTab}
+        settingsTab={p.settingsTab}
+        settingsNavEpoch={p.settingsNavEpoch}
+        onSyncSettingsTab={p.syncSettingsTabSilent}
+        status={p.status}
+        onRefreshStatus={p.onRefreshStatus}
+        onOpenHistory={p.onOpenHistory}
       />
     );
   } else if (p.selection?.kind === "compose") {

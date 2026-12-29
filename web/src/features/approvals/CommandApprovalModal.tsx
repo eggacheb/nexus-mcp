@@ -5,6 +5,8 @@ import { IconChevronDown } from "../../components/Icons";
 import { Modal } from "../../components/ui";
 import {
   ApprovalPromptContent,
+  getApprovalSessionActionCopy,
+  getApprovalSourceMeta,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
 import type { ApprovalAttentionController } from "./useApprovalAttention";
@@ -26,6 +28,7 @@ export function CommandApprovalModal({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [confirmSession, setConfirmSession] = useState(false);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
   const lastActiveRef = useRef<PendingApprovalItem | null>(null);
   const prevShownIdRef = useRef<string | null>(null);
@@ -49,9 +52,10 @@ export function CommandApprovalModal({
     }
   }, [activeId, selectedId]);
 
-  // 队列切换条目时重置折叠态并加 350ms 防误触保护（严格仅依赖 activeId 字符串）
+  // 队列切换条目时重置折叠态与二步确认，并加 350ms 防误触保护（严格仅依赖 activeId 字符串）
   useEffect(() => {
     setExpanded(false);
+    setConfirmSession(false);
     if (!activeId) {
       prevShownIdRef.current = null;
       setSwitchGuard(false);
@@ -71,6 +75,16 @@ export function CommandApprovalModal({
   }, [activeId]);
 
   useEffect(() => {
+    if (!confirmSession) return;
+    const t = window.setTimeout(() => setConfirmSession(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmSession]);
+
+  useEffect(() => {
+    if (minimized) setConfirmSession(false);
+  }, [minimized]);
+
+  useEffect(() => {
     if (!activeItem || minimized) return;
     const raf = window.requestAnimationFrame(() => {
       denyBtnRef.current?.focus({ preventScroll: true });
@@ -87,6 +101,11 @@ export function CommandApprovalModal({
   const headerCopy = current
     ? splitApprovalReason(current.matchedRule, current.reason)
     : null;
+  const sourceMeta = current ? getApprovalSourceMeta(current) : null;
+  const sessionActionCopy = current
+    ? getApprovalSessionActionCopy(current)
+    : null;
+  const isSandbox = sourceMeta?.tone === "sandbox";
 
   return (
     <>
@@ -97,9 +116,13 @@ export function CommandApprovalModal({
             className={`appr-float-pill ${isUrgent ? "is-urgent" : ""}`.trim()}
             onClick={() => setMinimized(false)}
           >
+            <span
+              className={`appr-live-dot ${isUrgent ? "is-urgent" : ""}`.trim()}
+              aria-hidden="true"
+            />
             <span className="appr-float-pill__text">
               <strong>
-                {current.matchedRule}
+                {headerCopy?.title || current.matchedRule}
                 {pending.length > 1 ? ` (+${pending.length - 1})` : ""}
               </strong>
               <small>{remainingSec}s</small>
@@ -110,7 +133,7 @@ export function CommandApprovalModal({
 
       <Modal
         open={pending.length > 0 && !minimized}
-        width={416}
+        width={560}
         zIndex={9300}
         closeOnBackdrop={false}
         hideCloseButton
@@ -118,8 +141,18 @@ export function CommandApprovalModal({
         onEscape={() => setMinimized(true)}
         className="appr-dialog"
         title={
-          <span className="appr-title">
-            {headerCopy ? headerCopy.title : "命令授权"}
+          <span className="appr-title-row">
+            <span
+              className={`appr-title-dot ${
+                isUrgent
+                  ? "is-urgent"
+                  : isSandbox
+                    ? "is-sandbox"
+                    : "is-danger"
+              }`.trim()}
+              aria-hidden="true"
+            />
+            <span className="appr-headline">{headerCopy?.title ?? "安全授权"}</span>
           </span>
         }
         headerExtra={
@@ -140,7 +173,7 @@ export function CommandApprovalModal({
                     ‹
                   </button>
                   <span>
-                    {Math.max(1, resolvedIdx + 1)}/{pending.length}
+                    {Math.max(1, resolvedIdx + 1)} / {pending.length}
                   </span>
                   <button
                     type="button"
@@ -154,7 +187,6 @@ export function CommandApprovalModal({
                   >
                     ›
                   </button>
-                  <span className="dt-appr-pager__dot" aria-hidden="true">·</span>
                 </div>
               ) : null}
 
@@ -172,7 +204,7 @@ export function CommandApprovalModal({
                 title="收起至右下角（Esc）"
                 onClick={() => setMinimized(true)}
               >
-                <IconChevronDown size={14} />
+                <IconChevronDown size={15} />
               </button>
             </div>
           ) : null
@@ -181,46 +213,65 @@ export function CommandApprovalModal({
         {current ? (
           <div className="appr-modal-stack">
             {headerCopy?.detail ? (
-              <p className="appr-modal-sub">{headerCopy.detail}</p>
+              <p className="appr-subline">{headerCopy.detail}</p>
             ) : null}
 
             <ApprovalPromptContent
               item={current}
               expanded={expanded}
               onExpandedChange={setExpanded}
-              codeMaxHeight={190}
+              codeMaxHeight={220}
             />
 
-            <div className="dt-appr-actions">
-              <div className="appr-btn-duo">
+            <div className="appr-foot">
+              <button
+                type="button"
+                className={`appr-session-pill ${confirmSession ? "is-confirming" : ""}`.trim()}
+                disabled={busy || switchGuard || !activeItem}
+                title={
+                  confirmSession
+                    ? "再次点击确认 30 分钟内自动放行"
+                    : sessionActionCopy?.title
+                }
+                onClick={() => {
+                  if (!confirmSession) {
+                    setConfirmSession(true);
+                    return;
+                  }
+                  setConfirmSession(false);
+                  void handleDecide(current.id, "allow_session");
+                }}
+              >
+                {confirmSession
+                  ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
+                  : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
+              </button>
+
+              <div className="appr-foot__btns">
                 <button
                   ref={denyBtnRef}
                   type="button"
-                  className="appr-pill appr-pill--deny"
+                  className="appr-btn appr-btn--deny"
                   disabled={busy || !activeItem}
-                  onClick={() => void handleDecide(current.id, "deny")}
+                  onClick={() => {
+                    setConfirmSession(false);
+                    void handleDecide(current.id, "deny");
+                  }}
                 >
                   {busy ? "处理中…" : "拒绝"}
                 </button>
                 <button
                   type="button"
-                  className="appr-pill appr-pill--ink"
+                  className="appr-btn appr-btn--allow"
                   disabled={busy || switchGuard || !activeItem}
-                  onClick={() => void handleDecide(current.id, "allow_once")}
+                  onClick={() => {
+                    setConfirmSession(false);
+                    void handleDecide(current.id, "allow_once");
+                  }}
                 >
                   允许
                 </button>
               </div>
-
-              <button
-                type="button"
-                className="appr-session-link"
-                disabled={busy || switchGuard || !activeItem}
-                title="在当前节点与当前工作区 30 分钟内自动放行同类规则"
-                onClick={() => void handleDecide(current.id, "allow_session")}
-              >
-                30 分钟内允许同类
-              </button>
             </div>
           </div>
         ) : null}

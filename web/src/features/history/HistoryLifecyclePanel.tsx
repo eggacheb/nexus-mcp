@@ -1,27 +1,27 @@
-import { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { formatByteSize, formatLiveElapsed, type BackgroundJobItem } from "../../lib/api";
 import {
   IconActivity,
+  IconCheck,
   IconChevronDown,
+  IconCopy,
   IconExternalLink,
   IconRefresh,
   IconSearch,
 } from "../../components/Icons";
-import { AnsiText, stripAnsi } from "../../components/AnsiText";
+import { stripAnsi } from "../../components/AnsiText";
 import { ShellCode } from "../../components/ShellCode";
 import {
-  Badge,
-  Button,
-  CodeTag,
+  Card,
   Collapse,
-  CopyButton,
   EmptyState,
+  PaginationBar,
   Segmented,
-  TableCard,
   TextInput,
+  VirtualList,
   useToast,
 } from "../../components/ui";
-import { HistoryRetentionSection } from "../settings/HistoryRetentionSection";
+import { JobConsoleStream } from "../jobs/JobConsoleStream";
 import type { JobStreamsController } from "../workspace/useJobStreams";
 import type { AgentLaneFilter, LogicalSession } from "../workspace/workspaceTypes";
 import {
@@ -32,6 +32,8 @@ import {
 import { formatDateTimeShort } from "./historyUtils";
 
 type JobFilterStatus = "all" | "running" | "exited" | "failed";
+
+const LIFECYCLE_PAGE_SIZE = 30;
 
 export interface HistoryLifecyclePanelProps {
   bgJobs: BackgroundJobItem[];
@@ -44,6 +46,341 @@ export interface HistoryLifecyclePanelProps {
   onAfterLifecycleMutate: () => void;
 }
 
+interface OwnerMeta {
+  orchestratorSid: string;
+  title: string;
+  lane: AgentLaneFilter;
+  roleLabel?: string;
+}
+
+function summarizeFirstLine(cmd: string): { firstLine: string; lineCount: number } {
+  const lines = cmd.split(/\r?\n/);
+  const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() ?? cmd.trim();
+  const clipped = firstNonEmpty.length > 180 ? `${firstNonEmpty.slice(0, 180)}…` : firstNonEmpty;
+  return { firstLine: clipped || "(后台任务)", lineCount: lines.length };
+}
+
+function computeConsoleHeight(text: string): number {
+  if (!text) return 92;
+  const lineCount = text.split("\n").length;
+  return Math.max(96, Math.min(300, lineCount * 22 + 34));
+}
+
+function getJobExitInfo(
+  job: BackgroundJobItem,
+  stream?: JobStreamsController["jobStreams"][string]
+) {
+  const effStatus = stream?.status === "exited" ? "exited" : job.status;
+  const isRunning = effStatus === "running";
+  const exitCode = stream?.exitCode !== undefined ? stream.exitCode : job.exitCode;
+  const reason =
+    stream?.terminatedReason !== undefined ? stream.terminatedReason : job.terminatedReason;
+  const isErr =
+    !isRunning &&
+    (reason === "killed" ||
+      reason === "server_restarted" ||
+      (exitCode !== null && exitCode !== undefined && exitCode !== 0) ||
+      Boolean(reason && exitCode === null));
+
+  let exitLabel = "";
+  if (!isRunning) {
+    if (reason === "killed") exitLabel = "已终止";
+    else if (reason === "server_restarted") exitLabel = "服务重启中断";
+    else if (exitCode !== null && exitCode !== undefined) exitLabel = `exit ${exitCode}`;
+    else if (reason) exitLabel = reason;
+  }
+
+  return { isRunning, isErr, exitCode, reason, exitLabel };
+}
+
+interface HistoryJobRowProps {
+  job: BackgroundJobItem;
+  isOpen: boolean;
+  everOpened: boolean;
+  stream?: JobStreamsController["jobStreams"][string];
+  owner?: OwnerMeta;
+  nowTick: number;
+  jobsFetchedAt: number;
+  copiedId: string | null;
+  onToggle: (job: BackgroundJobItem) => void;
+  onPull: (jobId: string, offset: number) => void;
+  onCopy: (text: string, msg: string, key: string) => void;
+  onOpenReplay: (orchestratorSid: string, lane?: AgentLaneFilter) => void;
+}
+
+const HistoryJobRow = React.memo(function HistoryJobRow({
+  job,
+  isOpen,
+  everOpened,
+  stream,
+  owner,
+  nowTick,
+  jobsFetchedAt,
+  copiedId,
+  onToggle,
+  onPull,
+  onCopy,
+  onOpenReplay,
+}: HistoryJobRowProps) {
+  const [cmdExpanded, setCmdExpanded] = useState(false);
+  const [confirmReplay, setConfirmReplay] = useState(false);
+  const { isRunning, isErr, exitLabel } = getJobExitInfo(job, stream);
+
+  useEffect(() => {
+    if (!isOpen) setConfirmReplay(false);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!confirmReplay) return;
+    const t = window.setTimeout(() => setConfirmReplay(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmReplay]);
+  const fullCommand = stream?.command || job.command || job.commandSummary || "(后台任务)";
+  const { firstLine, lineCount } = useMemo(
+    () => summarizeFirstLine(fullCommand),
+    [fullCommand]
+  );
+  const liveMs = computeJobLiveElapsed(job, nowTick, jobsFetchedAt);
+  const totalBytes = stream ? Math.max(stream.totalBytes, job.totalBytes) : job.totalBytes;
+  const consoleHeight = useMemo(
+    () => computeConsoleHeight(stream?.text ?? ""),
+    [stream?.text]
+  );
+
+  return (
+    <div
+      className={[
+        "hlj-row",
+        isOpen ? "is-open" : "",
+        isRunning ? "is-running" : "",
+        isErr ? "is-error" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-expanded={isOpen}
+        className="hlj-row__head"
+        onClick={() => onToggle(job)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggle(job);
+          }
+        }}
+      >
+        <div className="hlj-row__main">
+          <span
+            className={`hlj-dot ${isRunning ? "is-running" : isErr ? "is-error" : "is-ok"}`}
+            aria-hidden="true"
+          />
+
+          <div className="hlj-row__body">
+            <div className="hlj-row__line1">
+              <span className="hlj-cmd">
+                <ShellCode code={firstLine} inline />
+              </span>
+              {lineCount > 1 && <span className="hlj-lines-tag">{lineCount} 行</span>}
+              {isErr && exitLabel && <span className="hlj-exit-tag is-err">{exitLabel}</span>}
+            </div>
+
+            <div className="hlj-row__line2">
+              <span className="hlj-id">{job.jobId}</span>
+              {job.cwd && (
+                <>
+                  <span className="htc-sep" aria-hidden="true">·</span>
+                  <span className="hlj-cwd" title={formatPath(job.cwd)}>
+                    {formatPath(job.cwd)}
+                  </span>
+                </>
+              )}
+              {job.nodeId !== "local" && (
+                <>
+                  <span className="htc-sep" aria-hidden="true">·</span>
+                  <span>{job.nodeLabel || job.nodeId}</span>
+                </>
+              )}
+              {totalBytes > 0 && (
+                <>
+                  <span className="htc-sep" aria-hidden="true">·</span>
+                  <span className="hlj-mono">{formatByteSize(totalBytes)}</span>
+                </>
+              )}
+              {job.sessionId && (
+                <>
+                  <span className="htc-sep" aria-hidden="true">·</span>
+                  <span
+                    className="hlj-source-text"
+                    title={
+                      owner
+                        ? `${owner.title}${owner.roleLabel ? ` · ${owner.roleLabel}` : ""}`
+                        : `#${shortSid(job.sessionId)}`
+                    }
+                  >
+                    {owner
+                      ? `${owner.title}${owner.roleLabel ? ` · ${owner.roleLabel}` : ""}`
+                      : `#${shortSid(job.sessionId)}`}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="hlj-row__aside">
+          <span className={`hlj-dur ${isRunning ? "is-running" : ""}`}>
+            {formatLiveElapsed(liveMs, isRunning)}
+          </span>
+          {job.startedAtMs && (
+            <span className="hlj-time">{formatDateTimeShort(job.startedAtMs)}</span>
+          )}
+          <IconChevronDown
+            size={14}
+            className={`htc-chev ${isOpen ? "is-open" : ""}`.trim()}
+            aria-hidden="true"
+          />
+        </div>
+      </div>
+
+      {everOpened && (
+        <Collapse open={isOpen}>
+          <div className="hlj-drawer">
+            <div className={`hlj-cmd-strip ${cmdExpanded ? "is-expanded" : ""}`.trim()}>
+              <button
+                type="button"
+                className="hlj-cmd-strip__toggle"
+                aria-expanded={cmdExpanded}
+                onClick={() => setCmdExpanded((v) => !v)}
+              >
+                <span className="hlj-cmd-strip__prompt" aria-hidden="true">$</span>
+                <span className="hlj-cmd-strip__preview">{firstLine}</span>
+                <span className="hlj-cmd-strip__hint">
+                  {lineCount > 1 ? `${lineCount} 行` : job.cwd ? formatPath(job.cwd) : "命令"}
+                  <IconChevronDown
+                    size={12}
+                    className={`htc-chev ${cmdExpanded ? "is-open" : ""}`.trim()}
+                  />
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`ws-tool-pane__copy ${
+                  copiedId === `cmd:${job.jobId}` ? "is-copied" : ""
+                }`.trim()}
+                onClick={() => onCopy(fullCommand, "已复制命令", `cmd:${job.jobId}`)}
+              >
+                {copiedId === `cmd:${job.jobId}` ? (
+                  <IconCheck size={12} />
+                ) : (
+                  <IconCopy size={12} />
+                )}
+                <span>{copiedId === `cmd:${job.jobId}` ? "已复制" : "复制"}</span>
+              </button>
+            </div>
+
+            {cmdExpanded && (
+              <div className="hlj-cmd-full">
+                {(job.cwd || job.pid) && (
+                  <div className="hlj-cmd-full__meta">
+                    {job.cwd && <span>cwd={formatPath(job.cwd)}</span>}
+                    {job.pid ? <span>· PID {job.pid}</span> : null}
+                  </div>
+                )}
+                <ShellCode frameless code={fullCommand} maxHeight={200} />
+              </div>
+            )}
+
+            <div className="hlj-console-section">
+              <div className="htc-pane__head">
+                <div className="hlj-pane-meta">
+                  <span className="htc-pane__title">标准输出</span>
+                  {exitLabel && (
+                    <span className={`hlj-exit-tag ${isErr ? "is-err" : "is-ok"}`}>
+                      {exitLabel}
+                    </span>
+                  )}
+                  {totalBytes > 0 && (
+                    <span className="hlj-pane-sub">{formatByteSize(totalBytes)}</span>
+                  )}
+                </div>
+                <div className="hlj-pane-acts">
+                  {job.sessionId && (
+                    <button
+                      type="button"
+                      className={`hlj-replay-btn ${confirmReplay ? "is-confirming" : ""}`.trim()}
+                      title={
+                        confirmReplay
+                          ? "再次点击确认前往关联会话回放"
+                          : "前往关联会话历史回放（需二次点击确认）"
+                      }
+                      onClick={() => {
+                        if (!confirmReplay) {
+                          setConfirmReplay(true);
+                          return;
+                        }
+                        setConfirmReplay(false);
+                        if (owner) onOpenReplay(owner.orchestratorSid, owner.lane);
+                        else onOpenReplay(job.sessionId!);
+                      }}
+                    >
+                      <span>{confirmReplay ? "确认前往回放？" : "查看会话回放"}</span>
+                      <IconExternalLink size={11} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ws-tool-pane__copy"
+                    disabled={Boolean(stream?.loading)}
+                    onClick={() => onPull(job.jobId, stream?.nextOffset ?? 0)}
+                  >
+                    <IconRefresh
+                      size={12}
+                      className={stream?.loading ? "is-spinning" : ""}
+                    />
+                    <span>刷新</span>
+                  </button>
+                  {stream?.text && (
+                    <button
+                      type="button"
+                      className={`ws-tool-pane__copy ${
+                        copiedId === `out:${job.jobId}` ? "is-copied" : ""
+                      }`.trim()}
+                      onClick={() =>
+                        onCopy(stripAnsi(stream.text), "已复制输出", `out:${job.jobId}`)
+                      }
+                    >
+                      {copiedId === `out:${job.jobId}` ? (
+                        <IconCheck size={12} />
+                      ) : (
+                        <IconCopy size={12} />
+                      )}
+                      <span>{copiedId === `out:${job.jobId}` ? "已复制" : "复制"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="hlj-console-box" style={{ height: consoleHeight }}>
+                <JobConsoleStream
+                  jobId={job.jobId}
+                  text={stream?.text ?? ""}
+                  loading={Boolean(stream?.loading)}
+                  isRunning={isRunning}
+                  spillCapped={Boolean(stream?.spillCapped)}
+                  onPullLatest={() => onPull(job.jobId, stream?.nextOffset ?? 0)}
+                />
+              </div>
+            </div>
+          </div>
+        </Collapse>
+      )}
+    </div>
+  );
+});
+
 export function HistoryLifecyclePanel({
   bgJobs,
   sessions,
@@ -52,26 +389,22 @@ export function HistoryLifecyclePanel({
   jobsFetchedAt,
   resolveSessionTitle,
   onOpenReplay,
-  onAfterLifecycleMutate,
 }: HistoryLifecyclePanelProps) {
   const toast = useToast();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<JobFilterStatus>("all");
+  const [page, setPage] = useState(1);
+  const [openedHistory, setOpenedHistory] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const {
-    expandedJobs,
-    jobStreams,
-    jobPreRefs,
-    pullJobOutput,
-    toggleJobExpand,
-    setJobFollowBottom,
-  } = jobController;
+  useEffect(() => {
+    setPage(1);
+  }, [search, statusFilter]);
+
+  const { expandedJobs, jobStreams, pullJobOutput, toggleJobExpand } = jobController;
 
   const sessionOwnerMap = useMemo(() => {
-    const map = new Map<
-      string,
-      { orchestratorSid: string; title: string; lane: AgentLaneFilter; roleLabel?: string }
-    >();
+    const map = new Map<string, OwnerMeta>();
     for (const s of sessions) {
       const title = resolveSessionTitle(s);
       for (const mSid of s.mainSids) {
@@ -80,7 +413,7 @@ export function HistoryLifecyclePanel({
       }
       for (const sa of s.subagents) {
         for (const subSid of sa.sids) {
-          const entry = {
+          const entry: OwnerMeta = {
             orchestratorSid: s.primarySid,
             title,
             lane: sa.primarySid,
@@ -94,29 +427,28 @@ export function HistoryLifecyclePanel({
     return map;
   }, [sessions, resolveSessionTitle]);
 
-  const isJobError = (j: BackgroundJobItem): boolean => {
-    const stream = jobStreams[j.jobId];
-    const effStatus = stream?.status === "exited" ? "exited" : j.status;
-    if (effStatus === "running") return false;
-    const code = stream?.exitCode !== undefined ? stream.exitCode : j.exitCode;
-    const reason =
-      stream?.terminatedReason !== undefined ? stream.terminatedReason : j.terminatedReason;
-    return (
-      reason === "killed" ||
-      reason === "server_restarted" ||
-      (code !== null && code !== undefined && code !== 0) ||
-      Boolean(reason && code === null)
-    );
-  };
+  const counts = useMemo(() => {
+    let running = 0;
+    let exited = 0;
+    let failed = 0;
+    for (const j of bgJobs) {
+      const info = getJobExitInfo(j, jobStreams[j.jobId]);
+      if (info.isRunning) running++;
+      else {
+        exited++;
+        if (info.isErr) failed++;
+      }
+    }
+    return { all: bgJobs.length, running, exited, failed };
+  }, [bgJobs, jobStreams]);
 
   const filteredJobs = useMemo(() => {
     const kw = search.trim().toLowerCase();
     return bgJobs.filter((j) => {
-      const stream = jobStreams[j.jobId];
-      const effStatus = stream?.status === "exited" ? "exited" : j.status;
-      if (statusFilter === "running" && effStatus !== "running") return false;
-      if (statusFilter === "exited" && effStatus === "running") return false;
-      if (statusFilter === "failed" && !isJobError(j)) return false;
+      const info = getJobExitInfo(j, jobStreams[j.jobId]);
+      if (statusFilter === "running" && !info.isRunning) return false;
+      if (statusFilter === "exited" && info.isRunning) return false;
+      if (statusFilter === "failed" && !info.isErr) return false;
 
       if (!kw) return true;
       return (
@@ -129,270 +461,121 @@ export function HistoryLifecyclePanel({
     });
   }, [bgJobs, jobStreams, search, statusFilter]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredJobs.length / LIFECYCLE_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedJobs = useMemo(() => {
+    const start = (safePage - 1) * LIFECYCLE_PAGE_SIZE;
+    return filteredJobs.slice(start, start + LIFECYCLE_PAGE_SIZE);
+  }, [filteredJobs, safePage]);
+
+  const handleToggle = useCallback(
+    (job: BackgroundJobItem) => {
+      setOpenedHistory((prev) => (prev[job.jobId] ? prev : { ...prev, [job.jobId]: true }));
+      toggleJobExpand(job);
+    },
+    [toggleJobExpand]
+  );
+
+  const handlePull = useCallback(
+    (jobId: string, offset: number) => {
+      void pullJobOutput(jobId, offset);
+    },
+    [pullJobOutput]
+  );
+
+  const handleCopy = useCallback(
+    (text: string, msg: string, key: string) => {
+      void navigator.clipboard.writeText(text).then(
+        () => {
+          setCopiedId(key);
+          toast(msg, "success");
+          window.setTimeout(() => {
+            setCopiedId((cur) => (cur === key ? null : cur));
+          }, 1500);
+        },
+        () => toast("复制失败", "error")
+      );
+    },
+    [toast]
+  );
+
   return (
     <div className="nx-stack">
-      <HistoryRetentionSection onAfterHistoryMutate={onAfterLifecycleMutate} />
+      <div className="hist-toolbar">
+        <div className="hist-filter-search">
+          <TextInput
+            size="sm"
+            value={search}
+            onChange={setSearch}
+            placeholder="筛选命令、目录或任务 ID…"
+            prefix={<IconSearch size={14} />}
+          />
+        </div>
 
-      <TableCard
-        barLeft={
-          <>
-            <strong>历史后台任务记录</strong>
-            <span className="nx-muted">共 {bgJobs.length} 条持久化与活跃进程记录</span>
-          </>
-        }
-        barRight={
-          <div className="nx-row" style={{ gap: 8 }}>
-            <Segmented
-              size="sm"
-              value={statusFilter}
-              onChange={setStatusFilter}
-              options={[
-                { value: "all", label: "全部" },
-                { value: "running", label: "运行中" },
-                { value: "exited", label: "已结束" },
-                { value: "failed", label: "异常/中断" },
-              ]}
-            />
-            <TextInput
-              size="sm"
-              value={search}
-              onChange={setSearch}
-              placeholder="搜索任务命令或目录…"
-              prefix={<IconSearch size={14} />}
-            />
-          </div>
-        }
-      >
-        {filteredJobs.length === 0 ? (
+        <Segmented
+          size="sm"
+          value={statusFilter}
+          onChange={setStatusFilter}
+          options={[
+            { value: "all", label: counts.all > 0 ? `全部 ${counts.all}` : "全部" },
+            { value: "running", label: counts.running > 0 ? `运行中 ${counts.running}` : "运行中" },
+            { value: "exited", label: counts.exited > 0 ? `已结束 ${counts.exited}` : "已结束" },
+            { value: "failed", label: counts.failed > 0 ? `异常 ${counts.failed}` : "异常" },
+          ]}
+        />
+      </div>
+
+      {filteredJobs.length === 0 ? (
+        <Card noPad>
           <EmptyState
             icon={<IconActivity size={20} />}
-            title={bgJobs.length === 0 ? "暂无历史后台任务" : "没有匹配筛选条件的后台任务"}
-            desc="通过 job_start 启动或前台超时转后台的构建与测试任务会自动持久化到 SQLite 历史库。"
+            title={bgJobs.length === 0 ? "暂无历史任务" : "无匹配任务"}
           />
-        ) : (
-          <div className="jobs-table-list">
-            {filteredJobs.map((job) => {
+        </Card>
+      ) : (
+        <div className="st-group-card">
+          <VirtualList
+            items={pagedJobs}
+            getKey={(job) => `${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
+            estimateHeight={64}
+            resetKey={`${safePage}:${statusFilter}:${search}`}
+            renderItem={(job) => {
               const isOpen = Boolean(expandedJobs[job.jobId]);
+              const everOpened = isOpen || Boolean(openedHistory[job.jobId]);
               const stream = jobStreams[job.jobId];
-              const fullCommand =
-                stream?.command || job.command || job.commandSummary || "(后台任务)";
-              const effStatus = stream?.status === "exited" ? "exited" : job.status;
-              const isRunning = effStatus === "running";
-              const isErr = isJobError(job);
-              const effCode = stream?.exitCode !== undefined ? stream.exitCode : job.exitCode;
-              const liveMs = computeJobLiveElapsed(job, nowTick, jobsFetchedAt);
-              const totalBytes = stream
-                ? Math.max(stream.totalBytes, job.totalBytes)
-                : job.totalBytes;
+              const isRunning = (stream?.status === "exited" ? "exited" : job.status) === "running";
               const owner = job.sessionId
                 ? sessionOwnerMap.get(job.sessionId) ??
                   sessionOwnerMap.get(shortSid(job.sessionId))
                 : undefined;
 
               return (
-                <div
-                  key={`${job.nodeId}:${job.jobId}:${job.startedAtMs ?? 0}`}
-                  className={`jobs-row-item ${isRunning ? "is-running" : ""} ${
-                    isOpen ? "is-open" : ""
-                  }`.trim()}
-                >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={isOpen}
-                    className="jobs-row-item__head"
-                    onClick={() => toggleJobExpand(job)}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        toggleJobExpand(job);
-                      }
-                    }}
-                  >
-                    <div className="jobs-card__main">
-                      <span
-                        className={`oauth-state-dot ${
-                          isRunning ? "is-in_use" : isErr ? "is-failed" : "is-done"
-                        }`}
-                      />
-                      <div className="jobs-card__info">
-                        <div className="jobs-card__title-line">
-                          <CodeTag>{job.jobId}</CodeTag>
-                          <ShellCode code={fullCommand} inline className="jobs-card__cmd" />
-                          <CodeTag>{job.nodeLabel || job.nodeId}</CodeTag>
-                          {job.sessionId && (
-                            <button
-                              type="button"
-                              className="hist-attr-pill is-sub"
-                              title="跳转到关联会话历史回放"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (owner) {
-                                  onOpenReplay(owner.orchestratorSid, owner.lane);
-                                } else {
-                                  onOpenReplay(job.sessionId!);
-                                }
-                              }}
-                            >
-                              <span className="hist-attr-pill__text">
-                                {owner
-                                  ? `${owner.title}${owner.roleLabel ? ` · ${owner.roleLabel}` : ""}`
-                                  : `会话 #${shortSid(job.sessionId)}`}
-                              </span>
-                              <IconExternalLink size={11} />
-                            </button>
-                          )}
-                        </div>
-                        <div className="jobs-card__sub-line">
-                          {[
-                            job.cwd ? formatPath(job.cwd) : null,
-                            job.startedAtMs ? formatDateTimeShort(job.startedAtMs) : null,
-                            totalBytes > 0 ? `输出 ${formatByteSize(totalBytes)}` : null,
-                            job.fromHistory ? "历史持久化" : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="jobs-card__aside">
-                      {!isRunning && (
-                        <Badge tone={isErr ? "danger" : "neutral"}>
-                          {isErr
-                            ? effCode !== null && effCode !== undefined
-                              ? `退出码 ${effCode}`
-                              : "已中断"
-                            : "已完成"}
-                        </Badge>
-                      )}
-                      <span className={`jobs-card__timer ${isRunning ? "is-running" : ""}`}>
-                        {formatLiveElapsed(liveMs, isRunning)}
-                      </span>
-                      <span className="job-fold-zone">
-                        <span className="job-fold-sep" aria-hidden="true" />
-                        <button
-                          type="button"
-                          className={`job-fold-btn ${isOpen ? "is-open" : ""}`}
-                          aria-expanded={isOpen}
-                          title={isOpen ? "收起任务详情" : "展开查看完整命令与输出流"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleJobExpand(job);
-                          }}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                          }}
-                        >
-                          <span>{isOpen ? "收起" : "展开"}</span>
-                          <span className="job-fold-btn__caret" aria-hidden="true">
-                            {isOpen ? "▴" : "▾"}
-                          </span>
-                        </button>
-                      </span>
-                    </div>
-                  </div>
-
-                  <Collapse open={isOpen}>
-                    <div className="st-flush-band">
-                      <div className="st-flush-block">
-                        <ShellCode
-                          frameless
-                          code={fullCommand}
-                          label="完整命令"
-                          meta={
-                            job.cwd ? (
-                              <span className="nx-muted nx-mono">
-                                cwd={formatPath(job.cwd)}
-                              </span>
-                            ) : undefined
-                          }
-                          copyable
-                          maxHeight={200}
-                          onCopy={(txt) => {
-                            void navigator.clipboard.writeText(txt).then(
-                              () => toast("已复制完整命令", "success"),
-                              () => toast("复制失败", "error")
-                            );
-                          }}
-                        />
-                      </div>
-
-                      <div className="st-flush-block">
-                        <div className="st-flush-head">
-                          <div className="st-flush-head__left">
-                            <span className="st-flush-title">标准输出</span>
-                            {totalBytes > 0 && (
-                              <span className="nx-muted nx-mono">
-                                {formatByteSize(totalBytes)}
-                              </span>
-                            )}
-                            {stream?.spillCapped && (
-                              <Badge tone="warning">已达 10 MB 落盘上限</Badge>
-                            )}
-                          </div>
-
-                          <div className="st-flush-head__acts">
-                            {stream && !stream.followBottom && (
-                              <Button
-                                size="xs"
-                                variant="tonal"
-                                onClick={() => setJobFollowBottom(job.jobId, true, true)}
-                              >
-                                <IconChevronDown size={13} />
-                                贴底跟随
-                              </Button>
-                            )}
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              disabled={Boolean(stream?.loading)}
-                              onClick={() => void pullJobOutput(job.jobId, stream?.nextOffset ?? 0)}
-                            >
-                              <IconRefresh
-                                size={13}
-                                className={stream?.loading ? "is-spinning" : ""}
-                              />
-                              刷新
-                            </Button>
-                            {stream?.text && (
-                              <CopyButton size="xs" text={stripAnsi(stream.text)} label="复制输出" />
-                            )}
-                          </div>
-                        </div>
-
-                        <pre
-                          ref={(el) => {
-                            jobPreRefs.current[job.jobId] = el;
-                          }}
-                          className="st-flush-pre"
-                          style={{ maxHeight: 320 }}
-                          onScroll={(e) => {
-                            const el = e.currentTarget;
-                            setJobFollowBottom(
-                              job.jobId,
-                              el.scrollHeight - el.scrollTop - el.clientHeight <= 24
-                            );
-                          }}
-                        >
-                          {stream?.text ? (
-                            <AnsiText text={stream.text} />
-                          ) : stream?.loading ? (
-                            "正在加载任务输出…"
-                          ) : (
-                            "该后台任务未产生文本输出"
-                          )}
-                        </pre>
-                      </div>
-                    </div>
-                  </Collapse>
-                </div>
+                <HistoryJobRow
+                  job={job}
+                  isOpen={isOpen}
+                  everOpened={everOpened}
+                  stream={stream}
+                  owner={owner}
+                  nowTick={isRunning ? nowTick : 0}
+                  jobsFetchedAt={isRunning ? jobsFetchedAt : 0}
+                  copiedId={copiedId}
+                  onToggle={handleToggle}
+                  onPull={handlePull}
+                  onCopy={handleCopy}
+                  onOpenReplay={onOpenReplay}
+                />
               );
-            })}
-          </div>
-        )}
-      </TableCard>
+            }}
+          />
+
+          <PaginationBar
+            page={safePage}
+            totalPages={totalPages}
+            totalItems={filteredJobs.length}
+            onPageChange={setPage}
+          />
+        </div>
+      )}
     </div>
   );
 }

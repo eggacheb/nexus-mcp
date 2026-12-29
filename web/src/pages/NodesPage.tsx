@@ -138,15 +138,19 @@ export function NodesPage({
   const totalDevices = snapshot.nodes.length + (localDisabled ? 0 : 1);
   const mcpPort = status?.service?.port ?? 8787;
 
-  const headMetaContent = (
-    <span className="nx-muted">
-      共 <strong>{totalDevices}</strong> 台设备（<strong>{totalOnline}</strong> 台在线）
-    </span>
-  );
+  const headMetaContent =
+    totalDevices > 1 ? (
+      <span className="nx-muted">
+        <strong>{totalOnline}</strong> / {totalDevices} 在线
+      </span>
+    ) : null;
 
   const headActionsContent = (
     <>
       <Button
+        variant="ghost"
+        title="刷新节点"
+        aria-label="刷新节点"
         disabled={loading}
         onClick={() => {
           onRefresh();
@@ -154,7 +158,6 @@ export function NodesPage({
         }}
       >
         <IconRefresh size={15} className={loading ? "is-spinning" : ""} />
-        刷新
       </Button>
       <Button variant="primary" onClick={() => setAddOpen(true)}>
         <IconPlus size={16} />
@@ -196,14 +199,9 @@ export function NodesPage({
       {localDisabled && (
         <div className="st-banner">
           <div className="nx-row" style={{ gap: 10 }}>
-            <StatusIndicator
-              tone="success"
-              label="纯远端中继模式：已禁用宿主机本机执行器"
-            />
+            <StatusIndicator tone="success" label="纯远端中继" />
             {status?.tenantSlug && <CodeTag>{`/t/${status.tenantSlug}`}</CodeTag>}
-            <span className="nx-muted">
-              禁止读写宿主机文件或执行宿主命令；请点击右上角「添加设备」将你自己的电脑作为工作节点接入。
-            </span>
+            <span className="nx-muted">已禁用宿主机执行器，仅操作已接入节点</span>
           </div>
         </div>
       )}
@@ -254,12 +252,12 @@ export function NodesPage({
           <table className="st-table">
             <thead>
               <tr>
-                <th>设备节点</th>
-                <th>运行状态</th>
-                <th>系统 / 架构</th>
-                <th>来源地址</th>
-                <th>目录隔离策略</th>
-                <th className="is-right">操作</th>
+                <th>节点</th>
+                <th>状态</th>
+                <th>环境</th>
+                <th>地址</th>
+                <th>隔离</th>
+                <th className="is-right" aria-label="操作" />
               </tr>
             </thead>
             <tbody>
@@ -284,10 +282,10 @@ export function NodesPage({
                     <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
                   </td>
                   <td>
-                    <Badge>按项目沙箱隔离</Badge>
+                    <span className="nx-muted">按项目沙箱</span>
                   </td>
                   <td className="is-right">
-                    <span className="nx-muted">当前宿主</span>
+                    <span className="nx-muted">—</span>
                   </td>
                 </tr>
               )}
@@ -302,9 +300,9 @@ export function NodesPage({
                   : `离线${node.lastSeenAt ? ` (${formatRelativeTime(node.lastSeenAt)})` : ""}`;
                 const scopeLabel = node.restricted
                   ? grantCount > 0
-                    ? `白名单 (${grantCount} 个目录)`
+                    ? `白名单 (${grantCount})`
                     : "白名单未授权"
-                  : "按项目沙箱隔离";
+                  : "按项目沙箱";
 
                 return (
                   <tr key={node.id} className={node.online ? "" : "is-muted"}>
@@ -331,17 +329,13 @@ export function NodesPage({
                       )}
                     </td>
                     <td>
-                      <Badge
-                        tone={
-                          node.restricted
-                            ? grantCount > 0
-                              ? "brand"
-                              : "warning"
-                            : "neutral"
-                        }
-                      >
-                        {scopeLabel}
-                      </Badge>
+                      {node.restricted ? (
+                        <Badge tone={grantCount > 0 ? "brand" : "warning"}>
+                          {scopeLabel}
+                        </Badge>
+                      ) : (
+                        <span className="nx-muted">{scopeLabel}</span>
+                      )}
                     </td>
                     <td className="is-right">
                       <div className="st-table-actions">
@@ -371,12 +365,9 @@ export function NodesPage({
           </table>
         </div>
 
-        {snapshot.nodes.length === 0 && (
+        {localDisabled && snapshot.nodes.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>尚未接入其他电脑 · 支持同局域网免码自动发现，或跨网一次性配对码接入</span>
-            <button type="button" className="st-cell-link" onClick={() => setAddOpen(true)}>
-              添加第一台远端设备
-            </button>
+            <span>暂无工作节点</span>
           </div>
         )}
       </TableCard>

@@ -8,6 +8,7 @@ import {
   Segmented,
   Select,
   TextInput,
+  VirtualList,
 } from "../../components/ui";
 import type { AgentLaneFilter, LogicalSession } from "../workspace/workspaceTypes";
 import { HistoryToolCallCard } from "./HistoryToolCallCard";
@@ -27,19 +28,14 @@ export interface HistoryToolsTabProps {
   onJumpToReplay: (orchestratorSid: string, lane: AgentLaneFilter) => void;
 }
 
-const CATEGORY_OPTIONS: Array<{ value: ToolCategoryFilter; label: string }> = [
-  { value: "all", label: "全部工具" },
-  { value: "shell", label: "Shell 命令" },
-  { value: "write", label: "文件修改" },
-  { value: "read", label: "检索读取" },
-  { value: "upstream", label: "上游 MCP" },
-];
-
-const STATUS_OPTIONS: Array<{ value: ToolStatusFilter; label: string }> = [
-  { value: "all", label: "全部" },
-  { value: "error", label: "仅看报错" },
-  { value: "ok", label: "成功" },
-];
+function formatTabLabel(
+  base: string,
+  count: number | undefined,
+  suffixPlus = false
+): string {
+  if (count === undefined || count <= 0) return base;
+  return `${base} ${count}${suffixPlus ? "+" : ""}`;
+}
 
 export function HistoryToolsTab({
   sessions,
@@ -59,6 +55,7 @@ export function HistoryToolsTab({
     targetFilter,
     setTargetFilter,
     calls,
+    counts,
     hasMore,
     loading,
     loadingMore,
@@ -72,6 +69,62 @@ export function HistoryToolsTab({
     [sessions, targets, targetMap]
   );
 
+  const partialSuffix = !counts.serverExact && counts.hasMore;
+  const unfilteredGlobal =
+    targetFilter === "all" && !search.trim() && status === "all" && category === "all";
+
+  const categoryOptions = useMemo<Array<{ value: ToolCategoryFilter; label: string }>>(
+    () => [
+      {
+        value: "all",
+        label: formatTabLabel(
+          "全部",
+          counts.all,
+          partialSuffix && !unfilteredGlobal
+        ),
+      },
+      {
+        value: "shell",
+        label: formatTabLabel("Shell", counts.shell, partialSuffix && category === "shell"),
+      },
+      {
+        value: "write",
+        label: formatTabLabel("写入", counts.write, partialSuffix && category === "write"),
+      },
+      {
+        value: "read",
+        label: formatTabLabel("读取", counts.read, partialSuffix && category === "read"),
+      },
+      {
+        value: "upstream",
+        label: formatTabLabel("上游", counts.upstream, partialSuffix && category === "upstream"),
+      },
+    ],
+    [counts, partialSuffix, unfilteredGlobal, category]
+  );
+
+  const statusOptions = useMemo<Array<{ value: ToolStatusFilter; label: string }>>(
+    () => [
+      {
+        value: "all",
+        label: formatTabLabel(
+          "全部",
+          counts.statusAll,
+          partialSuffix && !unfilteredGlobal
+        ),
+      },
+      {
+        value: "error",
+        label: formatTabLabel("报错", counts.error, partialSuffix && status === "error"),
+      },
+      {
+        value: "ok",
+        label: formatTabLabel("成功", counts.ok, partialSuffix && status === "ok"),
+      },
+    ],
+    [counts, partialSuffix, unfilteredGlobal, status]
+  );
+
   const hasActiveFilters =
     Boolean(search.trim()) || category !== "all" || status !== "all" || targetFilter !== "all";
 
@@ -83,7 +136,7 @@ export function HistoryToolsTab({
             size="sm"
             value={search}
             onChange={setSearch}
-            placeholder="搜索历史 bash 命令、文件路径、工具名、报错输出或子代理角色…"
+            placeholder="筛选命令、路径、工具或报错…"
             prefix={<IconSearch size={14} />}
           />
         </div>
@@ -91,14 +144,14 @@ export function HistoryToolsTab({
         <Segmented
           size="sm"
           value={category}
-          options={CATEGORY_OPTIONS}
+          options={categoryOptions}
           onChange={setCategory}
         />
 
         <Segmented
           size="sm"
           value={status}
-          options={STATUS_OPTIONS}
+          options={statusOptions}
           onChange={setStatus}
         />
 
@@ -132,18 +185,13 @@ export function HistoryToolsTab({
         </Card>
       ) : loading && calls.length === 0 ? (
         <Card>
-          <div className="hist-loading-hint nx-muted">正在检索 SQLite 历史工具调用库…</div>
+          <div className="hist-loading-hint nx-muted">正在加载…</div>
         </Card>
       ) : calls.length === 0 ? (
         <Card noPad>
           <EmptyState
             icon={<IconTerminal size={20} />}
-            title={hasActiveFilters ? "未检索到匹配的历史工具调用" : "暂无历史工具调用记录"}
-            desc={
-              hasActiveFilters
-                ? "可尝试放宽工具类别、状态或关键词筛选条件。"
-                : "所有总代理与子代理执行的命令、文件读写和上游工具调用都会按需 Zlib 压缩保存在 history.db 中。"
-            }
+            title={hasActiveFilters ? "无匹配调用记录" : "暂无工具调用记录"}
             action={
               hasActiveFilters ? (
                 <Button
@@ -155,7 +203,7 @@ export function HistoryToolsTab({
                     setTargetFilter("all");
                   }}
                 >
-                  重置筛选条件
+                  重置筛选
                 </Button>
               ) : undefined
             }
@@ -163,29 +211,40 @@ export function HistoryToolsTab({
         </Card>
       ) : (
         <div className="st-group-card hist-tools-list">
-          {calls.map((tc) => (
-            <HistoryToolCallCard
-              key={tc.id}
-              call={tc}
-              targetMap={targetMap}
-              copiedKey={copiedKey}
-              onCopyText={onCopyText}
-              onJumpToReplay={onJumpToReplay}
-            />
-          ))}
-
-          {hasMore && (
-            <div className="st-group-foot">
-              <Button
-                size="sm"
-                variant="standard"
-                disabled={loadingMore}
-                onClick={() => void loadMore()}
-              >
-                {loadingMore ? "加载中…" : "加载更多历史工具调用"}
-              </Button>
-            </div>
-          )}
+          <VirtualList
+            items={calls}
+            getKey={(tc) => tc.id}
+            estimateHeight={64}
+            resetKey={`${category}:${status}:${targetFilter}:${search}`}
+            onReachEnd={hasMore && !loadingMore ? () => void loadMore() : undefined}
+            renderItem={(tc) => (
+              <HistoryToolCallCard
+                call={tc}
+                targetMap={targetMap}
+                copiedKey={copiedKey}
+                onCopyText={onCopyText}
+                onJumpToReplay={onJumpToReplay}
+              />
+            )}
+            footer={
+              hasMore ? (
+                <div className="st-group-foot">
+                  <Button
+                    size="xs"
+                    variant="standard"
+                    disabled={loadingMore}
+                    onClick={() => void loadMore()}
+                  >
+                    {loadingMore ? "加载中…" : `加载更多（已加载 ${calls.length} 条）`}
+                  </Button>
+                </div>
+              ) : calls.length > 0 ? (
+                <div className="nx-pager">
+                  <span>共 {calls.length} 条调用</span>
+                </div>
+              ) : null
+            }
+          />
         </div>
       )}
     </div>

@@ -106,8 +106,8 @@ export function EditNodeGrantsModal({
     <>
       <Modal
         open={Boolean(node)}
-        width={540}
-        title={`节点设置 · ${displayNode?.id ?? ""}`}
+        width={480}
+        title="编辑节点"
         onClose={onClose}
         footer={
           <>
@@ -127,15 +127,19 @@ export function EditNodeGrantsModal({
       >
         {displayNode && (
           <form
+            className="nx-stack"
             onSubmit={(e) => {
               e.preventDefault();
               void handleSave();
             }}
           >
             <div className="nx-field">
-              <label className="nx-field-label" htmlFor="edit-node-label-input">
-                设备显示名称
-              </label>
+              <div className="nx-row-between">
+                <label className="nx-field-label" htmlFor="edit-node-label-input">
+                  名称
+                </label>
+                <CodeTag>{displayNode.id}</CodeTag>
+              </div>
               <TextInput
                 id="edit-node-label-input"
                 autoFocus
@@ -143,35 +147,32 @@ export function EditNodeGrantsModal({
                 size="sm"
                 value={label}
                 onChange={setLabel}
-                placeholder="例如：客厅 Mac Studio"
+                placeholder="例如：Mac Studio"
               />
             </div>
 
             {remoteMode ? (
-              <div className="st-banner" style={{ marginTop: 12 }}>
-                <span className="nx-muted">
-                  当前处于远程管理模式：禁止修改工作节点目录白名单与限制开关，请在本机面板操作。
-                </span>
-              </div>
+              <span className="nx-muted" style={{ fontSize: 12 }}>
+                远程模式仅可修改名称，目录白名单请在本机面板调整
+              </span>
             ) : (
               <>
-                <SettingRow
-                  title="启用节点目录白名单限制"
-                  desc="开启后仅允许主控访问下方授权列表内的目录；关闭时按项目沙箱根隔离"
-                >
-                  <Switch
-                    checked={restricted}
-                    label="启用节点目录白名单限制"
-                    onChange={setRestricted}
-                  />
-                </SettingRow>
+                <div className="st-dlg-divider-list">
+                  <SettingRow title="目录白名单">
+                    <Switch
+                      checked={restricted}
+                      label="目录白名单"
+                      onChange={setRestricted}
+                    />
+                  </SettingRow>
+                </div>
 
                 {restricted && (
                   <div className="nx-stack">
                     <div className="nx-field">
                       <label className="nx-field-label" htmlFor="edit-node-grant-input">
-                        新增授权目录
-                  </label>
+                        授权目录
+                      </label>
                   <div className="nx-row" style={{ flexWrap: "nowrap" }}>
                     <div className="nx-flex-1">
                       <TextInput
@@ -180,7 +181,7 @@ export function EditNodeGrantsModal({
                         size="sm"
                         value={newPath}
                         onChange={setNewPath}
-                        placeholder="D:/Workspace 或 /home/dev/projects"
+                        placeholder="D:/Workspace"
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                             e.preventDefault();
@@ -213,7 +214,7 @@ export function EditNodeGrantsModal({
 
                 {grants.length === 0 ? (
                   <p className="st-dlg-tip">
-                    尚未添加授权目录（当前将拒绝一切文件与命令访问）
+                    暂无授权目录（当前将拒绝访问）
                   </p>
                 ) : (
                   <div className="nx-list">
