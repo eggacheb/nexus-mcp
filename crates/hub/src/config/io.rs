@@ -265,6 +265,24 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
             .filter(|s| !s.trim().is_empty())
             .map(|s| json!(s)),
     );
+    set_or_remove(
+        &mut map,
+        "adminUsername",
+        config
+            .admin_username
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!(s)),
+    );
+    set_or_remove(
+        &mut map,
+        "adminPasswordHash",
+        config
+            .admin_password_hash
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!(s)),
+    );
     set_or_remove(&mut map, "tunnelUrl", config.tunnel_url.as_ref().map(|s| json!(s)));
     set_or_remove(
         &mut map,

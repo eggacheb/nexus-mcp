@@ -298,6 +298,8 @@ pub fn run() {
             commands::desktop_get_info,
             commands::desktop_get_connection_config,
             commands::desktop_save_connection_config,
+            commands::desktop_login_remote,
+            commands::desktop_change_remote_password,
             commands::desktop_test_remote_connection,
             commands::desktop_set_always_on_top,
             commands::desktop_hide_window,

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiDelete, apiGet, apiPost, formatRelativeTime } from "../lib/api";
 import type { KnockItem, NodeItem, NodesSnapshot, StatusPayload } from "../lib/api";
+import { useDesktopConnectionInfo } from "../lib/tauriDesktop";
 import {
   IconCheck,
   IconEdit,
@@ -41,8 +42,9 @@ export function NodesPage({
   onFusedChange?: (fused: boolean) => void;
 }) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
-  const isPureRelayTenant = Boolean(status?.tenantSlug && status?.localExecutorDisabled);
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
   const [snapshot, setSnapshot] = useState<NodesSnapshot>({
     nodes: [],
     knocks: [],
@@ -307,11 +309,17 @@ export function NodesPage({
                     : "白名单未授权"
                   : "按项目沙箱";
 
+                const isManagedLocal = Boolean(
+                  desktopConn?.managedLocalNodeId &&
+                    desktopConn.managedLocalNodeId === node.id
+                );
+
                 return (
                   <tr key={node.id} className={node.online ? "" : "is-muted"}>
                     <td>
                       <div className="nx-row" style={{ gap: 8 }}>
                         <span className="nx-strong">{node.label || node.id}</span>
+                        {isManagedLocal && <Badge tone="brand">本机</Badge>}
                         {node.label && node.label !== node.id && <CodeTag>{node.id}</CodeTag>}
                       </div>
                     </td>
@@ -386,7 +394,7 @@ export function NodesPage({
 
       <EditNodeGrantsModal
         node={editingNode}
-        remoteMode={isRemoteMode && !isPureRelayTenant}
+        remoteMode={isRemoteMode && !isPureRelay}
         onClose={() => setEditingNode(null)}
         onSaved={() => loadNodes(true)}
       />

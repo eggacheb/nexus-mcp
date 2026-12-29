@@ -40,17 +40,27 @@ pub struct PersistedDesktopProfile {
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token: String,
+    pub remote_username: String,
+    pub remote_role: String,
     pub attach_local_node: bool,
 }
 
 impl PersistedDesktopProfile {
-    pub fn to_connection_config(&self) -> DesktopConnectionConfig {
+    pub fn to_connection_config(&self, data_dir: &Path) -> DesktopConnectionConfig {
+        let managed_local_node_id = if self.mode == DesktopMode::Remote && self.attach_local_node {
+            read_managed_local_node_id(data_dir, &self.remote_url)
+        } else {
+            None
+        };
         DesktopConnectionConfig {
             mode: self.mode,
             remote_url: self.remote_url.clone(),
             remote_token: String::new(),
             remote_token_configured: !self.remote_token.trim().is_empty(),
+            remote_username: self.remote_username.clone(),
+            remote_role: self.remote_role.clone(),
             attach_local_node: self.attach_local_node,
+            managed_local_node_id,
             local_engine_available: local_engine_available(),
         }
     }
@@ -63,7 +73,10 @@ pub struct DesktopConnectionConfig {
     pub remote_url: String,
     pub remote_token: String,
     pub remote_token_configured: bool,
+    pub remote_username: String,
+    pub remote_role: String,
     pub attach_local_node: bool,
+    pub managed_local_node_id: Option<String>,
     pub local_engine_available: bool,
 }
 
@@ -76,7 +89,33 @@ pub struct DesktopConnectionConfigInput {
     #[serde(default)]
     pub remote_token: String,
     #[serde(default)]
+    pub remote_username: String,
+    #[serde(default)]
+    pub remote_role: String,
+    #[serde(default)]
     pub attach_local_node: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLoginInput {
+    pub server_url: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_true_bool")]
+    pub attach_local_node: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLoginOutcome {
+    pub role: String,
+    pub username: String,
+    pub space_url: String,
+    pub session_token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +274,8 @@ pub(crate) fn validate_connection_input_with_engine(
                 mode: DesktopMode::Local,
                 remote_url,
                 remote_token,
+                remote_username: input.remote_username.trim().to_string(),
+                remote_role: input.remote_role.trim().to_string(),
                 attach_local_node: input.attach_local_node,
             })
         }
@@ -247,6 +288,8 @@ pub(crate) fn validate_connection_input_with_engine(
                 mode: DesktopMode::Remote,
                 remote_url,
                 remote_token,
+                remote_username: input.remote_username.trim().to_string(),
+                remote_role: input.remote_role.trim().to_string(),
                 attach_local_node: input.attach_local_node,
             })
         }
@@ -600,6 +643,112 @@ pub async fn ensure_managed_local_node_paired(
         .map_err(|err| format!("序列化本机工作节点凭据失败: {err}"))?;
     save_private_json_file(&node_cfg_path, &format!("{serialized}\n"), "本机工作节点凭据")?;
     Ok(true)
+}
+
+/// 读取受管本机工作节点（`{data_dir}/node.json`）在当前 `expected_hub_url` 下的 `nodeId`。
+pub fn read_managed_local_node_id(data_dir: &Path, expected_hub_url: &str) -> Option<String> {
+    let clean_expected = expected_hub_url.trim().trim_end_matches('/');
+    if clean_expected.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(data_dir.join("node.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let hub = val
+        .get("hubUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .unwrap_or("");
+    if hub != clean_expected {
+        return None;
+    }
+    val.get("nodeId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// 通过账号密码登录远端服务端（`POST /api/auth/login`），返回隔离空间地址与可吊销会话令牌。
+pub async fn login_remote_account(
+    client: &reqwest::Client,
+    server_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<RemoteLoginOutcome, String> {
+    let base = normalize_remote_url(server_url)?;
+    let clean_user = username.trim();
+    if clean_user.is_empty() || password.is_empty() {
+        return Err("请输入账号和密码".to_string());
+    }
+    let login_url = format!("{base}/api/auth/login");
+    let body = serde_json::json!({
+        "username": clean_user,
+        "password": password,
+    })
+    .to_string();
+    let resp = client
+        .post(&login_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|err| format!("连接服务端失败: {err}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|err| format!("读取登录响应失败: {err}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    if status != 200 {
+        let msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| match status {
+                401 => "账号或密码错误".to_string(),
+                404 => "服务端不支持账号密码登录或地址不正确".to_string(),
+                429 => "登录失败次数过多，请稍后再试".to_string(),
+                _ => format!("登录失败（HTTP {status}）"),
+            });
+        return Err(msg);
+    }
+    let session_token = parsed
+        .get("sessionToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| "服务端登录响应缺少会话令牌".to_string())?;
+    let raw_space = parsed
+        .get("spaceUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&base);
+    let space_url = normalize_remote_url(raw_space).unwrap_or(base);
+    let resp_user = parsed
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_user)
+        .to_string();
+    let role = parsed
+        .get("role")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user")
+        .to_string();
+    Ok(RemoteLoginOutcome {
+        role,
+        username: resp_user,
+        space_url,
+        session_token,
+    })
 }
 
 pub fn build_remote_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -981,6 +1130,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}remote.nexus.local:8788"),
             remote_token: "tok-secret-123".to_string(),
+            remote_username: "admin".to_string(),
+            remote_role: "admin".to_string(),
             attach_local_node: true,
         };
         save_profile(&dir, &saved).unwrap();
@@ -1008,6 +1159,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788/"),
             remote_token: "   ".to_string(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: false,
         };
         assert!(validate_connection_input_with_engine(missing_token, true).is_err());
@@ -1017,6 +1170,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!(" {https_prefix}hub.example.com:8788/ "),
             remote_token: "  tok_abc  ".to_string(),
+            remote_username: "alice".to_string(),
+            remote_role: "user".to_string(),
             attach_local_node: true,
         };
         let normalized = validate_connection_input_with_engine(valid_remote, false).unwrap();
@@ -1033,6 +1188,8 @@ mod tests {
             mode: DesktopMode::Local,
             remote_url: String::new(),
             remote_token: String::new(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: false,
         };
         assert!(validate_connection_input_with_engine(local_without_engine, false).is_err());

@@ -62,6 +62,10 @@ pub(super) async fn handle_tenants_route(
             .get("note")
             .and_then(Value::as_str)
             .map(String::from);
+        let password = body_map
+            .get("password")
+            .and_then(Value::as_str)
+            .map(String::from);
         let ingress_mode = match body_map.get("ingressMode") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
@@ -100,6 +104,7 @@ pub(super) async fn handle_tenants_route(
                     slug,
                     label,
                     note,
+                    password,
                     ingress_mode,
                     open_pairing_minutes,
                     issue_pair_code,
@@ -200,6 +205,36 @@ pub(super) async fn handle_tenants_route(
         let base_url = deps.effective_hub_base_url().await;
         return match manager
             .rotate_tenant_tokens(&slug, rotate_mcp, rotate_remote, revoke_oauth, &base_url)
+            .await
+        {
+            Ok(payload) => panel_json(StatusCode::OK, &payload),
+            Err(e) => panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+        };
+    }
+
+    // 5b) POST /api/tenants/:slug/reset-password -> 重置租户登录密码并轮换会话令牌
+    if method == Method::POST
+        && let Some(rest) = pathname.strip_prefix("/api/tenants/")
+        && let Some(raw_slug) = rest.strip_suffix("/reset-password")
+    {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let Some(slug) = decode_path_segment(raw_slug) else {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的租户标识" }));
+        };
+        let password = body_map
+            .get("password")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let revoke_oauth = body_map
+            .get("revokeOAuth")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let base_url = deps.effective_hub_base_url().await;
+        return match manager
+            .reset_tenant_password(&slug, password, revoke_oauth, &base_url)
             .await
         {
             Ok(payload) => panel_json(StatusCode::OK, &payload),

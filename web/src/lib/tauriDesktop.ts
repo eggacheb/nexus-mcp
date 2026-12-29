@@ -30,7 +30,10 @@ export interface DesktopInfo {
   mode: DesktopMode;
   remoteUrl: string;
   remoteTokenConfigured: boolean;
+  remoteUsername?: string;
+  remoteRole?: string;
   attachLocalNode: boolean;
+  managedLocalNodeId?: string | null;
   localEngineAvailable: boolean;
 }
 
@@ -41,7 +44,10 @@ export interface DesktopConnectionConfig {
   remoteUrl: string;
   remoteToken: string;
   remoteTokenConfigured?: boolean;
+  remoteUsername?: string;
+  remoteRole?: string;
   attachLocalNode: boolean;
+  managedLocalNodeId?: string | null;
   localEngineAvailable: boolean;
 }
 
@@ -49,6 +55,15 @@ export interface SaveDesktopConnectionInput {
   mode: DesktopMode;
   remoteUrl: string;
   remoteToken: string;
+  remoteUsername?: string;
+  remoteRole?: string;
+  attachLocalNode: boolean;
+}
+
+export interface RemoteLoginInput {
+  serverUrl: string;
+  username: string;
+  password: string;
   attachLocalNode: boolean;
 }
 
@@ -273,6 +288,29 @@ export async function testRemoteConnection(
   return invoke<RemoteConnectionTestResult>("desktop_test_remote_connection", {
     remoteUrl,
     remoteToken,
+  });
+}
+
+export async function loginRemoteAccount(
+  input: RemoteLoginInput
+): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_login_remote", {
+    input: {
+      serverUrl: input.serverUrl,
+      username: input.username,
+      password: input.password,
+      attachLocalNode: input.attachLocalNode,
+    },
+  });
+}
+
+export async function changeRemotePassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<boolean> {
+  return invoke<boolean>("desktop_change_remote_password", {
+    currentPassword,
+    newPassword,
   });
 }
 

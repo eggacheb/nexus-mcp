@@ -65,6 +65,7 @@ export function clearLegacyPinnedSids(sids: string[]): string[] {
 export function useWorkspaceActions(opts: {
   isRemoteMode?: boolean;
   localExecutorDisabled?: boolean;
+  managedLocalNodeId?: string | null;
   remoteNodes?: NodeItem[];
   targets: TargetItem[];
   rawSessions: SessionItem[];
@@ -82,6 +83,7 @@ export function useWorkspaceActions(opts: {
   const {
     isRemoteMode = false,
     localExecutorDisabled = false,
+    managedLocalNodeId = null,
     remoteNodes = [],
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate, toast,
@@ -310,9 +312,15 @@ export function useWorkspaceActions(opts: {
       return;
     }
     if (localExecutorDisabled) {
-      const preferred = remoteNodes.find((n) => n.online) ?? remoteNodes[0];
+      const preferred =
+        (managedLocalNodeId
+          ? remoteNodes.find((n) => n.id === managedLocalNodeId && n.online) ??
+            remoteNodes.find((n) => n.id === managedLocalNodeId)
+          : undefined) ??
+        remoteNodes.find((n) => n.online) ??
+        remoteNodes[0];
       if (!preferred) {
-        toast("请先在「设置 → 设备节点」接入你的电脑节点，再添加工作目标", "info");
+        toast("请先在「系统设置 → 连接与接入」开启本机工作节点或接入设备节点", "info");
         return;
       }
       setProjectModal({
@@ -323,7 +331,7 @@ export function useWorkspaceActions(opts: {
     setProjectModal({
       open: true, editingId: null, nodeId: "local", path: "", label: "", saving: false,
     });
-  }, [canManageTargets, localExecutorDisabled, remoteNodes, toast]);
+  }, [canManageTargets, localExecutorDisabled, managedLocalNodeId, remoteNodes, toast]);
 
   const openEditProject = useCallback((t: TargetItem) => {
     if (!canManageTargets) {
@@ -356,11 +364,21 @@ export function useWorkspaceActions(opts: {
 
     setProjectModal((prev) => ({ ...prev, saving: true }));
     try {
-      await apiPost("/api/targets", {
-        id, path: p, label: inferredLabel || undefined, nodeId: projectModal.nodeId || "local",
+      const res = await apiPost<{ autoGranted?: boolean }>("/api/targets", {
+        id,
+        path: p,
+        label: inferredLabel || undefined,
+        nodeId: projectModal.nodeId || "local",
+        autoGrant: true,
       });
       toast(
-        projectModal.editingId ? "已更新项目" : `已创建项目「${inferredLabel || id}」`,
+        projectModal.editingId
+          ? res?.autoGranted
+            ? "已更新项目并自动授权目录"
+            : "已更新项目"
+          : res?.autoGranted
+            ? `已创建项目「${inferredLabel || id}」并自动授权目录`
+            : `已创建项目「${inferredLabel || id}」`,
         "success"
       );
       setProjectModal({

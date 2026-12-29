@@ -334,6 +334,58 @@ pub(super) fn parse_config_map(
         file_remote_admin_token
     };
 
+    let file_admin_username = match raw.get("adminUsername") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(crate::auth::validate_username(s)?),
+        Some(_) => return Err("config.json 的 adminUsername 必须是字符串".to_string()),
+    };
+    let admin_username = if apply_env_overrides
+        && let Ok(env_user) = std::env::var("NEXUS_ADMIN_USERNAME")
+        && !env_user.trim().is_empty()
+    {
+        Some(
+            crate::auth::validate_username(&env_user)
+                .map_err(|e| format!("环境变量 NEXUS_ADMIN_USERNAME 非法: {e}"))?,
+        )
+    } else {
+        file_admin_username
+    };
+
+    let file_admin_password_hash = match raw.get("adminPasswordHash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(crate::auth::validate_password_hash_format(s)?),
+        Some(_) => return Err("config.json 的 adminPasswordHash 必须是字符串".to_string()),
+    };
+    let admin_password_hash = if apply_env_overrides {
+        if let Ok(env_hash) = std::env::var("NEXUS_ADMIN_PASSWORD_HASH")
+            && !env_hash.trim().is_empty()
+        {
+            Some(
+                crate::auth::validate_password_hash_format(&env_hash)
+                    .map_err(|e| format!("环境变量 NEXUS_ADMIN_PASSWORD_HASH 非法: {e}"))?,
+            )
+        } else if let Ok(env_pw) = std::env::var("NEXUS_ADMIN_PASSWORD")
+            && !env_pw.is_empty()
+        {
+            crate::auth::validate_password(&env_pw)
+                .map_err(|e| format!("环境变量 NEXUS_ADMIN_PASSWORD 非法: {e}"))?;
+            // 若磁盘已有匹配该明文的哈希则沿用原盐值，避免重启无谓重算/覆盖
+            if let Some(ref existing_hash) = file_admin_password_hash
+                && crate::auth::verify_password(&env_pw, existing_hash)
+            {
+                Some(existing_hash.clone())
+            } else {
+                Some(crate::auth::hash_password(&env_pw))
+            }
+        } else {
+            file_admin_password_hash
+        }
+    } else {
+        file_admin_password_hash
+    };
+
     let port: u16 = if apply_env_overrides
         && let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
         && !env_p.trim().is_empty()
@@ -734,6 +786,8 @@ pub(super) fn parse_config_map(
         panel_port,
         token,
         remote_admin_token,
+        admin_username,
+        admin_password_hash,
         shell,
         max_output_bytes,
         default_timeout_ms,

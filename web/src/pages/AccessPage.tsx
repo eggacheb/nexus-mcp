@@ -286,7 +286,10 @@ export function AccessPage({
 
   const locked = status?.security?.locked ?? true;
   const isTenantSpace = Boolean(status?.tenantSlug);
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
+  const hideHostTunnel = isTenantSpace || isPureRelay;
   const hideMcpToken =
+    isPureRelay ||
     Boolean(creds?.tokenHidden) ||
     (!isTenantSpace && (!status || Boolean(status.remoteAdminMode)));
   const activeMcpUrl = creds?.publicUrl || creds?.url || "";
@@ -363,7 +366,7 @@ export function AccessPage({
 
       {/* 统一端点、隧道与令牌键值卡 */}
       <Card>
-        <CardHead title="MCP 入口" />
+        <CardHead title="Gemini 接入" />
         <KvList>
           <KvRow
             label="MCP 地址"
@@ -378,7 +381,7 @@ export function AccessPage({
             )}
           </KvRow>
 
-          {!isTenantSpace && (
+          {!hideHostTunnel && (
             <KvRow
               label={
                 <>
@@ -530,7 +533,7 @@ export function AccessPage({
             </KvRow>
           )}
 
-          {!isTenantSpace && (
+          {!hideHostTunnel && (
             <KvRow
               label={
                 <>
@@ -580,28 +583,30 @@ export function AccessPage({
             </KvRow>
           )}
 
-          <KvRow
-            label="MCP 令牌"
-            actions={
-              hideMcpToken ? undefined : (
-                <>
-                  <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
-                    {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
-                    {showToken ? "隐藏" : "显示"}
-                  </Button>
-                  <CopyButton size="xs" text={creds?.token ?? ""} label="复制" />
-                </>
-              )
-            }
-          >
-            {hideMcpToken ? (
-              <span className="nx-muted">远程模式已隐藏</span>
-            ) : (
-              <CodeTag>
-                {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
-              </CodeTag>
-            )}
-          </KvRow>
+          {!isPureRelay && (
+            <KvRow
+              label="MCP 令牌"
+              actions={
+                hideMcpToken ? undefined : (
+                  <>
+                    <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
+                      {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
+                      {showToken ? "隐藏" : "显示"}
+                    </Button>
+                    <CopyButton size="xs" text={creds?.token ?? ""} label="复制" />
+                  </>
+                )
+              }
+            >
+              {hideMcpToken ? (
+                <span className="nx-muted">远程模式已隐藏</span>
+              ) : (
+                <CodeTag>
+                  {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
+                </CodeTag>
+              )}
+            </KvRow>
+          )}
         </KvList>
       </Card>
 

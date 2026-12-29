@@ -9,8 +9,8 @@ use crate::config::{TargetConfig, save_config_to_path, validate_target_id};
 
 use super::PanelDeps;
 use super::guards::{
-    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json, reject_if_remote,
-    validate_safe_directory_path,
+    check_unsafe_origin, decode_path_segment, is_remote_authenticated, panel_json,
+    parse_write_json, reject_if_remote, validate_safe_directory_path,
 };
 
 pub(super) async fn handle_targets_route(
@@ -133,6 +133,11 @@ pub(super) async fn handle_targets_route(
             }
         };
 
+        let auto_grant = body_map
+            .get("autoGrant")
+            .and_then(Value::as_bool)
+            .unwrap_or(local_disabled);
+
         let target = TargetConfig {
             id: id.to_string(),
             node_id,
@@ -164,6 +169,15 @@ pub(super) async fn handle_targets_route(
                 cfg.effective_require_target_binding() || local_disabled,
             )
         };
+        let can_auto_grant = !is_remote_authenticated() || deps.is_pure_relay_space();
+        let auto_granted = if auto_grant && can_auto_grant && target.node_id != "local" {
+            deps.node_hub
+                .ensure_path_granted(&target.node_id, &target.path, false)
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
         deps.sessions.notify_tools_list_changed();
         return panel_json(
             StatusCode::OK,
@@ -172,6 +186,7 @@ pub(super) async fn handle_targets_route(
                 "targets": targets,
                 "defaultRoot": default_root,
                 "requireTargetBinding": req_bind,
+                "autoGranted": auto_granted,
             }),
         );
     }

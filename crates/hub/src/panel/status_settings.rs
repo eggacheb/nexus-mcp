@@ -133,6 +133,63 @@ pub(super) async fn handle_status_settings_route(
         return handle_tool_calls_query(deps, query).await;
     }
 
+    if method == Method::POST && pathname == "/api/auth/change-password" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let current_pw = body_map
+            .get("currentPassword")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let new_pw = body_map
+            .get("newPassword")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Err(e) = crate::auth::validate_password(new_pw) {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+        }
+        let new_session_token = crate::oauth::random_token_b64url("nxr_");
+        let new_hash = crate::auth::hash_password(new_pw);
+        {
+            let _lock = deps.config_write_lock.lock().await;
+            let mut cfg = deps.config.write().await;
+            let Some(ref existing_hash) = cfg.admin_password_hash else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "当前空间未启用账号密码登录" }),
+                );
+            };
+            if !crate::auth::verify_password(current_pw, existing_hash) {
+                return panel_json(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "当前密码不正确" }),
+                );
+            }
+            let mut next = cfg.clone();
+            next.admin_password_hash = Some(new_hash);
+            next.remote_admin_token = Some(new_session_token.clone());
+            if let Err(e) = save_config_to_path(&deps.config_path, &next) {
+                return panel_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("保存密码配置失败: {e}") }),
+                );
+            }
+            let secrets = collect_config_secrets(&next);
+            deps.logs.update_config(next.log_level, secrets);
+            deps.logs.add_pinned_secret(new_session_token.clone());
+            *cfg = next;
+        }
+        deps.logs.warn("auth.password_changed", &[]);
+        return panel_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "sessionToken": new_session_token,
+            }),
+        );
+    }
+
     if method == Method::GET && pathname == "/api/settings" {
         return panel_json(StatusCode::OK, &deps.settings_payload().await);
     }
@@ -151,8 +208,10 @@ pub(super) async fn handle_status_settings_route(
         }
 
         if is_remote_authenticated() {
-            const LOCKED_TENANT_REMOTE_FIELDS: &[&str] =
-                &["ingressMode", "token", "remoteAdminToken"];
+            const LOCKED_PURE_ROOT_FIELDS: &[&str] =
+                &["token", "remoteAdminToken", "tunnelUrl"];
+            const LOCKED_PURE_TENANT_FIELDS: &[&str] =
+                &["ingressMode", "token", "remoteAdminToken", "tunnelUrl"];
             const LOCKED_HOST_REMOTE_FIELDS: &[&str] = &[
                 "commandPolicy",
                 "ingressMode",
@@ -161,8 +220,12 @@ pub(super) async fn handle_status_settings_route(
                 "token",
                 "remoteAdminToken",
             ];
-            let locked_fields: &[&str] = if deps.is_pure_relay_tenant() {
-                LOCKED_TENANT_REMOTE_FIELDS
+            let locked_fields: &[&str] = if deps.is_pure_relay_space() {
+                if deps.is_tenant() {
+                    LOCKED_PURE_TENANT_FIELDS
+                } else {
+                    LOCKED_PURE_ROOT_FIELDS
+                }
             } else {
                 LOCKED_HOST_REMOTE_FIELDS
             };

@@ -93,7 +93,14 @@ export function WorkspaceModals({
   };
 
   const pickDirectory = async () => {
-    if (projectModal.nodeId !== "local") {
+    const isManagedLocalRemoteNode = Boolean(
+      isTauriDesktop() &&
+        desktopConn?.mode === "remote" &&
+        desktopConn?.attachLocalNode &&
+        desktopConn?.managedLocalNodeId &&
+        projectModal.nodeId === desktopConn.managedLocalNodeId
+    );
+    if (projectModal.nodeId !== "local" && !isManagedLocalRemoteNode) {
       const remote = nodeMap.get(projectModal.nodeId);
       if (remote && !remote.online) {
         toast(
@@ -105,7 +112,7 @@ export function WorkspaceModals({
       setRemoteBrowseOpen(true);
       return;
     }
-    if (remoteAdminMode) {
+    if (remoteAdminMode && !isManagedLocalRemoteNode) {
       setRemoteBrowseOpen(true);
       return;
     }
@@ -114,7 +121,7 @@ export function WorkspaceModals({
     const initialPath = projectModal.path.trim() || undefined;
     try {
       if (isTauriDesktop()) {
-        if (desktopConn?.mode === "remote") {
+        if (desktopConn?.mode === "remote" && !isManagedLocalRemoteNode) {
           setRemoteBrowseOpen(true);
           return;
         }
@@ -326,7 +333,10 @@ export function WorkspaceModals({
                     : []),
                   ...remoteNodes.map((n) => ({
                     value: n.id,
-                    label: `${n.label || n.id} (${n.id})`,
+                    label:
+                      desktopConn?.managedLocalNodeId === n.id
+                        ? `本机 · ${n.label || n.id}`
+                        : `${n.label || n.id} (${n.id})`,
                     hint: n.online ? "在线" : "离线",
                   })),
                   ...(projectModal.nodeId !== "local" && !nodeMap.has(projectModal.nodeId)

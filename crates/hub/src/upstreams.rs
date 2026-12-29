@@ -1266,6 +1266,8 @@ mod tests {
             panel_port: 18921,
             token: "tok".to_string(),
             remote_admin_token: None,
+            admin_username: None,
+            admin_password_hash: None,
             shell: "auto".to_string(),
             max_output_bytes: 65536,
             default_timeout_ms: 5000,

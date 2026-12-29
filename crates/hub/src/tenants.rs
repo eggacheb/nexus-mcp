@@ -181,6 +181,7 @@ pub struct CreateTenantInput {
     pub slug: String,
     pub label: Option<String>,
     pub note: Option<String>,
+    pub password: Option<String>,
     pub ingress_mode: Option<IngressMode>,
     pub open_pairing_minutes: Option<u64>,
     pub issue_pair_code: bool,
@@ -664,9 +665,11 @@ impl TenantManager {
                 .count();
             json!({
                 "slug": rec.slug,
+                "username": rec.slug,
                 "label": rec.label,
                 "note": rec.note,
                 "enabled": rec.enabled,
+                "hasPassword": cfg.admin_password_hash.is_some(),
                 "createdAt": rec.created_at,
                 "updatedAt": rec.updated_at,
                 "mcpUrl": mcp_url,
@@ -689,15 +692,20 @@ impl TenantManager {
                 .as_ref()
                 .map(|c| c.ingress_mode.as_str())
                 .unwrap_or("google");
+            let has_password = cfg_opt
+                .as_ref()
+                .is_some_and(|c| c.admin_password_hash.is_some());
             let node_count = cfg_opt.as_ref().map_or(0, |c| c.nodes.len());
             let target_count = cfg_opt.as_ref().map_or(0, |c| {
                 c.targets.values().filter(|t| t.node_id != "local").count()
             });
             json!({
                 "slug": rec.slug,
+                "username": rec.slug,
                 "label": rec.label,
                 "note": rec.note,
                 "enabled": rec.enabled,
+                "hasPassword": has_password,
                 "createdAt": rec.created_at,
                 "updatedAt": rec.updated_at,
                 "mcpUrl": mcp_url,
@@ -756,6 +764,14 @@ impl TenantManager {
 
         let root_ingress = self.root_config.read().await.ingress_mode;
         let ingress_mode = input.ingress_mode.unwrap_or(root_ingress);
+        let plain_password = match input.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                crate::auth::validate_password(pw)?;
+                pw.to_string()
+            }
+            None => crate::auth::generate_random_password(),
+        };
+        let password_hash = crate::auth::hash_password(&plain_password);
         let mcp_token = random_token_b64url("nxm_");
         let remote_admin_token = random_token_b64url("nxr_");
 
@@ -767,6 +783,8 @@ impl TenantManager {
             "panelPort": self.panel_port.load(Ordering::Relaxed),
             "token": mcp_token,
             "remoteAdminToken": remote_admin_token,
+            "adminUsername": slug,
+            "adminPasswordHash": password_hash,
             "shell": "auto",
             "maxOutputBytes": 65536,
             "defaultTimeoutMs": 45000,
@@ -874,6 +892,9 @@ impl TenantManager {
             "ok": true,
             "tenant": summary,
             "credentials": {
+                "serverUrl": clean_base,
+                "username": slug,
+                "password": plain_password,
                 "mcpUrl": mcp_url,
                 "mcpToken": mcp_token,
                 "remoteUrl": remote_url,
@@ -1132,6 +1153,119 @@ impl TenantManager {
                 "mcpToken": final_mcp_present,
                 "remoteUrl": remote_url,
                 "remoteAdminToken": final_remote_present,
+            }
+        }))
+    }
+
+    /// 统一登录接口调用：按用户名匹配启用中的租户空间并做恒定时间密码校验。
+    pub async fn authenticate_tenant_login(
+        &self,
+        raw_username: &str,
+        password: &str,
+        root_origin: &str,
+    ) -> Option<Value> {
+        let slug = raw_username.trim().to_ascii_lowercase();
+        let rt = self.runtimes.read().await.get(&slug).cloned()?;
+        let cfg = rt.state.config.read().await;
+        let stored_hash = cfg.admin_password_hash.as_deref()?;
+        if !crate::auth::verify_password(password, stored_hash) {
+            return None;
+        }
+        let session_token = cfg.validated_remote_admin_token().ok()??.to_string();
+        let clean_origin = root_origin.trim_end_matches('/');
+        let space_url = format!("{clean_origin}/t/{slug}");
+        let mcp_url = format!("{space_url}/mcp");
+        Some(json!({
+            "ok": true,
+            "role": "user",
+            "username": slug,
+            "tenantSlug": slug,
+            "spaceUrl": space_url,
+            "mcpUrl": mcp_url,
+            "sessionToken": session_token,
+        }))
+    }
+
+    /// 管理员重置指定租户登录密码（同时轮换内部会话令牌，立即踢出旧设备登录态；可选同步吊销 OAuth）。
+    pub async fn reset_tenant_password(
+        &self,
+        slug: &str,
+        new_password: Option<String>,
+        revoke_oauth: bool,
+        base_url: &str,
+    ) -> Result<Value, String> {
+        let _guard = self.write_lock.lock().await;
+        let rec = self
+            .records
+            .read()
+            .await
+            .get(slug)
+            .cloned()
+            .ok_or_else(|| format!("租户空间不存在: {slug}"))?;
+
+        let plain_password = match new_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                crate::auth::validate_password(pw)?;
+                pw.to_string()
+            }
+            None => crate::auth::generate_random_password(),
+        };
+        let password_hash = crate::auth::hash_password(&plain_password);
+        let new_remote = random_token_b64url("nxr_");
+        let cfg_path = self.tenant_dir(slug).join("config.json");
+
+        let runtime_opt = self.runtimes.read().await.get(slug).cloned();
+        if let Some(ref rt) = runtime_opt {
+            let _wl = rt.state.config_write_lock.lock().await;
+            let mut cfg = rt.state.config.write().await;
+            let mut next = cfg.clone();
+            next.admin_username = Some(slug.to_string());
+            next.admin_password_hash = Some(password_hash);
+            next.remote_admin_token = Some(new_remote.clone());
+            save_config_to_path(&cfg_path, &next)?;
+            let secrets = collect_config_secrets(&next);
+            rt.state.history_db.set_secrets(secrets.clone());
+            rt.state.logs.update_config(next.log_level, secrets);
+            rt.state.logs.add_pinned_secret(new_remote.clone());
+            *cfg = next;
+            drop(cfg);
+            if revoke_oauth {
+                let _ = rt.state.oauth.revoke_all();
+                let _ = rt.state.sessions.revoke_all();
+                rt.state.approvals.clear_all_grants();
+                rt.state.media_store.clear();
+            }
+        } else {
+            let mut cfg = load_config_from_path_without_env(&cfg_path)?;
+            cfg.admin_username = Some(slug.to_string());
+            cfg.admin_password_hash = Some(password_hash);
+            cfg.remote_admin_token = Some(new_remote.clone());
+            save_config_to_path(&cfg_path, &cfg)?;
+        }
+
+        self.root_logs.warn(
+            "tenant.password_reset",
+            &[
+                ("slug", json!(slug)),
+                ("revokeOAuth", json!(revoke_oauth)),
+            ],
+        );
+
+        let clean_base = base_url.trim_end_matches('/');
+        let remote_url = format!("{clean_base}/t/{slug}");
+        let mcp_url = format!("{remote_url}/mcp");
+        let summary = self.build_summary(&rec, clean_base).await;
+
+        Ok(json!({
+            "ok": true,
+            "tenant": summary,
+            "credentials": {
+                "serverUrl": clean_base,
+                "username": slug,
+                "password": plain_password,
+                "mcpUrl": mcp_url,
+                "remoteUrl": remote_url,
+                "remoteAdminToken": new_remote,
             }
         }))
     }

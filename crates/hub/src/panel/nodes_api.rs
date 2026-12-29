@@ -137,7 +137,7 @@ pub(super) async fn handle_nodes_route(
             return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
         };
         if is_remote_authenticated()
-            && !deps.is_pure_relay_tenant()
+            && !deps.is_pure_relay_space()
             && (body_map.contains_key("grants") || body_map.contains_key("restricted"))
         {
             return panel_json(

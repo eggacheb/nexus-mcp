@@ -69,6 +69,14 @@ pub(super) struct PendingCode {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ConsentNonce {
+    pub(super) client_id: String,
+    pub(super) redirect_uri: String,
+    pub(super) code_challenge: String,
+    pub(super) exp: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct RefreshGraceEntry {
     pub(super) client_id: String,
     pub(super) expires_at: u64,
@@ -118,6 +126,7 @@ pub struct AuthorizedClientSummary {
 pub(super) struct OAuthInner {
     pub(super) store: OAuthStore,
     pub(super) codes: HashMap<String, PendingCode>,
+    pub(super) consent_nonces: HashMap<String, ConsentNonce>,
     pub(super) refresh_grace: HashMap<String, RefreshGraceEntry>,
     pub(super) approval_failures: HashMap<String, (usize, u64)>,
     pub(super) register_hits: HashMap<String, Vec<u64>>,
@@ -193,6 +202,7 @@ impl OAuthProvider {
             inner: Mutex::new(OAuthInner {
                 store,
                 codes: HashMap::new(),
+                consent_nonces: HashMap::new(),
                 refresh_grace: HashMap::new(),
                 approval_failures: HashMap::new(),
                 register_hits: HashMap::new(),
@@ -220,6 +230,7 @@ impl OAuthProvider {
         state.store.refresh_tokens.retain(|_, v| v.exp > now);
         state.store.refresh_grace.retain(|_, v| v.exp > now);
         state.codes.retain(|_, v| v.exp > now);
+        state.consent_nonces.retain(|_, v| v.exp > now);
         state.refresh_grace.retain(|_, v| v.expires_at > now);
 
         if let Ok(json_str) = serde_json::to_string(&state.store) {

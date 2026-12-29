@@ -41,10 +41,10 @@ export const HISTORY_TAB_ORDER: readonly HistorySubTab[] = [
 ];
 
 export const SETTINGS_TAB_ORDER: readonly SettingsSubTab[] = [
-  "nodes",
   "access",
-  "advanced",
+  "nodes",
   "policy",
+  "advanced",
   "upstreams",
   "userscript",
   "tenants",
@@ -58,10 +58,10 @@ export const INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
 ];
 
 export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
+  { value: "access", label: "连接与接入" },
   { value: "nodes", label: "设备节点" },
-  { value: "access", label: "入口安全" },
-  { value: "advanced", label: "运行参数" },
   { value: "policy", label: "命令闸门" },
+  { value: "advanced", label: "运行参数" },
   { value: "upstreams", label: "上游 MCP" },
   { value: "userscript", label: "油猴脚本" },
   { value: "tenants", label: "多租户" },

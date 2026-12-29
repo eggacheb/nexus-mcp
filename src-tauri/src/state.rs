@@ -16,7 +16,7 @@ use nexus_tray::status_mapper::{LightColor, MappedStatus};
 
 use crate::profile::{
     DesktopConnectionConfig, DesktopMode, ManagedLocalNode, PersistedDesktopProfile,
-    local_engine_available, save_profile,
+    local_engine_available, read_managed_local_node_id, save_profile,
 };
 
 #[cfg(windows)]
@@ -42,7 +42,10 @@ pub struct DesktopInfoPayload {
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token_configured: bool,
+    pub remote_username: String,
+    pub remote_role: String,
     pub attach_local_node: bool,
+    pub managed_local_node_id: Option<String>,
     pub local_engine_available: bool,
 }
 
@@ -79,7 +82,7 @@ impl DesktopSharedState {
     }
 
     pub fn connection_config(&self) -> DesktopConnectionConfig {
-        self.profile.lock().to_connection_config()
+        self.profile.lock().to_connection_config(&self.data_dir)
     }
 
     pub fn panel_token_dir(&self) -> PathBuf {
@@ -98,6 +101,11 @@ impl DesktopSharedState {
 
     pub fn info_payload(&self, maximized: bool, always_on_top: bool) -> DesktopInfoPayload {
         let prof = self.current_profile();
+        let managed_local_node_id = if prof.mode == DesktopMode::Remote && prof.attach_local_node {
+            read_managed_local_node_id(&self.data_dir, &prof.remote_url)
+        } else {
+            None
+        };
         DesktopInfoPayload {
             platform: Self::current_platform_label().to_string(),
             panel_port: self.spec.panel_port,
@@ -108,7 +116,10 @@ impl DesktopSharedState {
             mode: prof.mode,
             remote_url: prof.remote_url,
             remote_token_configured: !prof.remote_token.trim().is_empty(),
+            remote_username: prof.remote_username,
+            remote_role: prof.remote_role,
             attach_local_node: prof.attach_local_node,
+            managed_local_node_id,
             local_engine_available: local_engine_available(),
         }
     }
@@ -473,6 +484,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: false,
         };
         state.apply_connection_profile(target.clone()).unwrap();
@@ -514,6 +527,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: false,
         };
         state.apply_connection_profile(remote.clone()).unwrap();
@@ -523,6 +538,8 @@ mod tests {
             mode: DesktopMode::Local,
             remote_url: remote.remote_url.clone(),
             remote_token: remote.remote_token.clone(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: false,
         };
         assert!(state.apply_connection_profile(to_local).is_err());
@@ -544,6 +561,8 @@ mod tests {
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),
+            remote_username: String::new(),
+            remote_role: String::new(),
             attach_local_node: true,
         };
         assert!(state.apply_connection_profile(bad_remote).is_err());

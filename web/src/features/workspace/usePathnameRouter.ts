@@ -83,7 +83,7 @@ export function parseRouteFromPathname(
     historyTab: "sessions",
     historyReplaySid: null,
     historyLane: "ALL",
-    settingsTab: "nodes",
+    settingsTab: "access",
     inspectorTab: "tools",
     selection: null,
     ...extra,
@@ -116,7 +116,7 @@ export function parseRouteFromPathname(
 
   if (segs[0] === "settings") {
     const settingsTab: SettingsSubTab =
-      parseSettingsTabToken(hash) ?? parseSettingsTabToken(segs[1]) ?? "nodes";
+      parseSettingsTabToken(hash) ?? parseSettingsTabToken(segs[1]) ?? "access";
     return baseState("settings", { settingsTab });
   }
 

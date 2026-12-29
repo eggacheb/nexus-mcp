@@ -76,8 +76,10 @@ export function AdvancedPage({
 }) {
   const toast = useToast();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
-  const isPureRelayTenant = Boolean(status?.tenantSlug && status?.localExecutorDisabled);
-  const canEditRuntimePolicy = !isRemoteMode || isPureRelayTenant;
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
+  const isTenantSpace = Boolean(status?.tenantSlug);
+  const canEditRuntimePolicy = !isRemoteMode || isPureRelay;
+  const canEditIngressMode = !isRemoteMode || (isPureRelay && !isTenantSpace);
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
@@ -136,7 +138,7 @@ export function AdvancedPage({
         payload.shell = settings.shell;
         payload.toolAnnotationMode = settings.toolAnnotationMode ?? "balanced";
       }
-      if (!isRemoteMode) {
+      if (canEditIngressMode) {
         payload.ingressMode = settings.ingressMode;
       }
       await apiPost("/api/settings", payload);
@@ -177,14 +179,16 @@ export function AdvancedPage({
 
   const headActionsContent = (
     <>
-      <Button
-        variant="ghost"
-        className="nx-btn--hover-danger"
-        onClick={() => setConfirmShutdown(true)}
-      >
-        <IconPower size={15} />
-        退出服务
-      </Button>
+      {!isRemoteMode && (
+        <Button
+          variant="ghost"
+          className="nx-btn--hover-danger"
+          onClick={() => setConfirmShutdown(true)}
+        >
+          <IconPower size={15} />
+          退出服务
+        </Button>
+      )}
       <Button
         variant={settingsDirty ? "primary" : "standard"}
         disabled={savingSettings || !settingsDirty}
@@ -213,7 +217,7 @@ export function AdvancedPage({
 
       <Card>
         <CardHead title="执行与安全" />
-        {isRemoteMode && !isPureRelayTenant && (
+        {isRemoteMode && !isPureRelay && (
           <div className="st-banner" style={{ marginBottom: 12 }}>
             <span className="nx-muted">
               远程模式：门禁、Shell 与工具注解仅限本机修改
@@ -222,7 +226,7 @@ export function AdvancedPage({
         )}
         {settings ? (
           <div className="st-setting-list">
-            {!isRemoteMode && (
+            {canEditIngressMode && (
               <SettingRow
                 title={
                   <>

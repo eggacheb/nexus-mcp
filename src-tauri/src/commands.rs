@@ -14,9 +14,10 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::approval_window::APPROVAL_LABEL;
 use crate::profile::{
-    DesktopConnectionConfig, DesktopConnectionConfigInput, DesktopMode, RemoteConnectionTestResult,
-    ensure_managed_local_node_paired, normalize_api_path, normalize_remote_url, remote_api_request,
-    test_remote_connection, validate_connection_input, validate_http_method,
+    DesktopConnectionConfig, DesktopConnectionConfigInput, DesktopMode, PersistedDesktopProfile,
+    RemoteConnectionTestResult, RemoteLoginInput, ensure_managed_local_node_paired,
+    login_remote_account, normalize_api_path, normalize_remote_url, remote_api_request,
+    save_profile, test_remote_connection, validate_connection_input, validate_http_method,
 };
 use crate::state::{DesktopInfoPayload, DesktopSharedState, PanelApiResponse};
 use crate::window_state::MAIN_LABEL;
@@ -221,7 +222,10 @@ pub async fn desktop_pick_folder(
     default_path: Option<String>,
 ) -> Result<Option<String>, String> {
     ensure_main_window(&window)?;
-    ensure_local_desktop_mode(state.current_profile().mode)?;
+    let prof = state.current_profile();
+    if prof.mode == DesktopMode::Remote && !prof.attach_local_node {
+        ensure_local_desktop_mode(prof.mode)?;
+    }
     let Some(guard) = DesktopFolderPickerGuard::try_acquire() else {
         return Err(
             "DESKTOP_FOLDER_PICKER_BUSY: 当前已有一个系统目录选择框处于打开状态，请先完成或关闭后再试"
@@ -284,17 +288,25 @@ pub async fn desktop_save_connection_config(
 ) -> Result<DesktopInfoPayload, String> {
     ensure_main_window(&window)?;
     let mut config = config;
-    if config.remote_token.trim().is_empty() {
+    {
         let current = state.current_profile();
-        let reuse_token = match config.mode {
+        let same_url = match config.mode {
             DesktopMode::Local => true,
             DesktopMode::Remote => {
                 normalize_remote_url(&config.remote_url).ok().as_deref()
                     == Some(current.remote_url.as_str())
             }
         };
-        if reuse_token {
-            config.remote_token = current.remote_token;
+        if same_url {
+            if config.remote_token.trim().is_empty() {
+                config.remote_token = current.remote_token;
+            }
+            if config.remote_username.trim().is_empty() {
+                config.remote_username = current.remote_username;
+            }
+            if config.remote_role.trim().is_empty() {
+                config.remote_role = current.remote_role;
+            }
         }
     }
     let next = validate_connection_input(config)?;
@@ -320,6 +332,110 @@ pub async fn desktop_save_connection_config(
     let payload = state.info_payload(maximized, always_on_top);
     let _ = app.emit("desktop://connection-changed", &payload);
     Ok(payload)
+}
+
+#[tauri::command]
+pub async fn desktop_login_remote(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: RemoteLoginInput,
+) -> Result<DesktopInfoPayload, String> {
+    ensure_main_window(&window)?;
+    let outcome = login_remote_account(
+        &state.remote_http,
+        &input.server_url,
+        &input.username,
+        &input.password,
+    )
+    .await?;
+
+    let force_restart_local_node = if input.attach_local_node {
+        ensure_managed_local_node_paired(
+            &state.remote_http,
+            &outcome.space_url,
+            &outcome.session_token,
+            &state.data_dir,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let next = PersistedDesktopProfile {
+        mode: DesktopMode::Remote,
+        remote_url: outcome.space_url,
+        remote_token: outcome.session_token,
+        remote_username: outcome.username,
+        remote_role: outcome.role,
+        attach_local_node: input.attach_local_node,
+    };
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        shared.apply_connection_profile_with_node_reload(next, force_restart_local_node)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
+    let (maximized, always_on_top) = read_main_window_flags(&app);
+    let payload = state.info_payload(maximized, always_on_top);
+    let _ = app.emit("desktop://connection-changed", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+pub async fn desktop_change_remote_password(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    current_password: String,
+    new_password: String,
+) -> Result<bool, String> {
+    ensure_main_window(&window)?;
+    let prof = state.current_profile();
+    if prof.mode != DesktopMode::Remote || prof.remote_token.trim().is_empty() {
+        return Err("当前未登录远端服务端".to_string());
+    }
+    let body = serde_json::json!({
+        "currentPassword": current_password,
+        "newPassword": new_password,
+    })
+    .to_string();
+    let (status, resp_body) = remote_api_request(
+        &state.remote_http,
+        &prof.remote_url,
+        &prof.remote_token,
+        "POST",
+        "/api/auth/change-password",
+        Some(&body),
+    )
+    .await?;
+    let parsed: serde_json::Value = serde_json::from_str(&resp_body).unwrap_or(serde_json::Value::Null);
+    if status != 200 {
+        let msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("修改密码失败（HTTP {status}）"));
+        return Err(msg);
+    }
+    if let Some(new_tok) = parsed
+        .get("sessionToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut updated = state.current_profile();
+        updated.remote_token = new_tok.to_string();
+        save_profile(&state.data_dir, &updated)?;
+        *state.profile.lock() = updated;
+        let (maximized, always_on_top) = read_main_window_flags(&app);
+        let payload = state.info_payload(maximized, always_on_top);
+        let _ = app.emit("desktop://connection-changed", &payload);
+    }
+    Ok(true)
 }
 
 #[tauri::command]

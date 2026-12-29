@@ -27,6 +27,10 @@ services:
       NEXUS_TRUSTED_PROXIES: "172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
       NEXUS_MCP_CONFIG: "/data/config.json"
       NEXUS_MCP_LOG_DIR: "/data/logs"
+      # 推荐直接通过环境变量注入管理员账号与初始密码（也可通过 .env 传入）：
+      # NEXUS_PUBLIC_URL: "https://mcp.example.com"
+      # NEXUS_ADMIN_USERNAME: "admin"
+      # NEXUS_ADMIN_PASSWORD: "${NEXUS_ADMIN_PASSWORD}"
 
     # 仅绑定宿主机回环端口，由前端 Nginx / Caddy 终止 TLS 并做单域名反向代理
     ports:

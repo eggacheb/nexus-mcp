@@ -728,3 +728,416 @@ async fn multi_tenant_single_domain_oauth_and_strict_isolation() {
     server.shutdown(false).await;
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn extract_hidden_input(html: &str, name: &str) -> Option<String> {
+    let needle = format!("name=\"{name}\"");
+    let pos = html.find(&needle)?;
+    let tail = &html[pos + needle.len()..];
+    let val_marker = "value=\"";
+    let vpos = tail.find(val_marker)?;
+    let after = &tail[vpos + val_marker.len()..];
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+#[tokio::test]
+async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
+    let tmp = make_temp_dir("auth-oauth-autogrant");
+    let (mcp_listener, mcp_port, _, _) = HubServer::bind_test_port_pair(false).await;
+
+    let admin_pw = "AdminPass!2026#Strong";
+    let admin_hash = crate::auth::hash_password(admin_pw);
+    let cfg_path = tmp.join("config.json");
+    fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "port": mcp_port,
+            "publicUrl": "https://relay.example.com",
+            "adminUsername": "boss",
+            "adminPasswordHash": admin_hash,
+            "ingressMode": "any",
+            "disableLocalExecutor": true,
+            "disableNodeDist": true,
+            "trustedProxies": ["127.0.0.1/32"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: false,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_listener,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let client = test_http_client();
+    let base = format!("http://127.0.0.1:{mcp_port}");
+
+    // 1. 管理员用错误密码登录应被拒绝
+    let bad_login = client
+        .post(format!("{base}/api/auth/login"))
+        .header("Host", "relay.example.com")
+        .header("X-Forwarded-For", "203.0.113.10")
+        .json(&json!({ "username": "boss", "password": "wrong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), 401);
+
+    // 2. 管理员用正确账号密码登录，自动定位根空间
+    let admin_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .header("Host", "relay.example.com")
+        .header("X-Forwarded-For", "203.0.113.11")
+        .json(&json!({ "username": "boss", "password": admin_pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_login["ok"], json!(true));
+    assert_eq!(admin_login["role"], json!("admin"));
+    assert_eq!(admin_login["username"], json!("boss"));
+    assert_eq!(admin_login["spaceUrl"], json!("https://relay.example.com"));
+    assert_eq!(admin_login["mcpUrl"], json!("https://relay.example.com/mcp"));
+    let admin_token = admin_login["sessionToken"].as_str().unwrap().to_string();
+    assert!(!admin_token.is_empty());
+
+    // 根状态上报账号身份与密码认证已启用
+    let root_status: Value = client
+        .get(format!("{base}/api/status"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root_status["accountUsername"], json!("boss"));
+    assert_eq!(root_status["accountRole"], json!("admin"));
+    assert_eq!(root_status["passwordAuthEnabled"], json!(true));
+    assert_eq!(root_status["localExecutorDisabled"], json!(true));
+
+    // 3. 管理员创建带自定义密码的租户 alice，租户凭统一入口登录自动路由至 /t/alice
+    let alice_pw = "AliceInit!2026";
+    let created: Value = client
+        .post(format!("{base}/api/tenants"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({
+            "slug": "alice",
+            "label": "Alice",
+            "password": alice_pw,
+            "ingressMode": "any",
+            "openPairingMinutes": 15,
+            "issuePairCode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], json!(true));
+    assert_eq!(created["credentials"]["username"], json!("alice"));
+    assert_eq!(created["credentials"]["password"], json!(alice_pw));
+    assert_eq!(created["credentials"]["serverUrl"], json!("https://relay.example.com"));
+
+    let alice_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .header("Host", "relay.example.com")
+        .header("X-Forwarded-For", "203.0.113.12")
+        .json(&json!({ "username": "alice", "password": alice_pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_login["ok"], json!(true));
+    assert_eq!(alice_login["role"], json!("user"));
+    assert_eq!(alice_login["tenantSlug"], json!("alice"));
+    assert_eq!(alice_login["spaceUrl"], json!("https://relay.example.com/t/alice"));
+    assert_eq!(alice_login["mcpUrl"], json!("https://relay.example.com/t/alice/mcp"));
+    let alice_token = alice_login["sessionToken"].as_str().unwrap().to_string();
+
+    // 4. 租户自行修改密码：旧会话令牌立即失效，返回的新令牌可用
+    let alice_new_pw = "AliceUpdated!2026";
+    let chpw: Value = client
+        .post(format!("{base}/t/alice/api/auth/change-password"))
+        .header("Authorization", format!("Bearer {alice_token}"))
+        .json(&json!({ "currentPassword": alice_pw, "newPassword": alice_new_pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chpw["ok"], json!(true));
+    let alice_token_2 = chpw["sessionToken"].as_str().unwrap().to_string();
+    assert_ne!(alice_token_2, alice_token);
+
+    assert_eq!(
+        client
+            .get(format!("{base}/t/alice/api/status"))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/t/alice/api/status"))
+            .header("Authorization", format!("Bearer {alice_token_2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 5. 管理员重置 alice 密码后，旧会话失效且新密码可登录
+    let reset: Value = client
+        .post(format!("{base}/api/tenants/alice/reset-password"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "revokeOAuth": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset["ok"], json!(true));
+    let alice_reset_pw = reset["credentials"]["password"].as_str().unwrap().to_string();
+    assert!(alice_reset_pw.len() >= 12);
+
+    assert_eq!(
+        client
+            .get(format!("{base}/t/alice/api/status"))
+            .header("Authorization", format!("Bearer {alice_token_2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let alice_relogin = client
+        .post(format!("{base}/api/auth/login"))
+        .header("Host", "relay.example.com")
+        .header("X-Forwarded-For", "203.0.113.13")
+        .json(&json!({ "username": "alice", "password": alice_reset_pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_relogin.status(), 200);
+
+    // 6. 免登录 OAuth 2.1 授权页：无需填写任何令牌，通过单次 consent_nonce 完成授权并防止重放
+    let reg: Value = client
+        .post(format!("{base}/t/alice/oauth/register"))
+        .header("Host", "relay.example.com")
+        .json(&json!({
+            "client_name": "Gemini Zero-Login",
+            "redirect_uris": ["https://gemini.google.com/callback"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let verifier = "zero_login_pkce_verifier_string_with_sufficient_entropy_1234567890";
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+
+    let auth_html = client
+        .get(format!("{base}/t/alice/oauth/authorize"))
+        .header("Host", "relay.example.com")
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", "st_zero_1"),
+            ("resource", "https://relay.example.com/t/alice/mcp"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let nonce = extract_hidden_input(&auth_html, "consent_nonce")
+        .expect("OAuth 授权页应包含隐藏的 consent_nonce");
+    assert!(
+        !auth_html.contains("name=\"approval_token\""),
+        "免登录 OAuth 授权页不应再出现令牌输入框"
+    );
+
+    // 无 consent_nonce 且无 approval_token 时应被拒绝（返回 401，不 302 签发 code）
+    let missing_nonce = client
+        .post(format!("{base}/t/alice/oauth/authorize"))
+        .header("Host", "relay.example.com")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encode_form_pairs(&[
+            ("action", "approve"),
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "st_zero_1"),
+            ("resource", "https://relay.example.com/t/alice/mcp"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_nonce.status(), 401);
+
+    // 使用有效 consent_nonce 免密确认授权
+    let approved = client
+        .post(format!("{base}/t/alice/oauth/authorize"))
+        .header("Host", "relay.example.com")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encode_form_pairs(&[
+            ("action", "approve"),
+            ("response_type", "code"),
+            ("consent_nonce", &nonce),
+            ("client_id", &client_id),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "st_zero_1"),
+            ("resource", "https://relay.example.com/t/alice/mcp"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 302);
+    let loc = approved
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc.starts_with("https://gemini.google.com/callback?") && loc.contains("code="),
+        "302 回调应携带授权码: {loc}"
+    );
+
+    // 重放同一个 consent_nonce 必须失败（401）
+    let replayed = client
+        .post(format!("{base}/t/alice/oauth/authorize"))
+        .header("Host", "relay.example.com")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encode_form_pairs(&[
+            ("action", "approve"),
+            ("response_type", "code"),
+            ("consent_nonce", &nonce),
+            ("client_id", &client_id),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "st_zero_1"),
+            ("resource", "https://relay.example.com/t/alice/mcp"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), 401);
+
+    // 7. 根主控在纯服务端模式下为受限节点添加工作区时，autoGrant=true 自动补齐目录白名单
+    // 通过配对码注册一个测试节点并将其切至白名单模式，验证纯服务端根空间的节点管理与自动授权
+    let pair_resp: Value = client
+        .post(format!("{base}/api/nodes/pair-code"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "label": "admin-pc" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = pair_resp["code"].as_str().unwrap().to_string();
+    let decoded = nexus_executor::wire::decode_pair_code(&code).unwrap();
+    let paired: Value = client
+        .post(format!("{base}/node/pair"))
+        .json(&json!({
+            "secret": decoded.c,
+            "hostname": "admin-pc",
+            "os": "windows",
+            "arch": "x86_64",
+            "version": "2.0.0",
+            "shell": "powershell"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node_id = paired["nodeId"].as_str().unwrap().to_string();
+
+    let restrict_resp = client
+        .post(format!("{base}/api/nodes/{node_id}/update"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "restricted": true, "grants": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restrict_resp.status(), 200);
+
+    let created_target: Value = client
+        .post(format!("{base}/api/targets"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({
+            "id": "demo-app",
+            "label": "demo-app",
+            "nodeId": node_id,
+            "path": "D:/Github/demo-app",
+            "autoGrant": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_target["target"]["id"], json!("demo-app"));
+    assert_eq!(created_target["autoGranted"], json!(true));
+
+    let nodes_after: Value = client
+        .get(format!("{base}/api/nodes"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target_node = nodes_after["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == json!(node_id))
+        .unwrap();
+    let grants = target_node["grants"].as_array().unwrap();
+    assert!(
+        grants.iter().any(|g| g["path"] == json!("D:/Github/demo-app") && g["readonly"] == json!(false)),
+        "autoGrant 应自动向节点写入读写白名单: {grants:?}"
+    );
+
+    server.shutdown(false).await;
+    let _ = fs::remove_dir_all(&tmp);
+}

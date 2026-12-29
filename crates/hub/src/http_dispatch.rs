@@ -379,6 +379,155 @@ async fn handle_scoped_request(
     }
 
     // ========================================================================
+    // A1. 统一账号密码登录入口（POST /api/auth/login 与 /t/<slug>/api/auth/login）
+    //     使用 PBKDF2-HMAC-SHA256 恒定时间校验 + 防枚举虚拟耗时 + IP 防爆破锁，
+    //     按账号自动路由到管理员根空间或租户隔离空间并返回可吊销会话令牌。
+    // ========================================================================
+    if method == Method::POST && pathname == "/api/auth/login" {
+        let client_ip = state
+            .ingress
+            .extract_client_ip(Some(remote_addr), req.headers())
+            .unwrap_or_else(|| "unknown".to_string());
+        let now = now_ms();
+        if state.ingress.is_ip_locked(&client_ip, now) {
+            state
+                .logs
+                .warn("auth.login.brute_lock", &[("ip", json!(client_ip))]);
+            return json_simple(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "登录失败次数过多，请稍后再试" }),
+            );
+        }
+
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = to_bytes(body, 8 * 1024).await else {
+            return json_simple(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({ "error": "登录请求体过大" }),
+            );
+        };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+            return json_simple(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "登录请求格式无效" }),
+            );
+        };
+        let raw_user = map
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_pass = map
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if raw_user.is_empty() || raw_pass.is_empty() {
+            return json_simple(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "请输入账号和密码" }),
+            );
+        }
+
+        let cfg_snap = state.config.read().await.clone();
+        let (clean_origin, _) = resolve_scoped_base_urls(&state, &parts.headers, &cfg_snap).await;
+
+        let mut verified_pbkdf2 = false;
+        let login_result: Option<Value> = if let Some(ref slug) = state.tenant_slug {
+            if raw_user.eq_ignore_ascii_case(slug)
+                && let Some(ref hash) = cfg_snap.admin_password_hash
+            {
+                verified_pbkdf2 = true;
+                if crate::auth::verify_password(raw_pass, hash)
+                    && let Ok(Some(tok)) = cfg_snap.validated_remote_admin_token()
+                {
+                    let space_url = format!("{clean_origin}/t/{slug}");
+                    let mcp_url = format!("{space_url}/mcp");
+                    Some(json!({
+                        "ok": true,
+                        "role": "user",
+                        "username": slug,
+                        "tenantSlug": slug,
+                        "spaceUrl": space_url,
+                        "mcpUrl": mcp_url,
+                        "sessionToken": tok,
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let root_user = cfg_snap
+                .admin_username
+                .as_deref()
+                .unwrap_or("admin");
+            if raw_user.eq_ignore_ascii_case(root_user)
+                && let Some(ref hash) = cfg_snap.admin_password_hash
+            {
+                verified_pbkdf2 = true;
+                if crate::auth::verify_password(raw_pass, hash)
+                    && let Ok(Some(tok)) = cfg_snap.validated_remote_admin_token()
+                {
+                    let mcp_url = format!("{clean_origin}/mcp");
+                    Some(json!({
+                        "ok": true,
+                        "role": "admin",
+                        "username": root_user,
+                        "tenantSlug": Value::Null,
+                        "spaceUrl": clean_origin,
+                        "mcpUrl": mcp_url,
+                        "sessionToken": tok,
+                    }))
+                } else {
+                    None
+                }
+            } else if let Some(ref mgr) = state.tenants {
+                let tenant_res = mgr
+                    .authenticate_tenant_login(raw_user, raw_pass, &clean_origin)
+                    .await;
+                if tenant_res.is_some() {
+                    verified_pbkdf2 = true;
+                }
+                tenant_res
+            } else {
+                None
+            }
+        };
+
+        if let Some(payload) = login_result {
+            state.logs.info(
+                "auth.login.ok",
+                &[
+                    ("ip", json!(client_ip)),
+                    ("username", payload["username"].clone()),
+                    ("role", payload["role"].clone()),
+                ],
+            );
+            return json_simple(StatusCode::OK, &payload);
+        }
+
+        if !verified_pbkdf2 {
+            crate::auth::dummy_verify_password(raw_pass);
+        }
+        let locked = state.ingress.record_invalid_token(&client_ip, now);
+        state.logs.warn(
+            if locked { "auth.login.brute_lock" } else { "auth.login.deny" },
+            &[("ip", json!(client_ip))],
+        );
+        if locked {
+            return json_simple(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "登录失败次数过多，请稍后再试" }),
+            );
+        }
+        return json_simple(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "账号或密码错误" }),
+        );
+    }
+
+    // ========================================================================
     // A2. 远程桌面客户端管理 API（/api/* — 独立 remoteAdminToken 常量时间鉴权 + IP 防爆破锁，ADR-0020）
     // ========================================================================
     if pathname == "/api" || pathname.starts_with("/api/") {

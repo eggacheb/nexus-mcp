@@ -80,8 +80,8 @@ export const SettingsStage = React.memo(function SettingsStage({
 
   useEffect(() => {
     if (!showTenantsTab && activeTab === "tenants") {
-      setActiveTab("nodes");
-      onSyncSettingsTab("nodes");
+      setActiveTab("access");
+      onSyncSettingsTab("access");
     }
   }, [activeTab, showTenantsTab, onSyncSettingsTab]);
 
@@ -142,13 +142,16 @@ export const SettingsStage = React.memo(function SettingsStage({
 
         {(visitedSettingsTabs.access || activeTab === "access") && (
           <TabSlidePanel tabKey="access">
-            <AccessPage
-              active={activeTab === "access"}
-              status={status}
-              onRefresh={onRefreshStatus}
-              headMetaSlot={settingsMetaSlot}
-              headActionsSlot={settingsActionsSlot}
-            />
+            <div className="st-stage-body">
+              <DesktopModeSection status={status} onConnectionChanged={onRefreshStatus} />
+              <AccessPage
+                active={activeTab === "access"}
+                status={status}
+                onRefresh={onRefreshStatus}
+                headMetaSlot={settingsMetaSlot}
+                headActionsSlot={settingsActionsSlot}
+              />
+            </div>
           </TabSlidePanel>
         )}
 
@@ -166,17 +169,14 @@ export const SettingsStage = React.memo(function SettingsStage({
 
         {(visitedSettingsTabs.advanced || activeTab === "advanced") && (
           <TabSlidePanel tabKey="advanced">
-            <div className="st-stage-body">
-              <DesktopModeSection onConnectionChanged={onRefreshStatus} />
-              <AdvancedPage
-                active={activeTab === "advanced"}
-                status={status}
-                onRefresh={onRefreshStatus}
-                onOpenHistory={onOpenHistory}
-                headMetaSlot={settingsMetaSlot}
-                headActionsSlot={settingsActionsSlot}
-              />
-            </div>
+            <AdvancedPage
+              active={activeTab === "advanced"}
+              status={status}
+              onRefresh={onRefreshStatus}
+              onOpenHistory={onOpenHistory}
+              headMetaSlot={settingsMetaSlot}
+              headActionsSlot={settingsActionsSlot}
+            />
           </TabSlidePanel>
         )}
 

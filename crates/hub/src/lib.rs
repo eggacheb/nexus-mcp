@@ -4,6 +4,7 @@
 //! 客户端自托管分发与 UDP 局域网自动发现、内置公网隧道编排与内嵌单文件 WebUI 面板。
 
 pub mod approvals;
+pub mod auth;
 pub mod config;
 pub mod history_db;
 pub mod ingress;

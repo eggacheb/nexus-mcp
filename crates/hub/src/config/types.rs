@@ -294,6 +294,10 @@ pub struct AppConfig {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_admin_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_password_hash: Option<String>,
     pub shell: String,
     pub max_output_bytes: u64,
     pub default_timeout_ms: u64,

@@ -12,7 +12,8 @@ use tokio::sync::{RwLock, oneshot, watch};
 
 use crate::approvals::ApprovalBroker;
 use crate::config::{
-    VERSION, load_config_from_path, resolve_data_dir_from_config, resolve_log_dir,
+    VERSION, load_config_from_path, load_config_from_path_without_env,
+    resolve_data_dir_from_config, resolve_log_dir, save_config_to_path,
 };
 use crate::history_db::{HistoryDb, PruneReport};
 use crate::http_dispatch::{MainHttpState, handle_main_port_request};
@@ -455,6 +456,9 @@ impl HubServer {
         disable_local_override: bool,
         disable_node_dist_override: bool,
     ) -> Result<Self, String> {
+        let prev_file_hash = load_config_from_path_without_env(&options.config_path)
+            .ok()
+            .and_then(|c| c.admin_password_hash);
         let mut initial_cfg = load_config_from_path(&options.config_path)?;
         let disable_local =
             initial_cfg.effective_disable_local_executor() || disable_local_override;
@@ -466,6 +470,29 @@ impl HubServer {
             initial_cfg.effective_disable_node_dist() || disable_node_dist_override;
         if disable_node_dist {
             initial_cfg.disable_node_dist = Some(true);
+        }
+        // 统一账号密码模式：只要配置了管理员密码，若未指定用户名则默认 "admin"；
+        // 且自动签发/轮换底层会话密钥 remoteAdminToken，部署纯服务端无需再手动配额外管理密钥。
+        if initial_cfg.admin_password_hash.is_some() {
+            if initial_cfg.admin_username.is_none() {
+                initial_cfg.admin_username = Some("admin".to_string());
+            }
+            let password_changed_on_boot = prev_file_hash.is_some()
+                && prev_file_hash != initial_cfg.admin_password_hash;
+            let need_session_token = matches!(
+                initial_cfg.validated_remote_admin_token(),
+                Ok(None) | Err(_)
+            );
+            let explicit_env_token = std::env::var("NEXUS_REMOTE_ADMIN_TOKEN")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            if need_session_token || (password_changed_on_boot && !explicit_env_token) {
+                initial_cfg.remote_admin_token =
+                    Some(crate::oauth::random_token_b64url("nxr_"));
+                let _ = save_config_to_path(&options.config_path, &initial_cfg);
+            } else if prev_file_hash != initial_cfg.admin_password_hash {
+                let _ = save_config_to_path(&options.config_path, &initial_cfg);
+            }
         }
         let data_dir = resolve_data_dir_from_config(&options.config_path);
         let log_dir = resolve_log_dir(&options.config_path);
@@ -492,6 +519,11 @@ impl HubServer {
             && !rat.trim().is_empty()
         {
             logs.add_pinned_secret(rat.clone());
+        }
+        if let Ok(env_pw) = std::env::var("NEXUS_ADMIN_PASSWORD")
+            && !env_pw.is_empty()
+        {
+            logs.add_pinned_secret(env_pw);
         }
         logs.attach_history_db(Arc::clone(&history_db), &seed.recent_logs);
         if let Err(reason) = initial_cfg.validated_remote_admin_token() {

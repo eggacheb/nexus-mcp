@@ -224,14 +224,19 @@ export interface StatusPayload {
   nodeDistDisabled?: boolean;
   tenantSlug?: string | null;
   tenantsEnabled?: boolean;
+  accountUsername?: string | null;
+  accountRole?: "admin" | "user" | string;
+  passwordAuthEnabled?: boolean;
   oauthRecoveryWarning?: string | null;
 }
 
 export interface TenantSummaryItem {
   slug: string;
+  username?: string;
   label: string;
   note?: string | null;
   enabled: boolean;
+  hasPassword?: boolean;
   createdAt: number;
   updatedAt: number;
   mcpUrl: string;
@@ -255,6 +260,9 @@ export interface TenantsListResponse {
 }
 
 export interface TenantCredentialsBundle {
+  serverUrl?: string;
+  username?: string;
+  password?: string | null;
   mcpUrl: string;
   mcpToken?: string | null;
   remoteUrl: string;

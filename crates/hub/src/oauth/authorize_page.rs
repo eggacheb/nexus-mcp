@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::log_store::LogStore;
 
-use super::types_store::{AUTH_CODE_TTL_MS, OAuthClient, OAuthProvider, OAuthStore, PendingCode};
+use super::types_store::{
+    AUTH_CODE_TTL_MS, ConsentNonce, OAuthClient, OAuthProvider, OAuthStore, PendingCode,
+};
 use super::{
     header_str, now_ms, protected_resource_metadata_url, random_token_b64url, safe_equal,
     sha256_hex,
@@ -48,7 +50,7 @@ impl OAuthProvider {
             let html = render_page(
                 "OAuth 2.1 授权端点",
                 "is-cyan",
-                Some("由 MCP 客户端自动发起跳转进入，批准时输入当前空间的访问令牌"),
+                Some("由 MCP 客户端自动发起跳转进入，在配对窗口开放期间可直接确认授权"),
                 &format!(
                     "<div class=\"island\">\
 <div class=\"kv-row\"><span class=\"kv-k\">授权端点</span><span class=\"kv-v mono\">{}</span></div>\
@@ -75,7 +77,11 @@ impl OAuthProvider {
         };
         match validate_authorize_params(&state.store, &params) {
             Ok(client) => {
-                oauth_html_response(StatusCode::OK, render_consent(&params, &client, base, None))
+                let nonce = issue_consent_nonce_locked(&mut state, &params, &client, now);
+                oauth_html_response(
+                    StatusCode::OK,
+                    render_consent(&params, &client, base, Some(&nonce), None),
+                )
             }
             Err(msg) => {
                 if let Some(cid) = params.get("client_id") {
@@ -166,67 +172,112 @@ impl OAuthProvider {
             return redirect_302(redirect.as_str());
         }
 
-        // 密码试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
-        state
-            .approval_failures
-            .retain(|_, (_, win_start)| now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS);
-        if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
-            return oauth_html_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试")),
-            );
-        }
-        if let Some((count, win_start)) = state.approval_failures.get(client_ip)
-            && now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS
-            && *count >= APPROVAL_FAILURE_LIMIT
-        {
-            self.record_client_error_locked(
-                &mut state,
-                &client.client_id,
-                "本地令牌连续错误（已触发限流）",
-                now,
-            );
-            logs.warn(
-                "oauth.authorize.reject",
-                &[
-                    ("client_id", json!(client.client_id)),
-                    ("reason", json!("rate_limited")),
-                ],
-            );
-            return oauth_html_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试")),
-            );
-        }
+        // 1) 优先校验一次性 CSRF 确认票据（配对窗口开放期间点击「批准授权」即可完成 OAuth 2.1 授权，无需重复登录）
+        // 2) 向后兼容旧版脚本/单测直接 POST approval_token == approval_secret
+        state.consent_nonces.retain(|_, v| v.exp > now);
+        let req_redirect = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+        let req_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+        let nonce_ok = params
+            .get("consent_nonce")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .is_some_and(|raw_nonce| {
+                let h = sha256_hex(raw_nonce);
+                match state.consent_nonces.remove(&h) {
+                    Some(entry) => {
+                        entry.exp > now
+                            && entry.client_id == client.client_id
+                            && entry.redirect_uri == req_redirect
+                            && entry.code_challenge == req_challenge
+                    }
+                    None => false,
+                }
+            });
 
-        let typed = params.get("approval_token").map(|s| s.trim()).unwrap_or("");
-        if typed.is_empty() || !safe_equal(typed, approval_secret) {
-            let entry = state
+        if !nonce_ok {
+            // 密码试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
+            state
                 .approval_failures
-                .entry(client_ip.to_string())
-                .or_insert((0, now));
-            if now.saturating_sub(entry.1) >= APPROVAL_FAILURE_WINDOW_MS {
-                *entry = (1, now);
-            } else {
-                entry.0 += 1;
+                .retain(|_, (_, win_start)| now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS);
+            if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
+                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
+                return oauth_html_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    render_consent(
+                        &params,
+                        &client,
+                        base,
+                        Some(&fresh),
+                        Some("尝试次数过多，请一分钟后再试"),
+                    ),
+                );
             }
-            self.record_client_error_locked(
-                &mut state,
-                &client.client_id,
-                "本地令牌校验未通过",
-                now,
-            );
-            logs.warn(
-                "oauth.authorize.reject",
-                &[
-                    ("client_id", json!(client.client_id)),
-                    ("reason", json!("invalid_token")),
-                ],
-            );
-            return oauth_html_response(
-                StatusCode::UNAUTHORIZED,
-                render_consent(&params, &client, base, Some("访问令牌不正确，请核对后重试")),
-            );
+            if let Some((count, win_start)) = state.approval_failures.get(client_ip)
+                && now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS
+                && *count >= APPROVAL_FAILURE_LIMIT
+            {
+                self.record_client_error_locked(
+                    &mut state,
+                    &client.client_id,
+                    "授权确认连续失败（已触发限流）",
+                    now,
+                );
+                logs.warn(
+                    "oauth.authorize.reject",
+                    &[
+                        ("client_id", json!(client.client_id)),
+                        ("reason", json!("rate_limited")),
+                    ],
+                );
+                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
+                return oauth_html_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    render_consent(
+                        &params,
+                        &client,
+                        base,
+                        Some(&fresh),
+                        Some("尝试次数过多，请一分钟后再试"),
+                    ),
+                );
+            }
+
+            let typed = params.get("approval_token").map(|s| s.trim()).unwrap_or("");
+            if typed.is_empty() || !safe_equal(typed, approval_secret) {
+                let entry = state
+                    .approval_failures
+                    .entry(client_ip.to_string())
+                    .or_insert((0, now));
+                if now.saturating_sub(entry.1) >= APPROVAL_FAILURE_WINDOW_MS {
+                    *entry = (1, now);
+                } else {
+                    entry.0 += 1;
+                }
+                self.record_client_error_locked(
+                    &mut state,
+                    &client.client_id,
+                    "授权确认票据已过期或校验未通过",
+                    now,
+                );
+                logs.warn(
+                    "oauth.authorize.reject",
+                    &[
+                        ("client_id", json!(client.client_id)),
+                        ("reason", json!("invalid_consent_or_token")),
+                    ],
+                );
+                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
+                return oauth_html_response(
+                    StatusCode::UNAUTHORIZED,
+                    render_consent(
+                        &params,
+                        &client,
+                        base,
+                        Some(&fresh),
+                        Some("授权确认已过期，请再次点击「批准授权」"),
+                    ),
+                );
+            }
         }
 
         let code = random_token_b64url("nexus_code_");
@@ -320,10 +371,42 @@ fn extract_space_label(base: &str) -> String {
     "主控空间".to_string()
 }
 
+fn issue_consent_nonce_locked(
+    state: &mut super::types_store::OAuthInner,
+    params: &HashMap<String, String>,
+    client: &OAuthClient,
+    now: u64,
+) -> String {
+    state.consent_nonces.retain(|_, v| v.exp > now);
+    if state.consent_nonces.len() >= 512 {
+        // 清理最早过期项，防止恶意高频 GET 撑爆内存
+        if let Some(oldest_key) = state
+            .consent_nonces
+            .iter()
+            .min_by_key(|(_, v)| v.exp)
+            .map(|(k, _)| k.clone())
+        {
+            state.consent_nonces.remove(&oldest_key);
+        }
+    }
+    let raw = random_token_b64url("nxc_");
+    state.consent_nonces.insert(
+        sha256_hex(&raw),
+        ConsentNonce {
+            client_id: client.client_id.clone(),
+            redirect_uri: params.get("redirect_uri").cloned().unwrap_or_default(),
+            code_challenge: params.get("code_challenge").cloned().unwrap_or_default(),
+            exp: now + AUTH_CODE_TTL_MS,
+        },
+    );
+    raw
+}
+
 fn render_consent(
     params: &HashMap<String, String>,
     client: &OAuthClient,
     base: &str,
+    consent_nonce: Option<&str>,
     error: Option<&str>,
 ) -> String {
     let keys = [
@@ -336,7 +419,7 @@ fn render_consent(
         "scope",
         "resource",
     ];
-    let hidden: String = keys
+    let mut hidden: String = keys
         .iter()
         .filter_map(|&k| {
             params.get(k).map(|v| {
@@ -348,6 +431,12 @@ fn render_consent(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if let Some(nonce) = consent_nonce {
+        hidden.push_str(&format!(
+            "\n<input type=\"hidden\" name=\"consent_nonce\" value=\"{}\">",
+            escape_html(nonce)
+        ));
+    }
 
     let (redirect_host, redirect_path) = params
         .get("redirect_uri")
@@ -370,7 +459,7 @@ fn render_consent(
     render_page(
         "授权连接工作台",
         "is-cyan",
-        Some("受沙箱边界与命令闸门保护，可随时在控制台撤销授权"),
+        Some("配对窗口已开放，点击确认即可完成 OAuth 2.1 连接，可随时在客户端撤销"),
         &format!(
             "<div class=\"island\">\
 <div class=\"meta-grid\">\
@@ -385,14 +474,10 @@ fn render_consent(
 {err_html}\
 <form method=\"POST\" action=\"{}\" autocomplete=\"off\" class=\"form\">\
 {hidden}\
-<div class=\"field\">\
-<label class=\"field-label\" for=\"t\">访问令牌</label>\
-<input id=\"t\" class=\"input\" type=\"password\" name=\"approval_token\" placeholder=\"粘贴当前空间的 MCP token\" autofocus>\
-</div>\
 <div class=\"foot\">\
 <span class=\"stamp\">PKCE S256</span>\
 <div class=\"actions\">\
-<button type=\"submit\" name=\"action\" value=\"approve\" class=\"btn btn--allow\">批准授权</button>\
+<button type=\"submit\" name=\"action\" value=\"approve\" class=\"btn btn--allow\" autofocus>批准授权</button>\
 <button type=\"submit\" name=\"action\" value=\"deny\" class=\"btn btn--deny\">拒绝</button>\
 </div>\
 </div>\

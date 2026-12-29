@@ -48,27 +48,51 @@ interface BundleModalState {
 const GITHUB_RELEASES_URL =
   "https:" + "//github.com/eggacheb/nexus-mcp/releases/latest";
 
+const READABLE_PW_ALPHABET =
+  "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+
+function generateReadablePassword(len = 16): string {
+  const buf = new Uint8Array(len);
+  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < len; i += 1) {
+      buf[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < len; i += 1) {
+    out += READABLE_PW_ALPHABET[buf[i] % READABLE_PW_ALPHABET.length];
+  }
+  return out;
+}
+
 function buildOnboardingSummaryText(
   state: BundleModalState,
-  nodeDistDisabled: boolean
+  nodeDistDisabled: boolean,
+  fallbackServerUrl: string
 ): string {
   const lines: string[] = [];
-  lines.push(`【Nexus MCP 专属空间 · ${state.tenantLabel || state.tenantSlug}】`);
+  lines.push(`【Nexus MCP · ${state.tenantLabel || state.tenantSlug}】`);
   if (state.credentials) {
+    const serverUrl =
+      state.credentials.serverUrl ||
+      state.credentials.remoteUrl.replace(/\/t\/[^/]+$/, "") ||
+      fallbackServerUrl;
+    const username = state.credentials.username || state.tenantSlug;
     lines.push("");
-    lines.push(`1) 下载官方客户端（GitHub Releases）：${GITHUB_RELEASES_URL}`);
-    lines.push("");
-    lines.push("2) 打开桌面客户端 → 远程纯客户端（开启「本机作为工作节点接入」将自动完成配对）：");
-    lines.push(`   空间地址：${state.credentials.remoteUrl}`);
-    if (state.credentials.remoteAdminToken) {
-      lines.push(`   接入令牌：${state.credentials.remoteAdminToken}`);
+    lines.push(`1. 下载官方客户端：${GITHUB_RELEASES_URL}`);
+    lines.push(`2. 服务器地址：${serverUrl}`);
+    lines.push(`3. 账号：${username}`);
+    if (state.credentials.password) {
+      lines.push(`4. 密码：${state.credentials.password}`);
+    } else if (state.credentials.remoteAdminToken) {
+      lines.push(`4. 访问令牌：${state.credentials.remoteAdminToken}`);
     }
     lines.push("");
-    lines.push("3) Gemini 自定义 MCP（连上桌面端后也可在「接入」页随时查看令牌并一键开放配对）：");
-    lines.push(`   MCP 地址：${state.credentials.mcpUrl}`);
-    if (state.credentials.mcpToken) {
-      lines.push(`   MCP 令牌（浏览器授权页填写）：${state.credentials.mcpToken}`);
-    }
+    lines.push(
+      "打开客户端 → 设置 → 连接与接入 → 云端服务，使用以上信息登录即可自动接入本机并查看 Gemini MCP 地址"
+    );
   }
   if (state.pairCode) {
     lines.push("");
@@ -120,14 +144,15 @@ export function TenantsPage({
   const [loading, setLoading] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
 
-  // 新建租户弹窗状态
+  // 新建账号弹窗状态
   const [createOpen, setCreateOpen] = useState(false);
   const [createSlug, setCreateSlug] = useState("");
+  const [createPassword, setCreatePassword] = useState("");
   const [createLabel, setCreateLabel] = useState("");
   const [createNote, setCreateNote] = useState("");
   const [createIngress, setCreateIngress] = useState<"google" | "any">("google");
   const [createPairingMinutes, setCreatePairingMinutes] = useState(15);
-  const [createIssuePairCode, setCreateIssuePairCode] = useState(true);
+  const [createIssuePairCode, setCreateIssuePairCode] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // 一次性凭据 / 配对码展示弹窗
@@ -140,12 +165,11 @@ export function TenantsPage({
     pairCode: null,
   });
 
-  // 轮换密钥确认弹窗
-  const [rotateTarget, setRotateTarget] = useState<TenantSummaryItem | null>(null);
-  const [rotateMcp, setRotateMcp] = useState(true);
-  const [rotateRemote, setRotateRemote] = useState(true);
-  const [rotateRevokeOAuth, setRotateRevokeOAuth] = useState(false);
-  const [rotating, setRotating] = useState(false);
+  // 重置密码弹窗
+  const [resetTarget, setResetTarget] = useState<TenantSummaryItem | null>(null);
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetRevokeOAuth, setResetRevokeOAuth] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   // 删除确认弹窗
   const [deleteTarget, setDeleteTarget] = useState<TenantSummaryItem | null>(null);
@@ -183,24 +207,30 @@ export function TenantsPage({
 
   const handleOpenCreate = () => {
     setCreateSlug("");
+    setCreatePassword("");
     setCreateLabel("");
     setCreateNote("");
     setCreateIngress(status?.security?.ingressMode === "any" ? "any" : "google");
     setCreatePairingMinutes(15);
-    setCreateIssuePairCode(!nodeDistDisabled);
+    setCreateIssuePairCode(false);
     setCreateOpen(true);
   };
 
   const handleCreate = async () => {
     const cleanSlug = createSlug.trim().toLowerCase();
     if (!cleanSlug) {
-      toast("请填写租户路径标识（例如 alice）", "error");
+      toast("请填写账号标识（例如 alice）", "error");
+      return;
+    }
+    if (createPassword.trim() && createPassword.trim().length < 8) {
+      toast("密码长度至少需要 8 位", "error");
       return;
     }
     setCreating(true);
     try {
       const res = await apiPost<TenantCreateResponse>("/api/tenants", {
         slug: cleanSlug,
+        password: createPassword.trim() || undefined,
         label: createLabel.trim() || undefined,
         note: createNote.trim() || undefined,
         ingressMode: createIngress,
@@ -208,10 +238,10 @@ export function TenantsPage({
         issuePairCode: createIssuePairCode,
       });
       setCreateOpen(false);
-      toast(`已创建同伴空间「${res.tenant.label}」`, "success");
+      toast(`已创建账号「${res.tenant.label}」`, "success");
       setBundleModal({
         open: true,
-        title: `同伴接入凭据 · ${res.tenant.label}`,
+        title: `账号凭据 · ${res.tenant.label}`,
         tenantSlug: res.tenant.slug,
         tenantLabel: res.tenant.label,
         credentials: res.credentials,
@@ -220,7 +250,7 @@ export function TenantsPage({
       await loadTenants(true);
       onRefresh();
     } catch (err) {
-      toast((err as Error).message || "创建同伴空间失败", "error");
+      toast((err as Error).message || "创建账号失败", "error");
     } finally {
       setCreating(false);
     }
@@ -232,8 +262,8 @@ export function TenantsPage({
       await apiPost(`/api/tenants/${encodeURIComponent(t.slug)}`, { enabled: nextEnabled });
       toast(
         nextEnabled
-          ? `已启用空间「${t.label}」`
-          : `已停用空间「${t.label}」（其节点已断开，入口返回隐身 404）`,
+          ? `已启用账号「${t.label}」`
+          : `已停用账号「${t.label}」（节点已断开且入口返回隐身 404）`,
         "success"
       );
       await loadTenants(true);
@@ -289,39 +319,39 @@ export function TenantsPage({
     }
   };
 
-  const handleConfirmRotate = async () => {
-    if (!rotateTarget) return;
-    if (!rotateMcp && !rotateRemote) {
-      toast("请至少勾选一项要轮换的令牌", "error");
+  const handleConfirmResetPassword = async () => {
+    if (!resetTarget) return;
+    if (resetPassword.trim() && resetPassword.trim().length < 8) {
+      toast("新密码长度至少需要 8 位", "error");
       return;
     }
-    setRotating(true);
+    setResetting(true);
     try {
       const res = await apiPost<TenantCreateResponse>(
-        `/api/tenants/${encodeURIComponent(rotateTarget.slug)}/rotate-tokens`,
+        `/api/tenants/${encodeURIComponent(resetTarget.slug)}/reset-password`,
         {
-          rotateMcp,
-          rotateRemote,
-          revokeOAuth: rotateRevokeOAuth,
+          password: resetPassword.trim() || undefined,
+          revokeOAuth: resetRevokeOAuth,
         }
       );
-      const label = rotateTarget.label;
-      const slug = rotateTarget.slug;
-      setRotateTarget(null);
+      const label = resetTarget.label;
+      const slug = resetTarget.slug;
+      setResetTarget(null);
+      setResetPassword("");
       setBundleModal({
         open: true,
-        title: `新密钥已生效 · ${label}`,
+        title: `新密码已生效 · ${label}`,
         tenantSlug: slug,
         tenantLabel: label,
         credentials: res.credentials,
         pairCode: null,
       });
-      toast(`已轮换「${label}」的访问凭据`, "success");
+      toast(`已重置「${label}」的登录密码，旧设备会话已自动失效`, "success");
       await loadTenants(true);
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
-      setRotating(false);
+      setResetting(false);
     }
   };
 
@@ -332,7 +362,7 @@ export function TenantsPage({
     setBusySlug(target.slug);
     try {
       await apiDelete(`/api/tenants/${encodeURIComponent(target.slug)}`);
-      toast(`已删除空间「${target.label}」及其隔离数据`, "success");
+      toast(`已删除账号「${target.label}」及其隔离数据`, "success");
       await loadTenants(true);
       onRefresh();
     } catch (err) {
@@ -344,7 +374,7 @@ export function TenantsPage({
 
   const enabledCount = snapshot.tenants.filter((t) => t.enabled).length;
   const totalOnlineNodes = snapshot.tenants.reduce((sum, t) => sum + (t.onlineNodeCount || 0), 0);
-  const previewBase = (snapshot.hubBaseUrl || status?.publicUrl || "https://your-domain.example").replace(/\/+$/, "");
+  const previewBase = (snapshot.hubBaseUrl || status?.publicUrl || "https://nexus.example.com").replace(/\/+$/, "");
   const previewSlug = createSlug.trim().toLowerCase() || "alice";
 
   const headMetaContent =
@@ -371,12 +401,18 @@ export function TenantsPage({
       </Button>
       <Button variant="primary" onClick={handleOpenCreate}>
         <IconPlus size={16} />
-        新建空间
+        新建账号
       </Button>
     </>
   );
 
   const useExternalHead = headMetaSlot !== undefined || headActionsSlot !== undefined;
+
+  const modalServerUrl =
+    bundleModal.credentials?.serverUrl ||
+    bundleModal.credentials?.remoteUrl.replace(/\/t\/[^/]+$/, "") ||
+    previewBase;
+  const modalUsername = bundleModal.credentials?.username || bundleModal.tenantSlug;
 
   return (
     <div
@@ -405,7 +441,7 @@ export function TenantsPage({
           <table className="st-table">
             <thead>
               <tr>
-                <th>空间</th>
+                <th>账号</th>
                 <th>启用</th>
                 <th>节点</th>
                 <th>配对</th>
@@ -416,12 +452,14 @@ export function TenantsPage({
             <tbody>
               {snapshot.tenants.map((t) => {
                 const isBusy = busySlug === t.slug;
+                const displayUser = t.username || t.slug;
                 return (
                   <tr key={t.slug} className={t.enabled ? "" : "is-muted"}>
                     <td>
                       <div className="nx-col" style={{ gap: 2 }}>
                         <div className="nx-row" style={{ gap: 6 }}>
                           <span className="nx-strong">{t.label}</span>
+                          {t.label !== displayUser && <CodeTag>{displayUser}</CodeTag>}
                           {t.ingressMode === "any" && <Badge tone="neutral">开放</Badge>}
                         </div>
                         {t.note && <span className="nx-muted" style={{ fontSize: 12 }}>{t.note}</span>}
@@ -431,7 +469,7 @@ export function TenantsPage({
                       <Switch
                         checked={t.enabled}
                         busy={isBusy}
-                        label={`切换空间 ${t.label} 启停状态`}
+                        label={`切换账号 ${t.label} 启停状态`}
                         onChange={(next) => void handleToggleEnabled(t, next)}
                       />
                     </td>
@@ -463,35 +501,36 @@ export function TenantsPage({
                     </td>
                     <td className="is-right">
                       <div className="st-table-actions">
-                        <Button
-                          size="xs"
-                          variant="tonal"
-                          disabled={!t.enabled || isBusy}
-                          onClick={() => void handleIssuePairCode(t)}
-                        >
-                          配对码
-                        </Button>
+                        {!nodeDistDisabled && (
+                          <Button
+                            size="xs"
+                            variant="tonal"
+                            disabled={!t.enabled || isBusy}
+                            onClick={() => void handleIssuePairCode(t)}
+                          >
+                            配对码
+                          </Button>
+                        )}
                         <Button
                           size="xs"
                           variant="ghost"
                           disabled={isBusy}
-                          title="轮换密钥"
+                          title="重置登录密码"
                           onClick={() => {
-                            setRotateMcp(true);
-                            setRotateRemote(true);
-                            setRotateRevokeOAuth(false);
-                            setRotateTarget(t);
+                            setResetPassword("");
+                            setResetRevokeOAuth(false);
+                            setResetTarget(t);
                           }}
                         >
                           <IconKey size={13} />
-                          轮换
+                          改密
                         </Button>
                         <Button
                           size="xs"
                           variant="ghost"
                           className="nx-btn--hover-danger"
                           disabled={isBusy}
-                          title="删除空间"
+                          title="删除账号"
                           onClick={() => setDeleteTarget(t)}
                         >
                           <IconTrash size={14} />
@@ -507,15 +546,15 @@ export function TenantsPage({
 
         {snapshot.tenants.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>暂无隔离空间</span>
+            <span>暂无同伴账号</span>
           </div>
         )}
       </TableCard>
 
-      {/* 1. 新建隔离空间弹窗 */}
+      {/* 1. 新建账号弹窗 */}
       <Modal
         open={createOpen}
-        title="新建空间"
+        title="新建账号"
         width={460}
         onClose={() => !creating && setCreateOpen(false)}
         footer={
@@ -539,7 +578,7 @@ export function TenantsPage({
           <div className="nx-field">
             <div className="nx-row-between">
               <label className="nx-field-label" htmlFor="tenant-slug-input">
-                路径标识
+                账号
               </label>
               <CodeTag title={`${previewBase}/t/${previewSlug}/mcp`}>
                 {`/t/${previewSlug}/mcp`}
@@ -556,10 +595,35 @@ export function TenantsPage({
             />
           </div>
 
+          <div className="nx-field">
+            <div className="nx-row-between">
+              <label className="nx-field-label" htmlFor="tenant-pw-input">
+                初始密码
+              </label>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={creating}
+                onClick={() => setCreatePassword(generateReadablePassword())}
+              >
+                随机生成
+              </Button>
+            </div>
+            <TextInput
+              id="tenant-pw-input"
+              size="sm"
+              mono
+              value={createPassword}
+              onChange={setCreatePassword}
+              placeholder="留空则自动生成 16 位随机密码"
+            />
+          </div>
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div className="nx-field">
               <label className="nx-field-label" htmlFor="tenant-label-input">
-                名称
+                显示名
               </label>
               <TextInput
                 id="tenant-label-input"
@@ -603,7 +667,7 @@ export function TenantsPage({
                   <span>OAuth 配对窗口</span>
                   <InfoTip
                     label="OAuth 配对窗口"
-                    summary="创建后自动开放 OAuth 配对的时长，设为 0 表示创建后保持锁定，稍后再手动临时开放"
+                    summary="创建后自动开放 OAuth 配对的时长，设为 0 表示保持锁定，稍后再手动开放"
                   />
                 </>
               }
@@ -618,37 +682,35 @@ export function TenantsPage({
               />
             </SettingRow>
 
-            <SettingRow
-              title={
-                <>
-                  <span>签发无头节点配对码</span>
-                  <InfoTip
-                    label="签发无头节点配对码"
-                    summary={
-                      nodeDistDisabled
-                        ? "使用桌面客户端连接时会自动配对本机节点，仅纯命令行部署无头节点时才需签发 10 分钟一次性配对码"
-                        : "创建空间时同步生成 10 分钟有效的一次性节点配对命令，同伴可直接在自己电脑接入该空间"
-                    }
-                  />
-                </>
-              }
-            >
-              <Switch
-                checked={createIssuePairCode}
-                onChange={setCreateIssuePairCode}
-                label="签发无头节点配对码"
-              />
-            </SettingRow>
+            {!nodeDistDisabled && (
+              <SettingRow
+                title={
+                  <>
+                    <span>签发节点配对码</span>
+                    <InfoTip
+                      label="签发节点配对码"
+                      summary="同步生成 10 分钟有效的一次性节点配对命令，供命令行无头节点接入"
+                    />
+                  </>
+                }
+              >
+                <Switch
+                  checked={createIssuePairCode}
+                  onChange={setCreateIssuePairCode}
+                  label="签发节点配对码"
+                />
+              </SettingRow>
+            )}
           </div>
           <button type="submit" hidden aria-hidden="true" />
         </form>
       </Modal>
 
-      {/* 2. 一次性凭据 / 节点配对码展示弹窗 */}
+      {/* 2. 一次性账号凭据 / 节点配对码展示弹窗 */}
       <Modal
         open={bundleModal.open}
         title={bundleModal.title}
-        width={560}
+        width={520}
         onClose={() =>
           setBundleModal((prev) => ({
             ...prev,
@@ -660,7 +722,7 @@ export function TenantsPage({
         footer={
           <>
             <CopyButton
-              text={buildOnboardingSummaryText(bundleModal, nodeDistDisabled)}
+              text={buildOnboardingSummaryText(bundleModal, nodeDistDisabled, previewBase)}
               label="复制全部"
               copiedLabel="已复制"
               variant="tonal"
@@ -685,16 +747,14 @@ export function TenantsPage({
         <div className="nx-col" style={{ gap: 14 }}>
           {bundleModal.credentials && (
             <span className="nx-muted" style={{ fontSize: 12 }}>
-              密钥仅本次明文展示，同伴连上桌面端后可在自己「接入」页随时查看 MCP 令牌与开关配对窗口
+              密码仅本次明文展示，同伴登录桌面端后可在设置中自行修改密码并查看 Gemini MCP 地址
             </span>
           )}
 
           {bundleModal.credentials && (
-            <div className="nx-col" style={{ gap: 8 }}>
+            <div className="nx-col" style={{ gap: 10 }}>
               <div className="nx-row-between">
-                <span className="nx-strong" style={{ fontSize: 13 }}>
-                  1. 官方客户端下载
-                </span>
+                <span className="nx-muted" style={{ fontSize: 12 }}>官方客户端</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CopyButton text={GITHUB_RELEASES_URL} size="xs" variant="ghost" label="复制" />
                   <Button
@@ -711,19 +771,33 @@ export function TenantsPage({
                 </div>
               </div>
 
-              <div className="nx-strong" style={{ fontSize: 13, marginTop: 6 }}>
-                2. 桌面客户端远程连接（开启「本机作为工作节点接入」即自动配对）
-              </div>
               <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>空间地址</span>
+                <span className="nx-muted" style={{ fontSize: 12 }}>服务器地址</span>
                 <div className="nx-row" style={{ gap: 6 }}>
-                  <CodeTag>{bundleModal.credentials.remoteUrl}</CodeTag>
-                  <CopyButton text={bundleModal.credentials.remoteUrl} size="xs" variant="ghost" />
+                  <CodeTag>{modalServerUrl}</CodeTag>
+                  <CopyButton text={modalServerUrl} size="xs" variant="ghost" />
                 </div>
               </div>
-              {bundleModal.credentials.remoteAdminToken && (
+
+              <div className="nx-row-between">
+                <span className="nx-muted" style={{ fontSize: 12 }}>账号</span>
+                <div className="nx-row" style={{ gap: 6 }}>
+                  <CodeTag>{modalUsername}</CodeTag>
+                  <CopyButton text={modalUsername} size="xs" variant="ghost" />
+                </div>
+              </div>
+
+              {bundleModal.credentials.password ? (
                 <div className="nx-row-between">
-                  <span className="nx-muted" style={{ fontSize: 12 }}>接入令牌</span>
+                  <span className="nx-muted" style={{ fontSize: 12 }}>密码</span>
+                  <div className="nx-row" style={{ gap: 6 }}>
+                    <CodeTag>{bundleModal.credentials.password}</CodeTag>
+                    <CopyButton text={bundleModal.credentials.password} size="xs" variant="ghost" />
+                  </div>
+                </div>
+              ) : bundleModal.credentials.remoteAdminToken ? (
+                <div className="nx-row-between">
+                  <span className="nx-muted" style={{ fontSize: 12 }}>访问令牌</span>
                   <div className="nx-row" style={{ gap: 6 }}>
                     <CodeTag>{bundleModal.credentials.remoteAdminToken}</CodeTag>
                     <CopyButton
@@ -733,27 +807,15 @@ export function TenantsPage({
                     />
                   </div>
                 </div>
-              )}
+              ) : null}
 
-              <div className="nx-strong" style={{ fontSize: 13, marginTop: 6 }}>
-                3. Gemini 自定义 MCP
-              </div>
               <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>MCP 地址</span>
+                <span className="nx-muted" style={{ fontSize: 12 }}>Gemini MCP</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CodeTag>{bundleModal.credentials.mcpUrl}</CodeTag>
                   <CopyButton text={bundleModal.credentials.mcpUrl} size="xs" variant="ghost" />
                 </div>
               </div>
-              {bundleModal.credentials.mcpToken && (
-                <div className="nx-row-between">
-                  <span className="nx-muted" style={{ fontSize: 12 }}>MCP 令牌</span>
-                  <div className="nx-row" style={{ gap: 6 }}>
-                    <CodeTag>{bundleModal.credentials.mcpToken}</CodeTag>
-                    <CopyButton text={bundleModal.credentials.mcpToken} size="xs" variant="ghost" />
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
@@ -832,53 +894,92 @@ export function TenantsPage({
         </div>
       </Modal>
 
-      {/* 3. 轮换密钥弹窗 */}
+      {/* 3. 重置密码弹窗 */}
       <Modal
-        open={Boolean(rotateTarget)}
-        title={rotateTarget ? `轮换密钥 · ${rotateTarget.label}` : "轮换密钥"}
-        width={400}
-        onClose={() => !rotating && setRotateTarget(null)}
+        open={Boolean(resetTarget)}
+        title={resetTarget ? `重置密码 · ${resetTarget.label}` : "重置密码"}
+        width={420}
+        onClose={() => !resetting && setResetTarget(null)}
         footer={
           <>
-            <Button size="sm" disabled={rotating} onClick={() => setRotateTarget(null)}>
+            <Button size="sm" disabled={resetting} onClick={() => setResetTarget(null)}>
               取消
             </Button>
             <Button
               size="sm"
               variant="primary"
-              disabled={rotating || (!rotateMcp && !rotateRemote)}
-              onClick={() => void handleConfirmRotate()}
+              disabled={resetting}
+              onClick={() => void handleConfirmResetPassword()}
             >
-              {rotating ? "轮换中…" : "确认轮换"}
+              {resetting ? "重置中…" : "确认重置"}
             </Button>
           </>
         }
       >
-        <div className="st-setting-list">
-          <SettingRow title="MCP 令牌">
-            <Switch checked={rotateMcp} onChange={setRotateMcp} label="轮换 MCP 令牌" />
-          </SettingRow>
-          <SettingRow title="远程管理令牌">
-            <Switch checked={rotateRemote} onChange={setRotateRemote} label="轮换远程管理令牌" />
-          </SettingRow>
-          <SettingRow title="吊销已授权 OAuth">
-            <Switch
-              checked={rotateRevokeOAuth}
-              onChange={setRotateRevokeOAuth}
-              label="吊销已授权 OAuth"
+        <form
+          className="nx-stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!resetting) void handleConfirmResetPassword();
+          }}
+        >
+          <div className="nx-field">
+            <div className="nx-row-between">
+              <label className="nx-field-label" htmlFor="tenant-reset-pw-input">
+                新密码
+              </label>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={resetting}
+                onClick={() => setResetPassword(generateReadablePassword())}
+              >
+                随机生成
+              </Button>
+            </div>
+            <TextInput
+              id="tenant-reset-pw-input"
+              autoFocus
+              size="sm"
+              mono
+              value={resetPassword}
+              onChange={setResetPassword}
+              placeholder="留空则自动生成 16 位随机密码"
             />
-          </SettingRow>
-        </div>
+          </div>
+
+          <div className="st-setting-list st-dlg-divider-list">
+            <SettingRow
+              title={
+                <>
+                  <span>吊销已授权 OAuth</span>
+                  <InfoTip
+                    label="吊销已授权 OAuth"
+                    summary="同时使该账号已绑定的 Gemini OAuth 令牌失效，需要重新配对授权"
+                  />
+                </>
+              }
+            >
+              <Switch
+                checked={resetRevokeOAuth}
+                onChange={setResetRevokeOAuth}
+                label="吊销已授权 OAuth"
+              />
+            </SettingRow>
+          </div>
+          <button type="submit" hidden aria-hidden="true" />
+        </form>
       </Modal>
 
-      {/* 4. 删除租户确认弹窗 */}
+      {/* 4. 删除账号确认弹窗 */}
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         danger
-        title="删除同伴空间"
+        title="删除同伴账号"
         message={
           deleteTarget
-            ? `确定彻底删除同伴空间「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其所有节点将立即断开，独立配置、OAuth 授权与会话历史目录将被永久清除且不可恢复。`
+            ? `确定彻底删除账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其所有节点将立即断开，独立配置、OAuth 授权与会话历史目录将被永久清除且不可恢复`
             : ""
         }
         confirmLabel="彻底删除"

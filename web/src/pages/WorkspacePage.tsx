@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo, useState } from "react";
 import type { TargetItem } from "../lib/api";
+import { useDesktopConnectionInfo } from "../lib/tauriDesktop";
 import { useToast } from "../components/ui";
 import { CommandApprovalModal } from "../features/approvals/CommandApprovalModal";
 import { useApprovalAttention } from "../features/approvals/useApprovalAttention";
@@ -40,6 +41,7 @@ export function WorkspacePage({
   onCycleTheme,
 }: WorkspacePageProps) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const {
     initialRoute, mainView, setMainView, historyTab, historyTabRef,
     historyNavEpoch, setHistoryTab, syncHistoryTabSilent,
@@ -70,6 +72,7 @@ export function WorkspacePage({
   const actions = useWorkspaceActions({
     isRemoteMode: !status || Boolean(status.remoteAdminMode),
     localExecutorDisabled: Boolean(status?.localExecutorDisabled),
+    managedLocalNodeId: desktopConn?.managedLocalNodeId ?? null,
     remoteNodes,
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate: bumpHistoryRefresh, toast,

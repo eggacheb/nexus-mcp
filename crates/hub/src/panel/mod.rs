@@ -271,10 +271,11 @@ impl PanelDeps {
         self.tenant_slug.is_some()
     }
 
-    /// 纯中继隔离租户空间（无宿主机本机执行器、无本机面板）：
-    /// 租户经独立 `remoteAdminToken` 连接自己桌面端后，可查看本空间 MCP 令牌并管理自己电脑节点的策略与白名单。
-    pub(super) fn is_pure_relay_tenant(&self) -> bool {
-        self.is_tenant() && !self.router.is_local_enabled()
+    /// 纯中继无头空间（无宿主机本机执行器，包含单人根空间与多租户隔离空间）：
+    /// 客户端经账号登录或独立令牌接入后，享有完整的客户端配置能力（工作区、节点授权、命令闸门、MCP 接入），
+    /// 同时严格锁定宿主机底层基础设施字段。
+    pub(super) fn is_pure_relay_space(&self) -> bool {
+        !self.router.is_local_enabled()
     }
 
     pub(super) async fn effective_hub_base_url(&self) -> String {
@@ -455,6 +456,9 @@ impl PanelDeps {
             "nodeDistDisabled": self.disable_node_dist,
             "tenantSlug": self.tenant_slug,
             "tenantsEnabled": self.tenants.is_some(),
+            "accountUsername": cfg.admin_username.clone().or_else(|| self.tenant_slug.clone()),
+            "accountRole": if !self.is_tenant() && self.tenants.is_some() { "admin" } else { "user" },
+            "passwordAuthEnabled": cfg.admin_password_hash.is_some(),
             "oauthRecoveryWarning": self.oauth.recovery_warning(),
         })
     }
@@ -501,7 +505,7 @@ impl PanelDeps {
                 .to_string()
         };
 
-        let hide_token = guards::is_remote_authenticated() && !self.is_pure_relay_tenant();
+        let hide_token = guards::is_remote_authenticated() && !self.is_pure_relay_space();
         json!({
             "url": local_mcp_url,
             "publicUrl": public_mcp_url,
@@ -636,6 +640,7 @@ pub async fn dispatch_panel_api_request(
                     | "/api/tool-calls"
                     | "/api/settings"
                     | "/api/public-url"
+                    | "/api/auth/change-password"
             ) {
                 return status_settings::handle_status_settings_route(
                     deps,
