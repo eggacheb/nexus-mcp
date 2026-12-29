@@ -15,6 +15,14 @@ use super::{
 const APPROVAL_FAILURE_WINDOW_MS: u64 = 60_000;
 const APPROVAL_FAILURE_LIMIT: usize = 5;
 
+/// Inline monochrome trefoil brand mark (matches `ingress::ICON_SVG` under strict `default-src 'none'` CSP).
+const BRAND_LOGO_SVG: &str = "<svg class=\"brand-svg\" viewBox=\"0 0 100 100\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\">\
+<g stroke=\"currentColor\" stroke-width=\"9.4\" stroke-linecap=\"butt\" stroke-linejoin=\"round\">\
+<path d=\"M31.53 54.97 C32.15 56.43 33.80 60.93 35.28 63.75 C36.76 66.56 38.51 69.32 40.41 71.85 C42.31 74.38 44.45 76.78 46.69 78.91 C48.92 81.04 51.35 82.98 53.80 84.62 C56.25 86.27 58.84 87.67 61.38 88.76 C63.92 89.85 66.54 90.66 69.04 91.16 C71.53 91.67 74.04 91.88 76.35 91.80 C78.67 91.72 80.92 91.33 82.93 90.70 C84.93 90.07 86.81 89.14 88.39 88.02 C89.97 86.90 91.35 85.50 92.42 83.97 C93.48 82.44 94.29 80.67 94.76 78.84 C95.23 77.01 95.40 74.99 95.24 72.98 C95.08 70.96 94.60 68.83 93.80 66.76 C92.99 64.70 91.86 62.58 90.44 60.59 C89.02 58.61 87.27 56.64 85.29 54.85 C83.31 53.06 79.68 50.71 78.56 49.88\"/>\
+<path d=\"M61.83 43.47 C60.25 43.28 55.53 42.46 52.36 42.33 C49.18 42.21 45.91 42.34 42.77 42.72 C39.63 43.11 36.48 43.76 33.52 44.63 C30.56 45.50 27.66 46.63 25.02 47.93 C22.37 49.23 19.86 50.78 17.65 52.43 C15.43 54.09 13.42 55.95 11.73 57.86 C10.05 59.77 8.62 61.83 7.53 63.88 C6.44 65.92 5.64 68.07 5.19 70.12 C4.73 72.17 4.60 74.26 4.78 76.19 C4.96 78.12 5.48 80.02 6.28 81.70 C7.07 83.39 8.20 84.97 9.55 86.30 C10.90 87.62 12.56 88.78 14.38 89.65 C16.21 90.51 18.30 91.16 20.49 91.50 C22.67 91.84 25.08 91.91 27.51 91.68 C29.94 91.44 32.52 90.91 35.06 90.09 C37.59 89.27 41.45 87.30 42.72 86.75\"/>\
+<path d=\"M56.64 75.47 C57.59 74.19 60.67 70.52 62.37 67.83 C64.06 65.14 65.58 62.25 66.82 59.34 C68.06 56.42 69.07 53.37 69.79 50.37 C70.52 47.37 70.99 44.30 71.19 41.35 C71.38 38.41 71.30 35.47 70.97 32.72 C70.65 29.98 70.04 27.30 69.23 24.89 C68.42 22.47 67.34 20.20 66.12 18.23 C64.90 16.27 63.43 14.51 61.88 13.09 C60.34 11.66 58.59 10.51 56.83 9.70 C55.07 8.89 53.16 8.39 51.31 8.24 C49.45 8.08 47.52 8.27 45.69 8.78 C43.87 9.28 42.04 10.14 40.38 11.29 C38.71 12.43 37.11 13.92 35.72 15.64 C34.33 17.37 33.07 19.42 32.05 21.64 C31.04 23.86 30.21 26.36 29.65 28.97 C29.10 31.58 28.87 35.90 28.72 37.28\"/>\
+</g></svg>";
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -35,14 +43,19 @@ impl OAuthProvider {
     pub(super) fn handle_authorize_get(&self, query: Option<&str>, base: &str) -> Response {
         let params = parse_query_map(query.unwrap_or(""));
         if !params.contains_key("client_id") && !params.contains_key("redirect_uri") {
+            let auth_url = format!("{base}/oauth/authorize");
+            let meta_url = protected_resource_metadata_url(base);
             let html = render_page(
-                "OAuth 授权端点",
+                "OAuth 2.1 授权端点",
+                "is-cyan",
+                Some("由 MCP 客户端自动发起跳转进入，批准时输入当前空间的访问令牌"),
                 &format!(
-                    "<p>这是 nexus-mcp 的 OAuth 2.1 授权端点，由 MCP 客户端（如 Gemini 网页版的自定义 MCP 服务器）发起跳转后进入。</p>\
-<p class=\"muted\">把面板上的 MCP 地址填进客户端后，客户端会带着参数跳转到 <code>{}</code>；批准时需要输入 config.json 里的 <code>token</code>。</p>\
-<p class=\"muted\">资源元数据：<code>{}</code></p>",
-                    escape_html(&format!("{base}/oauth/authorize")),
-                    escape_html(&protected_resource_metadata_url(base))
+                    "<div class=\"island\">\
+<div class=\"kv-row\"><span class=\"kv-k\">授权端点</span><span class=\"kv-v mono\">{}</span></div>\
+<div class=\"kv-row kv-row--sep\"><span class=\"kv-k\">资源元数据</span><span class=\"kv-v mono\">{}</span></div>\
+</div>",
+                    escape_html(&auth_url),
+                    escape_html(&meta_url)
                 ),
             );
             return oauth_html_response(StatusCode::OK, html);
@@ -52,7 +65,12 @@ impl OAuthProvider {
         let Ok(mut state) = self.inner.lock() else {
             return oauth_html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                render_page("内部错误", ""),
+                render_page(
+                    "服务暂时不可用",
+                    "is-danger",
+                    Some("认证服务内部状态异常，请稍后重试"),
+                    "",
+                ),
             );
         };
         match validate_authorize_params(&state.store, &params) {
@@ -65,7 +83,12 @@ impl OAuthProvider {
                 }
                 oauth_html_response(
                     StatusCode::BAD_REQUEST,
-                    render_page("授权请求无效", &format!("<p class=\"err\">{}</p>", escape_html(&msg))),
+                    render_page(
+                        "授权请求无效",
+                        "is-danger",
+                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        &format!("<div class=\"alert\">{}</div>", escape_html(&msg)),
+                    ),
                 )
             }
         }
@@ -85,7 +108,12 @@ impl OAuthProvider {
         let Ok(mut state) = self.inner.lock() else {
             return oauth_html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                render_page("内部错误", ""),
+                render_page(
+                    "服务暂时不可用",
+                    "is-danger",
+                    Some("认证服务内部状态异常，请稍后重试"),
+                    "",
+                ),
             );
         };
 
@@ -97,7 +125,12 @@ impl OAuthProvider {
                 }
                 return oauth_html_response(
                     StatusCode::BAD_REQUEST,
-                    render_page("授权请求无效", &format!("<p class=\"err\">{}</p>", escape_html(&msg))),
+                    render_page(
+                        "授权请求无效",
+                        "is-danger",
+                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        &format!("<div class=\"alert\">{}</div>", escape_html(&msg)),
+                    ),
                 );
             }
         };
@@ -107,7 +140,12 @@ impl OAuthProvider {
             Err(_) => {
                 return oauth_html_response(
                     StatusCode::BAD_REQUEST,
-                    render_page("授权请求无效", "<p class=\"err\">redirect_uri 非法</p>"),
+                    render_page(
+                        "授权请求无效",
+                        "is-danger",
+                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        "<div class=\"alert\">redirect_uri 非法</div>",
+                    ),
                 );
             }
         };
@@ -135,7 +173,7 @@ impl OAuthProvider {
         if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
             return oauth_html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试。")),
+                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试")),
             );
         }
         if let Some((count, win_start)) = state.approval_failures.get(client_ip)
@@ -157,7 +195,7 @@ impl OAuthProvider {
             );
             return oauth_html_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试。")),
+                render_consent(&params, &client, base, Some("尝试次数过多，请一分钟后再试")),
             );
         }
 
@@ -187,7 +225,7 @@ impl OAuthProvider {
             );
             return oauth_html_response(
                 StatusCode::UNAUTHORIZED,
-                render_consent(&params, &client, base, Some("本地令牌不正确。")),
+                render_consent(&params, &client, base, Some("访问令牌不正确，请核对后重试")),
             );
         }
 
@@ -217,14 +255,14 @@ fn validate_authorize_params(
 ) -> Result<OAuthClient, String> {
     let cid = params.get("client_id").map(String::as_str).unwrap_or("");
     let Some(client) = store.clients.get(cid) else {
-        return Err("client_id 不认识。请在客户端里删掉这个连接器重新添加。".to_string());
+        return Err("client_id 未注册，请在客户端删除该连接器后重新添加".to_string());
     };
     let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-        return Err("redirect_uri 不在该客户端的注册列表里。".to_string());
+        return Err("redirect_uri 不在该客户端的注册列表中".to_string());
     }
     if params.get("response_type").map(String::as_str) != Some("code") {
-        return Err("response_type 必须是 code。".to_string());
+        return Err("response_type 必须是 code".to_string());
     }
     let challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
     let method = params
@@ -232,7 +270,7 @@ fn validate_authorize_params(
         .map(String::as_str)
         .unwrap_or("");
     if !is_valid_pkce_challenge(challenge) || method != "S256" {
-        return Err("必须使用 PKCE 且 code_challenge_method=S256。".to_string());
+        return Err("必须使用 PKCE 且 code_challenge_method=S256".to_string());
     }
     Ok(client.clone())
 }
@@ -272,6 +310,16 @@ fn authorize_form_action(base: &str) -> String {
     "/oauth/authorize".to_string()
 }
 
+fn extract_space_label(base: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(base) {
+        let p = parsed.path().trim_end_matches('/');
+        if let Some(slug) = p.strip_prefix("/t/").filter(|s| !s.is_empty()) {
+            return format!("/t/{slug}");
+        }
+    }
+    "主控空间".to_string()
+}
+
 fn render_consent(
     params: &HashMap<String, String>,
     client: &OAuthClient,
@@ -301,63 +349,183 @@ fn render_consent(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let redirect_display = params
+    let (redirect_host, redirect_path) = params
         .get("redirect_uri")
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| {
             let host = u.host_str()?;
             let port_part = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-            Some(format!("{}://{}{}{}", u.scheme(), host, port_part, u.path()))
+            Some((format!("{}://{}{}", u.scheme(), host, port_part), u.path().to_string()))
         })
         .unwrap_or_default();
 
     let name = client.client_name.as_deref().unwrap_or(&client.client_id);
+    let space_label = extract_space_label(base);
     let err_html = error
-        .map(|e| format!("<p class=\"err\">{}</p>", escape_html(e)))
+        .map(|e| format!("<div class=\"alert\" role=\"alert\">{}</div>", escape_html(e)))
         .unwrap_or_default();
 
     let form_action = authorize_form_action(base);
 
     render_page(
-        "授权访问本地 nexus-mcp",
+        "授权连接工作台",
+        "is-cyan",
+        Some("受沙箱边界与命令闸门保护，可随时在控制台撤销授权"),
         &format!(
-            "<p><b>{}</b> 请求通过 MCP 访问你的 nexus-mcp。</p>\
-<p class=\"muted\">授权完成后将跳转到：<code>{}</code></p>\
-<p class=\"muted\">批准后，该客户端可通过 MCP 调用受沙箱与命令闸门约束的全部工具。</p>\
+            "<div class=\"island\">\
+<div class=\"meta-grid\">\
+<div class=\"meta-col meta-col--grow\"><span class=\"meta-k\">请求客户端</span><span class=\"meta-v meta-v--strong\">{}</span></div>\
+<div class=\"meta-col\"><span class=\"meta-k\">目标空间</span><span class=\"meta-v mono\">{}</span></div>\
+</div>\
+<div class=\"kv-row kv-row--sep\">\
+<span class=\"kv-k\">回调地址</span>\
+<span class=\"kv-v mono\"><span class=\"uri-host\">{}</span><span class=\"uri-path\">{}</span></span>\
+</div>\
+</div>\
 {err_html}\
-<form method=\"POST\" action=\"{}\" autocomplete=\"off\">\
+<form method=\"POST\" action=\"{}\" autocomplete=\"off\" class=\"form\">\
 {hidden}\
-<label for=\"t\">访问令牌</label>\
-<p class=\"muted\">输入当前空间的 MCP <code>token</code>，批准才生效。</p>\
-<input id=\"t\" type=\"password\" name=\"approval_token\" placeholder=\"输入 MCP token\" autofocus>\
-<div class=\"row\">\
-<button type=\"submit\" name=\"action\" value=\"deny\" class=\"secondary\">拒绝</button>\
-<button type=\"submit\" name=\"action\" value=\"approve\">批准</button>\
+<div class=\"field\">\
+<label class=\"field-label\" for=\"t\">访问令牌</label>\
+<input id=\"t\" class=\"input\" type=\"password\" name=\"approval_token\" placeholder=\"粘贴当前空间的 MCP token\" autofocus>\
+</div>\
+<div class=\"foot\">\
+<span class=\"stamp\">PKCE S256</span>\
+<div class=\"actions\">\
+<button type=\"submit\" name=\"action\" value=\"approve\" class=\"btn btn--allow\">批准授权</button>\
+<button type=\"submit\" name=\"action\" value=\"deny\" class=\"btn btn--deny\">拒绝</button>\
+</div>\
 </div>\
 </form>",
             escape_html(name),
-            escape_html(&redirect_display),
+            escape_html(&space_label),
+            escape_html(&redirect_host),
+            escape_html(&redirect_path),
             escape_html(&form_action)
         ),
     )
 }
 
-fn render_page(title: &str, body: &str) -> String {
+fn render_page(title: &str, dot_cls: &str, subtitle: Option<&str>, body: &str) -> String {
+    let sub_html = subtitle
+        .map(|s| format!("<p class=\"subline\">{}</p>", escape_html(s)))
+        .unwrap_or_default();
+
     format!(
         "<!doctype html>\n\
 <html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-<title>{}</title>\n\
+<title>{} · Nexus MCP</title>\n\
 <style>\n\
-body{{font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:16px}}\n\
-@media (prefers-color-scheme:dark){{body{{background:#111;color:#eee}}.card{{background:#1c1c1e!important}}input{{background:#2c2c2e;color:#eee;border-color:#444!important}}}}\n\
-.card{{max-width:460px;margin:8vh auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.08)}}\n\
-h1{{font-size:20px;margin:0 0 16px}}.muted{{color:#888;font-size:13px}}.err{{color:#d93025}}\n\
-label{{display:block;font-size:13px;margin:16px 0 6px}}input{{width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccc;border-radius:8px;font-size:14px}}\n\
-.row{{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}}\n\
-button{{padding:9px 18px;border-radius:8px;border:0;background:#1a73e8;color:#fff;font-size:14px;cursor:pointer}}\n\
-button.secondary{{background:transparent;color:inherit;border:1px solid #999}}\n\
-code{{font-size:12px;word-break:break-all}}\n\
-</style></head><body><div class=\"card\"><h1>{}</h1>{body}</div></body></html>",
+:root{{\
+--bg:#f4f4f6;--card:#ffffff;--island:#f7f7f8;--surface2:#ededf0;\
+--text:#17151a;--text2:#52525b;--text3:#8a8a94;\
+--border:rgba(23,21,26,.085);--border-strong:rgba(23,21,26,.16);\
+--ink:#17151a;--ink-hover:#2c2932;--inverse:#ffffff;\
+--cyan:#0891b2;--cyan-bright:#06b6d4;--cyan-soft:rgba(8,145,178,.10);\
+--danger:#dc2626;--danger-soft:rgba(220,38,38,.09);\
+--shadow:0 20px 50px rgba(15,15,20,.08),0 2px 10px rgba(15,15,20,.04);\
+--font-sans:\"Inter\",\"PingFang SC\",\"Microsoft YaHei UI\",-apple-system,BlinkMacSystemFont,system-ui,sans-serif;\
+--font-mono:\"JetBrains Mono\",\"Cascadia Mono\",ui-monospace,SFMono-Regular,Consolas,monospace\
+}}\n\
+@media(prefers-color-scheme:dark){{:root{{\
+--bg:#0b0b0d;--card:#141518;--island:#1b1c21;--surface2:#25272e;\
+--text:#f5f5f7;--text2:#a1a1aa;--text3:#71717a;\
+--border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.18);\
+--ink:#f5f5f7;--ink-hover:#e4e4e7;--inverse:#0b0b0d;\
+--cyan:#22d3ee;--cyan-bright:#22d3ee;--cyan-soft:rgba(34,211,238,.13);\
+--danger:#f87171;--danger-soft:rgba(248,113,113,.13);\
+--shadow:0 24px 60px rgba(0,0,0,.55),0 2px 12px rgba(0,0,0,.3)\
+}}}}\n\
+*{{box-sizing:border-box}}\n\
+html,body{{height:100%;margin:0}}\n\
+body{{\
+font-family:var(--font-sans);background:var(--bg);color:var(--text);\
+display:flex;align-items:center;justify-content:center;padding:24px 16px;\
+-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility\
+}}\n\
+.sheet{{\
+width:100%;max-width:500px;background:var(--card);\
+border:1px solid var(--border);border-radius:24px;\
+padding:22px 26px 24px;box-shadow:var(--shadow);\
+display:flex;flex-direction:column;gap:18px\
+}}\n\
+.top-brand{{display:flex;align-items:center;justify-content:space-between;gap:12px}}\n\
+.brand{{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;letter-spacing:-.015em;color:var(--text)}}\n\
+.brand-svg{{display:block;flex-shrink:0}}\n\
+.proto-pill{{\
+height:24px;padding:0 10px;border-radius:999px;background:var(--cyan-soft);color:var(--cyan);\
+font-family:var(--font-mono);font-size:11.5px;font-weight:500;\
+display:inline-flex;align-items:center\
+}}\n\
+.head{{display:flex;flex-direction:column;gap:6px}}\n\
+.title-row{{display:flex;align-items:center;gap:10px}}\n\
+.dot{{width:7px;height:7px;border-radius:999px;flex-shrink:0;background:var(--text3)}}\n\
+.dot.is-cyan{{background:var(--cyan-bright)}}\n\
+.dot.is-danger{{background:var(--danger)}}\n\
+h1{{margin:0;font-size:19px;font-weight:600;letter-spacing:-.025em;line-height:1.3}}\n\
+.subline{{margin:0;font-size:13px;line-height:1.5;color:var(--text3)}}\n\
+.island{{border-radius:16px;background:var(--island);overflow:hidden}}\n\
+.meta-grid{{display:flex;align-items:flex-start;gap:20px;padding:14px 18px}}\n\
+.meta-col{{display:flex;flex-direction:column;gap:3px;min-width:0;flex-shrink:0}}\n\
+.meta-col--grow{{flex:1 1 0;flex-shrink:1}}\n\
+.meta-k,.kv-k{{font-size:11px;color:var(--text3);line-height:1.25}}\n\
+.meta-v{{font-size:13px;color:var(--text2);line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\n\
+.meta-v--strong{{color:var(--text);font-weight:500}}\n\
+.kv-row{{position:relative;display:flex;flex-direction:column;gap:4px;padding:13px 18px}}\n\
+.kv-row--sep::before{{content:\"\";position:absolute;top:0;left:18px;right:18px;height:1px;background:var(--border)}}\n\
+.kv-v{{font-size:12.5px;color:var(--text2);line-height:1.5;word-break:break-all}}\n\
+.mono{{font-family:var(--font-mono)}}\n\
+.uri-host{{color:var(--text);font-weight:500}}\n\
+.uri-path{{color:var(--text3)}}\n\
+.alert{{\
+padding:11px 14px;border-radius:12px;background:var(--danger-soft);color:var(--danger);\
+font-size:12.5px;font-weight:500;line-height:1.5\
+}}\n\
+.form{{display:flex;flex-direction:column;gap:16px}}\n\
+.field{{display:flex;flex-direction:column;gap:7px}}\n\
+.field-label{{font-size:12.5px;font-weight:500;color:var(--text2)}}\n\
+.input{{\
+width:100%;height:42px;padding:0 14px;border-radius:12px;\
+border:1px solid var(--border-strong);background:var(--island);color:var(--text);\
+font-family:var(--font-mono);font-size:13.5px;outline:none;\
+transition:border-color 150ms ease,box-shadow 150ms ease,background 150ms ease\
+}}\n\
+.input::placeholder{{font-family:var(--font-sans);color:var(--text3);font-size:13px}}\n\
+.input:focus{{border-color:var(--cyan);background:var(--card);box-shadow:0 0 0 3px var(--cyan-soft)}}\n\
+.foot{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:2px}}\n\
+.stamp{{font-family:var(--font-mono);font-size:11.5px;color:var(--text3)}}\n\
+.actions{{display:inline-flex;flex-direction:row-reverse;align-items:center;gap:10px}}\n\
+.btn{{\
+height:38px;min-width:82px;padding:0 20px;border-radius:999px;border:0;\
+font-family:var(--font-sans);font-size:13.5px;font-weight:500;letter-spacing:-.01em;\
+cursor:pointer;transition:background 150ms ease,color 150ms ease,transform 100ms ease\
+}}\n\
+.btn:active{{transform:scale(.97)}}\n\
+.btn--allow{{min-width:104px;background:var(--ink);color:var(--inverse)}}\n\
+.btn--allow:hover{{background:var(--ink-hover)}}\n\
+.btn--deny{{background:var(--surface2);color:var(--text)}}\n\
+.btn--deny:hover{{background:var(--danger-soft);color:var(--danger)}}\n\
+@media(max-width:460px){{\
+.sheet{{padding:18px 18px 20px;border-radius:20px}}\n\
+.meta-grid{{flex-direction:column;gap:12px}}\n\
+.foot{{flex-direction:column-reverse;align-items:stretch}}\n\
+.actions{{justify-content:flex-end}}\n\
+.stamp{{text-align:center}}\n\
+}}\n\
+</style></head>\n\
+<body>\n\
+<main class=\"sheet\">\n\
+<header class=\"top-brand\">\n\
+<span class=\"brand\">{BRAND_LOGO_SVG}<span>Nexus MCP</span></span>\n\
+<span class=\"proto-pill\">OAuth 2.1</span>\n\
+</header>\n\
+<div class=\"head\">\n\
+<div class=\"title-row\"><span class=\"dot {dot_cls}\" aria-hidden=\"true\"></span><h1>{}</h1></div>\n\
+{sub_html}\n\
+</div>\n\
+{body}\n\
+</main>\n\
+</body></html>",
         escape_html(title),
         escape_html(title)
     )
