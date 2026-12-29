@@ -177,10 +177,32 @@ impl DesktopSharedState {
         Ok(())
     }
 
+    /// 强制重启受管本地节点子进程（例如切换到新远程空间或重新配对 `node.json` 后立即生效）。
+    pub fn restart_local_node(&self) -> Result<(), String> {
+        let mut guard = self
+            .local_node
+            .lock()
+            .map_err(|_| "本地节点锁已损坏".to_string())?;
+        if let Some(mut node) = guard.take() {
+            node.shutdown();
+        }
+        let spawned = ManagedLocalNode::spawn(&self.bin_dir, &self.data_dir)?;
+        *guard = Some(spawned);
+        Ok(())
+    }
+
     /// 原子热切换双模连接配置并持久化至 `{data_dir}/desktop-profile.json`：
     /// 先准备并校验目标运行态（启动新服务 / 持久化配置），全部成功后才停止旧服务；
     /// 任一步骤失败时自动回滚配置文件、内存状态与原运行服务，避免半吊子状态。
     pub fn apply_connection_profile(&self, next: PersistedDesktopProfile) -> Result<(), String> {
+        self.apply_connection_profile_with_node_reload(next, false)
+    }
+
+    pub fn apply_connection_profile_with_node_reload(
+        &self,
+        next: PersistedDesktopProfile,
+        force_restart_local_node: bool,
+    ) -> Result<(), String> {
         let prev_profile = self.current_profile();
         let prev_status = self.latest_status.lock().clone();
         let prev_had_local_server = self
@@ -198,9 +220,13 @@ impl DesktopSharedState {
 
         match next.mode {
             DesktopMode::Remote => {
-                // 1. 先按需拉起受管本地工作节点（失败时不触碰旧本地主控与配置文件）
+                // 1. 先按需拉起或重启受管本地工作节点（失败时不触碰旧本地主控与配置文件）
                 if next.attach_local_node {
-                    self.sync_local_node(true)?;
+                    if force_restart_local_node || prev_profile.remote_url != next.remote_url {
+                        self.restart_local_node()?;
+                    } else {
+                        self.sync_local_node(true)?;
+                    }
                 }
                 // 2. 写新配置（失败时回滚新拉起的本地工作节点）
                 if let Err(err) = save_profile(&self.data_dir, &next) {

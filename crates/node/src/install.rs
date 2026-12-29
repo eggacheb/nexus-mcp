@@ -305,11 +305,12 @@ pub fn install_and_start_daemon(creds: &NodeCredentials) -> Result<PathBuf, Stri
     {
         use std::os::windows::process::CommandExt;
         // 使用 powershell -WindowStyle Hidden Start-Process -WindowStyle Hidden 作为登录自启跳板，
-        // 叠加子进程自身 NEXUS_DAEMON_BG=1 CREATE_NO_WINDOW 双保险，确保开机登录 0 毫秒零闪烁无黑框！
+        // 叠加子进程自身 NEXUS_DAEMON_BG=1 CREATE_NO_WINDOW 双保险，确保开机登录 0 毫秒零闪烁无黑框；
+        // 用 [char]34 为 --config 路径补双引号，避免 Windows 用户名含空格时参数被拆断。
         let bin_esc = target_bin.to_string_lossy().replace('\'', "''");
         let cfg_esc = target_cfg.to_string_lossy().replace('\'', "''");
         let run_cmd = format!(
-            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Process -WindowStyle Hidden -FilePath '{bin_esc}' -ArgumentList '--daemon','--config','{cfg_esc}'\""
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Process -WindowStyle Hidden -FilePath '{bin_esc}' -ArgumentList @('--daemon','--config',([char]34+'{cfg_esc}'+[char]34))\""
         );
         let _ = Command::new("reg.exe")
             .args([

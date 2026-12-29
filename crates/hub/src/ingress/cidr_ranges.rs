@@ -396,10 +396,103 @@ fn parse_header_ip(raw: &str) -> Option<IpAddr> {
     })
 }
 
-/// 提取真实客户端 IP：仅当物理连接来自本机回环（受信任本地隧道/反代如 cloudflared）时才采信转发头，
-/// 彻底阻断 `0.0.0.0:8787` 上外部攻击者伪造 `CF-Connecting-IP` / `X-Forwarded-For` 穿透门禁或防爆破锁。
-pub fn extract_client_ip(remote_addr: Option<SocketAddr>, headers: &HeaderMap) -> Option<String> {
-    let trust_forwarded = remote_addr.is_none_or(|sa| is_loopback_ip(sa.ip()));
+pub fn validate_trusted_proxy_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("trustedProxies 项不能为空".to_string());
+    }
+    if parse_trusted_proxy_rule(trimmed).is_none() {
+        return Err(format!(
+            "trustedProxies 项非法（需为合法 IP 或 CIDR，例如 172.16.0.0/12 或 127.0.0.1）：{trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_trusted_proxy_rule(raw: &str) -> Option<Result<Ipv4Rule, Ipv6Rule>> {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        return parse_cidr_rule(trimmed);
+    }
+    match normalize_ip_addr(trimmed)? {
+        IpAddr::V4(v4) => Some(Ok(Ipv4Rule {
+            network: u32::from(v4),
+            mask: !0u32,
+        })),
+        IpAddr::V6(v6) => Some(Err(Ipv6Rule {
+            network: u128::from(v6),
+            mask: !0u128,
+        })),
+    }
+}
+
+/// 可信反向代理 IP / CIDR 匹配器（如 Docker 网桥 `172.16.0.0/12` 或宿主机 Nginx 所在私网段）。
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxyMatcher {
+    rules: ParsedRuleSet,
+}
+
+impl TrustedProxyMatcher {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn new(entries: &[String]) -> Result<Self, String> {
+        let mut rules = ParsedRuleSet::default();
+        for entry in entries {
+            let clean = entry.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            match parse_trusted_proxy_rule(clean) {
+                Some(Ok(r4)) => rules.v4.push(r4),
+                Some(Err(r6)) => rules.v6.push(r6),
+                None => {
+                    return Err(format!(
+                        "trustedProxies 项非法（需为合法 IP 或 CIDR，例如 172.16.0.0/12）：{clean}"
+                    ));
+                }
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.v4.is_empty() && self.rules.v6.is_empty()
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let norm = match ip {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        };
+        match norm {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                self.rules.v4.iter().any(|r| (bits & r.mask) == r.network)
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                self.rules.v6.iter().any(|r| (bits & r.mask) == r.network)
+            }
+        }
+    }
+}
+
+/// 提取真实客户端 IP：仅当物理连接来自本机回环或显式配置的可信反向代理网段（如 Docker 网桥）时才采信转发头，
+/// 彻底阻断公网直连攻击者伪造 `CF-Connecting-IP` / `X-Forwarded-For` 穿透门禁或防爆破锁。
+pub fn extract_client_ip_with_trusted(
+    remote_addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: Option<&TrustedProxyMatcher>,
+) -> Option<String> {
+    let is_trusted_hop = |ip: IpAddr| -> bool {
+        is_loopback_ip(ip) || trusted_proxies.is_some_and(|tp| tp.matches_ip(ip))
+    };
+    let trust_forwarded = remote_addr.is_none_or(|sa| is_trusted_hop(sa.ip()));
     if trust_forwarded {
         let has_cf_ray = headers
             .get("cf-ray")
@@ -412,20 +505,20 @@ pub fn extract_client_ip(remote_addr: Option<SocketAddr>, headers: &HeaderMap) -
             return Some(ip.to_string());
         }
         let mut xff_last_valid: Option<IpAddr> = None;
-        let mut xff_rightmost_non_loopback: Option<IpAddr> = None;
+        let mut xff_rightmost_untrusted: Option<IpAddr> = None;
         for val in headers.get_all("x-forwarded-for") {
             if let Ok(xff) = val.to_str() {
                 for part in xff.split(',') {
                     if let Some(ip) = parse_header_ip(part) {
                         xff_last_valid = Some(ip);
-                        if !is_loopback_ip(ip) {
-                            xff_rightmost_non_loopback = Some(ip);
+                        if !is_trusted_hop(ip) {
+                            xff_rightmost_untrusted = Some(ip);
                         }
                     }
                 }
             }
         }
-        if let Some(ip) = xff_rightmost_non_loopback.or(xff_last_valid) {
+        if let Some(ip) = xff_rightmost_untrusted.or(xff_last_valid) {
             return Some(ip.to_string());
         }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
@@ -441,6 +534,11 @@ pub fn extract_client_ip(remote_addr: Option<SocketAddr>, headers: &HeaderMap) -
             .unwrap_or_else(|| v6.to_string()),
         IpAddr::V4(v4) => v4.to_string(),
     })
+}
+
+/// 提取真实客户端 IP（默认仅信任本机回环反向代理）。
+pub fn extract_client_ip(remote_addr: Option<SocketAddr>, headers: &HeaderMap) -> Option<String> {
+    extract_client_ip_with_trusted(remote_addr, headers, None)
 }
 
 pub(super) fn parse_host_parts(raw_host: Option<&str>) -> Option<(String, String)> {

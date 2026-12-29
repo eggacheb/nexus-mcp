@@ -3,7 +3,6 @@ import { formatByteSize, formatLiveElapsed } from "../lib/api";
 import type { BackgroundJobItem, ToolCallRecord } from "../lib/api";
 import {
   IconActivity,
-  IconChevronDown,
   IconRefresh,
   IconSearch,
   IconStop,

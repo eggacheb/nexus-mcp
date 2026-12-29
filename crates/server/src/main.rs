@@ -48,8 +48,8 @@ fn print_help() {
         "nexus-server (v{}) — 100% 纯 Rust 多节点 MCP 主控与执行引擎（纯服务端不含浏览器网页，请使用 Nexus MCP 桌面客户端连接管理）
 
 用法:
-  nexus-server [--config <config.json>] [--no-panel] [--disable-local-executor]
-  nexus-server --mode hub [--config <config.json>] [--disable-local-executor]
+  nexus-server [--config <config.json>] [--no-panel] [--disable-local-executor] [--disable-node-dist]
+  nexus-server --mode hub [--config <config.json>] [--disable-local-executor] [--disable-node-dist]
   nexus-server --mode node [--install] [--pair <nxp1_配对码> | --knock <主控地址>]
   nexus-server --stdio [--config <config.json>]",
         env!("CARGO_PKG_VERSION")

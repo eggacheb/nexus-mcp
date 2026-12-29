@@ -285,6 +285,10 @@ export function AccessPage({
   };
 
   const locked = status?.security?.locked ?? true;
+  const isTenantSpace = Boolean(status?.tenantSlug);
+  const hideMcpToken =
+    Boolean(creds?.tokenHidden) ||
+    (!isTenantSpace && (!status || Boolean(status.remoteAdminMode)));
   const activeMcpUrl = creds?.publicUrl || creds?.url || "";
   const savedPublicUrl = (status?.publicUrl ?? "").trim();
   const urlDirty = publicUrlInput.trim() !== savedPublicUrl;
@@ -374,208 +378,212 @@ export function AccessPage({
             )}
           </KvRow>
 
-          <KvRow
-            label={
-              <>
-                <span>公网隧道</span>
-                <InfoTip
-                  label="公网隧道"
-                  items={[
-                    {
-                      label: "外部中转",
-                      desc: "复用自建 SSH 隧道或反代入口，需转发 /mcp、/.well-known/、/oauth/ 与 /media/，填好公网 URL 后可点「探测」验活",
-                    },
-                    {
-                      label: "临时隧道",
-                      desc: "Cloudflare Quick Tunnel 随机公网域名，免配置即开即用，重启后地址会变化",
-                    },
-                    {
-                      label: "Tailscale",
-                      desc: "通过 Tailscale Funnel 暴露到固定 tailnet 域名",
-                    },
-                    {
-                      label: "命名隧道",
-                      desc: "绑定 Cloudflare Named Tunnel 自定义固定域名",
-                    },
-                  ]}
-                />
-              </>
-            }
-            actions={
-              <div className="nx-row" style={{ gap: 6 }}>
-                {currentTunnelMode === "tailscale" && (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={tunnelBusy}
-                    onClick={() =>
-                      void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
-                    }
-                  >
-                    探测 Tailscale
-                  </Button>
-                )}
-                {currentTunnelMode !== "none" && (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={tunnelBusy}
-                    onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
-                  >
-                    <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
-                    探测
-                  </Button>
-                )}
-                {tunnelView.canToggle && !tailscaleApprovalUrl && (
-                  <Button
-                    size="xs"
-                    variant={tunnelView.running ? "danger" : "primary"}
-                    disabled={tunnelBusy}
-                    onClick={() =>
-                      void handleTunnelAction(
-                        { action: tunnelView.nextAction },
-                        tunnelView.running ? "已停止公网隧道" : "已启动公网隧道"
-                      )
-                    }
-                  >
-                    {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
-                  </Button>
-                )}
-              </div>
-            }
-          >
-            <Segmented
-              size="sm"
-              disabled={tunnelBusy}
-              value={currentTunnelMode}
-              options={TUNNEL_OPTIONS}
-              onChange={(mode) => {
-                const labels: Record<TunnelMode, string> = {
-                  none: "已关闭公网隧道",
-                  external: "已切换外部中转隧道",
-                  quick: "已切换临时隧道",
-                  tailscale: "已切换 Tailscale",
-                  named: "已切换命名隧道",
-                };
-                void handleTunnelAction({ action: "mode", mode }, labels[mode]);
-              }}
-            />
-            {showTunnelStatus && (
-              <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
-            )}
-            {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
-              <>
-                <Button
-                  size="xs"
-                  variant="primary"
-                  onClick={() => {
-                    void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
-                      if (!ok) toast("无法打开系统浏览器，请手动访问授权链接", "error");
-                    });
-                  }}
-                >
-                  启用 Funnel 授权
-                </Button>
-                <Button
-                  size="xs"
-                  disabled={tunnelBusy}
-                  onClick={() =>
-                    void handleTunnelAction({ action: "start" }, "已重新检测并启用 Tailscale Funnel")
-                  }
-                >
-                  重新启用
-                </Button>
-              </>
-            )}
-            {currentTunnelMode !== "none" &&
-              tunnelAssignedUrl &&
-              !tailscaleApprovalUrl &&
-              !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
-              tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
-                <CodeTag
-                  title={`${tunnelAssignedUrl}（点击复制）`}
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(tunnelAssignedUrl);
-                    toast("已复制隧道分配地址", "success");
-                  }}
-                >
-                  {tunnelAssignedUrl}
-                </CodeTag>
-              )}
-            {tunnelTone !== "success" && status?.tunnel?.detail && (
-              <span className="nx-muted">{status.tunnel.detail}</span>
-            )}
-            {currentTunnelMode === "named" &&
-              status?.tunnel?.ingressHint &&
-              savedPublicUrl && (
+          {!isTenantSpace && (
+            <KvRow
+              label={
                 <>
-                  <span className="nx-muted">{status.tunnel.ingressHint}</span>
-                  {Boolean(status && !status.remoteAdminMode) && (
+                  <span>公网隧道</span>
+                  <InfoTip
+                    label="公网隧道"
+                    items={[
+                      {
+                        label: "外部中转",
+                        desc: "复用自建 SSH 隧道或反代入口，需转发 /mcp、/.well-known/、/oauth/ 与 /media/，填好公网 URL 后可点「探测」验活",
+                      },
+                      {
+                        label: "临时隧道",
+                        desc: "Cloudflare Quick Tunnel 随机公网域名，免配置即开即用，重启后地址会变化",
+                      },
+                      {
+                        label: "Tailscale",
+                        desc: "通过 Tailscale Funnel 暴露到固定 tailnet 域名",
+                      },
+                      {
+                        label: "命名隧道",
+                        desc: "绑定 Cloudflare Named Tunnel 自定义固定域名",
+                      },
+                    ]}
+                  />
+                </>
+              }
+              actions={
+                <div className="nx-row" style={{ gap: 6 }}>
+                  {currentTunnelMode === "tailscale" && (
                     <Button
                       size="xs"
-                      variant="primary"
+                      variant="ghost"
                       disabled={tunnelBusy}
-                      onClick={() => setConfirmNamedRoute(true)}
+                      onClick={() =>
+                        void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
+                      }
                     >
-                      写入配置并配 DNS
+                      探测 Tailscale
                     </Button>
                   )}
+                  {currentTunnelMode !== "none" && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={tunnelBusy}
+                      onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
+                    >
+                      <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
+                      探测
+                    </Button>
+                  )}
+                  {tunnelView.canToggle && !tailscaleApprovalUrl && (
+                    <Button
+                      size="xs"
+                      variant={tunnelView.running ? "danger" : "primary"}
+                      disabled={tunnelBusy}
+                      onClick={() =>
+                        void handleTunnelAction(
+                          { action: tunnelView.nextAction },
+                          tunnelView.running ? "已停止公网隧道" : "已启动公网隧道"
+                        )
+                      }
+                    >
+                      {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
+                    </Button>
+                  )}
+                </div>
+              }
+            >
+              <Segmented
+                size="sm"
+                disabled={tunnelBusy}
+                value={currentTunnelMode}
+                options={TUNNEL_OPTIONS}
+                onChange={(mode) => {
+                  const labels: Record<TunnelMode, string> = {
+                    none: "已关闭公网隧道",
+                    external: "已切换外部中转隧道",
+                    quick: "已切换临时隧道",
+                    tailscale: "已切换 Tailscale",
+                    named: "已切换命名隧道",
+                  };
+                  void handleTunnelAction({ action: "mode", mode }, labels[mode]);
+                }}
+              />
+              {showTunnelStatus && (
+                <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
+              )}
+              {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
+                <>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    onClick={() => {
+                      void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
+                        if (!ok) toast("无法打开系统浏览器，请手动访问授权链接", "error");
+                      });
+                    }}
+                  >
+                    启用 Funnel 授权
+                  </Button>
+                  <Button
+                    size="xs"
+                    disabled={tunnelBusy}
+                    onClick={() =>
+                      void handleTunnelAction({ action: "start" }, "已重新检测并启用 Tailscale Funnel")
+                    }
+                  >
+                    重新启用
+                  </Button>
                 </>
               )}
-          </KvRow>
+              {currentTunnelMode !== "none" &&
+                tunnelAssignedUrl &&
+                !tailscaleApprovalUrl &&
+                !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
+                tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
+                  <CodeTag
+                    title={`${tunnelAssignedUrl}（点击复制）`}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(tunnelAssignedUrl);
+                      toast("已复制隧道分配地址", "success");
+                    }}
+                  >
+                    {tunnelAssignedUrl}
+                  </CodeTag>
+                )}
+              {tunnelTone !== "success" && status?.tunnel?.detail && (
+                <span className="nx-muted">{status.tunnel.detail}</span>
+              )}
+              {currentTunnelMode === "named" &&
+                status?.tunnel?.ingressHint &&
+                savedPublicUrl && (
+                  <>
+                    <span className="nx-muted">{status.tunnel.ingressHint}</span>
+                    {Boolean(status && !status.remoteAdminMode) && (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={tunnelBusy}
+                        onClick={() => setConfirmNamedRoute(true)}
+                      >
+                        写入配置并配 DNS
+                      </Button>
+                    )}
+                  </>
+                )}
+            </KvRow>
+          )}
 
-          <KvRow
-            label={
-              <>
-                <span>公网 URL</span>
-                <InfoTip
-                  label="公网 URL"
-                  summary="对外生成 MCP 地址、OAuth 回调与临时媒体链的公网基址，外部中转或命名隧道模式下必填，留空则沿用本机或隧道自动分配的地址"
-                />
-              </>
-            }
-            actions={
-              urlDirty ? (
-                <Button
-                  size="xs"
-                  variant="primary"
-                  disabled={savingUrl}
-                  onClick={() => void handleSavePublicUrl(publicUrlInput)}
-                >
-                  {savingUrl ? "保存中…" : "保存"}
-                </Button>
-              ) : savedPublicUrl ? (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={savingUrl}
-                  onClick={() => void handleSavePublicUrl("")}
-                >
-                  清空
-                </Button>
-              ) : undefined
-            }
-          >
-            <TextInput
-              size="sm"
-              mono
-              className="st-url-input"
-              value={publicUrlInput}
-              onChange={setPublicUrlInput}
-              placeholder="mcp.yourdomain.com"
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
-                  e.preventDefault();
-                  void handleSavePublicUrl(publicUrlInput);
-                }
-              }}
-            />
-          </KvRow>
+          {!isTenantSpace && (
+            <KvRow
+              label={
+                <>
+                  <span>公网 URL</span>
+                  <InfoTip
+                    label="公网 URL"
+                    summary="对外生成 MCP 地址、OAuth 回调与临时媒体链的公网基址，外部中转或命名隧道模式下必填，留空则沿用本机或隧道自动分配的地址"
+                  />
+                </>
+              }
+              actions={
+                urlDirty ? (
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={savingUrl}
+                    onClick={() => void handleSavePublicUrl(publicUrlInput)}
+                  >
+                    {savingUrl ? "保存中…" : "保存"}
+                  </Button>
+                ) : savedPublicUrl ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={savingUrl}
+                    onClick={() => void handleSavePublicUrl("")}
+                  >
+                    清空
+                  </Button>
+                ) : undefined
+              }
+            >
+              <TextInput
+                size="sm"
+                mono
+                className="st-url-input"
+                value={publicUrlInput}
+                onChange={setPublicUrlInput}
+                placeholder="mcp.yourdomain.com"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
+                    e.preventDefault();
+                    void handleSavePublicUrl(publicUrlInput);
+                  }
+                }}
+              />
+            </KvRow>
+          )}
 
           <KvRow
             label="MCP 令牌"
             actions={
-              creds?.tokenHidden || !status || Boolean(status.remoteAdminMode) ? undefined : (
+              hideMcpToken ? undefined : (
                 <>
                   <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
                     {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
@@ -586,7 +594,7 @@ export function AccessPage({
               )
             }
           >
-            {creds?.tokenHidden || !status || Boolean(status.remoteAdminMode) ? (
+            {hideMcpToken ? (
               <span className="nx-muted">远程模式已隐藏</span>
             ) : (
               <CodeTag>

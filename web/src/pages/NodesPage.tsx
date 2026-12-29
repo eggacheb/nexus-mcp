@@ -42,11 +42,13 @@ export function NodesPage({
 }) {
   const toast = useToast();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isPureRelayTenant = Boolean(status?.tenantSlug && status?.localExecutorDisabled);
   const [snapshot, setSnapshot] = useState<NodesSnapshot>({
     nodes: [],
     knocks: [],
     hubUrl: "",
     lanUrls: [],
+    nodeDistDisabled: Boolean(status?.nodeDistDisabled),
   });
   const [loading, setLoading] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -63,6 +65,7 @@ export function NodesPage({
         knocks: data.knocks ?? [],
         hubUrl: data.hubUrl ?? "",
         lanUrls: data.lanUrls ?? [],
+        nodeDistDisabled: Boolean(data.nodeDistDisabled),
       });
     } catch {
       // 轮询抖动静默忽略
@@ -377,12 +380,13 @@ export function NodesPage({
         mcpPort={mcpPort}
         hubUrl={snapshot.hubUrl}
         lanUrls={snapshot.lanUrls}
+        nodeDistDisabled={Boolean(snapshot.nodeDistDisabled || status?.nodeDistDisabled)}
         onClose={() => setAddOpen(false)}
       />
 
       <EditNodeGrantsModal
         node={editingNode}
-        remoteMode={isRemoteMode}
+        remoteMode={isRemoteMode && !isPureRelayTenant}
         onClose={() => setEditingNode(null)}
         onSaved={() => loadNodes(true)}
       />

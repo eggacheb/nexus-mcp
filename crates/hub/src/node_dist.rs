@@ -109,7 +109,7 @@ fn get_q<'a>(items: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_node_binary_path(data_dir: &Path, target_os: &str, target_arch: &str) -> Option<PathBuf> {
+fn resolve_exact_node_binary_path(data_dir: &Path, target_os: &str, target_arch: &str) -> Option<PathBuf> {
     let ext = if target_os == "windows" { ".exe" } else { "" };
     let dist_name = format!("nexus-node-{target_os}-{target_arch}{ext}");
 
@@ -143,6 +143,17 @@ fn resolve_node_binary_path(data_dir: &Path, target_os: &str, target_arch: &str)
                 return Some(cur_exe);
             }
         }
+    }
+    None
+}
+
+fn resolve_node_binary_path(data_dir: &Path, target_os: &str, target_arch: &str) -> Option<PathBuf> {
+    if let Some(exact) = resolve_exact_node_binary_path(data_dir, target_os, target_arch) {
+        return Some(exact);
+    }
+    // Windows 11 ARM64 原生支持经 Prism 运行 x64 二进制；当主控未单独预置 windows-aarch64 包时自动回退到 windows-x86_64
+    if target_os == "windows" && target_arch == "aarch64" {
+        return resolve_exact_node_binary_path(data_dir, "windows", "x86_64");
     }
     None
 }
@@ -254,8 +265,12 @@ pub fn build_powershell_install_script(hub_base_url: &str, code: Option<&str>) -
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {{ 'aarch64' }} else {{ 'x86_64' }}
+$ProgressPreference = 'SilentlyContinue'
+try {{
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}} catch {{}}
+$isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') -or ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64')
+$arch = if ($isArm64) {{ 'aarch64' }} else {{ 'x86_64' }}
 $dir = Join-Path $env:LOCALAPPDATA 'nexus-mcp-node'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $tmp = Join-Path $dir ("nexus-node.download." + $PID + ".exe")
@@ -263,7 +278,23 @@ $exe = Join-Path $dir 'nexus-node.exe'
 $binUrl = '{safe_hub}/node/bin?os=windows&arch=' + $arch + '{code_qs}'
 
 Write-Host '[1/3] 正在从主控拉取纯 Rust 节点客户端…' -ForegroundColor Cyan
-$resp = Invoke-WebRequest -Uri $binUrl -OutFile $tmp -PassThru -UseBasicParsing
+try {{
+  $resp = Invoke-WebRequest -Uri $binUrl -OutFile $tmp -PassThru -UseBasicParsing
+}} catch {{
+  Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+  $detail = ''
+  if ($_.ErrorDetails -and $_.ErrorDetails.Message) {{
+    $detail = $_.ErrorDetails.Message.Trim()
+  }} elseif ($_.Exception.Response) {{
+    try {{
+      $sr = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+      $detail = $sr.ReadToEnd().Trim()
+      $sr.Close()
+    }} catch {{}}
+  }}
+  if ($detail) {{ throw "拉取客户端失败：$detail" }}
+  throw
+}}
 $expectedSha = $resp.Headers['X-Nexus-Sha256']
 if ($expectedSha -is [array]) {{ $expectedSha = $expectedSha[0] }}
 if ([string]::IsNullOrWhiteSpace($expectedSha)) {{
@@ -277,14 +308,39 @@ if ($actualSha -ne $expectedSha.Trim().ToLowerInvariant()) {{
 }}
 
 Write-Host '[2/3] 正在部署本地常驻程序…' -ForegroundColor Cyan
-if (Test-Path (Join-Path $dir 'node.pid')) {{
-  $oldPid = (Get-Content (Join-Path $dir 'node.pid') -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-  if ($oldPid -match '^\d+$' -and (Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue).ProcessName -eq 'nexus-node') {{
-    Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
+$pidFile = Join-Path $dir 'node.pid'
+if (Test-Path $pidFile) {{
+  $rawPid = Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+  $oldPid = if ($null -ne $rawPid) {{ "$rawPid".Trim() }} else {{ '' }}
+  if ($oldPid -match '^\d+$') {{
+    $proc = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
+    if ($proc -and ($proc.ProcessName -eq 'nexus-node' -or $proc.ProcessName -eq 'nexus-server')) {{
+      Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 300
+    }}
   }}
 }}
-Move-Item -Force -Path $tmp -Destination $exe
+try {{
+  Get-Process -Name 'nexus-node' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq $exe }} | ForEach-Object {{
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+  }}
+  Start-Sleep -Milliseconds 200
+}} catch {{}}
+$moved = $false
+for ($i = 0; $i -lt 8; $i++) {{
+  try {{
+    Move-Item -Force -Path $tmp -Destination $exe
+    $moved = $true
+    break
+  }} catch {{
+    if ($i -eq 7) {{
+      Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+      throw
+    }}
+    Start-Sleep -Milliseconds 250
+  }}
+}}
+if (-not $moved) {{ throw "替换 $exe 失败" }}
 
 Write-Host '[3/3] 正在完成配对并注册无黑框后台常驻服务…' -ForegroundColor Cyan
 $nodeArgs = {run_args}
@@ -334,6 +390,12 @@ case "$RAW_ARCH" in
   arm64|aarch64) ARCH="aarch64" ;;
   *) echo "暂不支持的架构: $RAW_ARCH" >&2; exit 1 ;;
 esac
+# Apple Silicon Mac 若运行在 Rosetta 2 终端中，uname -m 会回报 x86_64，需纠正为原生 arm64 (aarch64)
+if [ "$OS" = "macos" ] && [ "$ARCH" = "x86_64" ]; then
+  if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+    ARCH="aarch64"
+  fi
+fi
 
 if [ "$OS" = "macos" ]; then
   INSTALL_DIR="$HOME/Library/Application Support/nexus-mcp-node"
@@ -536,5 +598,42 @@ mod tests {
         let ps1 = build_powershell_install_script(&resolved, None);
         assert!(ps1.contains("http://192.168.1.10:8787/node/bin"));
         assert!(!ps1.contains("trycloudflare.com"));
+        assert!(ps1.contains("PROCESSOR_ARCHITEW6432"));
+        assert!(ps1.contains("$ProgressPreference = 'SilentlyContinue'"));
+        assert!(ps1.contains("$null -ne $rawPid"));
+    }
+
+    #[test]
+    fn posix_install_script_corrects_macos_rosetta_to_aarch64() {
+        let sh = build_posix_install_script("https://hub.example.com", None);
+        assert!(sh.contains("sysctl.proc_translated"));
+        assert!(sh.contains("ARCH=\"aarch64\""));
+    }
+
+    #[test]
+    fn resolve_node_binary_windows_arm64_falls_back_to_x64_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-node-dist-test-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        let dist_dir = tmp.join("node-dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        let win_x64 = dist_dir.join("nexus-node-windows-x86_64.exe");
+        let mac_arm64 = dist_dir.join("nexus-node-macos-aarch64");
+        std::fs::write(&win_x64, b"win-x64").unwrap();
+        std::fs::write(&mac_arm64, b"mac-arm64").unwrap();
+
+        assert_eq!(
+            resolve_node_binary_path(&tmp, "windows", "aarch64"),
+            Some(win_x64.clone())
+        );
+        assert_eq!(
+            resolve_node_binary_path(&tmp, "macos", "aarch64"),
+            Some(mac_arm64)
+        );
+        assert_eq!(resolve_node_binary_path(&tmp, "macos", "x86_64"), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

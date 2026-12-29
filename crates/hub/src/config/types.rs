@@ -329,6 +329,10 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_local_executor: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_node_dist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_discovery: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
@@ -386,6 +390,10 @@ impl AppConfig {
 
     pub fn effective_disable_local_executor(&self) -> bool {
         self.disable_local_executor == Some(true)
+    }
+
+    pub fn effective_disable_node_dist(&self) -> bool {
+        self.disable_node_dist == Some(true)
     }
 
     pub fn effective_require_target_binding(&self) -> bool {

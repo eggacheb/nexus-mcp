@@ -15,8 +15,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::approval_window::APPROVAL_LABEL;
 use crate::profile::{
     DesktopConnectionConfig, DesktopConnectionConfigInput, DesktopMode, RemoteConnectionTestResult,
-    normalize_api_path, normalize_remote_url, remote_api_request, test_remote_connection,
-    validate_connection_input, validate_http_method,
+    ensure_managed_local_node_paired, normalize_api_path, normalize_remote_url, remote_api_request,
+    test_remote_connection, validate_connection_input, validate_http_method,
 };
 use crate::state::{DesktopInfoPayload, DesktopSharedState, PanelApiResponse};
 use crate::window_state::MAIN_LABEL;
@@ -298,10 +298,23 @@ pub async fn desktop_save_connection_config(
         }
     }
     let next = validate_connection_input(config)?;
+    let force_restart_local_node = if next.mode == DesktopMode::Remote && next.attach_local_node {
+        ensure_managed_local_node_paired(
+            &state.remote_http,
+            &next.remote_url,
+            &next.remote_token,
+            &state.data_dir,
+        )
+        .await?
+    } else {
+        false
+    };
     let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || shared.apply_connection_profile(next))
-        .await
-        .map_err(|err| err.to_string())??;
+    tauri::async_runtime::spawn_blocking(move || {
+        shared.apply_connection_profile_with_node_reload(next, force_restart_local_node)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
 
     let (maximized, always_on_top) = read_main_window_flags(&app);
     let payload = state.info_payload(maximized, always_on_top);

@@ -17,7 +17,7 @@ use crate::approvals::ApprovalBroker;
 use crate::config::{AppConfig, get_runtime_identity};
 use crate::history_db::HistoryDb;
 use crate::ingress::{
-    IngressGuard, extract_client_ip, handle_icon_request, is_lan_direct_request, is_public_request,
+    IngressGuard, handle_icon_request, is_lan_direct_request, is_public_request,
 };
 use crate::log_store::LogStore;
 use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp};
@@ -42,6 +42,7 @@ pub(crate) struct MainHttpState {
     pub(crate) config_path: PathBuf,
     pub(crate) config_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) shared_node_dist_dir: PathBuf,
+    pub(crate) disable_node_dist: bool,
     pub(crate) log_dir: PathBuf,
     pub(crate) logs: Arc<LogStore>,
     pub(crate) history_db: Arc<HistoryDb>,
@@ -180,7 +181,9 @@ pub(crate) async fn handle_main_port_request(
     // 前置校验：拒绝包含多个 Origin 请求头的请求（覆盖根主控与所有租户全路径）
     let origin_count = req.headers().get_all(header::ORIGIN).iter().count();
     if origin_count > 1 {
-        let client_ip = extract_client_ip(Some(remote_addr), req.headers())
+        let client_ip = state
+            .ingress
+            .extract_client_ip(Some(remote_addr), req.headers())
             .unwrap_or_else(|| "unknown".to_string());
         state.logs.warn(
             "http.multi_origin_reject",
@@ -235,6 +238,10 @@ async fn handle_scoped_request(
     if method == Method::GET
         && (pathname == "/node/install.ps1" || pathname == "/node/install.sh" || pathname == "/node/bin")
     {
+        // 纯服务端/多租户中继模式可显式关闭客户端分发，避免服务端托管安装包或脚本
+        if state.disable_node_dist {
+            return stealth_404_response();
+        }
         let query = req.uri().query().map(String::from);
         let headers = req.headers().clone();
         let cfg_snapshot = state.config.read().await.clone();
@@ -376,7 +383,9 @@ async fn handle_scoped_request(
     // ========================================================================
     if pathname == "/api" || pathname.starts_with("/api/") {
         let is_pub = is_public_request(Some(remote_addr), req.headers());
-        let client_ip = extract_client_ip(Some(remote_addr), req.headers())
+        let client_ip = state
+            .ingress
+            .extract_client_ip(Some(remote_addr), req.headers())
             .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
 
@@ -493,6 +502,7 @@ async fn handle_scoped_request(
             router: Arc::clone(&state.router),
             tunnels: Arc::clone(&state.tunnels),
             service_ctrl,
+            disable_node_dist: state.disable_node_dist,
             tenant_slug: state.tenant_slug.clone(),
             tenants: state.tenants.clone(),
             root_public_base,
@@ -535,6 +545,7 @@ async fn handle_scoped_request(
                 "sessions": state.sessions.active_count(),
                 "onlineNodes": local_online + state.node_hub.online_count(),
                 "localExecutorDisabled": !state.router.is_local_enabled(),
+                "nodeDistDisabled": state.disable_node_dist,
                 "tenantSlug": state.tenant_slug,
             }),
         );
@@ -569,7 +580,9 @@ async fn handle_scoped_request(
                 &json!({ "error": "invalid_request", "error_description": "请求体超过上限" }),
             );
         };
-        let client_ip = extract_client_ip(Some(remote_addr), &headers)
+        let client_ip = state
+            .ingress
+            .extract_client_ip(Some(remote_addr), &headers)
             .unwrap_or_else(|| "unknown".to_string());
         let resp = state.oauth.handle_request(
             &method,
@@ -660,7 +673,9 @@ async fn handle_scoped_request(
             && headers.get(header::AUTHORIZATION).is_none()
             && let Some(sid) = crate::mcp::extract_session_id(&headers)
         {
-            let client_ip = extract_client_ip(Some(remote_addr), &headers)
+            let client_ip = state
+                .ingress
+                .extract_client_ip(Some(remote_addr), &headers)
                 .unwrap_or_else(|| "unknown".to_string());
             if !state.ingress.is_ip_locked(&client_ip, now_ms())
                 && state.sessions.close_active_session(&sid)

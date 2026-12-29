@@ -19,9 +19,12 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
 
-    # 强制开启纯中继隔离模式（禁用宿主机/容器内本机执行器）
+    # 强制开启纯中继隔离模式（禁用宿主机/容器内本机执行器 + 关闭服务端客户端分发）
+    # NEXUS_TRUSTED_PROXIES 放行 Docker 内部网桥向容器转发的 X-Forwarded-For / X-Real-IP（端口仅绑定 127.0.0.1，严禁直接暴露到 0.0.0.0）
     environment:
       NEXUS_DISABLE_LOCAL_EXECUTOR: "1"
+      NEXUS_DISABLE_NODE_DIST: "1"
+      NEXUS_TRUSTED_PROXIES: "172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
       NEXUS_MCP_CONFIG: "/data/config.json"
       NEXUS_MCP_LOG_DIR: "/data/logs"
 
@@ -29,7 +32,7 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
 
-    # 仅挂载独立数据卷（存放 config.json、tenants.json、tenants/<slug>/ 与可选 node-dist/）
+    # 仅挂载独立数据卷（存放 config.json、tenants.json 与 tenants/<slug>/）
     # 切勿挂载宿主机根目录或 Docker Socket
     volumes:
       - ./data:/data

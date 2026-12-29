@@ -28,7 +28,8 @@ use nexus_tray::single_instance::{self, AcquireResult, DEFAULT_MUTEX_NAME};
 use nexus_tray::status_mapper::{MappedStatus, map_status_json, unreachable_status};
 
 use crate::profile::{
-    DesktopMode, ManagedLocalNode, build_remote_http_client, load_profile, poll_remote_status,
+    DesktopMode, ManagedLocalNode, build_remote_http_client, ensure_managed_local_node_paired,
+    load_profile, poll_remote_status,
 };
 use crate::state::{
     DesktopSharedState, initial_mapped_status_for_profile, resolve_launch_spec, resolve_log_dir,
@@ -228,18 +229,20 @@ pub fn run() {
         None
     };
 
-    let initial_local_node =
-        if initial_profile.mode == DesktopMode::Remote && initial_profile.attach_local_node {
-            match ManagedLocalNode::spawn(&bin_dir, &data_dir) {
-                Ok(node) => Some(node),
-                Err(err) => {
-                    eprintln!("[nexus-desktop] 远程模式启动受管本地节点失败: {err}");
-                    None
-                }
+    let initial_local_node = if initial_profile.mode == DesktopMode::Remote
+        && initial_profile.attach_local_node
+        && data_dir.join("node.json").is_file()
+    {
+        match ManagedLocalNode::spawn(&bin_dir, &data_dir) {
+            Ok(node) => Some(node),
+            Err(err) => {
+                eprintln!("[nexus-desktop] 远程模式启动受管本地节点失败: {err}");
+                None
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     let remote_http = build_remote_http_client(Duration::from_secs(12))
         .expect("初始化远程 HTTP 客户端失败");
@@ -310,6 +313,38 @@ pub fn run() {
                 &shared_for_setup.data_dir,
                 shared_for_setup.start_minimized,
             )?;
+
+            // 远程模式启动时若已勾选本机节点接入但尚未配对 node.json（或远程地址已更换），后台自动补齐配对并拉起节点
+            {
+                let boot_prof = shared_for_setup.current_profile();
+                if boot_prof.mode == DesktopMode::Remote
+                    && boot_prof.attach_local_node
+                    && !boot_prof.remote_url.is_empty()
+                    && !boot_prof.remote_token.is_empty()
+                {
+                    let boot_shared = Arc::clone(&shared_for_setup);
+                    tauri::async_runtime::spawn(async move {
+                        match ensure_managed_local_node_paired(
+                            &boot_shared.remote_http,
+                            &boot_prof.remote_url,
+                            &boot_prof.remote_token,
+                            &boot_shared.data_dir,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                let _ = boot_shared.restart_local_node();
+                            }
+                            Ok(false) => {
+                                let _ = boot_shared.sync_local_node(true);
+                            }
+                            Err(err) => {
+                                eprintln!("[nexus-desktop] 启动自动配对本机节点失败: {err}");
+                            }
+                        }
+                    });
+                }
+            }
 
             let quit_handle = handle.clone();
             let quit_state = Arc::clone(&shared_for_setup);

@@ -322,6 +322,20 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
     );
     set_or_remove(
         &mut map,
+        "disableNodeDist",
+        config.disable_node_dist.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
+        "trustedProxies",
+        if config.trusted_proxies.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&config.trusted_proxies).ok()
+        },
+    );
+    set_or_remove(
+        &mut map,
         "lanDiscovery",
         config.lan_discovery.map(|b| json!(b)),
     );

@@ -30,6 +30,8 @@ export function CommandPolicyPage({
 }) {
   const toast = useToast();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isPureRelayTenant = Boolean(status?.tenantSlug && status?.localExecutorDisabled);
+  const policyReadOnly = isRemoteMode && !isPureRelayTenant;
   const [policy, setPolicy] = useState<CommandPolicyConfig | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
@@ -74,7 +76,7 @@ export function CommandPolicyPage({
   );
 
   const handleSave = async () => {
-    if (!policy || isRemoteMode) return;
+    if (!policy || policyReadOnly) return;
     setSaving(true);
     try {
       const normalized = serializeCommandPolicyJson(policy);
@@ -103,7 +105,7 @@ export function CommandPolicyPage({
     }
   };
 
-  const headActionsContent = !isRemoteMode ? (
+  const headActionsContent = !policyReadOnly ? (
     <>
       {activeGrants > 0 && (
         <Button
@@ -142,7 +144,7 @@ export function CommandPolicyPage({
 
       {!useExternalHead && <PageHead actions={headActionsContent} />}
 
-      {isRemoteMode ? (
+      {policyReadOnly ? (
         <Card>
           <span className="nx-muted">远程管理模式不支持修改命令闸门，请在本机面板操作</span>
         </Card>

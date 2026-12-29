@@ -151,7 +151,9 @@ pub(super) async fn handle_status_settings_route(
         }
 
         if is_remote_authenticated() {
-            const LOCKED_REMOTE_FIELDS: &[&str] = &[
+            const LOCKED_TENANT_REMOTE_FIELDS: &[&str] =
+                &["ingressMode", "token", "remoteAdminToken"];
+            const LOCKED_HOST_REMOTE_FIELDS: &[&str] = &[
                 "commandPolicy",
                 "ingressMode",
                 "toolAnnotationMode",
@@ -159,10 +161,12 @@ pub(super) async fn handle_status_settings_route(
                 "token",
                 "remoteAdminToken",
             ];
-            if let Some(field) = LOCKED_REMOTE_FIELDS
-                .iter()
-                .find(|&&k| body_map.contains_key(k))
-            {
+            let locked_fields: &[&str] = if deps.is_pure_relay_tenant() {
+                LOCKED_TENANT_REMOTE_FIELDS
+            } else {
+                LOCKED_HOST_REMOTE_FIELDS
+            };
+            if let Some(field) = locked_fields.iter().find(|&&k| body_map.contains_key(k)) {
                 return panel_json(
                     StatusCode::FORBIDDEN,
                     &json!({

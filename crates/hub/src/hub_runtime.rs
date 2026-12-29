@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::history_db::{HistoryDb, PruneReport};
 use crate::http_dispatch::{MainHttpState, handle_main_port_request};
-use crate::ingress::{GoogleCidrMatcher, IngressGuard};
+use crate::ingress::{GoogleCidrMatcher, IngressGuard, TrustedProxyMatcher};
 use crate::log_maintenance::{LogSweepReport, sweep_disk_logs_in_dir};
 use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
@@ -71,6 +71,7 @@ struct ServiceController {
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     sweep_lock: tokio::sync::Mutex<()>,
     force_disable_local: bool,
+    force_disable_node_dist: bool,
     running: AtomicBool,
     mcp_port: Arc<AtomicU16>,
     listener_slot: tokio::sync::Mutex<Option<RunningListener>>,
@@ -286,6 +287,9 @@ impl PanelServiceControl for ServiceController {
                 loaded.disable_local_executor = Some(true);
                 loaded.require_target_binding = Some(true);
             }
+            if self.force_disable_node_dist || self.http_state.disable_node_dist {
+                loaded.disable_node_dist = Some(true);
+            }
             let loaded_panel_port = loaded.panel_port;
             let old_port = self.mcp_port();
             let new_port = loaded.port;
@@ -365,14 +369,29 @@ pub type HubRuntime = HubServer;
 
 impl HubServer {
     pub async fn start(options: HubStartOptions) -> Result<Self, String> {
-        Self::start_inner(options, None, None, false).await
+        Self::start_inner(options, None, None, false, false).await
     }
 
     pub async fn start_with_local_override(
         options: HubStartOptions,
         disable_local_override: bool,
     ) -> Result<Self, String> {
-        Self::start_inner(options, None, None, disable_local_override).await
+        Self::start_inner(options, None, None, disable_local_override, false).await
+    }
+
+    pub async fn start_with_overrides(
+        options: HubStartOptions,
+        disable_local_override: bool,
+        disable_node_dist_override: bool,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            options,
+            None,
+            None,
+            disable_local_override,
+            disable_node_dist_override,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -409,7 +428,7 @@ impl HubServer {
         mcp_listener: TcpListener,
         panel_listener: Option<TcpListener>,
     ) -> Result<Self, String> {
-        Self::start_inner(options, Some(mcp_listener), panel_listener, false).await
+        Self::start_inner(options, Some(mcp_listener), panel_listener, false, false).await
     }
 
     async fn start_inner(
@@ -417,6 +436,7 @@ impl HubServer {
         prebound_mcp: Option<TcpListener>,
         prebound_panel: Option<TcpListener>,
         disable_local_override: bool,
+        disable_node_dist_override: bool,
     ) -> Result<Self, String> {
         let mut initial_cfg = load_config_from_path(&options.config_path)?;
         let disable_local =
@@ -424,6 +444,11 @@ impl HubServer {
         if disable_local {
             initial_cfg.disable_local_executor = Some(true);
             initial_cfg.require_target_binding = Some(true);
+        }
+        let disable_node_dist =
+            initial_cfg.effective_disable_node_dist() || disable_node_dist_override;
+        if disable_node_dist {
+            initial_cfg.disable_node_dist = Some(true);
         }
         let data_dir = resolve_data_dir_from_config(&options.config_path);
         let log_dir = resolve_log_dir(&options.config_path);
@@ -459,7 +484,11 @@ impl HubServer {
         let cidr_cache = data_dir.join("google-cidr-cache.json");
         let google_cidr = GoogleCidrMatcher::new(cidr_cache, None);
         google_cidr.spawn_background_refresh();
-        let ingress = Arc::new(IngressGuard::new(Arc::clone(&google_cidr)));
+        let trusted_proxies = Arc::new(TrustedProxyMatcher::new(&initial_cfg.trusted_proxies)?);
+        let ingress = Arc::new(IngressGuard::with_trusted_proxies(
+            Arc::clone(&google_cidr),
+            Arc::clone(&trusted_proxies),
+        ));
 
         let oauth = Arc::new(OAuthProvider::new(data_dir.join("oauth-store.json")));
         if let Some(warn) = oauth.recovery_warning() {
@@ -518,6 +547,8 @@ impl HubServer {
             Arc::clone(&tunnels),
             Arc::clone(&logs),
             Arc::clone(&google_cidr),
+            Arc::clone(&trusted_proxies),
+            disable_node_dist,
             Arc::clone(&mcp_port),
             Arc::clone(&panel_port),
         )
@@ -529,6 +560,7 @@ impl HubServer {
             config_path: options.config_path.clone(),
             config_write_lock: Arc::clone(&config_write_lock),
             shared_node_dist_dir: data_dir.clone(),
+            disable_node_dist,
             log_dir: log_dir.clone(),
             logs: Arc::clone(&logs),
             history_db: Arc::clone(&history_db),
@@ -559,6 +591,7 @@ impl HubServer {
             config_write_lock: Arc::clone(&config_write_lock),
             sweep_lock: tokio::sync::Mutex::new(()),
             force_disable_local: disable_local,
+            force_disable_node_dist: disable_node_dist,
             running: AtomicBool::new(false),
             mcp_port: Arc::clone(&mcp_port),
             listener_slot: tokio::sync::Mutex::new(None),
@@ -604,6 +637,7 @@ impl HubServer {
                     router: Arc::clone(&router),
                     tunnels: Arc::clone(&tunnels),
                     service_ctrl: Arc::clone(&controller) as Arc<dyn PanelServiceControl>,
+                    disable_node_dist,
                     tenant_slug: None,
                     tenants: Some(Arc::clone(&tenant_manager)),
                     root_public_base: None,
@@ -677,6 +711,7 @@ impl HubServer {
                 ("version", json!(VERSION)),
                 ("mcpPort", json!(bound_mcp_port)),
                 ("localExecutorDisabled", json!(disable_local)),
+                ("nodeDistDisabled", json!(disable_node_dist)),
                 (
                     "panel",
                     json!(panel.as_ref().map(|p| p.url.as_str()).unwrap_or("disabled")),

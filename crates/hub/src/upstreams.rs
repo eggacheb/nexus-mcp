@@ -1286,6 +1286,8 @@ mod tests {
             allowed_paths: Vec::new(),
             require_target_binding: None,
             disable_local_executor: None,
+            disable_node_dist: None,
+            trusted_proxies: Vec::new(),
             lan_discovery: None,
             public_url: None,
             nodes: BTreeMap::new(),

@@ -221,6 +221,7 @@ export interface StatusPayload {
   pendingApprovalRule?: string;
   remoteAdminMode?: boolean;
   localExecutorDisabled?: boolean;
+  nodeDistDisabled?: boolean;
   tenantSlug?: string | null;
   tenantsEnabled?: boolean;
   oauthRecoveryWarning?: string | null;
@@ -249,6 +250,7 @@ export interface TenantSummaryItem {
 export interface TenantsListResponse {
   hubBaseUrl: string;
   localExecutorDisabled: boolean;
+  nodeDistDisabled?: boolean;
   tenants: TenantSummaryItem[];
 }
 
@@ -306,6 +308,7 @@ export interface NodesSnapshot {
   knocks: KnockItem[];
   hubUrl: string;
   lanUrls: string[];
+  nodeDistDisabled?: boolean;
 }
 
 export interface PairCodePayload {

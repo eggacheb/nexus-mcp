@@ -21,6 +21,8 @@ export type InstallOs = "windows" | "macos" | "linux";
 export type InstallArch = "x86_64" | "aarch64";
 
 const PAIR_TAB_ORDER: readonly PairTab[] = ["code", "lan"];
+const GITHUB_RELEASES_URL =
+  "https:" + "//github.com/eggacheb/nexus-mcp/releases/latest";
 const SAFE_CMD_BASE_URL_RE =
   /^https?:\/\/[A-Za-z0-9.\-:\[\]]+(?:\/[A-Za-z0-9._~/-]*)?$/;
 
@@ -33,6 +35,15 @@ function sanitizeSafeBaseUrl(raw?: string | null): string {
   return cleaned;
 }
 
+export function defaultArchForOs(os: InstallOs): InstallArch {
+  return os === "macos" ? "aarch64" : "x86_64";
+}
+
+export function isSupportedInstallTarget(os: InstallOs, arch: InstallArch): boolean {
+  if (os === "macos") return arch === "aarch64";
+  return arch === "x86_64";
+}
+
 export function detectClientOs(): InstallOs {
   if (typeof navigator === "undefined") return "windows";
   const ua = navigator.userAgent;
@@ -41,17 +52,10 @@ export function detectClientOs(): InstallOs {
   return "windows";
 }
 
-export function detectClientArch(): InstallArch {
-  if (typeof navigator === "undefined") return "x86_64";
-  const ua = navigator.userAgent;
-  if (/ARM64|aarch64|Apple/i.test(ua) && /Mac|ARM64|aarch64/i.test(ua)) {
-    return /Mac/i.test(ua) && !/Intel/i.test(ua)
-      ? "aarch64"
-      : /ARM64|aarch64/i.test(ua)
-        ? "aarch64"
-        : "x86_64";
-  }
-  return "x86_64";
+export function detectClientArch(os: InstallOs = detectClientOs()): InstallArch {
+  // 按 ADR-0014：macOS 官方仅预编译 Apple Silicon (arm64)，且现代 macOS 浏览器已冻结 UA 为 "Intel Mac OS X"；
+  // Windows 与 Linux 官方预编译为 x64，初始均默认落在对应平台的官方支持架构上。
+  return defaultArchForOs(os);
 }
 
 export function resolveLanEndpoints({
@@ -95,6 +99,7 @@ export interface AddNodeModalProps {
   mcpPort: number;
   hubUrl: string;
   lanUrls: string[];
+  nodeDistDisabled?: boolean;
   onClose: () => void;
 }
 
@@ -103,12 +108,15 @@ export function AddNodeModal({
   mcpPort,
   hubUrl,
   lanUrls,
+  nodeDistDisabled = false,
   onClose,
 }: AddNodeModalProps) {
   const toast = useToast();
   const [pairTab, setPairTab] = useState<PairTab>("code");
   const [installOs, setInstallOs] = useState<InstallOs>(detectClientOs);
-  const [installArch, setInstallArch] = useState<InstallArch>(detectClientArch);
+  const [installArch, setInstallArch] = useState<InstallArch>(() =>
+    detectClientArch(detectClientOs())
+  );
   const [pairLabel, setPairLabel] = useState("");
   const [pairData, setPairData] = useState<PairCodePayload | null>(null);
   const [pairLoading, setPairLoading] = useState(false);
@@ -166,25 +174,43 @@ export function AddNodeModal({
       : pairData.code
     : "正在签发…";
 
+  const archSupported = isSupportedInstallTarget(installOs, installArch);
+  const effectiveTab: PairTab = nodeDistDisabled ? "code" : pairTab;
+  const headlessCmd =
+    installOs === "windows" ? pairData?.commandWin || "" : pairData?.commandUnix || "";
+
   return (
     <Modal open={open} width={520} title="添加设备" onClose={onClose}>
       <div className="nx-row-between">
-        <Segmented
-          size="sm"
-          value={pairTab}
-          onChange={setPairTab}
-          options={[
-            { value: "code", label: "配对码" },
-            { value: "lan", label: "局域网" },
-          ]}
-        />
+        {nodeDistDisabled ? (
+          <Button
+            size="sm"
+            variant="tonal"
+            onClick={() => {
+              void openExternalUrl(GITHUB_RELEASES_URL).then((ok) => {
+                if (!ok) toast("未能拉起系统浏览器，请手动访问 GitHub Releases", "error");
+              });
+            }}
+          >
+            GitHub Releases 下载客户端
+          </Button>
+        ) : (
+          <Segmented
+            size="sm"
+            value={pairTab}
+            onChange={setPairTab}
+            options={[
+              { value: "code", label: "配对码" },
+              { value: "lan", label: "局域网" },
+            ]}
+          />
+        )}
         <Segmented
           size="sm"
           value={installOs}
           onChange={(os) => {
             setInstallOs(os);
-            if (os === "macos") setInstallArch("aarch64");
-            else if (os === "windows") setInstallArch("x86_64");
+            setInstallArch(defaultArchForOs(os));
           }}
           options={[
             { value: "windows", label: "Windows" },
@@ -194,9 +220,15 @@ export function AddNodeModal({
         />
       </div>
 
-      <TabStage activeKey={pairTab} order={PAIR_TAB_ORDER} className="nx-stack">
-        {pairTab === "code" ? (
+      <TabStage activeKey={effectiveTab} order={PAIR_TAB_ORDER} className="nx-stack">
+        {effectiveTab === "code" ? (
           <>
+            {nodeDistDisabled && (
+              <span className="nx-muted" style={{ fontSize: 12 }}>
+                桌面端远程模式开启「本机作为工作节点接入」会自动配对，下方命令仅用于无头节点接入
+              </span>
+            )}
+
             <div className="nx-field">
               <label className="nx-field-label" htmlFor="pair-label-input">
                 设备名称
@@ -233,55 +265,70 @@ export function AddNodeModal({
             <div className="nx-field">
               <div className="nx-row-between">
                 <span className="nx-field-label">
-                  {installOs === "windows" ? "PowerShell 命令" : "终端命令"}
+                  {nodeDistDisabled
+                    ? installOs === "windows"
+                      ? "无头节点命令（Windows）"
+                      : "无头节点命令（macOS / Linux）"
+                    : installOs === "windows"
+                      ? "PowerShell 命令"
+                      : "终端命令"}
                 </span>
                 <CopyButton
                   size="xs"
                   variant="tonal"
                   label="复制"
                   text={
-                    installOs === "windows"
-                      ? pairData?.installWin || ""
-                      : pairData?.installUnix || ""
+                    nodeDistDisabled
+                      ? headlessCmd
+                      : installOs === "windows"
+                        ? pairData?.installWin || ""
+                        : pairData?.installUnix || ""
                   }
                 />
               </div>
               <pre
-                key={installOs}
+                key={`${installOs}-${nodeDistDisabled ? "nodist" : "dist"}`}
                 className="st-code-block nx-fade-in"
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
                 {pairLoading
                   ? "正在生成…"
-                  : installOs === "windows"
-                    ? pairData?.installWin || "-"
-                    : pairData?.installUnix || "-"}
+                  : nodeDistDisabled
+                    ? headlessCmd || "-"
+                    : installOs === "windows"
+                      ? pairData?.installWin || "-"
+                      : pairData?.installUnix || "-"}
               </pre>
             </div>
 
             <div className="st-dlg-divider-list">
-              <SettingRow title="单文件客户端">
-                <Segmented
-                  size="sm"
-                  value={installArch}
-                  onChange={setInstallArch}
-                  options={[
-                    { value: "x86_64", label: "x64" },
-                    { value: "aarch64", label: "ARM64" },
-                  ]}
-                />
-                {installArch === "aarch64" ? (
-                  <Button size="sm" variant="standard" disabled>
-                    暂不支持
-                  </Button>
-                ) : (
-                  pairData?.downloadUrl && (
+              {!nodeDistDisabled && (
+                <SettingRow title="单文件客户端">
+                  <Segmented
+                    size="sm"
+                    value={installArch}
+                    onChange={setInstallArch}
+                    options={[
+                      { value: "x86_64", label: "x64" },
+                      { value: "aarch64", label: "ARM64" },
+                    ]}
+                  />
+                  {!archSupported ? (
+                    <Button size="sm" variant="standard" disabled>
+                      暂不支持
+                    </Button>
+                  ) : !pairData?.downloadUrl || pairLoading ? (
+                    <Button size="sm" variant="primary" disabled>
+                      复制并下载
+                    </Button>
+                  ) : (
                     <Button
                       size="sm"
                       variant="primary"
                       onClick={() => {
                         void (async () => {
-                          if (!isExternalWebUrl(pairData.downloadUrl)) {
+                          const downloadUrl = pairData.downloadUrl;
+                          if (!downloadUrl || !isExternalWebUrl(downloadUrl)) {
                             toast("客户端下载地址无效", "error");
                             return;
                           }
@@ -293,9 +340,9 @@ export function AddNodeModal({
                               copiedCode = false;
                             }
                           }
-                          const sep = pairData.downloadUrl.includes("?") ? "&" : "?";
+                          const sep = downloadUrl.includes("?") ? "&" : "?";
                           const opened = await openExternalUrl(
-                            `${pairData.downloadUrl}${sep}os=${installOs}&arch=${installArch}`
+                            `${downloadUrl}${sep}os=${installOs}&arch=${installArch}`
                           );
                           if (opened && copiedCode) {
                             toast("已复制配对码并开始下载客户端", "success");
@@ -309,9 +356,9 @@ export function AddNodeModal({
                     >
                       复制并下载
                     </Button>
-                  )
-                )}
-              </SettingRow>
+                  )}
+                </SettingRow>
+              )}
 
               <SettingRow title="配对码">
                 <CodeTag>{maskedPairCode}</CodeTag>
@@ -359,7 +406,7 @@ export function AddNodeModal({
                     { value: "aarch64", label: "ARM64" },
                   ]}
                 />
-                {installArch === "aarch64" ? (
+                {!archSupported ? (
                   <Button size="sm" variant="standard" disabled>
                     暂不支持
                   </Button>

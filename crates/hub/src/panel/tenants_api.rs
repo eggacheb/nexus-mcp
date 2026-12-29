@@ -37,6 +37,7 @@ pub(super) async fn handle_tenants_route(
             &json!({
                 "hubBaseUrl": base_url,
                 "localExecutorDisabled": !deps.router.is_local_enabled(),
+                "nodeDistDisabled": deps.disable_node_dist,
                 "tenants": tenants,
             }),
         );
@@ -90,7 +91,7 @@ pub(super) async fn handle_tenants_route(
         let issue_pair_code = body_map
             .get("issuePairCode")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(!deps.disable_node_dist);
 
         let base_url = deps.effective_hub_base_url().await;
         return match manager

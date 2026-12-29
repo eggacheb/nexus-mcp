@@ -59,6 +59,15 @@ fn allocate_unique_node_id(existing: &std::collections::BTreeMap<String, NodeCon
 
 impl NodeHub {
     pub fn issue_pair_code(&self, hub_url: &str, preset_label: Option<String>) -> PairCodeView {
+        self.issue_pair_code_with_dist(hub_url, preset_label, true)
+    }
+
+    pub fn issue_pair_code_with_dist(
+        &self,
+        hub_url: &str,
+        preset_label: Option<String>,
+        include_dist_urls: bool,
+    ) -> PairCodeView {
         let now = now_ms();
         let expires_at = now + PAIR_CODE_TTL_MS;
         let clean_hub = hub_url.trim().trim_end_matches('/').to_string();
@@ -82,9 +91,11 @@ impl NodeHub {
         self.logs.info("node.pair_code.issued", &[("expires_at", json!(expires_at))]);
 
         PairCodeView {
-            install_win: format!("irm \"{clean_hub}/node/install.ps1?code={code}\" | iex"),
-            install_unix: format!("curl -fsSL \"{clean_hub}/node/install.sh?code={code}\" | sh"),
-            download_url: format!("{clean_hub}/node/bin?code={code}"),
+            install_win: include_dist_urls
+                .then(|| format!("irm \"{clean_hub}/node/install.ps1?code={code}\" | iex")),
+            install_unix: include_dist_urls
+                .then(|| format!("curl -fsSL \"{clean_hub}/node/install.sh?code={code}\" | sh")),
+            download_url: include_dist_urls.then(|| format!("{clean_hub}/node/bin?code={code}")),
             command_win: format!("nexus-node.exe --install --pair {code}"),
             command_unix: format!("nexus-node --install --pair {code}"),
             code,

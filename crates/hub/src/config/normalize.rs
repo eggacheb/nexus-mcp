@@ -585,6 +585,55 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         _ => file_disable_local,
     };
 
+    let file_disable_node_dist = match raw.get("disableNodeDist") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("config.json 的 disableNodeDist 必须是布尔值".to_string()),
+    };
+    let disable_node_dist = match std::env::var("NEXUS_DISABLE_NODE_DIST") {
+        Ok(env_val) if !env_val.trim().is_empty() => {
+            match env_val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => {
+                    return Err(format!(
+                        "环境变量 NEXUS_DISABLE_NODE_DIST 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                    ));
+                }
+            }
+        }
+        _ => file_disable_node_dist,
+    };
+
+    let mut trusted_proxies: Vec<String> = match raw.get("trustedProxies") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(raw_s) = item.as_str() else {
+                    return Err(format!("config.json 的 trustedProxies[{idx}] 必须是字符串"));
+                };
+                out.push(crate::ingress::validate_trusted_proxy_entry(raw_s)?);
+            }
+            out
+        }
+        Some(_) => return Err("config.json 的 trustedProxies 必须是字符串数组".to_string()),
+    };
+    if let Ok(env_tp) = std::env::var("NEXUS_TRUSTED_PROXIES")
+        && !env_tp.trim().is_empty()
+    {
+        for raw_item in env_tp.split([',', ';', ' ', '\t', '\r', '\n']) {
+            let trimmed = raw_item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let valid = crate::ingress::validate_trusted_proxy_entry(trimmed)?;
+            if !trusted_proxies.iter().any(|existing| existing == &valid) {
+                trusted_proxies.push(valid);
+            }
+        }
+    }
+
     let lan_discovery = match raw.get("lanDiscovery") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -640,6 +689,8 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         allowed_paths,
         require_target_binding,
         disable_local_executor,
+        disable_node_dist,
+        trusted_proxies,
         lan_discovery,
         public_url,
         nodes,

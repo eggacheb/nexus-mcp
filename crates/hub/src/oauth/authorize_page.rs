@@ -419,7 +419,7 @@ fn render_page(title: &str, dot_cls: &str, subtitle: Option<&str>, body: &str) -
 :root{{\
 --bg:#f4f4f6;--card:#ffffff;--island:#f7f7f8;--surface2:#ededf0;\
 --text:#17151a;--text2:#52525b;--text3:#8a8a94;\
---border:rgba(23,21,26,.085);--border-strong:rgba(23,21,26,.16);\
+--border:rgba(23,21,26,.085);--border-hover:rgba(23,21,26,.24);\
 --ink:#17151a;--ink-hover:#2c2932;--inverse:#ffffff;\
 --cyan:#0891b2;--cyan-bright:#06b6d4;--cyan-soft:rgba(8,145,178,.10);\
 --danger:#dc2626;--danger-soft:rgba(220,38,38,.09);\
@@ -430,7 +430,7 @@ fn render_page(title: &str, dot_cls: &str, subtitle: Option<&str>, body: &str) -
 @media(prefers-color-scheme:dark){{:root{{\
 --bg:#0b0b0d;--card:#141518;--island:#1b1c21;--surface2:#25272e;\
 --text:#f5f5f7;--text2:#a1a1aa;--text3:#71717a;\
---border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.18);\
+--border:rgba(255,255,255,.09);--border-hover:rgba(255,255,255,.22);\
 --ink:#f5f5f7;--ink-hover:#e4e4e7;--inverse:#0b0b0d;\
 --cyan:#22d3ee;--cyan-bright:#22d3ee;--cyan-soft:rgba(34,211,238,.13);\
 --danger:#f87171;--danger-soft:rgba(248,113,113,.13);\
@@ -486,12 +486,13 @@ font-size:12.5px;font-weight:500;line-height:1.5\
 .field-label{{font-size:12.5px;font-weight:500;color:var(--text2)}}\n\
 .input{{\
 width:100%;height:42px;padding:0 14px;border-radius:12px;\
-border:1px solid var(--border-strong);background:var(--island);color:var(--text);\
-font-family:var(--font-mono);font-size:13.5px;outline:none;\
-transition:border-color 150ms ease,box-shadow 150ms ease,background 150ms ease\
+border:1px solid transparent;background:var(--island);color:var(--text);\
+font-family:var(--font-mono);font-size:13.5px;outline:none;caret-color:var(--text);\
+transition:border-color 150ms ease,background 150ms ease\
 }}\n\
+.input:hover:not(:focus){{background:var(--surface2)}}\n\
 .input::placeholder{{font-family:var(--font-sans);color:var(--text3);font-size:13px}}\n\
-.input:focus{{border-color:var(--cyan);background:var(--card);box-shadow:0 0 0 3px var(--cyan-soft)}}\n\
+.input:focus{{border-color:var(--border-hover);background:var(--card)}}\n\
 .foot{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:2px}}\n\
 .stamp{{font-family:var(--font-mono);font-size:11.5px;color:var(--text3)}}\n\
 .actions{{display:inline-flex;flex-direction:row-reverse;align-items:center;gap:10px}}\n\

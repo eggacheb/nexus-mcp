@@ -76,6 +76,8 @@ export function AdvancedPage({
 }) {
   const toast = useToast();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isPureRelayTenant = Boolean(status?.tenantSlug && status?.localExecutorDisabled);
+  const canEditRuntimePolicy = !isRemoteMode || isPureRelayTenant;
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
@@ -130,10 +132,12 @@ export function AdvancedPage({
         logRetentionDays,
         autoArchiveIdleHours,
       };
-      if (!isRemoteMode) {
+      if (canEditRuntimePolicy) {
         payload.shell = settings.shell;
-        payload.ingressMode = settings.ingressMode;
         payload.toolAnnotationMode = settings.toolAnnotationMode ?? "balanced";
+      }
+      if (!isRemoteMode) {
+        payload.ingressMode = settings.ingressMode;
       }
       await apiPost("/api/settings", payload);
       const updated: SettingsPayload = {
@@ -209,7 +213,7 @@ export function AdvancedPage({
 
       <Card>
         <CardHead title="执行与安全" />
-        {isRemoteMode && (
+        {isRemoteMode && !isPureRelayTenant && (
           <div className="st-banner" style={{ marginBottom: 12 }}>
             <span className="nx-muted">
               远程模式：门禁、Shell 与工具注解仅限本机修改
@@ -219,36 +223,38 @@ export function AdvancedPage({
         {settings ? (
           <div className="st-setting-list">
             {!isRemoteMode && (
-              <>
-                <SettingRow
-                  title={
-                    <>
-                      <span>入口门禁</span>
-                      <InfoTip
-                        label="入口门禁"
-                        summary="限制允许通过公网接入主控的 MCP 客户端来源"
-                        items={[
-                          {
-                            label: "官方白名单",
-                            desc: "仅放行 Google 云端 IP 与 UA（推荐 Gemini 网页版），非授权探测回 404 隐身",
-                          },
-                          {
-                            label: "任意客户端",
-                            desc: "放行任何持有有效 OAuth / Bearer 令牌的 MCP 客户端（兼容 Claude、ChatGPT 等）",
-                          },
-                        ]}
-                      />
-                    </>
-                  }
-                >
-                  <Segmented
-                    size="sm"
-                    value={settings.ingressMode === "any" ? "any" : "google"}
-                    options={INGRESS_OPTIONS}
-                    onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
-                  />
-                </SettingRow>
+              <SettingRow
+                title={
+                  <>
+                    <span>入口门禁</span>
+                    <InfoTip
+                      label="入口门禁"
+                      summary="限制允许通过公网接入主控的 MCP 客户端来源"
+                      items={[
+                        {
+                          label: "官方白名单",
+                          desc: "仅放行 Google 云端 IP 与 UA（推荐 Gemini 网页版），非授权探测回 404 隐身",
+                        },
+                        {
+                          label: "任意客户端",
+                          desc: "放行任何持有有效 OAuth / Bearer 令牌的 MCP 客户端（兼容 Claude、ChatGPT 等）",
+                        },
+                      ]}
+                    />
+                  </>
+                }
+              >
+                <Segmented
+                  size="sm"
+                  value={settings.ingressMode === "any" ? "any" : "google"}
+                  options={INGRESS_OPTIONS}
+                  onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
+                />
+              </SettingRow>
+            )}
 
+            {canEditRuntimePolicy && (
+              <>
                 <SettingRow
                   title={
                     <>

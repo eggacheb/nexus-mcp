@@ -58,6 +58,7 @@ pub(crate) struct ParsedHubCliArgs {
     pub open_panel: bool,
     pub enable_lan_discovery: bool,
     pub disable_local_executor: bool,
+    pub disable_node_dist: bool,
 }
 
 pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, String> {
@@ -67,6 +68,7 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
     let mut no_panel = false;
     let mut hub_only_mode = false;
     let mut disable_local_executor = false;
+    let mut disable_node_dist = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -106,6 +108,11 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
                 i += 1;
                 continue;
             }
+            "--disable-node-dist" => {
+                disable_node_dist = true;
+                i += 1;
+                continue;
+            }
             other => {
                 return Err(format!("未知参数: {other}（使用 --help 查看帮助）"));
             }
@@ -123,6 +130,7 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
         open_panel: open_panel && enable_panel,
         enable_lan_discovery,
         disable_local_executor,
+        disable_node_dist,
     })
 }
 
@@ -154,7 +162,7 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
         return run_stdio_mcp(cfg, router, upstreams, logs).await;
     }
 
-    let server = HubServer::start_with_local_override(
+    let server = HubServer::start_with_overrides(
         HubStartOptions {
             config_path: cfg_path,
             enable_panel: parsed.enable_panel,
@@ -162,6 +170,7 @@ pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
             enable_lan_discovery: parsed.enable_lan_discovery,
         },
         parsed.disable_local_executor,
+        parsed.disable_node_dist,
     )
     .await?;
     server.wait_for_shutdown().await;
@@ -186,5 +195,16 @@ mod cli_tests {
             !hub_parsed.enable_lan_discovery,
             "--mode hub 应关闭局域网 UDP 自动发现广播"
         );
+        assert!(!hub_parsed.disable_node_dist);
+
+        let relay_args: Vec<String> = vec![
+            "--mode".into(),
+            "hub".into(),
+            "--disable-local-executor".into(),
+            "--disable-node-dist".into(),
+        ];
+        let relay_parsed = parse_hub_cli_args(&relay_args).unwrap();
+        assert!(relay_parsed.disable_local_executor);
+        assert!(relay_parsed.disable_node_dist);
     }
 }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
+use crate::ingress::{IngressGuard, is_public_request};
 use crate::oauth::{now_ms, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
@@ -133,7 +133,7 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, &headers);
-        let remote_ip = extract_client_ip(remote_addr, &headers);
+        let remote_ip = ingress.extract_client_ip(remote_addr, &headers);
         let client_ip = remote_ip.as_deref().unwrap_or("unknown");
         let now = now_ms();
         if ingress.is_ip_locked(client_ip, now) {

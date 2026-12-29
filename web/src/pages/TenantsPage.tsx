@@ -11,6 +11,7 @@ import {
   type TenantSummaryItem,
   type TenantsListResponse,
 } from "../lib/api";
+import { openExternalUrl } from "../lib/tauriDesktop";
 import {
   IconKey,
   IconPlus,
@@ -44,33 +45,53 @@ interface BundleModalState {
   pairCode?: PairCodePayload | null;
 }
 
-function buildOnboardingSummaryText(state: BundleModalState): string {
+const GITHUB_RELEASES_URL =
+  "https:" + "//github.com/eggacheb/nexus-mcp/releases/latest";
+
+function buildOnboardingSummaryText(
+  state: BundleModalState,
+  nodeDistDisabled: boolean
+): string {
   const lines: string[] = [];
   lines.push(`【Nexus MCP 专属空间 · ${state.tenantLabel || state.tenantSlug}】`);
   if (state.credentials) {
     lines.push("");
-    lines.push("1) Gemini 自定义 MCP 服务器配置：");
+    lines.push(`1) 下载官方客户端（GitHub Releases）：${GITHUB_RELEASES_URL}`);
+    lines.push("");
+    lines.push("2) 打开桌面客户端 → 远程纯客户端（开启「本机作为工作节点接入」将自动完成配对）：");
+    lines.push(`   空间地址：${state.credentials.remoteUrl}`);
+    if (state.credentials.remoteAdminToken) {
+      lines.push(`   接入令牌：${state.credentials.remoteAdminToken}`);
+    }
+    lines.push("");
+    lines.push("3) Gemini 自定义 MCP（连上桌面端后也可在「接入」页随时查看令牌并一键开放配对）：");
     lines.push(`   MCP 地址：${state.credentials.mcpUrl}`);
     if (state.credentials.mcpToken) {
       lines.push(`   MCP 令牌（浏览器授权页填写）：${state.credentials.mcpToken}`);
     }
-    lines.push("");
-    lines.push("2) Nexus MCP 桌面客户端（远程纯客户端模式，用于审批高危命令与管理自己设备）：");
-    lines.push(`   远程主控地址：${state.credentials.remoteUrl}`);
-    if (state.credentials.remoteAdminToken) {
-      lines.push(`   远程管理令牌：${state.credentials.remoteAdminToken}`);
-    }
   }
   if (state.pairCode) {
     lines.push("");
-    lines.push("3) 在你自己的电脑接入工作节点（配对码 10 分钟内有效）：");
-    if (state.pairCode.installWin) {
+    lines.push(
+      nodeDistDisabled
+        ? "无头节点手动接入（配对码 10 分钟内有效，需先从 GitHub Releases 下载客户端）："
+        : "工作节点接入（配对码 10 分钟内有效）："
+    );
+    if (!nodeDistDisabled && state.pairCode.installWin) {
       lines.push(`   Windows PowerShell 一键安装：${state.pairCode.installWin}`);
     }
-    if (state.pairCode.installUnix) {
+    if (!nodeDistDisabled && state.pairCode.installUnix) {
       lines.push(`   macOS / Linux 一键安装：${state.pairCode.installUnix}`);
     }
-    lines.push(`   或手动配对码：${state.pairCode.code}`);
+    if (nodeDistDisabled) {
+      if (state.pairCode.commandWin) {
+        lines.push(`   Windows：${state.pairCode.commandWin}`);
+      }
+      if (state.pairCode.commandUnix) {
+        lines.push(`   macOS / Linux：${state.pairCode.commandUnix}`);
+      }
+    }
+    lines.push(`   一次性配对码：${state.pairCode.code}`);
   }
   return lines.join("\n");
 }
@@ -92,8 +113,10 @@ export function TenantsPage({
   const [snapshot, setSnapshot] = useState<TenantsListResponse>({
     hubBaseUrl: "",
     localExecutorDisabled: Boolean(status?.localExecutorDisabled),
+    nodeDistDisabled: Boolean(status?.nodeDistDisabled),
     tenants: [],
   });
+  const nodeDistDisabled = Boolean(snapshot.nodeDistDisabled || status?.nodeDistDisabled);
   const [loading, setLoading] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
 
@@ -134,6 +157,7 @@ export function TenantsPage({
       setSnapshot({
         hubBaseUrl: data.hubBaseUrl ?? "",
         localExecutorDisabled: Boolean(data.localExecutorDisabled),
+        nodeDistDisabled: Boolean(data.nodeDistDisabled),
         tenants: data.tenants ?? [],
       });
     } catch (err) {
@@ -163,7 +187,7 @@ export function TenantsPage({
     setCreateNote("");
     setCreateIngress(status?.security?.ingressMode === "any" ? "any" : "google");
     setCreatePairingMinutes(15);
-    setCreateIssuePairCode(true);
+    setCreateIssuePairCode(!nodeDistDisabled);
     setCreateOpen(true);
   };
 
@@ -597,10 +621,14 @@ export function TenantsPage({
             <SettingRow
               title={
                 <>
-                  <span>签发节点配对码</span>
+                  <span>签发无头节点配对码</span>
                   <InfoTip
-                    label="签发节点配对码"
-                    summary="创建空间时同步生成 10 分钟有效的一次性节点配对命令，同伴可直接在自己电脑接入该空间"
+                    label="签发无头节点配对码"
+                    summary={
+                      nodeDistDisabled
+                        ? "使用桌面客户端连接时会自动配对本机节点，仅纯命令行部署无头节点时才需签发 10 分钟一次性配对码"
+                        : "创建空间时同步生成 10 分钟有效的一次性节点配对命令，同伴可直接在自己电脑接入该空间"
+                    }
                   />
                 </>
               }
@@ -608,7 +636,7 @@ export function TenantsPage({
               <Switch
                 checked={createIssuePairCode}
                 onChange={setCreateIssuePairCode}
-                label="签发节点配对码"
+                label="签发无头节点配对码"
               />
             </SettingRow>
           </div>
@@ -632,7 +660,7 @@ export function TenantsPage({
         footer={
           <>
             <CopyButton
-              text={buildOnboardingSummaryText(bundleModal)}
+              text={buildOnboardingSummaryText(bundleModal, nodeDistDisabled)}
               label="复制全部"
               copiedLabel="已复制"
               variant="tonal"
@@ -657,37 +685,37 @@ export function TenantsPage({
         <div className="nx-col" style={{ gap: 14 }}>
           {bundleModal.credentials && (
             <span className="nx-muted" style={{ fontSize: 12 }}>
-              密钥仅本次明文展示，遗失可随时「轮换」。
+              密钥仅本次明文展示，同伴连上桌面端后可在自己「接入」页随时查看 MCP 令牌与开关配对窗口
             </span>
           )}
 
           {bundleModal.credentials && (
             <div className="nx-col" style={{ gap: 8 }}>
-              <div className="nx-strong" style={{ fontSize: 13 }}>
-                MCP 连接
-              </div>
               <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>地址</span>
+                <span className="nx-strong" style={{ fontSize: 13 }}>
+                  1. 官方客户端下载
+                </span>
                 <div className="nx-row" style={{ gap: 6 }}>
-                  <CodeTag>{bundleModal.credentials.mcpUrl}</CodeTag>
-                  <CopyButton text={bundleModal.credentials.mcpUrl} size="xs" variant="ghost" />
+                  <CopyButton text={GITHUB_RELEASES_URL} size="xs" variant="ghost" label="复制" />
+                  <Button
+                    size="xs"
+                    variant="tonal"
+                    onClick={() => {
+                      void openExternalUrl(GITHUB_RELEASES_URL).then((ok) => {
+                        if (!ok) toast("未能拉起系统浏览器，请手动访问 GitHub Releases", "error");
+                      });
+                    }}
+                  >
+                    GitHub Releases
+                  </Button>
                 </div>
               </div>
-              {bundleModal.credentials.mcpToken && (
-                <div className="nx-row-between">
-                  <span className="nx-muted" style={{ fontSize: 12 }}>令牌</span>
-                  <div className="nx-row" style={{ gap: 6 }}>
-                    <CodeTag>{bundleModal.credentials.mcpToken}</CodeTag>
-                    <CopyButton text={bundleModal.credentials.mcpToken} size="xs" variant="ghost" />
-                  </div>
-                </div>
-              )}
 
-              <div className="nx-strong" style={{ fontSize: 13, marginTop: 8 }}>
-                桌面端远程连接
+              <div className="nx-strong" style={{ fontSize: 13, marginTop: 6 }}>
+                2. 桌面客户端远程连接（开启「本机作为工作节点接入」即自动配对）
               </div>
               <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>地址</span>
+                <span className="nx-muted" style={{ fontSize: 12 }}>空间地址</span>
                 <div className="nx-row" style={{ gap: 6 }}>
                   <CodeTag>{bundleModal.credentials.remoteUrl}</CodeTag>
                   <CopyButton text={bundleModal.credentials.remoteUrl} size="xs" variant="ghost" />
@@ -695,7 +723,7 @@ export function TenantsPage({
               </div>
               {bundleModal.credentials.remoteAdminToken && (
                 <div className="nx-row-between">
-                  <span className="nx-muted" style={{ fontSize: 12 }}>令牌</span>
+                  <span className="nx-muted" style={{ fontSize: 12 }}>接入令牌</span>
                   <div className="nx-row" style={{ gap: 6 }}>
                     <CodeTag>{bundleModal.credentials.remoteAdminToken}</CodeTag>
                     <CopyButton
@@ -706,15 +734,37 @@ export function TenantsPage({
                   </div>
                 </div>
               )}
+
+              <div className="nx-strong" style={{ fontSize: 13, marginTop: 6 }}>
+                3. Gemini 自定义 MCP
+              </div>
+              <div className="nx-row-between">
+                <span className="nx-muted" style={{ fontSize: 12 }}>MCP 地址</span>
+                <div className="nx-row" style={{ gap: 6 }}>
+                  <CodeTag>{bundleModal.credentials.mcpUrl}</CodeTag>
+                  <CopyButton text={bundleModal.credentials.mcpUrl} size="xs" variant="ghost" />
+                </div>
+              </div>
+              {bundleModal.credentials.mcpToken && (
+                <div className="nx-row-between">
+                  <span className="nx-muted" style={{ fontSize: 12 }}>MCP 令牌</span>
+                  <div className="nx-row" style={{ gap: 6 }}>
+                    <CodeTag>{bundleModal.credentials.mcpToken}</CodeTag>
+                    <CopyButton text={bundleModal.credentials.mcpToken} size="xs" variant="ghost" />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {bundleModal.pairCode && (
             <div className="nx-col" style={{ gap: 8 }}>
               <div className="nx-strong" style={{ fontSize: 13 }}>
-                节点接入（10 分钟有效）
+                {nodeDistDisabled
+                  ? "无头节点手动配对（10 分钟有效）"
+                  : "节点接入（10 分钟有效）"}
               </div>
-              {bundleModal.pairCode.installWin && (
+              {!nodeDistDisabled && bundleModal.pairCode.installWin && (
                 <div className="nx-col" style={{ gap: 4 }}>
                   <div className="nx-row-between">
                     <span className="nx-muted" style={{ fontSize: 12 }}>PowerShell</span>
@@ -728,7 +778,7 @@ export function TenantsPage({
                   <CodeTag>{bundleModal.pairCode.installWin}</CodeTag>
                 </div>
               )}
-              {bundleModal.pairCode.installUnix && (
+              {!nodeDistDisabled && bundleModal.pairCode.installUnix && (
                 <div className="nx-col" style={{ gap: 4 }}>
                   <div className="nx-row-between">
                     <span className="nx-muted" style={{ fontSize: 12 }}>macOS / Linux</span>
@@ -740,6 +790,34 @@ export function TenantsPage({
                     />
                   </div>
                   <CodeTag>{bundleModal.pairCode.installUnix}</CodeTag>
+                </div>
+              )}
+              {nodeDistDisabled && bundleModal.pairCode.commandWin && (
+                <div className="nx-col" style={{ gap: 4 }}>
+                  <div className="nx-row-between">
+                    <span className="nx-muted" style={{ fontSize: 12 }}>Windows</span>
+                    <CopyButton
+                      text={bundleModal.pairCode.commandWin}
+                      size="xs"
+                      variant="ghost"
+                      label="复制"
+                    />
+                  </div>
+                  <CodeTag>{bundleModal.pairCode.commandWin}</CodeTag>
+                </div>
+              )}
+              {nodeDistDisabled && bundleModal.pairCode.commandUnix && (
+                <div className="nx-col" style={{ gap: 4 }}>
+                  <div className="nx-row-between">
+                    <span className="nx-muted" style={{ fontSize: 12 }}>macOS / Linux</span>
+                    <CopyButton
+                      text={bundleModal.pairCode.commandUnix}
+                      size="xs"
+                      variant="ghost"
+                      label="复制"
+                    />
+                  </div>
+                  <CodeTag>{bundleModal.pairCode.commandUnix}</CodeTag>
                 </div>
               )}
               <div className="nx-row-between">

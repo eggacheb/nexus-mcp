@@ -21,7 +21,7 @@ use crate::config::{
 };
 use crate::history_db::HistoryDb;
 use crate::http_dispatch::MainHttpState;
-use crate::ingress::{GoogleCidrMatcher, IngressGuard};
+use crate::ingress::{GoogleCidrMatcher, IngressGuard, TrustedProxyMatcher};
 use crate::log_maintenance::sweep_disk_logs_in_dir;
 use crate::log_store::LogStore;
 use crate::media::MediaLinkStore;
@@ -371,6 +371,8 @@ pub struct TenantManager {
     root_tunnels: Arc<TunnelCoordinator>,
     root_logs: Arc<LogStore>,
     google_cidr: Arc<GoogleCidrMatcher>,
+    trusted_proxies: Arc<TrustedProxyMatcher>,
+    disable_node_dist: bool,
     mcp_port: Arc<AtomicU16>,
     panel_port: Arc<AtomicU16>,
     write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -379,12 +381,15 @@ pub struct TenantManager {
 }
 
 impl TenantManager {
+    #[allow(clippy::too_many_arguments)]
     pub async fn load(
         root_data_dir: PathBuf,
         root_config: Arc<RwLock<AppConfig>>,
         root_tunnels: Arc<TunnelCoordinator>,
         root_logs: Arc<LogStore>,
         google_cidr: Arc<GoogleCidrMatcher>,
+        trusted_proxies: Arc<TrustedProxyMatcher>,
+        disable_node_dist: bool,
         mcp_port: Arc<AtomicU16>,
         panel_port: Arc<AtomicU16>,
     ) -> Result<Arc<Self>, String> {
@@ -412,6 +417,8 @@ impl TenantManager {
             root_tunnels,
             root_logs,
             google_cidr,
+            trusted_proxies,
+            disable_node_dist,
             mcp_port,
             panel_port,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -495,7 +502,10 @@ impl TenantManager {
         }
         logs.attach_history_db(Arc::clone(&history_db), &seed.recent_logs);
 
-        let ingress = Arc::new(IngressGuard::new(Arc::clone(&self.google_cidr)));
+        let ingress = Arc::new(IngressGuard::with_trusted_proxies(
+            Arc::clone(&self.google_cidr),
+            Arc::clone(&self.trusted_proxies),
+        ));
         let oauth = Arc::new(OAuthProvider::new(tenant_dir.join("oauth-store.json")));
         if let Some(warn) = oauth.recovery_warning() {
             logs.error("oauth.store_corrupt_recovered", &[("warning", json!(warn))]);
@@ -558,6 +568,7 @@ impl TenantManager {
             config_path: cfg_path,
             config_write_lock,
             shared_node_dist_dir: self.root_data_dir.clone(),
+            disable_node_dist: self.disable_node_dist,
             log_dir,
             logs: Arc::clone(&logs),
             history_db,
@@ -820,10 +831,11 @@ impl TenantManager {
         let mcp_url = format!("{remote_url}/mcp");
 
         let pair_code_val = if input.issue_pair_code {
-            let pv = rt
-                .state
-                .node_hub
-                .issue_pair_code(&remote_url, Some(rec.label.clone()));
+            let pv = rt.state.node_hub.issue_pair_code_with_dist(
+                &remote_url,
+                Some(rec.label.clone()),
+                !self.disable_node_dist,
+            );
             Some(serde_json::to_value(pv).unwrap_or_else(|_| json!({})))
         } else {
             None
@@ -1020,7 +1032,11 @@ impl TenantManager {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| Some(rec.label.clone()));
-        let pair_view = rt.state.node_hub.issue_pair_code(&tenant_hub_url, label);
+        let pair_view = rt.state.node_hub.issue_pair_code_with_dist(
+            &tenant_hub_url,
+            label,
+            !self.disable_node_dist,
+        );
         self.root_logs
             .info("tenant.pair_code_issued", &[("slug", json!(slug))]);
         Ok(serde_json::to_value(pair_view).unwrap_or_else(|_| json!({})))

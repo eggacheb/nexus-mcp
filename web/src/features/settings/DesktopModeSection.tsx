@@ -221,7 +221,7 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
                   className="nx-input-field is-mono"
                   value={remoteUrl}
                   disabled={saving}
-                  placeholder="https://mcp.example.com"
+                  placeholder="https://mcp.example.com 或 .../t/alice"
                   onChange={(e) => {
                     setRemoteUrl(e.target.value);
                     setTestResult(null);
@@ -270,6 +270,9 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
           <div className="dm-row">
             <div className="dm-row__info">
               <div className="dm-row__title">本机作为工作节点接入</div>
+              <div className="nx-muted" style={{ fontSize: 12 }}>
+                保存时自动完成本机节点配对并常驻在线
+              </div>
             </div>
             <div className="dm-row__ctrl">
               <Switch

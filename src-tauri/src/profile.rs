@@ -199,7 +199,13 @@ pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("远程服务端地址不能包含查询参数或锚点".to_string());
     }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    let mut clean = parsed.as_str().trim_end_matches('/').to_string();
+    // 兼容用户直接粘贴 Gemini MCP 地址（如 https://hub.example.com/t/alice/mcp 或 https://hub.example.com/mcp）
+    if clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case("/mcp") {
+        clean.truncate(clean.len() - 4);
+        clean = clean.trim_end_matches('/').to_string();
+    }
+    Ok(clean)
 }
 
 pub fn validate_connection_input(
@@ -289,13 +295,17 @@ fn set_owner_only_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn set_owner_only_permissions(_path: &Path) {}
 
-pub fn save_profile(data_dir: &Path, profile: &PersistedDesktopProfile) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|err| format!("创建数据目录失败: {err}"))?;
-    let json = serde_json::to_string_pretty(profile)
-        .map_err(|err| format!("序列化桌面连接配置失败: {err}"))?;
-    let payload = format!("{json}\n");
-    let target = profile_file_path(data_dir);
-    let tmp = data_dir.join(format!(".{PROFILE_FILE_NAME}.tmp.{}", std::process::id()));
+fn save_private_json_file(target: &Path, payload: &str, label: &str) -> Result<(), String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| format!("创建数据目录失败: {err}"))?;
+    }
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data.json".to_string());
+    let tmp = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
 
     let write_tmp = {
@@ -315,31 +325,281 @@ pub fn save_profile(data_dir: &Path, profile: &PersistedDesktopProfile) -> Resul
         }
         #[cfg(not(unix))]
         {
-            fs::write(&tmp, &payload)
+            fs::write(&tmp, payload)
         }
     };
 
     if let Err(err) = write_tmp {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("写入桌面连接配置失败: {err}"));
+        return Err(format!("写入{label}失败: {err}"));
     }
 
-    if let Err(err) = fs::rename(&tmp, &target) {
+    if let Err(err) = fs::rename(&tmp, target) {
         #[cfg(not(unix))]
         {
-            fs::write(&target, &payload)
-                .map_err(|werr| format!("写入桌面连接配置失败: {werr}"))?;
+            fs::write(target, payload).map_err(|werr| format!("写入{label}失败: {werr}"))?;
             let _ = fs::remove_file(&tmp);
             let _ = err;
         }
         #[cfg(unix)]
         {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("原子替换桌面连接配置失败: {err}"));
+            return Err(format!("原子替换{label}失败: {err}"));
         }
     }
-    set_owner_only_permissions(&target);
+    set_owner_only_permissions(target);
     Ok(())
+}
+
+pub fn save_profile(data_dir: &Path, profile: &PersistedDesktopProfile) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(profile)
+        .map_err(|err| format!("序列化桌面连接配置失败: {err}"))?;
+    let payload = format!("{json}\n");
+    save_private_json_file(&profile_file_path(data_dir), &payload, "桌面连接配置")
+}
+
+fn decode_base64url_no_pad(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim().trim_end_matches('=');
+    let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return Err("配对码 Base64URL 包含非法字符".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_pair_code_secret(code: &str) -> Result<String, String> {
+    let body = code
+        .trim()
+        .strip_prefix("nxp1_")
+        .ok_or_else(|| "主控返回的配对码格式无效".to_string())?;
+    let bytes = decode_base64url_no_pad(body)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("解析配对码载荷失败: {err}"))?;
+    parsed
+        .get("c")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| "配对码缺少兑换密钥".to_string())
+}
+
+fn local_hostname() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "nexus-desktop".to_string()
+}
+
+fn local_os_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        env::consts::OS
+    }
+}
+
+fn local_default_shell_label() -> &'static str {
+    if cfg!(windows) {
+        "git-bash"
+    } else if cfg!(target_os = "macos") {
+        "zsh"
+    } else {
+        "bash"
+    }
+}
+
+/// 远程模式启用「本机作为工作节点接入」时，确保 `{data_dir}/node.json` 已配对到当前 `remote_url`：
+/// - 若现有 `node.json` 的 `hubUrl` 与当前远程主控一致且节点仍在服务端注册，则直接复用（返回 `Ok(false)`）；
+/// - 否则自动用当前 `remote_token` 调 `/api/nodes/pair-code` + `/node/pair` 零手工兑换长效凭证落盘（返回 `Ok(true)`）。
+pub async fn ensure_managed_local_node_paired(
+    client: &reqwest::Client,
+    remote_url: &str,
+    remote_token: &str,
+    data_dir: &Path,
+) -> Result<bool, String> {
+    let clean_remote = normalize_remote_url(remote_url)?;
+    let token = remote_token.trim();
+    if token.is_empty() {
+        return Err("远程访问令牌为空，无法自动配对本机工作节点".to_string());
+    }
+
+    let node_cfg_path = data_dir.join("node.json");
+    let mut preserved_local_grants: Option<serde_json::Value> = None;
+
+    if let Ok(raw) = fs::read_to_string(&node_cfg_path)
+        && let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let existing_hub = existing
+            .get("hubUrl")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('/'))
+            .unwrap_or("");
+        let existing_id = existing
+            .get("nodeId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let existing_tok = existing
+            .get("nodeToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        if existing_hub == clean_remote && !existing_id.is_empty() && !existing_tok.is_empty() {
+            preserved_local_grants = existing.get("localGrants").cloned();
+            match remote_api_request(client, &clean_remote, token, "GET", "/api/nodes", None).await
+            {
+                Ok((200, body)) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                        && let Some(arr) = val.get("nodes").and_then(|v| v.as_array())
+                    {
+                        let still_registered = arr
+                            .iter()
+                            .any(|n| n.get("id").and_then(|v| v.as_str()) == Some(existing_id));
+                        if still_registered {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    // 临时网络抖动时保留既有匹配的 node.json，避免重复注册节点
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    let hostname = local_hostname();
+    let issue_body = serde_json::json!({ "label": hostname }).to_string();
+    let (code_status, code_body) = remote_api_request(
+        client,
+        &clean_remote,
+        token,
+        "POST",
+        "/api/nodes/pair-code",
+        Some(&issue_body),
+    )
+    .await?;
+    if code_status != 200 {
+        return Err(format!(
+            "向远程主控签发本机节点配对码失败（HTTP {code_status}），请检查远程地址与访问令牌"
+        ));
+    }
+    let code_json: serde_json::Value = serde_json::from_str(&code_body)
+        .map_err(|err| format!("解析节点配对码响应失败: {err}"))?;
+    let pair_code = code_json
+        .get("code")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "远程主控未返回有效节点配对码".to_string())?;
+    let secret = decode_pair_code_secret(pair_code)?;
+
+    let redeem_url = format!("{clean_remote}/node/pair");
+    let redeem_payload = serde_json::json!({
+        "secret": secret,
+        "hostname": hostname,
+        "os": local_os_label(),
+        "arch": env::consts::ARCH,
+        "version": env!("CARGO_PKG_VERSION"),
+        "shell": local_default_shell_label(),
+        "requestedLabel": hostname,
+    });
+    let redeem_resp = client
+        .post(&redeem_url)
+        .json(&redeem_payload)
+        .send()
+        .await
+        .map_err(|err| format!("兑换本机工作节点凭据失败: {err}"))?;
+    let redeem_status = redeem_resp.status().as_u16();
+    let redeem_text = redeem_resp
+        .text()
+        .await
+        .map_err(|err| format!("读取本机工作节点配对响应失败: {err}"))?;
+    if redeem_status != 200 {
+        return Err(format!(
+            "本机工作节点配对被拒绝（HTTP {redeem_status}）: {}",
+            redeem_text.trim()
+        ));
+    }
+    let redeemed: serde_json::Value = serde_json::from_str(&redeem_text)
+        .map_err(|err| format!("解析本机工作节点凭据失败: {err}"))?;
+
+    let node_id = redeemed
+        .get("nodeId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "配对响应缺少 nodeId".to_string())?;
+    let label = redeemed
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node_id);
+    let node_token = redeemed
+        .get("nodeToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "配对响应缺少 nodeToken".to_string())?;
+    let hub_url = redeemed
+        .get("hubUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_remote.as_str());
+    let ws_url = redeemed
+        .get("wsUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "配对响应缺少 wsUrl".to_string())?;
+
+    let mut creds_obj = serde_json::json!({
+        "nodeId": node_id,
+        "label": label,
+        "nodeToken": node_token,
+        "hubUrl": hub_url,
+        "wsUrl": ws_url,
+    });
+    if let Some(grants) = preserved_local_grants
+        && let Some(map) = creds_obj.as_object_mut()
+    {
+        map.insert("localGrants".to_string(), grants);
+    }
+
+    let serialized = serde_json::to_string_pretty(&creds_obj)
+        .map_err(|err| format!("序列化本机工作节点凭据失败: {err}"))?;
+    save_private_json_file(&node_cfg_path, &format!("{serialized}\n"), "本机工作节点凭据")?;
+    Ok(true)
 }
 
 pub fn build_remote_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -646,6 +906,29 @@ mod tests {
             normalize_remote_url(&u2).unwrap(),
             format!("{http_prefix}192.168.1.10:8788/sub")
         );
+
+        // 兼容直接粘贴 Gemini MCP 地址（自动剥离末尾 /mcp）
+        let u3 = format!("{https_prefix}hub.example.com/t/alice/mcp/");
+        assert_eq!(
+            normalize_remote_url(&u3).unwrap(),
+            format!("{https_prefix}hub.example.com/t/alice")
+        );
+        let u4 = format!("{https_prefix}hub.example.com/mcp");
+        assert_eq!(
+            normalize_remote_url(&u4).unwrap(),
+            format!("{https_prefix}hub.example.com")
+        );
+    }
+
+    #[test]
+    fn decode_pair_code_secret_extracts_secret_from_nxp1_payload() {
+        // {"u":"https://hub.example.com/t/alice","c":"ps_demo_secret_123"}
+        let code = "nxp1_eyJ1IjoiaHR0cHM6Ly9odWIuZXhhbXBsZS5jb20vdC9hbGljZSIsImMiOiJwc19kZW1vX3NlY3JldF8xMjMifQ";
+        assert_eq!(
+            decode_pair_code_secret(code).unwrap(),
+            "ps_demo_secret_123"
+        );
+        assert!(decode_pair_code_secret("invalid_code").is_err());
     }
 
     #[test]

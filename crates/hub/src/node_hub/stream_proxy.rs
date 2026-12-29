@@ -11,7 +11,7 @@ use nexus_executor::wire::{HubToNodeFrame, NodeToHubFrame, StreamDirection};
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
+use crate::ingress::{IngressGuard, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, stealth_404_response};
 
 use super::json_status;
@@ -312,8 +312,9 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, req.headers());
-        let client_ip =
-            extract_client_ip(remote_addr, req.headers()).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .extract_client_ip(remote_addr, req.headers())
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs
@@ -424,8 +425,9 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, headers);
-        let client_ip =
-            extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .extract_client_ip(remote_addr, headers)
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs

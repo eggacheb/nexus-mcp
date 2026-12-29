@@ -137,6 +137,7 @@ pub struct PanelDeps {
     pub router: Arc<ExecutorRouter>,
     pub tunnels: Arc<TunnelCoordinator>,
     pub service_ctrl: Arc<dyn PanelServiceControl>,
+    pub disable_node_dist: bool,
     pub tenant_slug: Option<String>,
     pub tenants: Option<Arc<TenantManager>>,
     pub root_public_base: Option<String>,
@@ -268,6 +269,12 @@ pub fn collect_effective_secrets(cfg: &AppConfig, logs: &LogStore) -> Vec<String
 impl PanelDeps {
     pub(super) fn is_tenant(&self) -> bool {
         self.tenant_slug.is_some()
+    }
+
+    /// 纯中继隔离租户空间（无宿主机本机执行器、无本机面板）：
+    /// 租户经独立 `remoteAdminToken` 连接自己桌面端后，可查看本空间 MCP 令牌并管理自己电脑节点的策略与白名单。
+    pub(super) fn is_pure_relay_tenant(&self) -> bool {
+        self.is_tenant() && !self.router.is_local_enabled()
     }
 
     pub(super) async fn effective_hub_base_url(&self) -> String {
@@ -445,6 +452,7 @@ impl PanelDeps {
             "pendingApprovalRule": approval_digest.latest_rule,
             "remoteAdminMode": guards::is_remote_authenticated(),
             "localExecutorDisabled": local_disabled,
+            "nodeDistDisabled": self.disable_node_dist,
             "tenantSlug": self.tenant_slug,
             "tenantsEnabled": self.tenants.is_some(),
             "oauthRecoveryWarning": self.oauth.recovery_warning(),
@@ -493,12 +501,12 @@ impl PanelDeps {
                 .to_string()
         };
 
-        let is_remote = guards::is_remote_authenticated();
+        let hide_token = guards::is_remote_authenticated() && !self.is_pure_relay_tenant();
         json!({
             "url": local_mcp_url,
             "publicUrl": public_mcp_url,
-            "token": if is_remote { "" } else { cfg.token.as_str() },
-            "tokenHidden": is_remote,
+            "token": if hide_token { "" } else { cfg.token.as_str() },
+            "tokenHidden": hide_token,
             "tunnelMode": mode.as_str(),
             "ephemeral": ephemeral,
             "oauth": {

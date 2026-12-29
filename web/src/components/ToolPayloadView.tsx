@@ -210,7 +210,7 @@ function highlightCodeLine(line: string, lang: CodeLang, lineIdx: number): React
         quote = ch;
         continue;
       }
-      if (hashComment && ch === "#" && !(lang === "rust" && line[i + 1] === "[")) {
+      if (hashComment && ch === "#") {
         codePart = line.slice(0, i);
         commentPart = line.slice(i);
         break;

@@ -38,6 +38,7 @@ pub(super) async fn handle_nodes_route(
                 "hubUrl": hub_url,
                 "lanUrls": lan_urls,
                 "localExecutorDisabled": !deps.router.is_local_enabled(),
+                "nodeDistDisabled": deps.disable_node_dist,
             }),
         );
     }
@@ -61,7 +62,11 @@ pub(super) async fn handle_nodes_route(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or(deps.effective_hub_base_url().await);
-        let pair_view = deps.node_hub.issue_pair_code(&hub_url, preset_label);
+        let pair_view = deps.node_hub.issue_pair_code_with_dist(
+            &hub_url,
+            preset_label,
+            !deps.disable_node_dist,
+        );
         return panel_json(
             StatusCode::OK,
             &serde_json::to_value(pair_view).unwrap_or_else(|_| json!({})),
@@ -132,6 +137,7 @@ pub(super) async fn handle_nodes_route(
             return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
         };
         if is_remote_authenticated()
+            && !deps.is_pure_relay_tenant()
             && (body_map.contains_key("grants") || body_map.contains_key("restricted"))
         {
             return panel_json(

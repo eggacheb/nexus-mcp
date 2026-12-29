@@ -12,9 +12,10 @@ use crate::log_store::LogStore;
 use crate::oauth::{OAuthProvider, now_ms, random_token_b64url, safe_equal, stealth_404_response};
 
 use super::cidr_ranges::{
-    GoogleCidrMatcher, extract_client_ip, has_proxy_forwarding_headers, is_lan_direct_request,
-    is_loopback_hostname, is_loopback_ip, is_public_request, is_rfc1918_or_loopback_ip,
-    normalize_ip_addr, parse_host_parts, parse_hostname_from_url,
+    GoogleCidrMatcher, TrustedProxyMatcher, extract_client_ip_with_trusted,
+    has_proxy_forwarding_headers, is_lan_direct_request, is_loopback_hostname, is_loopback_ip,
+    is_public_request, is_rfc1918_or_loopback_ip, normalize_ip_addr, parse_host_parts,
+    parse_hostname_from_url,
 };
 use super::{PROBE_HEADER_NAME, RPC_AUTH_FAILED, is_icon_path};
 
@@ -91,6 +92,7 @@ struct BruteLockState {
 
 pub struct IngressGuard {
     google_cidr: Arc<GoogleCidrMatcher>,
+    trusted_proxies: Arc<TrustedProxyMatcher>,
     probe_secret: String,
     blocked_count: AtomicU64,
     dynamic_public_urls: RwLock<Vec<String>>,
@@ -99,8 +101,16 @@ pub struct IngressGuard {
 
 impl IngressGuard {
     pub fn new(google_cidr: Arc<GoogleCidrMatcher>) -> Self {
+        Self::with_trusted_proxies(google_cidr, Arc::new(TrustedProxyMatcher::empty()))
+    }
+
+    pub fn with_trusted_proxies(
+        google_cidr: Arc<GoogleCidrMatcher>,
+        trusted_proxies: Arc<TrustedProxyMatcher>,
+    ) -> Self {
         Self {
             google_cidr,
+            trusted_proxies,
             probe_secret: random_token_b64url("nxprobe_"),
             blocked_count: AtomicU64::new(0),
             dynamic_public_urls: RwLock::new(Vec::new()),
@@ -109,6 +119,14 @@ impl IngressGuard {
                 locked_until: HashMap::new(),
             }),
         }
+    }
+
+    pub fn extract_client_ip(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> Option<String> {
+        extract_client_ip_with_trusted(remote_addr, headers, Some(&self.trusted_proxies))
     }
 
     pub fn probe_token(&self) -> &str {
@@ -168,7 +186,7 @@ impl IngressGuard {
             return None;
         }
 
-        let client_ip = extract_client_ip(remote_addr, headers);
+        let client_ip = self.extract_client_ip(remote_addr, headers);
         if pathname == "/health" {
             if ingress_mode == IngressMode::Any {
                 return Some(json_ok_simple(&json!({ "ok": true })));
@@ -380,7 +398,9 @@ impl IngressGuard {
         logs: &LogStore,
     ) -> Option<Response> {
         let is_pub = is_public_request(remote_addr, headers);
-        let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = self
+            .extract_client_ip(remote_addr, headers)
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         let raw_auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
 
