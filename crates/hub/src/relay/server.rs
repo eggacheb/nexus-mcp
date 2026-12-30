@@ -31,6 +31,10 @@ use crate::ingress::{
 use crate::log_store::LogStore;
 use crate::oauth::{now_ms, safe_equal, stealth_404_response};
 use crate::tenants::extract_tenant_route;
+use crate::updater::{
+    CLIENT_VERSION_HEADER, MIN_CLIENT_VERSION_HEADER, SERVER_VERSION_HEADER, is_version_below,
+    normalize_semver,
+};
 
 use super::store::{RelayAccountStore, RelayAuthIdentity};
 use super::wire::{
@@ -54,6 +58,7 @@ pub struct RelayStartOptions {
     pub admin_username: Option<String>,
     pub admin_password: Option<String>,
     pub log_level: LogLevel,
+    pub min_client_version: Option<String>,
 }
 
 struct ResHeadPayload {
@@ -70,6 +75,7 @@ struct PendingRelayStream {
 struct ActiveRelayTunnel {
     conn_id: u64,
     connected_at: u64,
+    client_version: Option<String>,
     tx: mpsc::Sender<Message>,
     pending: Arc<Mutex<HashMap<u64, PendingRelayStream>>>,
     probe_token: Arc<Mutex<Option<String>>>,
@@ -87,6 +93,7 @@ struct RelayState {
     port: u16,
     tunnels: Arc<RwLock<HashMap<String, Arc<ActiveRelayTunnel>>>>,
     conn_seq: Arc<AtomicU64>,
+    min_client_version: Arc<RwLock<Option<String>>>,
 }
 
 pub struct RelayServerHandle {
@@ -174,9 +181,18 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
         eprintln!("[nexus-relay] 初始管理员密码（仅首次打印，请及时保存）：{pw}");
     }
 
+    let initial_min_client_ver = store
+        .min_client_version()
+        .await
+        .or_else(|| opts.min_client_version.as_deref().and_then(normalize_semver));
+
     let admin_user = store.admin_username().await;
     eprintln!(
-        "[nexus-relay] v{VERSION} 纯中继模式已就绪（0.0.0.0:{actual_port}，管理员：{admin_user}，零历史落盘）"
+        "[nexus-relay] v{VERSION} 纯中继模式已就绪（0.0.0.0:{actual_port}，管理员：{admin_user}，零历史落盘{}）",
+        initial_min_client_ver
+            .as_deref()
+            .map(|v| format!("，最低客户端版本：v{v}"))
+            .unwrap_or_default()
     );
 
     let state = RelayState {
@@ -187,6 +203,7 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
         port: actual_port,
         tunnels: Arc::new(RwLock::new(HashMap::new())),
         conn_seq: Arc::new(AtomicU64::new(1)),
+        min_client_version: Arc::new(RwLock::new(initial_min_client_ver)),
     };
 
     let app = Router::new()
@@ -367,8 +384,11 @@ async fn handle_relay_request(
     }
 
     // ========================================================================
-    // 4. 管理员账号管理 API（/relay/accounts*）
+    // 4. 管理员账号与版本策略 API（/relay/accounts*、/relay/policy）
     // ========================================================================
+    if pathname == "/relay/policy" {
+        return handle_policy_api(&state, remote_addr, is_pub, method, req).await;
+    }
     if pathname == "/relay/accounts" || pathname.starts_with("/relay/accounts/") {
         return handle_accounts_api(&state, remote_addr, is_pub, method, &pathname, req).await;
     }
@@ -524,6 +544,13 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
         );
     };
 
+    let body_client_ver = map.get("clientVersion").and_then(Value::as_str);
+    let min_ver = state.min_client_version.read().await.clone();
+    if let Err(resp) = check_client_version_gate(&parts.headers, body_client_ver, min_ver.as_deref())
+    {
+        return resp;
+    }
+
     let base = resolve_public_base(state, &parts.headers);
     let clean_base = base.trim_end_matches('/');
     let space_url = if res.is_admin {
@@ -554,8 +581,138 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
             "mcpUrl": mcp_url,
             "sessionToken": res.session_token,
             "ingressMode": res.ingress_mode.as_str(),
+            "serverVersion": VERSION,
+            "minClientVersion": min_ver,
         }),
     )
+}
+
+fn extract_client_version(headers: &HeaderMap, body_ver: Option<&str>) -> Option<String> {
+    headers
+        .get(CLIENT_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .or(body_ver)
+        .and_then(normalize_semver)
+}
+
+fn upgrade_required_response(min_ver: &str) -> Response {
+    let mut resp = json_resp(
+        StatusCode::UPGRADE_REQUIRED,
+        &json!({
+            "error": format!("当前客户端版本过低，服务端要求升级至 v{min_ver} 及以上版本"),
+            "code": "CLIENT_UPDATE_REQUIRED",
+            "minClientVersion": min_ver,
+            "serverVersion": VERSION,
+        }),
+    );
+    if let Ok(v) = HeaderValue::from_str(min_ver) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(MIN_CLIENT_VERSION_HEADER), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(VERSION) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(SERVER_VERSION_HEADER), v);
+    }
+    resp
+}
+
+fn check_client_version_gate(
+    headers: &HeaderMap,
+    body_ver: Option<&str>,
+    min_ver: Option<&str>,
+) -> Result<Option<String>, Response> {
+    let client_ver = extract_client_version(headers, body_ver);
+    let Some(min_req) = min_ver else {
+        return Ok(client_ver);
+    };
+    let ok = client_ver
+        .as_deref()
+        .is_some_and(|cv| !is_version_below(cv, min_req));
+    if !ok {
+        return Err(upgrade_required_response(min_req));
+    }
+    Ok(client_ver)
+}
+
+async fn handle_policy_api(
+    state: &RelayState,
+    remote_addr: SocketAddr,
+    is_pub: bool,
+    method: Method,
+    req: Request,
+) -> Response {
+    let ident = match authenticate_bearer(state, remote_addr, is_pub, req.headers()).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    if !ident.is_admin {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "仅管理员账号可管理客户端版本策略" }),
+        );
+    }
+    if method == Method::GET {
+        let min_ver = state.min_client_version.read().await.clone();
+        return json_resp(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "serverVersion": VERSION,
+                "minClientVersion": min_ver,
+            }),
+        );
+    }
+    if method == Method::POST {
+        let map = match parse_json_body(req.into_body()).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let raw_min = map.get("minClientVersion").and_then(Value::as_str);
+        match state.store.set_min_client_version(raw_min).await {
+            Ok(next_min) => {
+                {
+                    let mut guard = state.min_client_version.write().await;
+                    *guard = next_min.clone();
+                }
+                let kicked_count = if let Some(ref min_req) = next_min {
+                    let mut map = state.tunnels.write().await;
+                    let outdated_keys: Vec<String> = map
+                        .iter()
+                        .filter(|(_, t)| {
+                            !t.client_version
+                                .as_deref()
+                                .is_some_and(|cv| !is_version_below(cv, min_req))
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let count = outdated_keys.len();
+                    for k in outdated_keys {
+                        if let Some(old) = map.remove(&k) {
+                            let _ = old.cancel_tx.send(true);
+                        }
+                    }
+                    count
+                } else {
+                    0
+                };
+                json_resp(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "serverVersion": VERSION,
+                        "minClientVersion": next_min,
+                        "kickedCount": kicked_count,
+                    }),
+                )
+            }
+            Err(err) => json_resp(err.status, &json!({ "error": err.message })),
+        }
+    } else {
+        json_resp(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({ "error": "不支持的请求方法" }),
+        )
+    }
 }
 
 async fn authenticate_bearer(
@@ -674,6 +831,7 @@ async fn handle_accounts_api(
                 )
             })
             .collect();
+        let min_ver = state.min_client_version.read().await.clone();
         return json_resp(
             StatusCode::OK,
             &json!({
@@ -681,6 +839,8 @@ async fn handle_accounts_api(
                 "relayMode": true,
                 "localExecutorDisabled": false,
                 "nodeDistDisabled": true,
+                "serverVersion": VERSION,
+                "minClientVersion": min_ver,
                 "tenants": items,
             }),
         );
@@ -835,6 +995,11 @@ async fn handle_ws_upgrade(
         Ok(i) => i,
         Err(r) => return r,
     };
+    let min_ver = state.min_client_version.read().await.clone();
+    let client_version = match check_client_version_gate(req.headers(), None, min_ver.as_deref()) {
+        Ok(cv) => cv,
+        Err(r) => return r,
+    };
     let base = resolve_public_base(&state, req.headers());
     let (mut parts, _body) = req.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
@@ -846,13 +1011,17 @@ async fn handle_ws_upgrade(
             );
         }
     };
-    ws.on_upgrade(move |socket| run_relay_tunnel_session(state, ident, base, socket))
+    ws.on_upgrade(move |socket| {
+        run_relay_tunnel_session(state, ident, base, client_version, min_ver, socket)
+    })
 }
 
 async fn run_relay_tunnel_session(
     state: RelayState,
     ident: RelayAuthIdentity,
     base_url: String,
+    client_version: Option<String>,
+    min_client_version: Option<String>,
     socket: WebSocket,
 ) {
     let conn_id = state.conn_seq.fetch_add(1, Ordering::Relaxed);
@@ -865,6 +1034,7 @@ async fn run_relay_tunnel_session(
     let tunnel = Arc::new(ActiveRelayTunnel {
         conn_id,
         connected_at: now_ms(),
+        client_version,
         tx: tx.clone(),
         pending: Arc::clone(&pending),
         probe_token: Arc::clone(&probe_token_slot),
@@ -900,6 +1070,8 @@ async fn run_relay_tunnel_session(
         space_url: space_url.clone(),
         mcp_url: format!("{space_url}/mcp"),
         ingress_mode: ident.ingress_mode.as_str().to_string(),
+        server_version: Some(VERSION.to_string()),
+        min_client_version,
     };
     if let Ok(hello_json) = serde_json::to_string(&hello) {
         let _ = tx.send(Message::Text(hello_json)).await;

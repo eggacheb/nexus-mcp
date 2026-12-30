@@ -37,6 +37,10 @@ pub enum RelayControlFrame {
         mcp_url: String,
         #[serde(rename = "ingressMode")]
         ingress_mode: String,
+        #[serde(rename = "serverVersion", default, skip_serializing_if = "Option::is_none")]
+        server_version: Option<String>,
+        #[serde(rename = "minClientVersion", default, skip_serializing_if = "Option::is_none")]
+        min_client_version: Option<String>,
     },
     ReqHead {
         #[serde(rename = "streamId")]

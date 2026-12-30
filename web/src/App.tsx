@@ -19,6 +19,7 @@ import {
   type ApprovalPreviewMode,
 } from "./features/approvals/useApprovalAttention";
 import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
+import { UpdateModal, useAppUpdater } from "./features/updater/UpdateModal";
 import { WorkspacePage } from "./pages/WorkspacePage";
 
 function isOnboardingPreviewQuery(): boolean {
@@ -57,6 +58,26 @@ function Shell() {
         (desktopChrome.mode === "remote" && !desktopChrome.remoteTokenConfigured))
   );
   const showOnboarding = !approvalMode && (needsDesktopOnboarding || previewOnboarding);
+
+  const updater = useAppUpdater({
+    enabled: !approvalMode && !desktopWaitingBoot && !showOnboarding,
+    relayUpdateRequired: Boolean(status?.relay?.updateRequired),
+    relayMinVersion: status?.relay?.minClientVersion ?? null,
+  });
+
+  const updateModalNode = !approvalMode ? (
+    <UpdateModal
+      open={updater.open}
+      update={updater.update}
+      checking={updater.checking}
+      required={updater.effectiveRequired}
+      minClientVersion={updater.effectiveMinVersion}
+      fallbackVersion={status?.version || desktopChrome?.version}
+      onCheck={() => void updater.checkNow(false)}
+      onInstall={() => void updater.startInstall()}
+      onClose={() => updater.setOpen(false)}
+    />
+  ) : null;
 
   const statusSeqRef = useRef(0);
   const loadStatus = useCallback(async (patched?: StatusPayload) => {
@@ -284,13 +305,23 @@ function Shell() {
             chrome={desktopChrome}
             status={null}
             resolvedTheme={resolved}
+            update={updater.update}
+            updateRequired={updater.effectiveRequired}
+            minClientVersion={updater.effectiveMinVersion}
+            onOpenUpdate={() => updater.setOpen(true)}
           />
           {onboardingNode}
+          {updateModalNode}
           <DesktopResizeHandles chrome={desktopChrome} />
         </div>
       );
     }
-    return onboardingNode;
+    return (
+      <>
+        {onboardingNode}
+        {updateModalNode}
+      </>
+    );
   }
 
   const workspaceNode = (
@@ -313,14 +344,24 @@ function Shell() {
           chrome={desktopChrome}
           status={status}
           resolvedTheme={resolved}
+          update={updater.update}
+          updateRequired={updater.effectiveRequired}
+          minClientVersion={updater.effectiveMinVersion}
+          onOpenUpdate={() => updater.setOpen(true)}
         />
         {workspaceNode}
+        {updateModalNode}
         <DesktopResizeHandles chrome={desktopChrome} />
       </div>
     );
   }
 
-  return workspaceNode;
+  return (
+    <>
+      {workspaceNode}
+      {updateModalNode}
+    </>
+  );
 }
 
 export function App() {

@@ -11,7 +11,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
 
-use crate::config::{RelayConfig, TunnelMode, normalize_public_url, save_config_to_path};
+use crate::config::{RelayConfig, TunnelMode, VERSION, normalize_public_url, save_config_to_path};
+use crate::updater::CLIENT_VERSION_HEADER;
 
 use super::guards::{panel_json, parse_write_json, reject_if_remote};
 use super::{PanelDeps, collect_config_secrets};
@@ -82,7 +83,12 @@ pub(super) async fn handle_relay_route(
         let login_url = format!("{}/api/auth/login", server_url.trim_end_matches('/'));
         let resp = match client
             .post(&login_url)
-            .json(&json!({ "username": username, "password": password }))
+            .header(CLIENT_VERSION_HEADER, VERSION)
+            .json(&json!({
+                "username": username,
+                "password": password,
+                "clientVersion": VERSION,
+            }))
             .send()
             .await
         {
@@ -104,6 +110,17 @@ pub(super) async fn handle_relay_route(
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("账号或密码错误");
+            if status_code == reqwest::StatusCode::UPGRADE_REQUIRED {
+                return panel_json(
+                    StatusCode::UPGRADE_REQUIRED,
+                    &json!({
+                        "error": err_msg,
+                        "code": "CLIENT_UPDATE_REQUIRED",
+                        "minClientVersion": payload.get("minClientVersion"),
+                        "serverVersion": payload.get("serverVersion"),
+                    }),
+                );
+            }
             let out_code = if status_code == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 StatusCode::TOO_MANY_REQUESTS
             } else if status_code == reqwest::StatusCode::UNAUTHORIZED {
@@ -367,6 +384,56 @@ pub(super) async fn handle_relay_route(
                 "status": deps.status_payload().await,
             }),
         );
+    }
+
+    if pathname == "/api/relay/policy" && matches!(method, Method::GET | Method::POST) {
+        let relay_cfg = {
+            let cfg = deps.config.read().await;
+            cfg.relay.clone()
+        };
+        let Some(relay_cfg) = relay_cfg else {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "当前未登录云端账号" }),
+            );
+        };
+        let client = match build_relay_http_client() {
+            Ok(c) => c,
+            Err(e) => return panel_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+        };
+        let url = format!("{}/relay/policy", relay_cfg.server_url.trim_end_matches('/'));
+        let resp = if method == Method::GET {
+            client
+                .get(&url)
+                .bearer_auth(&relay_cfg.session_token)
+                .header(CLIENT_VERSION_HEADER, VERSION)
+                .send()
+                .await
+        } else {
+            let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+                Ok(m) => m,
+                Err(r) => return r,
+            };
+            client
+                .post(&url)
+                .bearer_auth(&relay_cfg.session_token)
+                .header(CLIENT_VERSION_HEADER, VERSION)
+                .json(&body_map)
+                .send()
+                .await
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                return panel_json(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({ "error": format!("请求云端版本策略失败: {e}") }),
+                );
+            }
+        };
+        let code = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        return panel_json(code, &payload);
     }
 
     panel_json(

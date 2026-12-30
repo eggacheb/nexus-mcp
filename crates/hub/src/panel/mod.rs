@@ -18,6 +18,7 @@ mod sessions_api;
 mod status_settings;
 mod targets_api;
 mod tenants_api;
+mod update_api;
 mod upstreams_api;
 mod userscript_api;
 
@@ -788,6 +789,10 @@ pub async fn dispatch_panel_api_request(
                     body,
                 )
                 .await;
+            }
+
+            if pathname == "/api/update" || pathname.starts_with("/api/update/") {
+                return update_api::handle_update_route(deps, method, &pathname).await;
             }
 
             if pathname == "/api/userscript" || pathname.starts_with("/api/userscript/") {

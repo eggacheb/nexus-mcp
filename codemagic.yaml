@@ -32,13 +32,13 @@ workflows:
           set -euo pipefail
           pnpm --dir web install --frozen-lockfile
           npm run build:web
-      - name: Build Rust server, node, executor & Tauri desktop (release)
+      - name: Build Rust server & Tauri desktop (release)
         script: |
           set -euo pipefail
           source "$HOME/.cargo/env"
           npm run build:server
           cargo build --release --manifest-path src-tauri/Cargo.toml
-      - name: Package Nexus MCP.app, darwin-arm64 zips & SHA256SUMS-darwin-arm64.txt
+      - name: Package Nexus MCP.app, darwin-arm64 zip & SHA256SUMS-darwin-arm64.txt
         script: |
           set -euo pipefail
           source "$HOME/.cargo/env"
@@ -49,5 +49,4 @@ workflows:
           npm run package:smoke
     artifacts:
       - release/nexus-mcp-*-darwin-arm64.zip
-      - release/nexus-mcp-headless-*-darwin-arm64.zip
       - release/SHA256SUMS-darwin-arm64.txt

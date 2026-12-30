@@ -23,6 +23,7 @@ pub mod tenants;
 pub mod tool_calls;
 pub mod tools;
 pub mod tunnels;
+pub mod updater;
 pub mod upstreams;
 
 mod http_dispatch;
@@ -239,6 +240,26 @@ fn resolve_relay_start_options(cfg_path: &std::path::Path) -> Result<relay::Rela
         .and_then(|s| crate::config::LogLevel::parse_str(&s))
         .unwrap_or(crate::config::LogLevel::Info);
 
+    let raw_min_client_ver = std::env::var("NEXUS_MIN_CLIENT_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            file_map
+                .as_ref()
+                .and_then(|m| m.get("minClientVersion"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let min_client_version = match raw_min_client_ver {
+        Some(raw) => Some(
+            crate::updater::normalize_semver(&raw)
+                .ok_or_else(|| format!("minClientVersion / NEXUS_MIN_CLIENT_VERSION 非法: {raw}"))?,
+        ),
+        None => None,
+    };
+
     Ok(relay::RelayStartOptions {
         data_dir,
         port,
@@ -247,6 +268,7 @@ fn resolve_relay_start_options(cfg_path: &std::path::Path) -> Result<relay::Rela
         admin_username,
         admin_password,
         log_level,
+        min_client_version,
     })
 }
 

@@ -17,6 +17,7 @@ import {
   StatusIndicator,
   useToast,
 } from "../components/ui";
+import { openAppUpdater } from "../features/updater/UpdateModal";
 
 function formatPath(p?: string): string {
   return (p ?? "").replace(/\\/g, "/");
@@ -142,7 +143,14 @@ export function DashboardPage({
                 </>
               )}
               {" · "}
-              v{status?.version ?? "2.1.0"}
+              <button
+                type="button"
+                className="st-cell-link"
+                title="点击检查最新版本"
+                onClick={() => openAppUpdater({ check: true })}
+              >
+                v{status?.version ?? "2.1.0"}
+              </button>
             </span>
           </>
         }

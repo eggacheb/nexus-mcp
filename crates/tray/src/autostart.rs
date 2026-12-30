@@ -12,8 +12,17 @@ use std::process::{Command, Stdio};
 pub const SHORTCUT_NAME: &str = "nexus-mcp.lnk";
 pub const LAUNCH_AGENT_LABEL: &str = "com.nexus-mcp.tray";
 pub const LAUNCH_AGENT_PLIST: &str = "com.nexus-mcp.tray.plist";
+pub const LINUX_DESKTOP_ENTRY: &str = "nexus-mcp.desktop";
 /// 开机自启附带静默参数，避免开机自动弹出桌面端面板
 pub const AUTOSTART_ARGS: &str = "--minimized";
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn render_linux_desktop_entry(target_exe: &Path) -> String {
+    let exe = target_exe.to_string_lossy().replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Nexus MCP\nExec=\"{exe}\" {AUTOSTART_ARGS}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
 
 fn xml_escape(input: &str) -> String {
     input
@@ -83,8 +92,10 @@ pub fn startup_dir() -> io::Result<PathBuf> {
 pub fn shortcut_path(dir: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         dir.join(LAUNCH_AGENT_PLIST)
-    } else {
+    } else if cfg!(windows) {
         dir.join(SHORTCUT_NAME)
+    } else {
+        dir.join(LINUX_DESKTOP_ENTRY)
     }
 }
 
@@ -120,7 +131,7 @@ pub fn set_enabled_in(dir: &Path, target_exe: &Path, enabled: bool) -> io::Resul
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        fs::write(&entry, render_launch_agent_plist(target_exe))
+        fs::write(&entry, render_linux_desktop_entry(target_exe))
     }
 }
 

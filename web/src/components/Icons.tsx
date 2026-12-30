@@ -274,6 +274,14 @@ export const IconExternalLink = ({ size = 16, className }: IconProps) => (
   </svg>
 );
 
+export const IconDownload = ({ size = 16, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M12 4.5v10.5" />
+    <path d="m7.8 11.2 4.2 4.2 4.2-4.2" />
+    <path d="M4.5 19.5h15" />
+  </svg>
+);
+
 export const IconActivity = ({ size = 16, className }: IconProps) => (
   <svg {...base(size, className)}>
     <path d="M3 12h3.6l2.4-6.2 4.1 12.4 2.7-6.2H21" />

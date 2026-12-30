@@ -375,10 +375,12 @@ export function NodesPage({
 
       <AddNodeModal
         open={addOpen}
+        version={status?.version}
         mcpPort={mcpPort}
         hubUrl={snapshot.hubUrl}
         lanUrls={snapshot.lanUrls}
         nodeDistDisabled={Boolean(snapshot.nodeDistDisabled || status?.nodeDistDisabled)}
+        relayTunnelActive={status?.tunnel?.mode === "relay"}
         onClose={() => setAddOpen(false)}
       />
 

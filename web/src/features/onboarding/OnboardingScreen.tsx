@@ -10,7 +10,8 @@ import {
   IconSun,
 } from "../../components/Icons";
 import { Button, useToast } from "../../components/ui";
-import { apiPost } from "../../lib/api";
+import { apiPost, HttpStatusError } from "../../lib/api";
+import { openAppUpdater } from "../updater/UpdateModal";
 import {
   loginRemoteAccount,
   markDesktopInitialized,
@@ -55,6 +56,7 @@ export function OnboardingScreen({
   const [showSecret, setShowSecret] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [upgradeNeeded, setUpgradeNeeded] = useState(false);
 
   const trimmedUrl = serverUrl.trim();
   const trimmedUser = username.trim();
@@ -78,6 +80,7 @@ export function OnboardingScreen({
 
     setBusy(true);
     setErrorMsg(null);
+    setUpgradeNeeded(false);
     try {
       if (localAvailable) {
         const res = await apiPost<{ ok?: boolean; username?: string }>("/api/relay/login", {
@@ -98,6 +101,9 @@ export function OnboardingScreen({
       setPassword("");
       onCompleted();
     } catch (err) {
+      if (err instanceof HttpStatusError && err.status === 426) {
+        setUpgradeNeeded(true);
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -206,7 +212,17 @@ export function OnboardingScreen({
 
         {errorMsg && (
           <div className="ob-error" role="alert">
-            {errorMsg}
+            <span>{errorMsg}</span>
+            {upgradeNeeded && (
+              <button
+                type="button"
+                className="st-cell-link"
+                style={{ marginLeft: 8 }}
+                onClick={() => openAppUpdater({ check: true, required: true })}
+              >
+                立即更新
+              </button>
+            )}
           </div>
         )}
 

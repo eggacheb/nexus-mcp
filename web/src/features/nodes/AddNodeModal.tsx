@@ -1,28 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiPost } from "../../lib/api";
 import type { PairCodePayload } from "../../lib/api";
+import {
+  buildDesktopNodeCommand,
+  buildLinuxHeadlessCommand,
+  getReleaseTagUrl,
+  resolveReleaseAsset,
+  type LinuxPackageKind,
+  type ReleaseOs,
+  type WindowsPackageKind,
+} from "../../lib/releaseLinks";
 import { openExternalUrl } from "../../lib/tauriDesktop";
 import { isExternalWebUrl } from "../workspace/workspaceUtils";
-import { IconRefresh } from "../../components/Icons";
+import { IconDownload, IconExternalLink, IconRefresh } from "../../components/Icons";
 import {
+  Badge,
   Button,
-  CodeTag,
   CopyButton,
   Modal,
   Segmented,
-  SettingRow,
   TabStage,
   TextInput,
   useToast,
 } from "../../components/ui";
 
 export type PairTab = "code" | "lan";
-export type InstallOs = "windows" | "macos" | "linux";
-export type InstallArch = "x86_64" | "aarch64";
+export type InstallOs = ReleaseOs;
 
 const PAIR_TAB_ORDER: readonly PairTab[] = ["code", "lan"];
-const GITHUB_RELEASES_URL =
-  "https:" + "//github.com/eggacheb/nexus-mcp/releases/latest";
 const SAFE_CMD_BASE_URL_RE =
   /^https?:\/\/[A-Za-z0-9.\-:\[\]]+(?:\/[A-Za-z0-9._~/-]*)?$/;
 
@@ -35,27 +40,12 @@ function sanitizeSafeBaseUrl(raw?: string | null): string {
   return cleaned;
 }
 
-export function defaultArchForOs(os: InstallOs): InstallArch {
-  return os === "macos" ? "aarch64" : "x86_64";
-}
-
-export function isSupportedInstallTarget(os: InstallOs, arch: InstallArch): boolean {
-  if (os === "macos") return arch === "aarch64";
-  return arch === "x86_64";
-}
-
 export function detectClientOs(): InstallOs {
   if (typeof navigator === "undefined") return "windows";
   const ua = navigator.userAgent;
   if (/Mac/i.test(ua)) return "macos";
   if (/Linux/i.test(ua) && !/Android/i.test(ua)) return "linux";
   return "windows";
-}
-
-export function detectClientArch(os: InstallOs = detectClientOs()): InstallArch {
-  // 按 ADR-0014：macOS 官方仅预编译 Apple Silicon (arm64)，且现代 macOS 浏览器已冻结 UA 为 "Intel Mac OS X"；
-  // Windows 与 Linux 官方预编译为 x64，初始均默认落在对应平台的官方支持架构上。
-  return defaultArchForOs(os);
 }
 
 export function resolveLanEndpoints({
@@ -96,27 +86,30 @@ export function resolveLanEndpoints({
 
 export interface AddNodeModalProps {
   open: boolean;
+  version?: string;
   mcpPort: number;
   hubUrl: string;
   lanUrls: string[];
   nodeDistDisabled?: boolean;
+  relayTunnelActive?: boolean;
   onClose: () => void;
 }
 
 export function AddNodeModal({
   open,
+  version,
   mcpPort,
   hubUrl,
   lanUrls,
   nodeDistDisabled = false,
+  relayTunnelActive = false,
   onClose,
 }: AddNodeModalProps) {
   const toast = useToast();
   const [pairTab, setPairTab] = useState<PairTab>("code");
   const [installOs, setInstallOs] = useState<InstallOs>(detectClientOs);
-  const [installArch, setInstallArch] = useState<InstallArch>(() =>
-    detectClientArch(detectClientOs())
-  );
+  const [winPkgKind, setWinPkgKind] = useState<WindowsPackageKind>("setup");
+  const [linuxPkgKind, setLinuxPkgKind] = useState<LinuxPackageKind>("headless");
   const [pairLabel, setPairLabel] = useState("");
   const [pairData, setPairData] = useState<PairCodePayload | null>(null);
   const [pairLoading, setPairLoading] = useState(false);
@@ -145,6 +138,8 @@ export function AddNodeModal({
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setPairTab("code");
+      setWinPkgKind("setup");
+      setLinuxPkgKind("headless");
       setPairLabel("");
       lastIssuedLabelRef.current = "";
       void issuePairCode("");
@@ -162,38 +157,169 @@ export function AddNodeModal({
     return () => window.clearTimeout(timer);
   }, [open, pairTab, pairLabel, issuePairCode]);
 
-  const { lanCmdBaseUrl, lanDownloadBaseUrl } = resolveLanEndpoints({
+  const { lanCmdBaseUrl } = resolveLanEndpoints({
     mcpPort,
     hubUrl,
     lanUrls,
   });
 
-  const maskedPairCode = pairData?.code
-    ? pairData.code.length > 18
-      ? `${pairData.code.slice(0, 10)}…${pairData.code.slice(-6)}`
-      : pairData.code
-    : "正在签发…";
-
-  const archSupported = isSupportedInstallTarget(installOs, installArch);
   const effectiveTab: PairTab = nodeDistDisabled ? "code" : pairTab;
-  const headlessCmd =
-    installOs === "windows" ? pairData?.commandWin || "" : pairData?.commandUnix || "";
+  const asset = resolveReleaseAsset(installOs, version, winPkgKind, linuxPkgKind);
+  const releasesTagUrl = getReleaseTagUrl(version);
 
-  return (
-    <Modal open={open} width={520} title="添加设备" onClose={onClose}>
-      <div className="nx-row-between">
-        {nodeDistDisabled ? (
+  const codeCommandTitle =
+    installOs === "linux"
+      ? linuxPkgKind === "headless"
+        ? "Linux Headless 一键接入命令"
+        : "Linux 桌面端节点配对命令（解压后执行）"
+      : installOs === "windows"
+        ? nodeDistDisabled || relayTunnelActive
+          ? "Windows 节点配对命令（安装 setup 后执行）"
+          : "PowerShell 命令"
+        : nodeDistDisabled || relayTunnelActive
+          ? "macOS 节点配对命令（安装桌面版后执行）"
+          : "终端命令";
+
+  const codeCommandText = (() => {
+    const code = pairData?.code || "";
+    if (!code) return "";
+    if (installOs === "linux") {
+      return linuxPkgKind === "headless"
+        ? buildLinuxHeadlessCommand({ version, pairCode: code })
+        : buildDesktopNodeCommand({ os: "linux", pairCode: code });
+    }
+    if (nodeDistDisabled || relayTunnelActive) {
+      return buildDesktopNodeCommand({ os: installOs, pairCode: code });
+    }
+    return installOs === "windows"
+      ? pairData?.installWin || buildDesktopNodeCommand({ os: "windows", pairCode: code })
+      : pairData?.installUnix || buildDesktopNodeCommand({ os: "macos", pairCode: code });
+  })();
+
+  const lanCommandTitle =
+    installOs === "linux"
+      ? linuxPkgKind === "headless"
+        ? "Linux Headless 局域网一键接入"
+        : "Linux 桌面端局域网命令（解压后执行）"
+      : installOs === "windows"
+        ? "PowerShell 局域网命令"
+        : "终端局域网命令";
+
+  const lanCommandText =
+    installOs === "linux"
+      ? linuxPkgKind === "headless"
+        ? buildLinuxHeadlessCommand({ version, lanHubUrl: lanCmdBaseUrl })
+        : buildDesktopNodeCommand({ os: "linux", lanHubUrl: lanCmdBaseUrl })
+      : installOs === "windows"
+        ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
+        : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`;
+
+  const handleDownloadAsset = async (withPairCode: boolean) => {
+    if (!isExternalWebUrl(asset.downloadUrl)) {
+      toast("GitHub 下载地址无效", "error");
+      return;
+    }
+    let copiedCode = true;
+    if (withPairCode && pairData?.code && navigator.clipboard) {
+      try {
+        await navigator.clipboard.writeText(pairData.code);
+      } catch {
+        copiedCode = false;
+      }
+    }
+    const opened = await openExternalUrl(asset.downloadUrl);
+    if (!opened) {
+      toast("未能拉起系统浏览器，请先复制 GitHub 直链手动打开", "error");
+      return;
+    }
+    if (withPairCode && pairData?.code) {
+      if (copiedCode) {
+        toast(`已复制配对码并开始下载 ${asset.fileName}`, "success");
+      } else {
+        toast("已打开 GitHub 直链，请手动复制下方配对码", "info");
+      }
+    } else {
+      toast(`已开始下载 ${asset.fileName}`, "success");
+    }
+  };
+
+  const renderDownloadCard = (withPairCode: boolean) => (
+    <div className="nx-dl-card">
+      <div className="nx-row-between" style={{ gap: 8 }}>
+        <div className="nx-row" style={{ gap: 8 }}>
+          <span className="nx-strong" style={{ fontSize: 13 }}>
+            {installOs === "linux" && linuxPkgKind === "headless" ? "Headless 客户端" : "客户端安装包"}
+          </span>
+          <Badge tone={installOs === "linux" && linuxPkgKind === "headless" ? "brand" : "neutral"}>
+            {asset.archLabel}
+          </Badge>
+        </div>
+        {installOs === "windows" ? (
+          <Segmented
+            size="sm"
+            value={winPkgKind}
+            onChange={setWinPkgKind}
+            options={[
+              { value: "setup", label: "setup 安装包" },
+              { value: "zip", label: "便携 zip" },
+            ]}
+          />
+        ) : installOs === "linux" ? (
+          <Segmented
+            size="sm"
+            value={linuxPkgKind}
+            onChange={setLinuxPkgKind}
+            options={[
+              { value: "headless", label: "Headless" },
+              { value: "desktop", label: "桌面端" },
+            ]}
+          />
+        ) : (
+          <span className="nx-muted" style={{ fontSize: 12 }}>
+            {asset.kindLabel}
+          </span>
+        )}
+      </div>
+
+      <div className="nx-dl-card__meta">
+        <div className="nx-dl-card__filename">{asset.fileName}</div>
+        <div className="nx-dl-card__url">{asset.downloadUrl}</div>
+      </div>
+
+      <div className="nx-row-between" style={{ gap: 8 }}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            void openExternalUrl(releasesTagUrl).then((ok) => {
+              if (!ok) toast("未能拉起系统浏览器，请手动访问 GitHub Releases", "error");
+            });
+          }}
+        >
+          <IconExternalLink size={13} />
+          全部版本
+        </Button>
+        <div className="nx-row" style={{ gap: 6 }}>
+          <CopyButton size="sm" variant="tonal" label="复制直链" text={asset.downloadUrl} />
           <Button
             size="sm"
-            variant="tonal"
-            onClick={() => {
-              void openExternalUrl(GITHUB_RELEASES_URL).then((ok) => {
-                if (!ok) toast("未能拉起系统浏览器，请手动访问 GitHub Releases", "error");
-              });
-            }}
+            variant="primary"
+            disabled={withPairCode && pairLoading}
+            onClick={() => void handleDownloadAsset(withPairCode)}
           >
-            GitHub Releases 下载客户端
+            <IconDownload size={14} />
+            {withPairCode ? "复制配对码并下载" : "GitHub 直链下载"}
           </Button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <Modal open={open} width={580} title="添加设备" onClose={onClose}>
+      <div className="nx-row-between" style={{ gap: 10 }}>
+        {nodeDistDisabled ? (
+          <Badge tone="neutral">配对码接入</Badge>
         ) : (
           <Segmented
             size="sm"
@@ -208,10 +334,7 @@ export function AddNodeModal({
         <Segmented
           size="sm"
           value={installOs}
-          onChange={(os) => {
-            setInstallOs(os);
-            setInstallArch(defaultArchForOs(os));
-          }}
+          onChange={setInstallOs}
           options={[
             { value: "windows", label: "Windows" },
             { value: "macos", label: "macOS" },
@@ -225,7 +348,7 @@ export function AddNodeModal({
           <>
             {nodeDistDisabled && (
               <span className="nx-muted" style={{ fontSize: 12 }}>
-                桌面端登录后会自动接入当前电脑，下方命令仅用于添加其他无头服务器
+                桌面端登录后会自动接入当前电脑，此处用于接入其他远程或 Linux Headless 服务器
               </span>
             )}
 
@@ -262,177 +385,48 @@ export function AddNodeModal({
               </div>
             </div>
 
+            {renderDownloadCard(true)}
+
             <div className="nx-field">
               <div className="nx-row-between">
-                <span className="nx-field-label">
-                  {nodeDistDisabled
-                    ? installOs === "windows"
-                      ? "无头节点命令（Windows）"
-                      : "无头节点命令（macOS / Linux）"
-                    : installOs === "windows"
-                      ? "PowerShell 命令"
-                      : "终端命令"}
-                </span>
-                <CopyButton
-                  size="xs"
-                  variant="tonal"
-                  label="复制"
-                  text={
-                    nodeDistDisabled
-                      ? headlessCmd
-                      : installOs === "windows"
-                        ? pairData?.installWin || ""
-                        : pairData?.installUnix || ""
-                  }
-                />
+                <span className="nx-field-label">{codeCommandTitle}</span>
+                <CopyButton size="xs" variant="tonal" label="复制" text={codeCommandText} />
               </div>
               <pre
-                key={`${installOs}-${nodeDistDisabled ? "nodist" : "dist"}`}
+                key={`${installOs}-${nodeDistDisabled ? "nodist" : "dist"}-${relayTunnelActive ? "relay" : "direct"}`}
                 className="st-code-block nx-fade-in"
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
-                {pairLoading
-                  ? "正在生成…"
-                  : nodeDistDisabled
-                    ? headlessCmd || "-"
-                    : installOs === "windows"
-                      ? pairData?.installWin || "-"
-                      : pairData?.installUnix || "-"}
+                {pairLoading ? "正在生成…" : codeCommandText || "-"}
               </pre>
             </div>
 
-            <div className="st-dlg-divider-list">
-              {!nodeDistDisabled && (
-                <SettingRow title="单文件客户端">
-                  <Segmented
-                    size="sm"
-                    value={installArch}
-                    onChange={setInstallArch}
-                    options={[
-                      { value: "x86_64", label: "x64" },
-                      { value: "aarch64", label: "ARM64" },
-                    ]}
-                  />
-                  {!archSupported ? (
-                    <Button size="sm" variant="standard" disabled>
-                      暂不支持
-                    </Button>
-                  ) : !pairData?.downloadUrl || pairLoading ? (
-                    <Button size="sm" variant="primary" disabled>
-                      复制并下载
-                    </Button>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      onClick={() => {
-                        void (async () => {
-                          const downloadUrl = pairData.downloadUrl;
-                          if (!downloadUrl || !isExternalWebUrl(downloadUrl)) {
-                            toast("客户端下载地址无效", "error");
-                            return;
-                          }
-                          let copiedCode = true;
-                          if (pairData.code && navigator.clipboard) {
-                            try {
-                              await navigator.clipboard.writeText(pairData.code);
-                            } catch {
-                              copiedCode = false;
-                            }
-                          }
-                          const sep = downloadUrl.includes("?") ? "&" : "?";
-                          const opened = await openExternalUrl(
-                            `${downloadUrl}${sep}os=${installOs}&arch=${installArch}`
-                          );
-                          if (opened && copiedCode) {
-                            toast("已复制配对码并开始下载客户端", "success");
-                          } else if (opened) {
-                            toast("已打开下载链接，但自动复制配对码失败，请手动复制", "error");
-                          } else {
-                            toast("未能拉起系统浏览器下载客户端，请检查默认浏览器设置", "error");
-                          }
-                        })();
-                      }}
-                    >
-                      复制并下载
-                    </Button>
-                  )}
-                </SettingRow>
-              )}
-
-              <SettingRow title="配对码">
-                <CodeTag>{maskedPairCode}</CodeTag>
-                <CopyButton size="xs" text={pairData?.code ?? ""} label="复制" />
-              </SettingRow>
+            <div className="nx-field">
+              <div className="nx-row-between">
+                <span className="nx-field-label">一次性配对码（10 分钟有效）</span>
+                <CopyButton size="xs" variant="tonal" label="复制" text={pairData?.code ?? ""} />
+              </div>
+              <div className="nx-dl-code-full">
+                {pairLoading ? "正在签发…" : pairData?.code || "-"}
+              </div>
             </div>
           </>
         ) : (
           <>
+            {renderDownloadCard(false)}
+
             <div className="nx-field">
               <div className="nx-row-between">
-                <span className="nx-field-label">
-                  {installOs === "windows" ? "PowerShell 命令" : "终端命令"}
-                </span>
-                <CopyButton
-                  size="xs"
-                  variant="tonal"
-                  label="复制"
-                  text={
-                    installOs === "windows"
-                      ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
-                      : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`
-                  }
-                />
+                <span className="nx-field-label">{lanCommandTitle}</span>
+                <CopyButton size="xs" variant="tonal" label="复制" text={lanCommandText} />
               </div>
               <pre
                 key={installOs}
                 className="st-code-block nx-fade-in"
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
-                {installOs === "windows"
-                  ? `irm "${lanCmdBaseUrl}/node/install.ps1" | iex`
-                  : `curl -fsSL "${lanCmdBaseUrl}/node/install.sh" | sh`}
+                {lanCommandText}
               </pre>
-            </div>
-
-            <div className="st-dlg-divider-list">
-              <SettingRow title="单文件客户端">
-                <Segmented
-                  size="sm"
-                  value={installArch}
-                  onChange={setInstallArch}
-                  options={[
-                    { value: "x86_64", label: "x64" },
-                    { value: "aarch64", label: "ARM64" },
-                  ]}
-                />
-                {!archSupported ? (
-                  <Button size="sm" variant="standard" disabled>
-                    暂不支持
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() => {
-                      void (async () => {
-                        if (!isExternalWebUrl(lanDownloadBaseUrl)) {
-                          toast("局域网下载地址无效", "error");
-                          return;
-                        }
-                        const opened = await openExternalUrl(
-                          `${lanDownloadBaseUrl}/node/bin?os=${installOs}&arch=${installArch}`
-                        );
-                        if (!opened) {
-                          toast("未能拉起系统浏览器下载客户端，请检查默认浏览器设置", "error");
-                        }
-                      })();
-                    }}
-                  >
-                    下载
-                  </Button>
-                )}
-              </SettingRow>
             </div>
           </>
         )}

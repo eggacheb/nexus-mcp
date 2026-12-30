@@ -19,11 +19,15 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::config::{AppConfig, IngressMode, RelayConfig};
+use crate::config::{AppConfig, IngressMode, RelayConfig, VERSION};
 use crate::log_store::LogStore;
 use crate::relay::{
     CHUNK_REQ, CHUNK_RES, MAX_CHUNK_BYTES, RelayControlFrame, decode_chunk_frame,
     encode_chunk_frame, is_relay_forwardable_path, sanitize_forwarded_res_headers,
+};
+use crate::updater::{
+    CLIENT_VERSION_HEADER, MIN_CLIENT_VERSION_HEADER, SERVER_VERSION_HEADER, is_version_below,
+    normalize_semver,
 };
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -49,6 +53,11 @@ pub struct RelayTunnelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub auth_failed: bool,
+    pub update_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_client_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
 }
 
 enum RelayOutboundCmd {
@@ -62,6 +71,9 @@ struct RelayRuntime {
     space_url: Option<String>,
     error: Option<String>,
     auth_failed: bool,
+    update_required: bool,
+    min_client_version: Option<String>,
+    server_version: Option<String>,
     probe_token: Option<String>,
     cmd_tx: Option<mpsc::Sender<RelayOutboundCmd>>,
     stop_tx: Option<watch::Sender<bool>>,
@@ -121,15 +133,27 @@ impl RelayTunnelManager {
             return RelayTunnelInfo::default();
         };
         let rt = self.runtime.lock().ok();
-        let (connected, connecting, rt_space, error, auth_failed) = match rt {
+        let (
+            connected,
+            connecting,
+            rt_space,
+            error,
+            auth_failed,
+            update_required,
+            min_client_version,
+            server_version,
+        ) = match rt {
             Some(g) => (
                 g.connected,
                 g.connecting,
                 g.space_url.clone(),
                 g.error.clone(),
                 g.auth_failed,
+                g.update_required,
+                g.min_client_version.clone(),
+                g.server_version.clone(),
             ),
-            None => (false, false, None, None, false),
+            None => (false, false, None, None, false, false, None, None),
         };
         let space_url = rt_space
             .filter(|s| !s.trim().is_empty())
@@ -147,6 +171,9 @@ impl RelayTunnelManager {
             space_url,
             error,
             auth_failed,
+            update_required,
+            min_client_version,
+            server_version,
         }
     }
 
@@ -185,6 +212,9 @@ impl RelayTunnelManager {
                 rt.space_url = None;
                 rt.error = None;
                 rt.auth_failed = false;
+                rt.update_required = false;
+                rt.min_client_version = None;
+                rt.server_version = None;
             }
             return;
         };
@@ -201,6 +231,7 @@ impl RelayTunnelManager {
             rt.connected = false;
             rt.connecting = true;
             rt.auth_failed = false;
+            rt.update_required = false;
             rt.error = None;
             rt.space_url = relay_cfg
                 .space_url
@@ -387,6 +418,10 @@ async fn run_relay_reconnect_loop(
             req.headers_mut()
                 .insert(axum::http::header::AUTHORIZATION, auth_val);
         }
+        if let Ok(ver_val) = HeaderValue::from_str(VERSION) {
+            req.headers_mut()
+                .insert(HeaderName::from_static(CLIENT_VERSION_HEADER), ver_val);
+        }
 
         let connect_fut = tokio_tungstenite::connect_async(req);
         let connect_res = tokio::select! {
@@ -431,6 +466,51 @@ async fn run_relay_reconnect_loop(
                     break;
                 }
                 logs.warn("relay.disconnected", &[("server", json!(relay_cfg.server_url))]);
+            }
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
+                if resp.status().as_u16() == 426 =>
+            {
+                let min_ver = resp
+                    .headers()
+                    .get(MIN_CLIENT_VERSION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(normalize_semver)
+                    .or_else(|| {
+                        resp.body()
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                            .and_then(|v| {
+                                v.get("minClientVersion")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(normalize_semver)
+                            })
+                    });
+                let srv_ver = resp
+                    .headers()
+                    .get(SERVER_VERSION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(normalize_semver);
+                let msg = match min_ver.as_deref() {
+                    Some(v) => format!("当前客户端版本过低，服务端要求升级至 v{v} 及以上版本"),
+                    None => "当前客户端版本过低，请升级至最新版本后重连".to_string(),
+                };
+                logs.warn(
+                    "relay.upgrade_required",
+                    &[
+                        ("min_client_version", json!(min_ver)),
+                        ("server_version", json!(srv_ver)),
+                    ],
+                );
+                if let Ok(mut rt) = runtime.lock() {
+                    rt.connected = false;
+                    rt.connecting = false;
+                    rt.auth_failed = false;
+                    rt.update_required = true;
+                    rt.min_client_version = min_ver;
+                    rt.server_version = srv_ver;
+                    rt.error = Some(msg);
+                }
+                return;
             }
             Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                 if matches!(resp.status().as_u16(), 401 | 403 | 404) =>
@@ -554,12 +634,22 @@ async fn run_connected_session<S>(
                             continue;
                         };
                         match frame {
-                            RelayControlFrame::Hello { space_url, .. } => {
+                            RelayControlFrame::Hello {
+                                space_url,
+                                server_version,
+                                min_client_version,
+                                ..
+                            } => {
                                 if let Ok(mut rt) = runtime.lock() {
                                     rt.connected = true;
                                     rt.connecting = false;
                                     rt.auth_failed = false;
                                     rt.error = None;
+                                    rt.server_version = server_version;
+                                    rt.min_client_version = min_client_version.clone();
+                                    rt.update_required = min_client_version
+                                        .as_deref()
+                                        .is_some_and(|m| is_version_below(VERSION, m));
                                     if !space_url.trim().is_empty() {
                                         rt.space_url = Some(space_url.trim().to_string());
                                     }

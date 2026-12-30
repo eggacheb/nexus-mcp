@@ -71,6 +71,8 @@ struct RelayUsersFile {
     pub admin: RelayAdminRecord,
     #[serde(default)]
     pub accounts: BTreeMap<String, RelayAccountRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +412,7 @@ impl RelayAccountStore {
                 updated_at: now,
             },
             accounts,
+            min_client_version: None,
         }
     }
 
@@ -421,6 +424,30 @@ impl RelayAccountStore {
 
     pub async fn admin_username(&self) -> String {
         self.state.read().await.admin.username.clone()
+    }
+
+    pub async fn min_client_version(&self) -> Option<String> {
+        self.state.read().await.min_client_version.clone()
+    }
+
+    pub async fn set_min_client_version(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<Option<String>, RelayStoreError> {
+        let normalized = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => Some(
+                crate::updater::normalize_semver(v)
+                    .ok_or_else(|| RelayStoreError::bad_request("最低版本号格式非法（示例：2.1.0）"))?,
+            ),
+            None => None,
+        };
+        let _write_guard = self.write_lock.lock().await;
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        next.min_client_version = normalized.clone();
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
+        Ok(normalized)
     }
 
     pub async fn lookup_bearer(&self, raw_token: &str) -> Option<RelayAuthIdentity> {

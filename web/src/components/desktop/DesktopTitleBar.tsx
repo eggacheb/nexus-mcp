@@ -1,5 +1,5 @@
 import type React from "react";
-import type { StatusPayload } from "../../lib/api";
+import type { StatusPayload, UpdateSnapshot } from "../../lib/api";
 import type { TauriWindowChromeController } from "../../lib/tauriDesktop";
 import { IconNexusLogo } from "../Icons";
 
@@ -7,14 +7,25 @@ export interface DesktopTitleBarProps {
   chrome: TauriWindowChromeController;
   status: StatusPayload | null;
   resolvedTheme: "light" | "dark";
+  update?: UpdateSnapshot | null;
+  updateRequired?: boolean;
+  minClientVersion?: string | null;
+  onOpenUpdate?: () => void;
 }
 
 export function DesktopTitleBar({
   chrome,
   status,
   resolvedTheme,
+  update,
+  updateRequired = false,
+  minClientVersion,
+  onOpenUpdate,
 }: DesktopTitleBarProps) {
   const pendingCount = status?.pendingApprovalsCount ?? 0;
+  const showUpdatePill = Boolean(
+    onOpenUpdate && (updateRequired || (update?.hasUpdate && update?.latestVersion))
+  );
 
   const pinBtnClass = chrome.alwaysOnTop
     ? "dt-bar__tool-btn is-active"
@@ -85,6 +96,24 @@ export function DesktopTitleBar({
             onClick={handlePendingPillClick}
           >
             {pendingCount} 项命令待授权
+          </button>
+        ) : null}
+
+        {showUpdatePill ? (
+          <button
+            type="button"
+            className={`dt-bar__upd-pill ${updateRequired ? "is-required" : ""}`.trim()}
+            data-no-drag
+            title={
+              updateRequired
+                ? `服务端要求升级至 v${minClientVersion || update?.latestVersion || "最新"}`
+                : `发现新版本 v${update?.latestVersion}`
+            }
+            onClick={onOpenUpdate}
+          >
+            {updateRequired
+              ? `需升级${minClientVersion ? ` v${minClientVersion}` : ""}`
+              : `新版本 v${update?.latestVersion}`}
           </button>
         ) : null}
       </div>

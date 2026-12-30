@@ -13,6 +13,14 @@ import {
 } from "../lib/api";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import {
+  getReleaseTagUrl,
+  resolveReleaseAsset,
+  type LinuxPackageKind,
+  type ReleaseOs,
+} from "../lib/releaseLinks";
+import {
+  IconDownload,
+  IconExternalLink,
   IconKey,
   IconPlus,
   IconRefresh,
@@ -46,9 +54,6 @@ interface BundleModalState {
   pairCode?: PairCodePayload | null;
 }
 
-const GITHUB_RELEASES_URL =
-  "https:" + "//github.com/eggacheb/nexus-mcp/releases/latest";
-
 const READABLE_PW_ALPHABET =
   "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
 
@@ -71,9 +76,16 @@ function generateReadablePassword(len = 16): string {
 function buildOnboardingSummaryText(
   state: BundleModalState,
   nodeDistDisabled: boolean,
-  fallbackServerUrl: string
+  fallbackServerUrl: string,
+  version?: string
 ): string {
   const lines: string[] = [];
+  const winSetup = resolveReleaseAsset("windows", version, "setup");
+  const macApp = resolveReleaseAsset("macos", version);
+  const linuxDesktop = resolveReleaseAsset("linux", version, "setup", "desktop");
+  const linuxHeadless = resolveReleaseAsset("linux", version, "setup", "headless");
+  const releasePageUrl = getReleaseTagUrl(version);
+
   lines.push(`【Nexus MCP · ${state.tenantLabel || state.tenantSlug}】`);
   if (state.credentials) {
     const serverUrl =
@@ -82,7 +94,16 @@ function buildOnboardingSummaryText(
       fallbackServerUrl;
     const username = state.credentials.username || state.tenantSlug;
     lines.push("");
-    lines.push(`1. 下载官方客户端：${GITHUB_RELEASES_URL}`);
+    if (winSetup.isDirectLink) {
+      lines.push("1. 下载官方客户端（GitHub 直链，Windows 默认下载 setup 安装包）：");
+      lines.push(`   - Windows (x64 安装包)：${winSetup.downloadUrl}`);
+      lines.push(`   - macOS (Apple Silicon)：${macApp.downloadUrl}`);
+      lines.push(`   - Linux (x64 桌面端)：${linuxDesktop.downloadUrl}`);
+      lines.push(`   - Linux (x64 Headless)：${linuxHeadless.downloadUrl}`);
+      lines.push(`   - 全部版本：${releasePageUrl}`);
+    } else {
+      lines.push(`1. 下载官方客户端：${releasePageUrl}`);
+    }
     lines.push(`2. 服务器地址：${serverUrl}`);
     lines.push(`3. 账号：${username}`);
     if (state.credentials.password) {
@@ -146,6 +167,9 @@ export function TenantsPage({
   );
   const [loading, setLoading] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [minVerInput, setMinVerInput] = useState("");
+  const [minVerSaving, setMinVerSaving] = useState(false);
+  const [minVerDirty, setMinVerDirty] = useState(false);
 
   // 新建账号弹窗状态
   const [createOpen, setCreateOpen] = useState(false);
@@ -167,6 +191,8 @@ export function TenantsPage({
     credentials: null,
     pairCode: null,
   });
+  const [bundleDownloadOs, setBundleDownloadOs] = useState<ReleaseOs>("windows");
+  const [bundleLinuxKind, setBundleLinuxKind] = useState<LinuxPackageKind>("desktop");
 
   // 重置密码弹窗
   const [resetTarget, setResetTarget] = useState<TenantSummaryItem | null>(null);
@@ -186,8 +212,13 @@ export function TenantsPage({
         relayMode: Boolean(data.relayMode),
         localExecutorDisabled: Boolean(data.localExecutorDisabled),
         nodeDistDisabled: Boolean(data.nodeDistDisabled),
+        serverVersion: data.serverVersion ?? null,
+        minClientVersion: data.minClientVersion ?? null,
         tenants: data.tenants ?? [],
       });
+      if (!minVerDirty) {
+        setMinVerInput(data.minClientVersion ?? "");
+      }
     } catch (err) {
       if (!silent) {
         toast((err as Error).message || "加载账号列表失败", "error");
@@ -195,7 +226,39 @@ export function TenantsPage({
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [toast]);
+  }, [toast, minVerDirty]);
+
+  const handleSaveMinClientVersion = async () => {
+    setMinVerSaving(true);
+    try {
+      const nextRaw = minVerInput.trim();
+      const res = await apiPost<{
+        ok?: boolean;
+        minClientVersion?: string | null;
+        kickedCount?: number;
+      }>("/api/relay/policy", {
+        minClientVersion: nextRaw,
+      });
+      const saved = res?.minClientVersion ?? "";
+      setMinVerInput(saved);
+      setMinVerDirty(false);
+      setSnapshot((prev) => ({ ...prev, minClientVersion: saved || null }));
+      const kicked = res?.kickedCount ?? 0;
+      toast(
+        saved
+          ? kicked > 0
+            ? `已要求最低客户端版本 v${saved}（已断开 ${kicked} 台旧版设备）`
+            : `已要求最低客户端版本 v${saved}`
+          : "已取消最低客户端版本限制",
+        "success"
+      );
+      await loadTenants(true);
+    } catch (err) {
+      toast((err as Error).message || "更新版本策略失败", "error");
+    } finally {
+      setMinVerSaving(false);
+    }
+  };
 
   useEffect(() => {
     void loadTenants(false);
@@ -420,6 +483,13 @@ export function TenantsPage({
     bundleModal.credentials?.remoteUrl.replace(/\/t\/[^/]+$/, "") ||
     previewBase;
   const modalUsername = bundleModal.credentials?.username || bundleModal.tenantSlug;
+  const modalAsset = resolveReleaseAsset(
+    bundleDownloadOs,
+    status?.version,
+    "setup",
+    bundleLinuxKind
+  );
+  const modalReleaseTagUrl = getReleaseTagUrl(status?.version);
 
   return (
     <div
@@ -477,6 +547,41 @@ export function TenantsPage({
               ]}
             />
           </>
+        }
+        barRight={
+          isRelayMode ? (
+            <div className="nx-row" style={{ gap: 6, flexWrap: "nowrap" }}>
+              <span className="nx-muted" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
+                最低客户端版本
+              </span>
+              <div style={{ width: 112 }}>
+                <TextInput
+                  size="sm"
+                  mono
+                  value={minVerInput}
+                  onChange={(v) => {
+                    setMinVerInput(v);
+                    setMinVerDirty(true);
+                  }}
+                  placeholder="不限"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !minVerSaving) {
+                      e.preventDefault();
+                      void handleSaveMinClientVersion();
+                    }
+                  }}
+                />
+              </div>
+              <Button
+                size="xs"
+                variant="tonal"
+                disabled={minVerSaving || (!minVerDirty && minVerInput.trim() === (snapshot.minClientVersion ?? ""))}
+                onClick={() => void handleSaveMinClientVersion()}
+              >
+                {minVerSaving ? "保存中…" : "应用"}
+              </Button>
+            </div>
+          ) : undefined
         }
       >
         {snapshot.tenants.length === 0 ? (
@@ -801,7 +906,7 @@ export function TenantsPage({
       <Modal
         open={bundleModal.open}
         title={bundleModal.title}
-        width={520}
+        width={580}
         onClose={() =>
           setBundleModal((prev) => ({
             ...prev,
@@ -813,7 +918,12 @@ export function TenantsPage({
         footer={
           <>
             <CopyButton
-              text={buildOnboardingSummaryText(bundleModal, nodeDistDisabled, previewBase)}
+              text={buildOnboardingSummaryText(
+                bundleModal,
+                nodeDistDisabled,
+                previewBase,
+                status?.version
+              )}
               label="复制全部"
               copiedLabel="已复制"
               variant="tonal"
@@ -844,21 +954,77 @@ export function TenantsPage({
 
           {bundleModal.credentials && (
             <div className="nx-col" style={{ gap: 10 }}>
-              <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>官方客户端</span>
-                <div className="nx-row" style={{ gap: 6 }}>
-                  <CopyButton text={GITHUB_RELEASES_URL} size="xs" variant="ghost" label="复制" />
+              <div className="nx-dl-card">
+                <div className="nx-row-between" style={{ gap: 8 }}>
+                  <div className="nx-row" style={{ gap: 8 }}>
+                    <span className="nx-strong" style={{ fontSize: 13 }}>官方客户端</span>
+                    <Badge tone={bundleDownloadOs === "linux" && bundleLinuxKind === "headless" ? "brand" : "neutral"}>
+                      {modalAsset.archLabel}
+                    </Badge>
+                  </div>
+                  <div className="nx-row" style={{ gap: 6 }}>
+                    <Segmented
+                      size="sm"
+                      value={bundleDownloadOs}
+                      onChange={setBundleDownloadOs}
+                      options={[
+                        { value: "windows", label: "Windows" },
+                        { value: "macos", label: "macOS" },
+                        { value: "linux", label: "Linux" },
+                      ]}
+                    />
+                    {bundleDownloadOs === "linux" && (
+                      <Segmented
+                        size="sm"
+                        value={bundleLinuxKind}
+                        onChange={setBundleLinuxKind}
+                        options={[
+                          { value: "desktop", label: "桌面端" },
+                          { value: "headless", label: "Headless" },
+                        ]}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="nx-dl-card__meta">
+                  <div className="nx-dl-card__filename">{modalAsset.fileName}</div>
+                  <div className="nx-dl-card__url">{modalAsset.downloadUrl}</div>
+                </div>
+
+                <div className="nx-row-between" style={{ gap: 8 }}>
                   <Button
                     size="xs"
-                    variant="tonal"
+                    variant="ghost"
                     onClick={() => {
-                      void openExternalUrl(GITHUB_RELEASES_URL).then((ok) => {
+                      void openExternalUrl(modalReleaseTagUrl).then((ok) => {
                         if (!ok) toast("未能拉起系统浏览器，请手动访问 GitHub Releases", "error");
                       });
                     }}
                   >
-                    GitHub Releases
+                    <IconExternalLink size={13} />
+                    全部版本
                   </Button>
+                  <div className="nx-row" style={{ gap: 6 }}>
+                    <CopyButton
+                      text={modalAsset.downloadUrl}
+                      size="xs"
+                      variant="tonal"
+                      label="复制直链"
+                    />
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() => {
+                        void openExternalUrl(modalAsset.downloadUrl).then((ok) => {
+                          if (!ok) toast("未能拉起系统浏览器，请先复制 GitHub 直链手动打开", "error");
+                        });
+                      }}
+                    >
+                      <IconDownload size={13} />
+                      GitHub 直链下载
+                    </Button>
+                  </div>
                 </div>
               </div>
 
@@ -916,7 +1082,7 @@ export function TenantsPage({
                       label="复制"
                     />
                   </div>
-                  <CodeTag>{bundleModal.pairCode.installWin}</CodeTag>
+                  <div className="nx-dl-code-full">{bundleModal.pairCode.installWin}</div>
                 </div>
               )}
               {!nodeDistDisabled && bundleModal.pairCode.installUnix && (
@@ -930,7 +1096,7 @@ export function TenantsPage({
                       label="复制"
                     />
                   </div>
-                  <CodeTag>{bundleModal.pairCode.installUnix}</CodeTag>
+                  <div className="nx-dl-code-full">{bundleModal.pairCode.installUnix}</div>
                 </div>
               )}
               {nodeDistDisabled && bundleModal.pairCode.commandWin && (
@@ -944,7 +1110,7 @@ export function TenantsPage({
                       label="复制"
                     />
                   </div>
-                  <CodeTag>{bundleModal.pairCode.commandWin}</CodeTag>
+                  <div className="nx-dl-code-full">{bundleModal.pairCode.commandWin}</div>
                 </div>
               )}
               {nodeDistDisabled && bundleModal.pairCode.commandUnix && (
@@ -958,15 +1124,15 @@ export function TenantsPage({
                       label="复制"
                     />
                   </div>
-                  <CodeTag>{bundleModal.pairCode.commandUnix}</CodeTag>
+                  <div className="nx-dl-code-full">{bundleModal.pairCode.commandUnix}</div>
                 </div>
               )}
-              <div className="nx-row-between">
-                <span className="nx-muted" style={{ fontSize: 12 }}>配对码</span>
-                <div className="nx-row" style={{ gap: 6 }}>
-                  <CodeTag>{bundleModal.pairCode.code}</CodeTag>
-                  <CopyButton text={bundleModal.pairCode.code} size="xs" variant="ghost" />
+              <div className="nx-col" style={{ gap: 4 }}>
+                <div className="nx-row-between">
+                  <span className="nx-muted" style={{ fontSize: 12 }}>一次性配对码</span>
+                  <CopyButton text={bundleModal.pairCode.code} size="xs" variant="ghost" label="复制" />
                 </div>
+                <div className="nx-dl-code-full">{bundleModal.pairCode.code}</div>
               </div>
             </div>
           )}

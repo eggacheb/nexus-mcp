@@ -169,6 +169,40 @@ export interface RelayTunnelInfo {
   spaceUrl?: string | null;
   error?: string | null;
   authFailed?: boolean;
+  updateRequired?: boolean;
+  minClientVersion?: string | null;
+  serverVersion?: string | null;
+}
+
+export interface UpdateSnapshot {
+  currentVersion: string;
+  state:
+    | "idle"
+    | "checking"
+    | "available"
+    | "up_to_date"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "installed_dry_run"
+    | "error"
+    | string;
+  hasUpdate: boolean;
+  latestVersion?: string | null;
+  releaseNotes?: string | null;
+  releaseUrl?: string | null;
+  downloadUrl?: string | null;
+  fileName?: string | null;
+  checksumUrl?: string | null;
+  publishedAt?: string | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  checkedAt?: number | null;
+  error?: string | null;
+  canAutoInstall: boolean;
+  required: boolean;
+  minClientVersion?: string | null;
+  serverVersion?: string | null;
 }
 
 export interface StatusPayload {
@@ -275,6 +309,8 @@ export interface TenantsListResponse {
   relayMode?: boolean;
   localExecutorDisabled: boolean;
   nodeDistDisabled?: boolean;
+  serverVersion?: string | null;
+  minClientVersion?: string | null;
   tenants: TenantSummaryItem[];
 }
 

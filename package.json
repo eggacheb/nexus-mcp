@@ -9,7 +9,7 @@
     "dev:isolated": "node scripts/dev-isolated.mjs",
     "build:web": "pnpm --dir web build",
     "typecheck": "pnpm --dir web typecheck",
-    "build:server": "cargo build --release --manifest-path crates/Cargo.toml -p nexus-server -p nexus-node",
+    "build:server": "cargo build --release --manifest-path crates/Cargo.toml -p nexus-server",
     "build:desktop": "pnpm --dir web build && cargo build --release --manifest-path src-tauri/Cargo.toml",
     "build:client": "pnpm --dir web build && cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features --features custom-protocol,remote-client",
     "build": "npm run build:server && npm run build:desktop",

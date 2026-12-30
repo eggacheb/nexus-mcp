@@ -1,13 +1,14 @@
 /**
- * 本地一键发布脚本（遵守 ADR-0003：不启用 GitHub Actions）：
- *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check] [--dry-run]
+ * 本地发布与发布说明辅助脚本（支持本地一键发版与 tag 触发的 GitHub Actions 发版）：
+ *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check] [--dry-run] [--print-notes]
  *
  * 流程：
  *   1. 若传入 <semver>，校验并同步更新 5 类版本号（package.json、web/package.json、src-tauri/Cargo.toml、src-tauri/tauri.conf.json、crates/{executor,hub,node,server,tray}/Cargo.toml）；
  *   2. 跑全量 npm run check（复用 .git/last-check-ok）→ npm run package → npm run package:smoke（--skip-check 仅测试隔离用）；
- *   3. 为 release/ 下的安装包、桌面绿色包与无头精简包生成 SHA256SUMS.txt；
- *   4. 检测本机 gh CLI 登录态：可用时调用 gh release create（默认 --draft，人工 @ship-check 后传 --publish 直发）；
+ *   3. 为 release/ 下的 Windows 安装包与桌面绿色包生成 SHA256SUMS.txt；
+ *   4. 检测本机 gh CLI 登录态：可用时调用 gh release create（默认 --draft，人工核验后传 --publish 直发）；
  *      不可用时打印产物清单与手动上传命令并以退出码 0 结束。
+ *   5. 传入 --print-notes 时跨平台只读输出标准化 Release Notes（供 tag 触发的 GitHub Actions 发版复用）。
  */
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -37,6 +38,7 @@ function parseArgs(argv) {
   let skipCheck = false;
   let forceCheck = false;
   let dryRun = false;
+  let printNotes = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--publish") {
@@ -51,6 +53,8 @@ function parseArgs(argv) {
       forceCheck = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--print-notes") {
+      printNotes = true;
     } else if (arg === "--target") {
       if (i + 1 >= argv.length) fail("参数 --target 缺少取值");
       targetRef = argv[++i].trim();
@@ -80,6 +84,7 @@ function parseArgs(argv) {
     skipCheck,
     forceCheck,
     dryRun,
+    printNotes,
   };
 }
 
@@ -151,7 +156,6 @@ export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion
   const bins = [
     path.join(root, "src-tauri", "target", "release", "nexus-mcp.exe"),
     serverExe,
-    path.join(root, "crates", "target", "release", "nexus-node.exe"),
   ];
   if (!bins.every((b) => existsSync(b))) return false;
   const want = String(expectedVersion ?? "").trim();
@@ -298,9 +302,8 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
   }
   lines.push(
     "### Windows (x64)",
-    "- **Windows 安装包**：`" + setupName + "`（推荐，按用户安装，装完自动打开桌面工作台）",
+    "- **Windows 安装包**：`" + setupName + "`（默认推荐，按用户安装，装完自动打开桌面工作台）",
     "- **绿色便携版**：`" + zipName + "`（解压双击 `nexus-mcp.exe`）",
-    `- **无头精简包**：\`nexus-mcp-headless-${version}-win64.zip\`（仅含 \`nexus-server.exe\` + \`nexus-node.exe\`）`,
     "- **校验和**：`SHA256SUMS.txt`",
     "",
     "> 首次运行如遇 Windows SmartScreen 拦截，点「更多信息 → 仍要运行」即可。",
@@ -310,13 +313,15 @@ export function buildReleaseNotes(version, setupName, zipName, options = {}) {
     "  ```sh",
     `  curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/${tag}/scripts/install-macos.sh | NEXUS_VERSION=${version} sh`,
     "  ```",
-    "- **手动下载**：`" + macZipName + "` 与无头精简包 `nexus-mcp-headless-" + version + "-darwin-arm64.zip`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
+    "- **手动下载**：`" + macZipName + "`（校验和见 `SHA256SUMS-darwin-arm64.txt`）。由于采用免费 ad-hoc 签名，浏览器直接下载后如遇 macOS Gatekeeper 拦截，请执行一次放行命令：",
     "  ```sh",
     '  xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"',
     "  ```",
     "",
-    "### Linux (x64 无头服务端 / 工作节点)",
-    `- **无头精简包**：\`nexus-mcp-headless-${version}-linux-x64.tar.gz\`（含 \`nexus-server\` + \`nexus-node\`，需 \`glibc >= 2.39\` 如 Ubuntu 24.04+ / Debian 13+，较早发行版可从源码编译；校验和见 \`SHA256SUMS-linux-x64.txt\`）`,
+    "### Linux (x64 桌面端 & Headless 无头服务端)",
+    `- **桌面工作台**：\`nexus-mcp-${version}-linux-x64.tar.gz\`（含 \`nexus-mcp\` + \`nexus-server\` + 图标与 \`.desktop\` 入口）`,
+    `- **无头精简包**：\`nexus-mcp-headless-${version}-linux-x64.tar.gz\`（含 \`nexus-server\` + \`nexus-node\`，\`x86_64-unknown-linux-musl\` 全静态构建，无 glibc 版本限制）`,
+    "- **校验和**：`SHA256SUMS-linux-x64.txt`",
   );
   return lines.join("\n");
 }
@@ -352,9 +357,8 @@ function runReleaseDryRun({
   const specs = [
     { platform: "win64", name: `nexus-mcp_${version}_x64-setup.exe`, sums: "SHA256SUMS.txt" },
     { platform: "win64", name: `nexus-mcp-${version}-win64.zip`, sums: "SHA256SUMS.txt" },
-    { platform: "win64", name: `nexus-mcp-headless-${version}-win64.zip`, sums: "SHA256SUMS.txt" },
     { platform: "darwin-arm64", name: `nexus-mcp-${version}-darwin-arm64.zip`, sums: "SHA256SUMS-darwin-arm64.txt" },
-    { platform: "darwin-arm64", name: `nexus-mcp-headless-${version}-darwin-arm64.zip`, sums: "SHA256SUMS-darwin-arm64.txt" },
+    { platform: "linux-x64", name: `nexus-mcp-${version}-linux-x64.tar.gz`, sums: "SHA256SUMS-linux-x64.txt" },
     { platform: "linux-x64", name: `nexus-mcp-headless-${version}-linux-x64.tar.gz`, sums: "SHA256SUMS-linux-x64.txt" },
   ];
   const sumsCache = new Map();
@@ -482,11 +486,6 @@ function runReleaseDryRun({
 
 function main() {
   const hasTestRoot = Boolean(process.env.NEXUS_RELEASE_ROOT?.trim());
-  if (process.platform !== "win32" && !hasTestRoot) {
-    fail(
-      `scripts/release.mjs 仅用于 Windows 打包发布；macOS darwin-arm64 产物请通过 Codemagic 手动触发构建（node scripts/build-macos-codemagic.mjs）并用 gh release upload 附挂到 GitHub Release。`,
-    );
-  }
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const root = hasTestRoot
     ? path.resolve(process.env.NEXUS_RELEASE_ROOT.trim())
@@ -503,6 +502,7 @@ function main() {
     skipCheck,
     forceCheck,
     dryRun,
+    printNotes,
   } = parseArgs(process.argv.slice(2));
 
   let highlights = "";
@@ -514,6 +514,26 @@ function main() {
       fail(`找不到更新亮点文件：${resolvedHighlights}`);
     }
     highlights = readFileSync(resolvedHighlights, "utf8").trim();
+  }
+
+  if (printNotes) {
+    const pkgPath = path.join(root, "package.json");
+    if (!existsSync(pkgPath)) fail(`找不到 ${pkgPath}`);
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const effectiveVer = targetVersion || String(pkg.version ?? "").trim();
+    if (!SEMVER_RE.test(effectiveVer)) {
+      fail(`版本号格式不合法：${effectiveVer}`);
+    }
+    const setupName = `nexus-mcp_${effectiveVer}_x64-setup.exe`;
+    const zipName = `nexus-mcp-${effectiveVer}-win64.zip`;
+    console.log(buildReleaseNotes(effectiveVer, setupName, zipName, { subtitle, highlights }));
+    return;
+  }
+
+  if (process.platform !== "win32" && !hasTestRoot) {
+    fail(
+      `scripts/release.mjs 本地打包发布仅支持 Windows（或使用 --print-notes 输出发布说明）；三平台正式发版请推送 v* tag 触发 GitHub Actions，或手动通过 Codemagic 构建 macOS 产物。`,
+    );
   }
 
   if (dryRun) {
@@ -564,7 +584,7 @@ function main() {
 
     const freshReleaseBins = hasBuiltArtifacts(root, version);
     step(
-      `打包 NSIS 安装包、桌面绿色包与无头精简包（scripts/package.mjs${freshReleaseBins ? " --skip-build" : ""}）`,
+      `打包 NSIS 安装包与桌面绿色包（scripts/package.mjs${freshReleaseBins ? " --skip-build" : ""}）`,
     );
     const pkgArgs = [path.join(root, "scripts", "package.mjs")];
     if (freshReleaseBins) {
@@ -579,23 +599,20 @@ function main() {
   const releaseDir = path.join(root, "release");
   const setupName = `nexus-mcp_${version}_x64-setup.exe`;
   const zipName = `nexus-mcp-${version}-win64.zip`;
-  const headlessZipName = `nexus-mcp-headless-${version}-win64.zip`;
   const setupPath = path.join(releaseDir, setupName);
   const zipPath = path.join(releaseDir, zipName);
-  const headlessZipPath = path.join(releaseDir, headlessZipName);
 
-  for (const file of [setupPath, zipPath, headlessZipPath]) {
+  for (const file of [setupPath, zipPath]) {
     if (!existsSync(file)) fail(`缺少发布产物：${file}`);
   }
 
   step("生成 SHA256SUMS.txt");
   const setupSha = sha256File(setupPath);
   const zipSha = sha256File(zipPath);
-  const headlessSha = sha256File(headlessZipPath);
   const sumsPath = path.join(releaseDir, "SHA256SUMS.txt");
   writeFileSync(
     sumsPath,
-    `${setupSha}  ${setupName}\n${zipSha}  ${zipName}\n${headlessSha}  ${headlessZipName}\n`,
+    `${setupSha}  ${setupName}\n${zipSha}  ${zipName}\n`,
     "utf8",
   );
 
@@ -603,7 +620,7 @@ function main() {
   const resolvedTarget = resolveGitTarget(root, explicitTarget);
   const isPrerelease = prerelease || version.includes("-");
   const notes = buildReleaseNotes(version, setupName, zipName, { subtitle, highlights });
-  const uploadFiles = [setupPath, zipPath, headlessZipPath, sumsPath];
+  const uploadFiles = [setupPath, zipPath, sumsPath];
 
   const ghArgs = [
     "release",
@@ -635,7 +652,6 @@ function main() {
     console.log(`\n本地发布产物已就绪（未检测到已登录的 gh CLI，已跳过自动上传）：`);
     console.log(`- 安装包:   ${setupPath}`);
     console.log(`- 绿色包:   ${zipPath}`);
-    console.log(`- 无头包:   ${headlessZipPath}`);
     console.log(`- 校验和:   ${sumsPath}`);
     console.log(`\n安装并登录 GitHub CLI 后，可手动执行：`);
     const quoteArg = (a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
@@ -646,7 +662,7 @@ function main() {
       }
     } else {
       console.log(
-        `  gh release create ${quoteArg(tag)} ${quoteArg(setupPath)} ${quoteArg(zipPath)} ${quoteArg(headlessZipPath)} ${quoteArg(sumsPath)} --title ${quoteArg(`nexus-mcp ${tag}`)} --target ${quoteArg(resolvedTarget)}${isPrerelease ? " --prerelease" : ""}${publish ? "" : " --draft"}`,
+        `  gh release create ${quoteArg(tag)} ${quoteArg(setupPath)} ${quoteArg(zipPath)} ${quoteArg(sumsPath)} --title ${quoteArg(`nexus-mcp ${tag}`)} --target ${quoteArg(resolvedTarget)}${isPrerelease ? " --prerelease" : ""}${publish ? "" : " --draft"}`,
       );
     }
     return;

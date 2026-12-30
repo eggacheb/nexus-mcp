@@ -81,6 +81,7 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
         admin_username: Some("admin".to_string()),
         admin_password: Some("RootSecret987!".to_string()),
         log_level: LogLevel::Warn,
+        min_client_version: None,
     })
     .await
     .expect("start relay server");
@@ -494,4 +495,138 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
     let _ = std::fs::remove_dir_all(&relay_dir);
     let _ = std::fs::remove_dir_all(&admin_dir);
     let _ = std::fs::remove_dir_all(&alice_dir);
+}
+
+#[tokio::test]
+async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick() {
+    let relay_dir = unique_temp_dir("nexus-relay-minver-srv");
+    let client_dir = unique_temp_dir("nexus-relay-minver-cli");
+
+    let relay_port = free_local_port();
+    let relay_base = format!("http://127.0.0.1:{relay_port}");
+    let relay_handle = start_relay_server(RelayStartOptions {
+        data_dir: relay_dir.clone(),
+        port: relay_port,
+        public_url: Some(relay_base.clone()),
+        trusted_proxies: Vec::new(),
+        admin_username: Some("admin".to_string()),
+        admin_password: Some("RootSecret987!".to_string()),
+        log_level: LogLevel::Warn,
+        min_client_version: Some("9.0.0".to_string()),
+    })
+    .await
+    .expect("start relay with min version");
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 低版本登录必须返回 426 Upgrade Required 并携带 minClientVersion
+    let blocked_login = http
+        .post(format!("{relay_base}/api/auth/login"))
+        .header("X-Nexus-Client-Version", "2.1.0")
+        .json(&json!({ "username": "admin", "password": "RootSecret987!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_login.status().as_u16(), 426);
+    let blocked_body: Value = blocked_login.json().await.unwrap();
+    assert_eq!(blocked_body["code"], json!("CLIENT_UPDATE_REQUIRED"));
+    assert_eq!(blocked_body["minClientVersion"], json!("9.0.0"));
+
+    // 2. 达标版本登录成功并拿到管理员 token
+    let ok_login = http
+        .post(format!("{relay_base}/api/auth/login"))
+        .header("X-Nexus-Client-Version", "9.0.0")
+        .json(&json!({ "username": "admin", "password": "RootSecret987!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_login.status().as_u16(), 200);
+    let ok_body: Value = ok_login.json().await.unwrap();
+    let admin_tok = ok_body["sessionToken"].as_str().unwrap().to_string();
+    assert_eq!(ok_body["minClientVersion"], json!("9.0.0"));
+
+    // 3. 管理员在线放宽最低版本至 2.0.0，启动本机 HubServer 登录并建立 WSS 隧道
+    let relax = http
+        .post(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "minClientVersion": "2.0.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relax.status().as_u16(), 200);
+
+    let (cli_mcp_l, cli_mcp_p, cli_panel_l, cli_panel_p) =
+        HubServer::bind_test_port_pair(false).await;
+    let cli_cfg = write_local_hub_config(&client_dir, cli_mcp_p, cli_panel_p);
+    let mut cli_hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cli_cfg,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        cli_mcp_l,
+        Some(cli_panel_l),
+    )
+    .await
+    .expect("start local hub");
+    let panel_url = cli_hub.panel_url().unwrap().to_string();
+    let panel_tok = cli_hub.panel_token().to_string();
+
+    let login_res = http
+        .post(format!("{panel_url}/api/relay/login"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({
+            "serverUrl": relay_base,
+            "username": "admin",
+            "password": "RootSecret987!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status().as_u16(), 200);
+
+    let connected_status = wait_until_relay_connected(&http, &panel_url, &panel_tok).await;
+    assert_eq!(connected_status["relay"]["minClientVersion"], json!("2.0.0"));
+    assert_eq!(connected_status["relay"]["updateRequired"], json!(false));
+
+    // 4. 管理员在线把最低版本提高到 9.5.0 -> 立即踢断旧客户端，重连收到 426 并停止重试，面板与 /api/update/status 亮出强更新态
+    let raise = http
+        .post(format!("{panel_url}/api/relay/policy"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "minClientVersion": "9.5.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raise.status().as_u16(), 200);
+    let raise_body: Value = raise.json().await.unwrap();
+    assert_eq!(raise_body["kickedCount"], json!(1));
+    assert_eq!(raise_body["minClientVersion"], json!("9.5.0"));
+
+    let mut saw_required = false;
+    for _ in 0..80 {
+        let st: Value = http
+            .get(format!("{panel_url}/api/update/status"))
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["required"] == json!(true) && st["minClientVersion"] == json!("9.5.0") {
+            saw_required = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_required,
+        "客户端重连被 426 拒绝后，/api/update/status 必须立即标记 required=true 与 minClientVersion=9.5.0"
+    );
+
+    cli_hub.shutdown(true).await;
+    relay_handle.stop().await;
+    let _ = std::fs::remove_dir_all(&relay_dir);
+    let _ = std::fs::remove_dir_all(&client_dir);
 }

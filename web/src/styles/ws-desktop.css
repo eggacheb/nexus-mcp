@@ -138,6 +138,110 @@ html[data-desktop-platform="macos"] .dt-bar,
   background: color-mix(in srgb, var(--nx-warning) 18%, var(--nx-surface));
 }
 
+.dt-bar__upd-pill {
+  pointer-events: auto;
+  height: 20px;
+  padding: 0 9px;
+  margin-left: 8px;
+  border-radius: var(--nx-radius-pill);
+  border: 1px solid var(--nx-cyan-border);
+  background: var(--nx-cyan-soft);
+  color: var(--nx-cyan);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--nx-fast) var(--nx-ease),
+    opacity var(--nx-fast) var(--nx-ease);
+}
+
+.dt-bar__upd-pill:hover {
+  opacity: 0.84;
+}
+
+.dt-bar__upd-pill.is-required {
+  border-color: transparent;
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
+}
+
+.upd-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface2);
+}
+
+.upd-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface2);
+  color: var(--nx-text2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.upd-alert.is-warning {
+  background: var(--nx-warning-soft);
+  color: var(--nx-warning);
+}
+
+.upd-alert.is-danger {
+  background: var(--nx-danger-soft);
+  color: var(--nx-danger);
+}
+
+.upd-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface2);
+}
+
+.upd-progress__track {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--nx-radius-pill);
+  background: var(--nx-border);
+  overflow: hidden;
+}
+
+.upd-progress__fill {
+  height: 100%;
+  border-radius: var(--nx-radius-pill);
+  background: var(--nx-cyan);
+  transition: width 0.2s ease;
+}
+
+.upd-notes {
+  margin: 0;
+  padding: 11px 13px;
+  max-height: 168px;
+  overflow: auto;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface2);
+  color: var(--nx-text2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .dt-bar__spacer {
   flex: 1;
   min-width: 16px;

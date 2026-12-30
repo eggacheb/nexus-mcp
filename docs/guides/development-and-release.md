@@ -2,7 +2,7 @@
 
 本指南面向希望从源码编译、隔离调试、本机**热切换**或发布 Windows / macOS / Linux 预编译包的开发者。动手改代码前，建议先速读根目录的 `AGENTS.md` 与 `GLOSSARY.md`。
 
-> **零 GitHub Actions 原则（ADR-0003）**：本仓库彻底不启用 GitHub Actions（禁止添加 `.github/workflows/*`）。日常检查全部在本地 `npm run check` 执行；macOS（`darwin-arm64`）预编译包按 `docs/adr/0014-macos-support-and-zero-cost-distribution.md` 通过 GitLab 镜像仓 + Codemagic 免费版手动触发构建。
+> **本地日常检查 + 仅 tag 触发三平台发版 CI（ADR-0003）**：日常开发与 PR 检查全部在本地执行 `npm run check`，严禁在 GitHub Actions 中配置 `branches` / `pull_request` / `schedule` 自动触发器。正式发版时，推送 `v*` 版本 tag 会自动触发 `.github/workflows/release.yml` 并行产出 Windows (`x64` setup + portable zip)、macOS (`darwin-arm64` zip) 与 Linux (`x64` musl 静态 headless tar.gz) 并发布 GitHub Release；同时保留本地打包脚本与 Codemagic（`codemagic.yaml`）手动备用通道。
 
 ---
 
@@ -50,7 +50,7 @@ npm run dev:isolated  # 随机临时端口 + 临时目录隔离试跑，绝不�
 npm run dev:web       # 前端 Vite 热更新开发服务器
 npm run typecheck     # web/ 前端 TypeScript 类型检查
 npm run build:web     # 构建 web/ 前端静态资源
-npm run build:server  # 编译 nexus-server / nexus-node / nexus-executor Release 二进制
+npm run build:server  # 编译 nexus-server Release 二进制（Linux 无头包打包脚本另行以 musl 静态编译 nexus-server + nexus-node）
 npm run build:desktop # 构建前端并编译完整版 Tauri 桌面端（含 local-engine）
 npm run build:client  # 构建前端并编译远程纯客户端版 Tauri 桌面端（不含 local-engine）
 npm run build         # build:server + build:desktop
@@ -67,7 +67,7 @@ npm run check         # 本地完整 CI：build:web + lint:rs + lint:rs:macos + 
 
 启用 `scripts/hooks` 后：
 
-- **`pre-commit`**：拦截误暂存的 `target/` 产物、GitHub Actions 工作流、隐私字面量、`GLOSSARY.md` 禁用术语、外部项目残留与文档漂移，并执行 `npm run typecheck` + `npm run lint:rs`。
+- **`pre-commit`**：拦截误暂存的 `target/` 产物、非 `release.yml` 的 GitHub Actions 工作流（或含非 tag 触发器的修改）、隐私字面量、`GLOSSARY.md` 禁用术语、外部项目残留与文档漂移，并执行 `npm run typecheck` + `npm run lint:rs`。
 - **`pre-push`**：执行全量 `npm run check`。当工作区干净且 `HEAD` 与 `.git/last-check-ok` 一致时会自动跳过重复检查。严禁使用 `--no-verify` 绕过钩子。
 
 ---
@@ -93,10 +93,10 @@ npm run deploy:local
 ### 1. 本地打包与成品冒烟
 
 ```bash
-npm run package:stage          # 仅组装 build/package/ 四件套（跳过 NSIS）
-npm run package                # 产出 release/ 下 Windows NSIS 安装包、绿色 zip 与无头精简包
+npm run package:stage          # 仅组装 build/package/ 桌面双二进制（跳过 NSIS）
+npm run package                # 产出 release/ 下 Windows NSIS 安装包、绿色便携 zip 与 SHA256SUMS.txt
 npm run package:smoke          # 隔离临时端口实测打包产物的 /health、initialize、tools/list 与 tools/call read
-npm run package:linux:headless # 经 WSL 构建 release/nexus-mcp-headless-<版本>-linux-x64.tar.gz 及校验和
+npm run package:linux:headless # 经 WSL2 以 x86_64-unknown-linux-musl 静态编译打包 release/nexus-mcp-headless-<版本>-linux-x64.tar.gz 及校验和
 ```
 
 ### 2. 一键创建 / 更新 GitHub Release
@@ -116,32 +116,34 @@ npm run release -- 2.0.0 --subtitle "正式发布" --highlights-file .scratch/hi
 
 ---
 
-## 五、macOS (`darwin-arm64`) 零 GitHub Actions 远端构建
+## 五、三平台发版：Tag 自动发版 CI 与手动备用通道
 
-本仓库采用 **GitLab.com 私有镜像仓 + Codemagic 个人免费版（Apple Silicon `mac_mini_m2`，每月 500 分钟免信用卡）** 构建 macOS 桌面端 `.app` 压缩包与无头精简包，配置文件为根目录 `codemagic.yaml`（仅手动触发，严禁配置 `triggering:` 自动构建）。
+### 1. 推荐：推送 `v*` Tag 触发 GitHub Actions 三平台并行发版
 
-### 1. 一次性初始化
+`.github/workflows/release.yml` 仅在推送 `v*` tag 时触发（绝不在普通分支 push 或 PR 时运行），并行构建并发布以下 5 个核心产物与 3 份校验和：
 
-1. 在 GitLab.com 创建私有镜像仓库，并通过 `glab auth login` 完成本机凭据授权，将本地远端命名为 `gitlab`（不改动 GitHub `origin`）。
-2. 在 Codemagic 绑定该 GitLab 仓库（项目类型选 `Other` / 使用 `codemagic.yaml`），记录 Application ID，并在 Codemagic 个人设置中生成 API Token。
-3. 将两个值写入本机用户级环境变量（**切勿写入仓库文件或 `config.json`**）：
-   - `CODEMAGIC_API_TOKEN`：Codemagic 个人 API Token
-   - `CODEMAGIC_APP_ID`：Codemagic Application ID
-
-### 2. 触发远端构建并附挂到 GitHub Release
+- **Windows (`x64`)**：`nexus-mcp_<版本>_x64-setup.exe`、`nexus-mcp-<版本>-win64.zip`、`SHA256SUMS.txt`
+- **macOS (`darwin-arm64`)**：`nexus-mcp-<版本>-darwin-arm64.zip`、`SHA256SUMS-darwin-arm64.txt`
+- **Linux (`x64` 桌面端 + Headless)**：`nexus-mcp-<版本>-linux-x64.tar.gz`、`nexus-mcp-headless-<版本>-linux-x64.tar.gz`（musl 全静态）、`SHA256SUMS-linux-x64.txt`
 
 ```bash
-# 1. 将最新提交推送到 GitLab 镜像仓
+# 确认 9 份清单版本已同步且本地 npm run check 全绿后打 tag 并推送
+git tag v2.1.0
+git push origin v2.1.0
+```
+
+### 2. 手动备用通道：Codemagic 构建 macOS (`darwin-arm64`)
+
+若需在不打 tag 时单独拉起 macOS 构建，仍可使用 GitLab 私有镜像仓 + Codemagic 免费版（`codemagic.yaml`，仅手动触发）：
+
+1. 配置本机用户级环境变量 `CODEMAGIC_API_TOKEN` 与 `CODEMAGIC_APP_ID`（**切勿写入仓库文件或 `config.json`**）。
+2. 推送分支并手动触发：
+
+```bash
 git push gitlab <分支名>
-
-# 2. 触发 Codemagic macos-arm64 工作流、自动轮询并在完成后拉回 release/
 npm run package:macos:remote -- --branch <分支名>
-
-# 3. 核验拉回的 macOS 产物 SHA-256（含桌面端与无头精简包）
 (cd release && sha256sum -c SHA256SUMS-darwin-arm64.txt)
-
-# 4. 上传到对应的 GitHub Release
-gh release upload v2.0.0-alpha.1 release/nexus-mcp-2.0.0-alpha.1-darwin-arm64.zip release/nexus-mcp-headless-2.0.0-alpha.1-darwin-arm64.zip release/SHA256SUMS-darwin-arm64.txt --clobber
+gh release upload v2.1.0 release/nexus-mcp-2.1.0-darwin-arm64.zip release/SHA256SUMS-darwin-arm64.txt --clobber
 ```
 
 ---
