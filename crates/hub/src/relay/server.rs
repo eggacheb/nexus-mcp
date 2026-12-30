@@ -76,6 +76,10 @@ struct ActiveRelayTunnel {
     conn_id: u64,
     connected_at: u64,
     client_version: Option<String>,
+    role: String,
+    username: String,
+    slug: String,
+    space_url: String,
     tx: mpsc::Sender<Message>,
     pending: Arc<Mutex<HashMap<u64, PendingRelayStream>>>,
     probe_token: Arc<Mutex<Option<String>>>,
@@ -184,6 +188,7 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
     let initial_min_client_ver = store
         .min_client_version()
         .await
+        .and_then(|v| normalize_semver(&v))
         .or_else(|| opts.min_client_version.as_deref().and_then(normalize_semver));
 
     let admin_user = store.admin_username().await;
@@ -275,7 +280,7 @@ fn resolve_public_base(state: &RelayState, headers: &HeaderMap) -> String {
     }
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let trimmed = host.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.contains(['/', '\\', '@', ' ', '\t', '\r', '\n']) {
             let proto = headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
@@ -289,16 +294,22 @@ fn resolve_public_base(state: &RelayState, headers: &HeaderMap) -> String {
 }
 
 fn is_cross_site_auth_request(headers: &HeaderMap, expected_origin: &str) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(sfs) = val.to_str() else {
+            return true;
+        };
         let v = sfs.trim().to_ascii_lowercase();
         if !v.is_empty() && v != "same-origin" && v != "none" {
             return true;
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    for val in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = val.to_str() else {
+            return true;
+        };
         let raw = origin.trim();
         if raw.is_empty() {
-            return false;
+            return true;
         }
         let Ok(parsed_orig) = url::Url::parse(raw) else {
             return true;
@@ -473,6 +484,15 @@ h1{margin:0 0 10px;font-size:18px;font-weight:600}p{margin:0;font-size:13.5px;co
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     resp
 }
 
@@ -529,7 +549,7 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
         );
     }
 
-    let Some(res) = state.store.authenticate(username, password).await else {
+    let Some(verified) = state.store.verify_credentials(username, password).await else {
         let locked_ip = state.ingress.record_invalid_token(&client_ip, now_ms());
         let locked_acct = state.ingress.record_invalid_token(&acct_key, now_ms());
         if locked_ip || locked_acct {
@@ -544,12 +564,21 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
         );
     };
 
+    // 先在零副作用的前提下执行最低客户端版本门禁：若版本过低直接返回 426，
+    // 绝不轮换会话令牌、绝不踢断既有在线设备的合法会话。
     let body_client_ver = map.get("clientVersion").and_then(Value::as_str);
     let min_ver = state.min_client_version.read().await.clone();
     if let Err(resp) = check_client_version_gate(&parts.headers, body_client_ver, min_ver.as_deref())
     {
         return resp;
     }
+
+    let Some(res) = state.store.issue_session_token(&verified).await else {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "账号或密码状态已变更，请重试登录" }),
+        );
+    };
 
     let base = resolve_public_base(state, &parts.headers);
     let clean_base = base.trim_end_matches('/');
@@ -588,10 +617,13 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
 }
 
 fn extract_client_version(headers: &HeaderMap, body_ver: Option<&str>) -> Option<String> {
-    headers
+    let header_raw = headers
         .get(CLIENT_VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
-        .or(body_ver)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    header_raw
+        .or_else(|| body_ver.map(str::trim).filter(|s| !s.is_empty()))
         .and_then(normalize_semver)
 }
 
@@ -645,6 +677,13 @@ async fn handle_policy_api(
         Ok(i) => i,
         Err(r) => return r,
     };
+    let expected_origin = resolve_public_base(state, req.headers());
+    if is_cross_site_auth_request(req.headers(), &expected_origin) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝跨站版本策略请求" }),
+        );
+    }
     if !ident.is_admin {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -667,34 +706,72 @@ async fn handle_policy_api(
             Ok(m) => m,
             Err(r) => return r,
         };
-        let raw_min = map.get("minClientVersion").and_then(Value::as_str);
+        let raw_min = match map.get("minClientVersion") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "minClientVersion 必须是语义化版本字符串或 null（示例：2.1.0）" }),
+                );
+            }
+        };
         match state.store.set_min_client_version(raw_min).await {
             Ok(next_min) => {
                 {
                     let mut guard = state.min_client_version.write().await;
                     *guard = next_min.clone();
                 }
-                let kicked_count = if let Some(ref min_req) = next_min {
+                let (kicked_count, live_tunnels) = {
                     let mut map = state.tunnels.write().await;
-                    let outdated_keys: Vec<String> = map
-                        .iter()
-                        .filter(|(_, t)| {
-                            !t.client_version
-                                .as_deref()
-                                .is_some_and(|cv| !is_version_below(cv, min_req))
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    let count = outdated_keys.len();
-                    for k in outdated_keys {
-                        if let Some(old) = map.remove(&k) {
-                            let _ = old.cancel_tx.send(true);
+                    let count = if let Some(ref min_req) = next_min {
+                        let outdated_keys: Vec<String> = map
+                            .iter()
+                            .filter(|(_, t)| {
+                                !t.client_version
+                                    .as_deref()
+                                    .is_some_and(|cv| !is_version_below(cv, min_req))
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let n = outdated_keys.len();
+                        for k in outdated_keys {
+                            if let Some(old) = map.remove(&k) {
+                                let _ = old.cancel_tx.send(true);
+                            }
                         }
-                    }
-                    count
-                } else {
-                    0
+                        n
+                    } else {
+                        0
+                    };
+                    let live: Vec<(String, Arc<ActiveRelayTunnel>)> = map
+                        .iter()
+                        .map(|(k, t)| (k.clone(), Arc::clone(t)))
+                        .collect();
+                    (count, live)
                 };
+                // 向未被踢断的在线隧道实时推送最新最低版本策略，避免在线端残留过期 minClientVersion
+                for (key, tun) in live_tunnels {
+                    let ingress = state
+                        .store
+                        .routing_ingress_for(&key)
+                        .await
+                        .unwrap_or(IngressMode::Google);
+                    let refresh_hello = RelayControlFrame::Hello {
+                        protocol_version: RELAY_PROTOCOL_VERSION,
+                        role: tun.role.clone(),
+                        username: tun.username.clone(),
+                        slug: tun.slug.clone(),
+                        space_url: tun.space_url.clone(),
+                        mcp_url: format!("{}/mcp", tun.space_url),
+                        ingress_mode: ingress.as_str().to_string(),
+                        server_version: Some(VERSION.to_string()),
+                        min_client_version: next_min.clone(),
+                    };
+                    if let Ok(hello_json) = serde_json::to_string(&refresh_hello) {
+                        let _ = tun.tx.try_send(Message::Text(hello_json));
+                    }
+                }
                 json_resp(
                     StatusCode::OK,
                     &json!({
@@ -770,6 +847,13 @@ async fn handle_change_password(
         Ok(i) => i,
         Err(r) => return r,
     };
+    let expected_origin = resolve_public_base(state, req.headers());
+    if is_cross_site_auth_request(req.headers(), &expected_origin) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝跨站改密请求" }),
+        );
+    }
     let map = match parse_json_body(req.into_body()).await {
         Ok(m) => m,
         Err(r) => return r,
@@ -779,6 +863,12 @@ async fn handle_change_password(
         .and_then(Value::as_str)
         .unwrap_or("");
     let next = map.get("newPassword").and_then(Value::as_str).unwrap_or("");
+    if cur.len() > 128 || next.len() > 128 {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "密码长度超出限制" }),
+        );
+    }
     match state.store.change_password(&ident, cur, next).await {
         Ok(new_session) => {
             kick_tunnel(state, &ident.key).await;
@@ -806,6 +896,13 @@ async fn handle_accounts_api(
         Ok(i) => i,
         Err(r) => return r,
     };
+    let base = resolve_public_base(state, req.headers());
+    if is_cross_site_auth_request(req.headers(), &base) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝跨站账号管理请求" }),
+        );
+    }
     if !ident.is_admin {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -813,7 +910,6 @@ async fn handle_accounts_api(
         );
     }
 
-    let base = resolve_public_base(state, req.headers());
     let clean_base = base.trim_end_matches('/').to_string();
 
     if method == Method::GET && pathname == "/relay/accounts" {
@@ -932,15 +1028,40 @@ async fn handle_accounts_api(
                     Ok(m) => m,
                     Err(r) => return r,
                 };
-                let enabled = map.get("enabled").and_then(Value::as_bool);
+                let enabled = match map.get("enabled") {
+                    None => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "enabled 必须是布尔值" }),
+                        );
+                    }
+                };
                 let label = map.get("label").and_then(Value::as_str);
-                let note = map.get("note").map(Value::as_str);
-                let ingress_mode = match map.get("ingressMode").and_then(Value::as_str) {
-                    Some(m) => match IngressMode::parse_str(m) {
+                let note = match map.get("note") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(s)) => Some(Some(s.as_str())),
+                    Some(_) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "note 必须是字符串或 null" }),
+                        );
+                    }
+                };
+                let ingress_mode = match map.get("ingressMode") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(m)) => match IngressMode::parse_str(m) {
                         Ok(parsed) => Some(parsed),
                         Err(e) => return json_resp(StatusCode::BAD_REQUEST, &json!({ "error": e })),
                     },
-                    None => None,
+                    Some(_) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            &json!({ "error": "ingressMode 必须是字符串（google / any）" }),
+                        );
+                    }
                 };
                 match state
                     .store
@@ -966,7 +1087,7 @@ async fn handle_accounts_api(
             } else if method == Method::DELETE {
                 match state.store.delete_account(rest).await {
                     Ok(()) => {
-                        kick_tunnel(state, &rest.to_ascii_lowercase()).await;
+                        kick_tunnel(state, &rest.trim().to_ascii_lowercase()).await;
                         json_resp(StatusCode::OK, &json!({ "ok": true }))
                     }
                     Err(err) => json_resp(err.status, &json!({ "error": err.message })),
@@ -995,12 +1116,18 @@ async fn handle_ws_upgrade(
         Ok(i) => i,
         Err(r) => return r,
     };
+    let base = resolve_public_base(&state, req.headers());
+    if is_cross_site_auth_request(req.headers(), &base) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "拒绝跨站隧道握手请求" }),
+        );
+    }
     let min_ver = state.min_client_version.read().await.clone();
     let client_version = match check_client_version_gate(req.headers(), None, min_ver.as_deref()) {
         Ok(cv) => cv,
         Err(r) => return r,
     };
-    let base = resolve_public_base(&state, req.headers());
     let (mut parts, _body) = req.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(w) => w,
@@ -1012,7 +1139,7 @@ async fn handle_ws_upgrade(
         }
     };
     ws.on_upgrade(move |socket| {
-        run_relay_tunnel_session(state, ident, base, client_version, min_ver, socket)
+        run_relay_tunnel_session(state, ident, base, client_version, socket)
     })
 }
 
@@ -1021,8 +1148,7 @@ async fn run_relay_tunnel_session(
     ident: RelayAuthIdentity,
     base_url: String,
     client_version: Option<String>,
-    min_client_version: Option<String>,
-    socket: WebSocket,
+    mut socket: WebSocket,
 ) {
     let conn_id = state.conn_seq.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Message>(RELAY_WS_TX_CAP);
@@ -1031,10 +1157,26 @@ async fn run_relay_tunnel_session(
         Arc::new(Mutex::new(HashMap::new()));
     let probe_token_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+    let clean_base = base_url.trim_end_matches('/');
+    let space_url = if ident.is_admin {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}/t/{}", ident.slug)
+    };
+    let role = if ident.is_admin {
+        "admin".to_string()
+    } else {
+        "user".to_string()
+    };
+
     let tunnel = Arc::new(ActiveRelayTunnel {
         conn_id,
         connected_at: now_ms(),
         client_version,
+        role: role.clone(),
+        username: ident.username.clone(),
+        slug: ident.slug.clone(),
+        space_url: space_url.clone(),
         tx: tx.clone(),
         pending: Arc::clone(&pending),
         probe_token: Arc::clone(&probe_token_slot),
@@ -1043,35 +1185,36 @@ async fn run_relay_tunnel_session(
         cancel_tx,
     });
 
-    // 注册新隧道，若同账号已有旧隧道则立即踢断旧连接
-    let replaced = {
+    // 注册新隧道前在锁内复核最新最低客户端版本，消除与并发 POST /relay/policy 的竞态窗口
+    let (replaced, latest_min_ver) = {
         let mut map = state.tunnels.write().await;
-        map.insert(ident.key.clone(), Arc::clone(&tunnel))
+        let cur_min = state.min_client_version.read().await.clone();
+        if let Some(ref min_req) = cur_min
+            && !tunnel
+                .client_version
+                .as_deref()
+                .is_some_and(|cv| !is_version_below(cv, min_req))
+        {
+            drop(map);
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+        (map.insert(ident.key.clone(), Arc::clone(&tunnel)), cur_min)
     };
     if let Some(old) = replaced {
         let _ = old.cancel_tx.send(true);
     }
 
-    let clean_base = base_url.trim_end_matches('/');
-    let space_url = if ident.is_admin {
-        clean_base.to_string()
-    } else {
-        format!("{clean_base}/t/{}", ident.slug)
-    };
     let hello = RelayControlFrame::Hello {
         protocol_version: RELAY_PROTOCOL_VERSION,
-        role: if ident.is_admin {
-            "admin".to_string()
-        } else {
-            "user".to_string()
-        },
+        role,
         username: ident.username.clone(),
         slug: ident.slug.clone(),
         space_url: space_url.clone(),
         mcp_url: format!("{space_url}/mcp"),
         ingress_mode: ident.ingress_mode.as_str().to_string(),
         server_version: Some(VERSION.to_string()),
-        min_client_version,
+        min_client_version: latest_min_ver,
     };
     if let Ok(hello_json) = serde_json::to_string(&hello) {
         let _ = tx.send(Message::Text(hello_json)).await;
@@ -1157,6 +1300,7 @@ async fn run_relay_tunnel_session(
                                 }
                                 if let Some(tok) = probe_token
                                     && !tok.trim().is_empty()
+                                    && tok.len() <= 256
                                     && let Ok(mut guard) = probe_token_slot.lock()
                                 {
                                     *guard = Some(tok);

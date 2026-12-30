@@ -12,10 +12,15 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use crate::config::{RelayConfig, TunnelMode, VERSION, normalize_public_url, save_config_to_path};
-use crate::updater::CLIENT_VERSION_HEADER;
+use crate::updater::{CLIENT_VERSION_HEADER, is_version_below};
 
-use super::guards::{panel_json, parse_write_json, reject_if_remote};
+use super::guards::{check_unsafe_origin, panel_json, parse_write_json, reject_if_remote};
 use super::{PanelDeps, collect_config_secrets};
+
+fn sanitize_relay_err(deps: &PanelDeps, err: &dyn std::fmt::Display) -> String {
+    let secrets = deps.logs.effective_secrets();
+    crate::log_store::sanitize_single_line(&err.to_string(), 160, &secrets)
+}
 
 fn build_relay_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -97,7 +102,8 @@ pub(super) async fn handle_relay_route(
                 let msg = if e.is_timeout() {
                     "连接云端服务超时，请检查网络或服务器地址".to_string()
                 } else {
-                    format!("无法连接云端服务: {e}")
+                    let safe = sanitize_relay_err(deps, &e);
+                    format!("无法连接云端服务: {safe}")
                 };
                 return panel_json(StatusCode::BAD_GATEWAY, &json!({ "error": msg }));
             }
@@ -157,10 +163,17 @@ pub(super) async fn handle_relay_route(
             .unwrap_or("user")
             .to_string();
         let slug = payload
-            .get("tenantSlug")
+            .get("slug")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .get("tenantSlug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(String::from);
         let space_url = payload
             .get("spaceUrl")
@@ -239,6 +252,9 @@ pub(super) async fn handle_relay_route(
     }
 
     if method == Method::POST && pathname == "/api/relay/logout" {
+        if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
+            return r;
+        }
         {
             let _lock = deps.config_write_lock.lock().await;
             let mut candidate = deps.config.read().await.clone();
@@ -330,9 +346,10 @@ pub(super) async fn handle_relay_route(
         {
             Ok(r) => r,
             Err(e) => {
+                let safe = sanitize_relay_err(deps, &e);
                 return panel_json(
                     StatusCode::BAD_GATEWAY,
-                    &json!({ "error": format!("请求云端服务改密失败: {e}") }),
+                    &json!({ "error": format!("请求云端服务改密失败: {safe}") }),
                 );
             }
         };
@@ -360,8 +377,16 @@ pub(super) async fn handle_relay_route(
             candidate.relay = Some(relay_cfg);
             let cfg_path = deps.config_path.clone();
             let to_save = candidate.clone();
-            let _ = tokio::task::spawn_blocking(move || save_config_to_path(&cfg_path, &to_save))
-                .await;
+            let save_res =
+                tokio::task::spawn_blocking(move || save_config_to_path(&cfg_path, &to_save))
+                    .await
+                    .map_err(|e| format!("保存配置异常: {e}"))
+                    .and_then(|r| r);
+            if let Err(e) = save_res {
+                let safe = sanitize_relay_err(deps, &e);
+                deps.logs
+                    .warn("panel.relay_password_save_failed", &[("err", json!(safe))]);
+            }
             let secrets = collect_config_secrets(&candidate);
             let log_level = candidate.log_level;
             {
@@ -387,6 +412,14 @@ pub(super) async fn handle_relay_route(
     }
 
     if pathname == "/api/relay/policy" && matches!(method, Method::GET | Method::POST) {
+        let post_body = if method == Method::POST {
+            match parse_write_json(headers, body, deps.panel_port).await {
+                Ok(m) => Some(m),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
         let relay_cfg = {
             let cfg = deps.config.read().await;
             cfg.relay.clone()
@@ -402,18 +435,7 @@ pub(super) async fn handle_relay_route(
             Err(e) => return panel_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
         };
         let url = format!("{}/relay/policy", relay_cfg.server_url.trim_end_matches('/'));
-        let resp = if method == Method::GET {
-            client
-                .get(&url)
-                .bearer_auth(&relay_cfg.session_token)
-                .header(CLIENT_VERSION_HEADER, VERSION)
-                .send()
-                .await
-        } else {
-            let body_map = match parse_write_json(headers, body, deps.panel_port).await {
-                Ok(m) => m,
-                Err(r) => return r,
-            };
+        let resp = if let Some(body_map) = post_body {
             client
                 .post(&url)
                 .bearer_auth(&relay_cfg.session_token)
@@ -421,18 +443,53 @@ pub(super) async fn handle_relay_route(
                 .json(&body_map)
                 .send()
                 .await
+        } else {
+            client
+                .get(&url)
+                .bearer_auth(&relay_cfg.session_token)
+                .header(CLIENT_VERSION_HEADER, VERSION)
+                .send()
+                .await
         };
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
+                let safe = sanitize_relay_err(deps, &e);
                 return panel_json(
                     StatusCode::BAD_GATEWAY,
-                    &json!({ "error": format!("请求云端版本策略失败: {e}") }),
+                    &json!({ "error": format!("请求云端版本策略失败: {safe}") }),
                 );
             }
         };
         let code = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let payload: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) if code.is_success() => {
+                return panel_json(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({ "error": "云端服务返回了非 JSON 响应" }),
+                );
+            }
+            Err(_) => {
+                json!({ "error": format!("云端服务返回异常状态（HTTP {}）", code.as_u16()) })
+            }
+        };
+        if method == Method::POST && code == StatusCode::OK {
+            let next_min = payload
+                .get("minClientVersion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let client_allowed = next_min.is_none_or(|min_v| !is_version_below(VERSION, min_v));
+            if client_allowed && deps.tunnels.active_mode().await == TunnelMode::Relay {
+                let info = deps.tunnels.relay_info().await;
+                if !info.connected || info.update_required {
+                    deps.tunnels
+                        .reconnect_relay(deps.service_ctrl.mcp_port())
+                        .await;
+                }
+            }
+        }
         return panel_json(code, &payload);
     }
 

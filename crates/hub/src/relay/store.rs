@@ -95,6 +95,15 @@ pub struct RelayLoginSuccess {
 }
 
 #[derive(Debug, Clone)]
+pub struct VerifiedRelayAccount {
+    pub is_admin: bool,
+    pub slug: String,
+    pub username: String,
+    pub ingress_mode: IngressMode,
+    verified_password_hash: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct RelayAccountPublic {
     pub slug: String,
     pub username: String,
@@ -500,15 +509,16 @@ impl RelayAccountStore {
     pub async fn set_ingress_mode(&self, account_key: &str, mode: IngressMode) {
         let _w = self.write_lock.lock().await;
         let mut guard = self.state.write().await;
+        let mut next = guard.clone();
         let changed = if account_key.is_empty() {
-            if guard.admin.ingress_mode != mode {
-                guard.admin.ingress_mode = mode;
-                guard.admin.updated_at = now_ms();
+            if next.admin.ingress_mode != mode {
+                next.admin.ingress_mode = mode;
+                next.admin.updated_at = now_ms();
                 true
             } else {
                 false
             }
-        } else if let Some(acc) = guard.accounts.get_mut(account_key) {
+        } else if let Some(acc) = next.accounts.get_mut(account_key) {
             if acc.ingress_mode != mode {
                 acc.ingress_mode = mode;
                 acc.updated_at = now_ms();
@@ -519,13 +529,17 @@ impl RelayAccountStore {
         } else {
             false
         };
-        if changed {
-            let _ = Self::persist_file(&self.file_path, &guard);
+        if changed && Self::persist_file(&self.file_path, &next).is_ok() {
+            *guard = next;
         }
     }
 
-    /// 统一账号密码登录（严格防枚举：单次 PBKDF2 恒定工作量 + 锁外校验）。
-    pub async fn authenticate(&self, username: &str, password: &str) -> Option<RelayLoginSuccess> {
+    /// 仅校验用户名与口令（严格防枚举：单次 PBKDF2 恒定工作量 + 锁外校验），不轮换会话令牌、零写盘副作用。
+    pub async fn verify_credentials(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Option<VerifiedRelayAccount> {
         let clean_user = username.trim().to_ascii_lowercase();
         if clean_user.is_empty() || password.is_empty() {
             dummy_verify_password_async(password.to_string()).await;
@@ -587,21 +601,12 @@ impl RelayAccountStore {
                 if !verify_password_async(password.to_string(), hash.clone()).await {
                     return None;
                 }
-                let _w = self.write_lock.lock().await;
-                let mut guard = self.state.write().await;
-                if guard.admin.password_hash != hash {
-                    return None;
-                }
-                let session_token = random_token_b64url("nxr_");
-                guard.admin.session_token_hash = sha256_hex(&session_token);
-                guard.admin.updated_at = now_ms();
-                Self::persist_file(&self.file_path, &guard).ok()?;
-                Some(RelayLoginSuccess {
+                Some(VerifiedRelayAccount {
                     is_admin: true,
                     slug: String::new(),
                     username,
-                    session_token,
                     ingress_mode,
+                    verified_password_hash: hash,
                 })
             }
             Candidate::Account {
@@ -613,25 +618,65 @@ impl RelayAccountStore {
                 if !verify_password_async(password.to_string(), hash.clone()).await {
                     return None;
                 }
-                let _w = self.write_lock.lock().await;
-                let mut guard = self.state.write().await;
-                let acc = guard.accounts.get_mut(&slug)?;
-                if !acc.enabled || acc.password_hash != hash {
-                    return None;
-                }
-                let session_token = random_token_b64url("nxr_");
-                acc.session_token_hash = sha256_hex(&session_token);
-                acc.updated_at = now_ms();
-                Self::persist_file(&self.file_path, &guard).ok()?;
-                Some(RelayLoginSuccess {
+                Some(VerifiedRelayAccount {
                     is_admin: false,
                     slug,
                     username,
-                    session_token,
                     ingress_mode,
+                    verified_password_hash: hash,
                 })
             }
         }
+    }
+
+    /// 为已通过口令校验的账号签发并原子落盘新的会话令牌（同时使该账号旧令牌失效）。
+    pub async fn issue_session_token(
+        &self,
+        verified: &VerifiedRelayAccount,
+    ) -> Option<RelayLoginSuccess> {
+        let _w = self.write_lock.lock().await;
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        let session_token = random_token_b64url("nxr_");
+        let token_hash = sha256_hex(&session_token);
+        let now = now_ms();
+
+        let (username, slug, ingress_mode) = if verified.is_admin {
+            if next.admin.password_hash != verified.verified_password_hash {
+                return None;
+            }
+            next.admin.session_token_hash = token_hash;
+            next.admin.updated_at = now;
+            (
+                next.admin.username.clone(),
+                String::new(),
+                next.admin.ingress_mode,
+            )
+        } else {
+            let acc = next.accounts.get_mut(&verified.slug)?;
+            if !acc.enabled || acc.password_hash != verified.verified_password_hash {
+                return None;
+            }
+            acc.session_token_hash = token_hash;
+            acc.updated_at = now;
+            (acc.username.clone(), acc.slug.clone(), acc.ingress_mode)
+        };
+
+        Self::persist_file(&self.file_path, &next).ok()?;
+        *guard = next;
+        Some(RelayLoginSuccess {
+            is_admin: verified.is_admin,
+            slug,
+            username,
+            session_token,
+            ingress_mode,
+        })
+    }
+
+    /// 统一账号密码登录（严格防枚举：单次 PBKDF2 恒定工作量 + 锁外校验）。
+    pub async fn authenticate(&self, username: &str, password: &str) -> Option<RelayLoginSuccess> {
+        let verified = self.verify_credentials(username, password).await?;
+        self.issue_session_token(&verified).await
     }
 
     pub async fn change_password(
@@ -688,15 +733,16 @@ impl RelayAccountStore {
 
         let _w = self.write_lock.lock().await;
         let mut guard = self.state.write().await;
+        let mut next = guard.clone();
         if identity.is_admin {
-            if guard.admin.password_hash != expected_hash {
+            if next.admin.password_hash != expected_hash {
                 return Err(RelayStoreError::bad_request("密码状态已变更，请重试"));
             }
-            guard.admin.password_hash = new_hash;
-            guard.admin.session_token_hash = new_session_hash;
-            guard.admin.updated_at = now_ms();
+            next.admin.password_hash = new_hash;
+            next.admin.session_token_hash = new_session_hash;
+            next.admin.updated_at = now_ms();
         } else {
-            let acc = guard
+            let acc = next
                 .accounts
                 .get_mut(&identity.slug)
                 .ok_or_else(|| RelayStoreError::not_found("账号不存在"))?;
@@ -707,7 +753,8 @@ impl RelayAccountStore {
             acc.session_token_hash = new_session_hash;
             acc.updated_at = now_ms();
         }
-        Self::persist_file(&self.file_path, &guard).map_err(RelayStoreError::internal)?;
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
         Ok(new_session)
     }
 
@@ -793,8 +840,10 @@ impl RelayAccountStore {
             created_at: now,
             updated_at: now,
         };
-        guard.accounts.insert(slug.clone(), rec);
-        Self::persist_file(&self.file_path, &guard).map_err(RelayStoreError::internal)?;
+        let mut next = guard.clone();
+        next.accounts.insert(slug.clone(), rec);
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
 
         Ok((
             RelayAccountPublic {
@@ -822,7 +871,8 @@ impl RelayAccountStore {
         let slug = raw_slug.trim().to_ascii_lowercase();
         let _w = self.write_lock.lock().await;
         let mut guard = self.state.write().await;
-        let acc = guard
+        let mut next = guard.clone();
+        let acc = next
             .accounts
             .get_mut(&slug)
             .ok_or_else(|| RelayStoreError::not_found("账号不存在"))?;
@@ -856,7 +906,8 @@ impl RelayAccountStore {
             created_at: acc.created_at,
             updated_at: acc.updated_at,
         };
-        Self::persist_file(&self.file_path, &guard).map_err(RelayStoreError::internal)?;
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
         Ok((out, should_kick))
     }
 
@@ -886,7 +937,8 @@ impl RelayAccountStore {
 
         let _w = self.write_lock.lock().await;
         let mut guard = self.state.write().await;
-        let acc = guard
+        let mut next = guard.clone();
+        let acc = next
             .accounts
             .get_mut(&slug)
             .ok_or_else(|| RelayStoreError::not_found("账号不存在"))?;
@@ -903,7 +955,8 @@ impl RelayAccountStore {
             created_at: acc.created_at,
             updated_at: acc.updated_at,
         };
-        Self::persist_file(&self.file_path, &guard).map_err(RelayStoreError::internal)?;
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
         Ok((out, next_pw))
     }
 
@@ -911,10 +964,12 @@ impl RelayAccountStore {
         let slug = raw_slug.trim().to_ascii_lowercase();
         let _w = self.write_lock.lock().await;
         let mut guard = self.state.write().await;
-        if guard.accounts.remove(&slug).is_none() {
+        let mut next = guard.clone();
+        if next.accounts.remove(&slug).is_none() {
             return Err(RelayStoreError::not_found("账号不存在"));
         }
-        Self::persist_file(&self.file_path, &guard).map_err(RelayStoreError::internal)?;
+        Self::persist_file(&self.file_path, &next).map_err(RelayStoreError::internal)?;
+        *guard = next;
         Ok(())
     }
 

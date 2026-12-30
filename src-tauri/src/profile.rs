@@ -837,15 +837,18 @@ pub async fn login_remote_account(
         return Err("请输入账号和密码".to_string());
     }
     let login_url = format!("{base}/api/auth/login");
+    let client_version = env!("CARGO_PKG_VERSION");
     let body = serde_json::json!({
         "username": clean_user,
         "password": password,
+        "clientVersion": client_version,
     })
     .to_string();
     let resp = client
         .post(&login_url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "application/json")
+        .header("X-Nexus-Client-Version", client_version)
         .body(body)
         .send()
         .await

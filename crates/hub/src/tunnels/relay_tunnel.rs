@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::config::{AppConfig, IngressMode, RelayConfig, VERSION};
 use crate::log_store::LogStore;
+use crate::relay::wire::MAX_CONCURRENT_STREAMS_PER_TUNNEL;
 use crate::relay::{
     CHUNK_REQ, CHUNK_RES, MAX_CHUNK_BYTES, RelayControlFrame, decode_chunk_frame,
     encode_chunk_frame, is_relay_forwardable_path, sanitize_forwarded_res_headers,
@@ -33,6 +34,7 @@ use crate::updater::{
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_BACKOFF_SECS: &[u64] = &[1, 2, 5, 10];
 const RELAY_WS_OUT_CAP: usize = 256;
+const LOCAL_REQ_BODY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +184,9 @@ impl RelayTunnelManager {
             rt.connecting = active;
             if active {
                 rt.auth_failed = false;
+                rt.update_required = false;
+                rt.min_client_version = None;
+                rt.server_version = None;
                 rt.error = None;
             }
         }
@@ -232,6 +237,8 @@ impl RelayTunnelManager {
             rt.connecting = true;
             rt.auth_failed = false;
             rt.update_required = false;
+            rt.min_client_version = None;
+            rt.server_version = None;
             rt.error = None;
             rt.space_url = relay_cfg
                 .space_url
@@ -271,6 +278,11 @@ impl RelayTunnelManager {
             };
             rt.connected = false;
             rt.connecting = false;
+            rt.auth_failed = false;
+            rt.update_required = false;
+            rt.min_client_version = None;
+            rt.server_version = None;
+            rt.error = None;
             rt.cmd_tx = None;
             (rt.stop_tx.take(), rt.task.take())
         };
@@ -295,6 +307,11 @@ impl RelayTunnelManager {
             };
             rt.connected = false;
             rt.connecting = false;
+            rt.auth_failed = false;
+            rt.update_required = false;
+            rt.min_client_version = None;
+            rt.server_version = None;
+            rt.error = None;
             rt.cmd_tx = None;
             (rt.stop_tx.take(), rt.task.take())
         };
@@ -489,7 +506,17 @@ async fn run_relay_reconnect_loop(
                     .headers()
                     .get(SERVER_VERSION_HEADER)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(normalize_semver);
+                    .and_then(normalize_semver)
+                    .or_else(|| {
+                        resp.body()
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                            .and_then(|v| {
+                                v.get("serverVersion")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(normalize_semver)
+                            })
+                    });
                 let msg = match min_ver.as_deref() {
                     Some(v) => format!("当前客户端版本过低，服务端要求升级至 v{v} 及以上版本"),
                     None => "当前客户端版本过低，请升级至最新版本后重连".to_string(),
@@ -529,6 +556,9 @@ async fn run_relay_reconnect_loop(
                     rt.connected = false;
                     rt.connecting = false;
                     rt.auth_failed = code == 401 || code == 403;
+                    rt.update_required = false;
+                    rt.min_client_version = None;
+                    rt.server_version = None;
                     rt.error = Some(msg);
                 }
                 return;
@@ -641,13 +671,17 @@ async fn run_connected_session<S>(
                                 ..
                             } => {
                                 if let Ok(mut rt) = runtime.lock() {
+                                    let norm_srv =
+                                        server_version.as_deref().and_then(normalize_semver);
+                                    let norm_min =
+                                        min_client_version.as_deref().and_then(normalize_semver);
                                     rt.connected = true;
                                     rt.connecting = false;
                                     rt.auth_failed = false;
                                     rt.error = None;
-                                    rt.server_version = server_version;
-                                    rt.min_client_version = min_client_version.clone();
-                                    rt.update_required = min_client_version
+                                    rt.server_version = norm_srv;
+                                    rt.min_client_version = norm_min.clone();
+                                    rt.update_required = norm_min
                                         .as_deref()
                                         .is_some_and(|m| is_version_below(VERSION, m));
                                     if !space_url.trim().is_empty() {
@@ -678,6 +712,21 @@ async fn run_connected_session<S>(
                                         stream_id,
                                         status: 404,
                                         headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                                        has_body: false,
+                                    }) {
+                                        let _ = out_tx.try_send(WsMessage::Text(head_txt));
+                                    }
+                                    continue;
+                                }
+                                let overloaded = active_reqs.lock().is_ok_and(|m| {
+                                    m.len() >= MAX_CONCURRENT_STREAMS_PER_TUNNEL
+                                        && !m.contains_key(&stream_id)
+                                });
+                                if overloaded {
+                                    if let Ok(head_txt) = serde_json::to_string(&RelayControlFrame::ResHead {
+                                        stream_id,
+                                        status: 503,
+                                        headers: vec![("content-type".into(), "application/json; charset=utf-8".into())],
                                         has_body: false,
                                     }) {
                                         let _ = out_tx.try_send(WsMessage::Text(head_txt));
@@ -717,14 +766,16 @@ async fn run_connected_session<S>(
                                         map.remove(&stream_id);
                                     }
                                 });
-                                if let Ok(mut map) = active_reqs.lock() {
-                                    map.insert(
+                                if let Ok(mut map) = active_reqs.lock()
+                                    && let Some(prev) = map.insert(
                                         stream_id,
                                         ActiveLocalForward {
                                             body_tx,
                                             abort_handle: jh.abort_handle(),
                                         },
-                                    );
+                                    )
+                                {
+                                    prev.abort_handle.abort();
                                 }
                             }
                             RelayControlFrame::ReqEnd { stream_id } => {
@@ -754,8 +805,29 @@ async fn run_connected_session<S>(
                                 .lock()
                                 .ok()
                                 .and_then(|m| m.get(&stream_id).and_then(|e| e.body_tx.clone()));
-                            if let Some(tx) = tx_opt {
-                                let _ = tx.send(Ok(Bytes::copy_from_slice(payload))).await;
+                            if let Some(tx) = tx_opt
+                                && tokio::time::timeout(
+                                    LOCAL_REQ_BODY_BACKPRESSURE_TIMEOUT,
+                                    tx.send(Ok(Bytes::copy_from_slice(payload))),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let removed = active_reqs
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut m| m.remove(&stream_id));
+                                if let Some(entry) = removed {
+                                    entry.abort_handle.abort();
+                                }
+                                if let Ok(cancel_txt) =
+                                    serde_json::to_string(&RelayControlFrame::StreamCancel {
+                                        stream_id,
+                                        reason: Some("本地转发请求体写入超时".to_string()),
+                                    })
+                                {
+                                    let _ = out_tx.try_send(WsMessage::Text(cancel_txt));
+                                }
                             }
                         }
                     }
@@ -846,9 +918,16 @@ async fn execute_local_forward(
     let resp = match req_builder.send().await {
         Ok(r) => r,
         Err(e) => {
+            let secrets = logs.effective_secrets();
+            let safe_err = crate::log_store::sanitize_single_line(&e.to_string(), 160, &secrets);
+            let safe_path = if path.starts_with("/media/") {
+                "/media/[redacted]".to_string()
+            } else {
+                crate::log_store::sanitize_single_line(&path, 120, &secrets)
+            };
             logs.warn(
                 "relay.local_forward_error",
-                &[("path", json!(path)), ("err", json!(e.to_string()))],
+                &[("path", json!(safe_path)), ("err", json!(safe_err))],
             );
             send_res_error(&out_tx, stream_id, 502).await;
             return;
@@ -866,7 +945,7 @@ async fn execute_local_forward(
         }
     }
     let clean_headers = sanitize_forwarded_res_headers(&axum_headers);
-    let has_body = method != "HEAD" && !matches!(status, 204 | 304);
+    let has_body = method != "HEAD" && status >= 200 && !matches!(status, 204 | 304);
 
     if let Ok(head_txt) = serde_json::to_string(&RelayControlFrame::ResHead {
         stream_id,

@@ -6,9 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::config::LogLevel;
 use crate::hub_runtime::{HubServer, HubStartOptions};
+use crate::node_hub::detect_lan_ipv4_urls;
 use crate::relay::{RelayStartOptions, start_relay_server};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -432,13 +434,35 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
         .await
         .unwrap();
     assert_eq!(alice_login.status().as_u16(), 200);
+    let alice_login_json: Value = alice_login.json().await.unwrap();
+    assert_eq!(
+        alice_login_json["slug"],
+        json!("alice"),
+        "子账号登录响应应正确返回 slug"
+    );
 
     let alice_status = wait_until_relay_connected(&http, &alice_panel_url, &alice_panel_tok).await;
     assert_eq!(alice_status["tenantsEnabled"], json!(false));
     assert_eq!(
+        alice_status["relay"]["slug"],
+        json!("alice"),
+        "子账号登录后 status.relay.slug 必须正确持久化且非空"
+    );
+    assert_eq!(alice_status["relay"]["role"], json!("user"));
+    assert_eq!(
         alice_status["tunnel"]["publicUrl"],
         json!(format!("{relay_base}/t/alice"))
     );
+
+    // 非管理员子账号禁止查看或修改版本策略（403）
+    let alice_policy_post = http
+        .post(format!("{alice_panel_url}/api/relay/policy"))
+        .header("X-Nexus-Panel-Token", &alice_panel_tok)
+        .json(&json!({ "minClientVersion": "2.0.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_policy_post.status().as_u16(), 403);
 
     // 验证 RFC 9728 路径插入式 /.well-known/oauth-protected-resource/t/alice/mcp 返回精确 /t/alice 资源地址
     let alice_prm = http
@@ -519,7 +543,22 @@ async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick()
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. 低版本登录必须返回 426 Upgrade Required 并携带 minClientVersion
+    // 1. 错误口令即使携带低版本头也必须返回 401 且绝不泄露 minClientVersion
+    let bad_pw_login = http
+        .post(format!("{relay_base}/api/auth/login"))
+        .header("X-Nexus-Client-Version", "2.1.0")
+        .json(&json!({ "username": "admin", "password": "WrongPassword123!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw_login.status().as_u16(), 401);
+    let bad_pw_body: Value = bad_pw_login.json().await.unwrap();
+    assert!(
+        bad_pw_body.get("minClientVersion").is_none(),
+        "未认证请求绝不能泄露 minClientVersion"
+    );
+
+    // 2. 低版本登录必须返回 426 Upgrade Required 并携带 minClientVersion
     let blocked_login = http
         .post(format!("{relay_base}/api/auth/login"))
         .header("X-Nexus-Client-Version", "2.1.0")
@@ -532,7 +571,7 @@ async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick()
     assert_eq!(blocked_body["code"], json!("CLIENT_UPDATE_REQUIRED"));
     assert_eq!(blocked_body["minClientVersion"], json!("9.0.0"));
 
-    // 2. 达标版本登录成功并拿到管理员 token
+    // 3. 达标版本登录成功并拿到管理员 token
     let ok_login = http
         .post(format!("{relay_base}/api/auth/login"))
         .header("X-Nexus-Client-Version", "9.0.0")
@@ -545,7 +584,84 @@ async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick()
     let admin_tok = ok_body["sessionToken"].as_str().unwrap().to_string();
     assert_eq!(ok_body["minClientVersion"], json!("9.0.0"));
 
-    // 3. 管理员在线放宽最低版本至 2.0.0，启动本机 HubServer 登录并建立 WSS 隧道
+    // 3b. S4 回归：已持有合法 sessionToken 时，另一台低版本客户端用正确账密触发 426 绝不能破坏原 token
+    let blocked_after_ok = http
+        .post(format!("{relay_base}/api/auth/login"))
+        .header("X-Nexus-Client-Version", "2.1.0")
+        .json(&json!({ "username": "admin", "password": "RootSecret987!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_after_ok.status().as_u16(), 426);
+
+    let verify_tok_alive = http
+        .get(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        verify_tok_alive.status().as_u16(),
+        200,
+        "426 拒绝低版本登录必须零副作用，原有合法 sessionToken 必须继续有效"
+    );
+
+    // 3c. 安全加固回归：WS 握手缺少 X-Nexus-Client-Version 应被 426 拒绝；/relay/policy 拒绝跨站与非法版本
+    let ws_url = format!("ws://127.0.0.1:{relay_port}/relay/ws");
+    let mut ws_req = ws_url.as_str().into_client_request().expect("build ws req");
+    ws_req.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {admin_tok}")).unwrap(),
+    );
+    let ws_err = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect_err("缺少 X-Nexus-Client-Version 的 WS 握手必须被 426 拒绝");
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 426);
+        }
+        other => panic!("期望 WS 握手返回 HTTP 426，实际得到: {other:?}"),
+    }
+
+    let csrf_origin_policy = http
+        .post(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "minClientVersion": "2.0.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_origin_policy.status().as_u16(), 403);
+
+    let csrf_sfs_policy = http
+        .post(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({ "minClientVersion": "2.0.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_sfs_policy.status().as_u16(), 403);
+
+    let bad_semver_policy = http
+        .post(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "minClientVersion": "not-a-semver" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_semver_policy.status().as_u16(), 400);
+
+    let non_string_policy = http
+        .post(format!("{relay_base}/relay/policy"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "minClientVersion": 210 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_string_policy.status().as_u16(), 400);
+
+    // 4. 管理员在线放宽最低版本至 2.0.0，启动本机 HubServer 登录并建立 WSS 隧道
     let relax = http
         .post(format!("{relay_base}/relay/policy"))
         .bearer_auth(&admin_tok)
@@ -590,7 +706,49 @@ async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick()
     assert_eq!(connected_status["relay"]["minClientVersion"], json!("2.0.0"));
     assert_eq!(connected_status["relay"]["updateRequired"], json!(false));
 
-    // 4. 管理员在线把最低版本提高到 9.5.0 -> 立即踢断旧客户端，重连收到 426 并停止重试，面板与 /api/update/status 亮出强更新态
+    // 4b. S4 在线隧道回归：低版本客户端触发 426 时，在线客户端的 sessionToken 仍然有效且 WSS 隧道未被踢断
+    let outdated_login_while_online = http
+        .post(format!("{relay_base}/api/auth/login"))
+        .header("X-Nexus-Client-Version", "1.0.0")
+        .json(&json!({ "username": "admin", "password": "RootSecret987!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outdated_login_while_online.status().as_u16(), 426);
+
+    let panel_policy_still_ok = http
+        .get(format!("{panel_url}/api/relay/policy"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        panel_policy_still_ok.status().as_u16(),
+        200,
+        "另一端 426 拒绝登录后，当前在线面板持有的 sessionToken 必须继续有效"
+    );
+    let tunnel_still_forwarding = http
+        .get(format!("{relay_base}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        tunnel_still_forwarding.status().as_u16(),
+        200,
+        "另一端 426 拒绝登录后，在线客户端隧道绝不能被踢断"
+    );
+    let status_after_426: Value = http
+        .get(format!("{panel_url}/api/status"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after_426["relay"]["connected"], json!(true));
+
+    // 5. 管理员在线把最低版本提高到 9.5.0 -> 立即踢断旧客户端，重连收到 426 并停止重试，面板与 /api/update/status 亮出强更新态
     let raise = http
         .post(format!("{panel_url}/api/relay/policy"))
         .header("X-Nexus-Panel-Token", &panel_tok)
@@ -624,6 +782,207 @@ async fn relay_min_client_version_enforces_426_on_login_ws_and_hot_policy_kick()
         saw_required,
         "客户端重连被 426 拒绝后，/api/update/status 必须立即标记 required=true 与 minClientVersion=9.5.0"
     );
+    let halted_status: Value = http
+        .get(format!("{panel_url}/api/status"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(halted_status["relay"]["connected"], json!(false));
+    assert_eq!(halted_status["relay"]["updateRequired"], json!(true));
+
+    // 6. M4 回归：管理员经 POST /api/relay/policy 将 minClientVersion 调回 2.0.0，
+    //    此前因 426 停机的隧道必须自动重连恢复 connected=true 且 updateRequired=false
+    let recover = http
+        .post(format!("{panel_url}/api/relay/policy"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "minClientVersion": "2.0.0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recover.status().as_u16(), 200);
+    let recover_body: Value = recover.json().await.unwrap();
+    assert_eq!(recover_body["minClientVersion"], json!("2.0.0"));
+
+    let recovered_status = wait_until_relay_connected(&http, &panel_url, &panel_tok).await;
+    assert_eq!(recovered_status["relay"]["connected"], json!(true));
+    assert_eq!(recovered_status["relay"]["updateRequired"], json!(false));
+    assert_eq!(recovered_status["relay"]["minClientVersion"], json!("2.0.0"));
+
+    let recovered_update: Value = http
+        .get(format!("{panel_url}/api/update/status"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recovered_update["required"], json!(false));
+    assert_eq!(recovered_update["minClientVersion"], json!("2.0.0"));
+
+    // 6b. 管理员在线清空 minClientVersion 后，已连隧道应实时收到新策略并清除 minClientVersion
+    let clear_policy = http
+        .post(format!("{panel_url}/api/relay/policy"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "minClientVersion": "" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_policy.status().as_u16(), 200);
+    let mut cleared_reflected = false;
+    for _ in 0..40 {
+        let st: Value = http
+            .get(format!("{panel_url}/api/status"))
+            .header("X-Nexus-Panel-Token", &panel_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["relay"]["connected"] == json!(true)
+            && st["relay"]["updateRequired"] == json!(false)
+            && st["relay"]["minClientVersion"].is_null()
+        {
+            cleared_reflected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleared_reflected,
+        "清空 minClientVersion 后在线隧道应实时同步 minClientVersion=null 且保持在线"
+    );
+
+    // 7. 本机 /api/relay/logout 跨站 Origin 必须被 403 拦截
+    let csrf_logout = http
+        .post(format!("{panel_url}/api/relay/logout"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_logout.status().as_u16(), 403);
+
+    cli_hub.shutdown(true).await;
+    relay_handle.stop().await;
+    let _ = std::fs::remove_dir_all(&relay_dir);
+    let _ = std::fs::remove_dir_all(&client_dir);
+}
+
+#[tokio::test]
+async fn pure_relay_pair_code_uses_local_lan_or_loopback_hub_url() {
+    let relay_dir = unique_temp_dir("nexus-relay-l1-srv");
+    let client_dir = unique_temp_dir("nexus-relay-l1-cli");
+
+    let relay_port = free_local_port();
+    let relay_base = format!("http://127.0.0.1:{relay_port}");
+    let cloud_domain = "https://relay.example.invalid";
+    let relay_handle = start_relay_server(RelayStartOptions {
+        data_dir: relay_dir.clone(),
+        port: relay_port,
+        public_url: Some(cloud_domain.to_string()),
+        trusted_proxies: Vec::new(),
+        admin_username: Some("admin".to_string()),
+        admin_password: Some("RootSecret987!".to_string()),
+        log_level: LogLevel::Warn,
+        min_client_version: None,
+    })
+    .await
+    .expect("start relay server with cloud domain");
+
+    let (cli_mcp_l, cli_mcp_p, cli_panel_l, cli_panel_p) =
+        HubServer::bind_test_port_pair(false).await;
+    let cli_cfg = write_local_hub_config(&client_dir, cli_mcp_p, cli_panel_p);
+    let mut cli_hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cli_cfg,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        cli_mcp_l,
+        Some(cli_panel_l),
+    )
+    .await
+    .expect("start local hub");
+    let panel_url = cli_hub.panel_url().unwrap().to_string();
+    let panel_tok = cli_hub.panel_token().to_string();
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let login_res = http
+        .post(format!("{panel_url}/api/relay/login"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({
+            "serverUrl": relay_base,
+            "username": "admin",
+            "password": "RootSecret987!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status().as_u16(), 200);
+
+    let status = wait_until_relay_connected(&http, &panel_url, &panel_tok).await;
+    assert_eq!(status["tunnel"]["mode"], json!("relay"));
+    assert_eq!(status["tunnel"]["publicUrl"], json!(cloud_domain));
+
+    let expected_local_hub = detect_lan_ipv4_urls(cli_mcp_p)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{cli_mcp_p}"));
+
+    // L1 回归：云端纯中继模式下未显式传 hubUrl 时，pair-code 与 GET /api/nodes 必须返回本机局域网/回环地址而非云端中继域名
+    let pair_resp = http
+        .post(format!("{panel_url}/api/nodes/pair-code"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "label": "Office-PC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_resp.status().as_u16(), 200);
+    let pair_json: Value = pair_resp.json().await.unwrap();
+    let pair_hub_url = pair_json["hubUrl"].as_str().expect("pair hubUrl");
+    assert_eq!(pair_hub_url, expected_local_hub);
+    assert!(
+        !pair_hub_url.contains("relay.example.invalid"),
+        "云端纯中继模式下配对地址绝不能返回云端中继域名: {pair_hub_url}"
+    );
+    let parsed_hub = url::Url::parse(pair_hub_url).expect("parse pair hubUrl");
+    assert_eq!(parsed_hub.scheme(), "http");
+    assert_eq!(parsed_hub.port(), Some(cli_mcp_p));
+    assert!(
+        parsed_hub
+            .host_str()
+            .and_then(|h| h.parse::<std::net::Ipv4Addr>().ok())
+            .is_some(),
+        "配对 hubUrl 主机应为局域网或回环 IPv4 地址: {pair_hub_url}"
+    );
+
+    let nodes_snap: Value = http
+        .get(format!("{panel_url}/api/nodes"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nodes_snap["hubUrl"], json!(expected_local_hub));
+
+    // 安全加固回归：显式传入含引号/命令注入特征的 hubUrl 必须被 400 拦截
+    let bad_hub_pair = http
+        .post(format!("{panel_url}/api/nodes/pair-code"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({ "hubUrl": "http://127.0.0.1:8787\"; whoami #" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hub_pair.status().as_u16(), 400);
 
     cli_hub.shutdown(true).await;
     relay_handle.stop().await;
