@@ -272,25 +272,29 @@ export function StatusIndicator({
   tone,
   label,
 }: {
-  tone: "success" | "warning" | "error" | "neutral";
+  tone: "success" | "info" | "warning" | "error" | "neutral";
   label: string;
 }) {
   const dotColor =
     tone === "success"
       ? "var(--nx-status-success)"
-      : tone === "warning"
-        ? "var(--nx-status-warning)"
-        : tone === "error"
-          ? "var(--nx-status-error)"
-          : "var(--nx-status-neutral)";
+      : tone === "info"
+        ? "var(--nx-status-info)"
+        : tone === "warning"
+          ? "var(--nx-status-warning)"
+          : tone === "error"
+            ? "var(--nx-status-error)"
+            : "var(--nx-status-neutral)";
   const textColor =
-    tone === "warning"
-      ? "var(--nx-warning)"
-      : tone === "error"
-        ? "var(--nx-danger)"
-        : tone === "neutral"
-          ? "var(--nx-text3)"
-          : "var(--nx-text2)";
+    tone === "info"
+      ? "var(--nx-cyan)"
+      : tone === "warning"
+        ? "var(--nx-warning)"
+        : tone === "error"
+          ? "var(--nx-danger)"
+          : tone === "neutral"
+            ? "var(--nx-text3)"
+            : "var(--nx-text2)";
   return (
     <span className="nx-status" style={{ color: textColor }}>
       <span

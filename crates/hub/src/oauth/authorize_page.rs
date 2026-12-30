@@ -691,6 +691,7 @@ fn render_page(title: &str, dot_cls: &str, subtitle: Option<&str>, body: &str) -
     format!(
         "<!doctype html>\n\
 <html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n\
 <title>{} · Nexus MCP</title>\n\
 <style>\n\
 :root{{\
@@ -823,7 +824,7 @@ fn oauth_html_response(status: StatusCode, html: String) -> Response {
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action *; frame-ancestors 'none'",
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action *; frame-ancestors 'none'",
         ),
     );
     h.insert(

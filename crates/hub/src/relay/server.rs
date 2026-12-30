@@ -25,7 +25,8 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot, watch}
 
 use crate::config::{IngressMode, LogLevel, VERSION};
 use crate::ingress::{
-    GoogleCidrMatcher, IngressGuard, PROBE_HEADER_NAME, TrustedProxyMatcher, is_public_request,
+    GoogleCidrMatcher, IngressGuard, PROBE_HEADER_NAME, TrustedProxyMatcher, handle_icon_request,
+    is_public_request,
 };
 use crate::log_store::LogStore;
 use crate::oauth::{now_ms, safe_equal, stealth_404_response};
@@ -387,6 +388,11 @@ async fn handle_relay_request(
     let Some(ingress_mode) = state.store.routing_ingress_for(&account_key).await else {
         return stealth_404_response();
     };
+
+    // 品牌图标由云端中继直接返回，不依赖桌面端在线，同时支持根路径与 /t/<slug>/* 子账号路径
+    if let Some(icon_resp) = handle_icon_request(&method, &inner_path) {
+        return icon_resp;
+    }
 
     let tunnel_opt = { state.tunnels.read().await.get(&account_key).cloned() };
 

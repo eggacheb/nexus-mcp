@@ -257,7 +257,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     assert_eq!(init_json["result"]["protocolVersion"], json!("2025-11-25"));
     assert_eq!(
         init_json["result"]["serverInfo"]["title"],
-        json!("Nexus MCP Workspace Hub")
+        json!("Nexus MCP")
     );
     assert!(
         init_json["result"]["instructions"]

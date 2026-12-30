@@ -654,7 +654,7 @@ async fn process_single_rpc(
                     },
                     "serverInfo": {
                         "name": "nexus-mcp",
-                        "title": "Nexus MCP Workspace Hub",
+                        "title": "Nexus MCP",
                         "version": VERSION,
                         "icons": server_icons(public_base_url),
                     },

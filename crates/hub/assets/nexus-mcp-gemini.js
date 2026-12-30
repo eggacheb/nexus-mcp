@@ -2,7 +2,7 @@
 // @name         Gemini 额度进度条
 // @name:en      Gemini Usage Bar
 // @namespace    https://github.com/local/gemini-usage-bar
-// @version      1.8.4
+// @version      1.8.5
 // @description  Gemini 额度监控卡片，支持悬停丝滑展开、位置自适应方向、实时倒计时、Chat 模式前置判定自动同步 High（保留手动按钮）、确认卡自动放行与会话自动注入 @Nexus MCP（支持自定义名称）
 // @description:en  Material 3 usage monitor for Gemini with smooth hover expansion, live countdown, mode-aware auto High thinking-level sync, consent auto-approve, and customizable @Nexus MCP auto-mention injection
 // @author       local
@@ -100,25 +100,68 @@
     return raw === MENTION_SCOPE_EVERY ? MENTION_SCOPE_EVERY : MENTION_SCOPE_SESSION;
   }
 
+  function stripInvisibleChars(str) {
+    if (typeof str !== "string" || !str) return "";
+    return str.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff\ufffc]/g, "");
+  }
+
+  function normalizeMentionCompareText(str) {
+    return stripInvisibleChars(str)
+      .replace(/\u00a0/g, " ")
+      .replace(/\uff20/g, "@")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function isMentionBoundaryChar(ch) {
+    if (!ch) return true;
+    return !/[A-Za-z0-9_-]/.test(ch);
+  }
+
   function hasMentionPrefix(text, mention) {
     if (typeof text !== "string") return false;
     var normMention = normalizeMentionName(mention);
-    var leadTrimmed = text.replace(/^[\s\u200b\ufeff]+/, "");
-    if (!leadTrimmed) return false;
-    var lowerText = leadTrimmed.toLowerCase();
-    var lowerMention = normMention.toLowerCase();
-    if (lowerText.indexOf(lowerMention) !== 0) return false;
-    if (leadTrimmed.length === normMention.length) return true;
-    var nextCh = leadTrimmed.charAt(normMention.length);
-    return /[\s,，。.:：;；!！?？\n\r]/.test(nextCh);
+    var normText = normalizeMentionCompareText(text);
+    if (!normText) return false;
+    var lowerMention = normalizeMentionCompareText(normMention);
+    if (!lowerMention) return false;
+    if (normText.indexOf(lowerMention) !== 0) return false;
+    if (normText.length === lowerMention.length) return true;
+    return isMentionBoundaryChar(normText.charAt(lowerMention.length));
+  }
+
+  function hasMentionInText(text, mention) {
+    if (typeof text !== "string") return false;
+    var normMention = normalizeMentionName(mention);
+    var normText = normalizeMentionCompareText(text);
+    if (!normText) return false;
+    var lowerMention = normalizeMentionCompareText(normMention);
+    if (!lowerMention) return false;
+    var from = 0;
+    while (from <= normText.length - lowerMention.length) {
+      var idx = normText.indexOf(lowerMention, from);
+      if (idx === -1) return false;
+      var prevCh = idx > 0 ? normText.charAt(idx - 1) : "";
+      var nextCh =
+        idx + lowerMention.length < normText.length
+          ? normText.charAt(idx + lowerMention.length)
+          : "";
+      var prevOk = !prevCh || !/[A-Za-z0-9._-]/.test(prevCh);
+      if (prevOk && isMentionBoundaryChar(nextCh)) {
+        return true;
+      }
+      from = idx + 1;
+    }
+    return false;
   }
 
   function injectMentionIntoPrompt(text, mention) {
     if (typeof text !== "string") return { text: "", changed: false };
-    var leadTrimmed = text.replace(/^[\s\u200b\ufeff]+/, "");
+    var leadTrimmed = stripInvisibleChars(text).replace(/^[\s\u00a0]+/, "");
     if (!leadTrimmed) return { text: text, changed: false };
     var normMention = normalizeMentionName(mention);
-    if (hasMentionPrefix(leadTrimmed, normMention)) {
+    if (hasMentionInText(text, normMention)) {
       return { text: text, changed: false };
     }
     return {
@@ -8793,14 +8836,204 @@
     }
   }
 
+  function extractCleanChipText(el) {
+    if (!el || el.nodeType !== 1) return "";
+    var parts = [];
+    var walk = function (node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        if (node.nodeValue) parts.push(node.nodeValue);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      var tag = node.tagName ? node.tagName.toUpperCase() : "";
+      if (tag === "SVG" || tag === "MAT-ICON" || tag === "STYLE" || tag === "SCRIPT") {
+        return;
+      }
+      if (typeof node.getAttribute === "function" && node.getAttribute("aria-hidden") === "true") {
+        return;
+      }
+      var cls = node.className && typeof node.className === "string" ? node.className : "";
+      if (/(?:^|\s)(?:google-symbols|material-icons|material-symbols|mat-icon|ql-ui)/i.test(cls)) {
+        return;
+      }
+      var children = node.childNodes;
+      for (var i = 0; i < children.length; i++) {
+        walk(children[i]);
+      }
+    };
+    walk(el);
+    return normalizeMentionCompareText(parts.join(" "));
+  }
+
+  function chipLabelMatchesBareMention(rawLabel, bareLower) {
+    if (!rawLabel || !bareLower) return false;
+    var norm = normalizeMentionCompareText(rawLabel).replace(/^@+\s*/, "");
+    if (!norm) return false;
+    if (norm === bareLower) return true;
+    if (norm.length > bareLower.length + 24) return false;
+    if (norm.indexOf(bareLower) === 0) {
+      return isMentionBoundaryChar(norm.charAt(bareLower.length));
+    }
+    return false;
+  }
+
+  function isExplicitMentionChipElement(el) {
+    if (!el || el.nodeType !== 1 || typeof el.getAttribute !== "function") return false;
+    if (
+      el.hasAttribute("data-mention") ||
+      el.hasAttribute("data-mention-id") ||
+      el.hasAttribute("data-extension-id") ||
+      el.hasAttribute("data-tool-id") ||
+      el.hasAttribute("data-tool-name") ||
+      el.getAttribute("data-denotation-char") === "@"
+    ) {
+      return true;
+    }
+    var tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (
+      tag.indexOf("mention") !== -1 ||
+      tag.indexOf("extension-chip") !== -1 ||
+      tag.indexOf("tool-chip") !== -1
+    ) {
+      return true;
+    }
+    var cls = el.className && typeof el.className === "string" ? el.className.toLowerCase() : "";
+    if (
+      cls.indexOf("mention") !== -1 ||
+      cls.indexOf("extension-chip") !== -1 ||
+      cls.indexOf("tool-chip") !== -1 ||
+      cls.indexOf("mcp-chip") !== -1
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isChipLikeElement(el, root) {
+    if (!el || el.nodeType !== 1 || el === root) return false;
+    var tag = el.tagName ? el.tagName.toUpperCase() : "";
+    if (tag === "P" || tag === "BR" || tag === "SVG" || tag === "PATH" || tag === "STYLE") {
+      return false;
+    }
+    if (isExplicitMentionChipElement(el)) return true;
+    if (typeof el.getAttribute === "function" && el.getAttribute("contenteditable") === "false") {
+      return true;
+    }
+    if (
+      typeof el.querySelector === "function" &&
+      el.querySelector("p, pre, ul, ol, table, blockquote")
+    ) {
+      return false;
+    }
+    if (tag === "BUTTON" || tag === "MAT-CHIP" || tag.indexOf("-") !== -1) {
+      return true;
+    }
+    var cls = el.className && typeof el.className === "string" ? el.className.toLowerCase() : "";
+    if (/(?:chip|extension|tool|embed|blot|badge|pill|connector|at-tag|at-mention)/.test(cls)) {
+      return true;
+    }
+    if (
+      tag !== "DIV" &&
+      typeof el.querySelector === "function" &&
+      el.querySelector("svg, img, mat-icon, .google-symbols, .material-icons")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function collectMentionChipMatches(root, mention, allowAnyExplicitChip) {
+    if (!root || root.nodeType !== 1 || typeof root.querySelectorAll !== "function") {
+      return 0;
+    }
+    var normMention = normalizeMentionName(mention);
+    var bareLower = normalizeMentionCompareText(normMention).replace(/^@+/, "").trim();
+    if (!bareLower) return 0;
+
+    var count = 0;
+    try {
+      var nodes = root.querySelectorAll("*");
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el || el === root) continue;
+        var tag = el.tagName ? el.tagName.toUpperCase() : "";
+        if (tag === "P" || tag === "BR" || tag === "SVG" || tag === "PATH" || tag === "STYLE") {
+          continue;
+        }
+        var explicit = isExplicitMentionChipElement(el);
+        var chipLike = explicit || isChipLikeElement(el, root);
+        var cleanText = extractCleanChipText(el);
+
+        if (chipLike) {
+          if (chipLabelMatchesBareMention(cleanText, bareLower)) {
+            count += 1;
+            continue;
+          }
+          var attrs = [
+            "aria-label",
+            "title",
+            "alt",
+            "data-value",
+            "data-label",
+            "data-name",
+            "data-mention",
+          ];
+          var attrMatched = false;
+          for (var a = 0; a < attrs.length; a++) {
+            var av = el.getAttribute(attrs[a]);
+            if (av && chipLabelMatchesBareMention(av, bareLower)) {
+              attrMatched = true;
+              break;
+            }
+          }
+          if (attrMatched) {
+            count += 1;
+            continue;
+          }
+          if (allowAnyExplicitChip && explicit && cleanText) {
+            count += 1;
+            continue;
+          }
+        } else if (
+          cleanText &&
+          (cleanText === bareLower || cleanText === "@" + bareLower) &&
+          el.parentElement &&
+          el.parentElement !== root
+        ) {
+          // 兜底：无显式 class/contenteditable 的内联胶囊包装元素（仅精确匹配连接器名，不误伤普通段落）
+          count += 1;
+        }
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return count;
+  }
+
+  function hasMentionInComposer(editor, mention) {
+    if (!editor) return false;
+    var rawText = getComposerText(editor);
+    if (hasMentionInText(rawText, mention)) return true;
+    var rawContent = typeof editor.textContent === "string" ? editor.textContent : "";
+    if (rawContent && rawContent !== rawText && hasMentionInText(rawContent, mention)) {
+      return true;
+    }
+    if (collectMentionChipMatches(editor, mention, true) > 0) return true;
+    return false;
+  }
+
   function sessionAlreadyHasMentionInDom(mention) {
     try {
       var queries = document.querySelectorAll(
         'user-query, [data-test-id="user-query"], .query-text'
       );
       for (var i = 0; i < queries.length; i++) {
-        var txt = queries[i] && queries[i].textContent ? queries[i].textContent : "";
-        if (hasMentionPrefix(txt, mention)) return true;
+        var q = queries[i];
+        if (!q) continue;
+        var txt = q.textContent ? q.textContent : "";
+        if (hasMentionInText(txt, mention)) return true;
+        if (collectMentionChipMatches(q, mention, false) > 0) return true;
       }
     } catch (e) {
       /* ignore */
@@ -8868,6 +9101,7 @@
   }
 
   function insertPrefixIntoComposer(editor, mention) {
+    if (hasMentionInComposer(editor, mention)) return false;
     var current = getComposerText(editor);
     var res = injectMentionIntoPrompt(current, mention);
     if (!res.changed) return false;
@@ -8913,6 +9147,9 @@
         sel.addRange(startRange);
       }
 
+      var beforeRawContent = typeof editor.textContent === "string" ? editor.textContent : "";
+      var beforeChipCount = collectMentionChipMatches(editor, mention, true);
+
       var execOk = false;
       try {
         if (typeof document.execCommand === "function") {
@@ -8922,7 +9159,13 @@
         execOk = false;
       }
 
-      if (!execOk || !hasMentionPrefix(getComposerText(editor), mention)) {
+      var afterHasMention = hasMentionInComposer(editor, mention);
+      var afterChanged =
+        getComposerText(editor) !== current ||
+        (typeof editor.textContent === "string" ? editor.textContent : "") !== beforeRawContent ||
+        collectMentionChipMatches(editor, mention, true) > beforeChipCount;
+
+      if (!afterHasMention && !(execOk && afterChanged)) {
         var targetBlock = firstBlock || editor.querySelector("p") || editor;
         targetBlock.insertBefore(document.createTextNode(prefix), targetBlock.firstChild);
         try {
@@ -8939,7 +9182,7 @@
         }
       }
       moveCaretToEnd(editor);
-      return hasMentionPrefix(getComposerText(editor), mention);
+      return hasMentionInComposer(editor, mention) || (execOk && afterChanged);
     } catch (e) {
       logMentionInject("insert prefix failed: " + (e && e.message ? e.message : e));
       return false;
@@ -8957,7 +9200,11 @@
     if (!editor) return;
     var rawText = getComposerText(editor);
     var mention = normalizeMentionName(state.mentionName);
-    if (!rawText || !rawText.trim() || hasMentionPrefix(rawText, mention)) return;
+    if (!rawText || !rawText.trim()) return;
+    if (hasMentionInComposer(editor, mention)) {
+      markCurrentSessionMentionInjected();
+      return;
+    }
 
     ev.preventDefault();
     if (typeof ev.stopImmediatePropagation === "function") {
@@ -8966,6 +9213,7 @@
       ev.stopPropagation();
     }
 
+    state.mentionReplayingUntil = Date.now() + MENTION_REPLAY_GUARD_TTL_MS;
     var inserted = insertPrefixIntoComposer(editor, mention);
     if (inserted) {
       markCurrentSessionMentionInjected();
@@ -8973,7 +9221,6 @@
       flashFootHint("已注入 " + mention);
     }
 
-    state.mentionReplayingUntil = Date.now() + MENTION_REPLAY_GUARD_TTL_MS;
     var runReplay = function () {
       try {
         var sendBtn =
@@ -9098,6 +9345,7 @@
     normalizeMentionName: normalizeMentionName,
     normalizeMentionScope: normalizeMentionScope,
     hasMentionPrefix: hasMentionPrefix,
+    hasMentionInText: hasMentionInText,
     injectMentionIntoPrompt: injectMentionIntoPrompt,
   };
 

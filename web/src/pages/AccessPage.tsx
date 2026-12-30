@@ -8,10 +8,12 @@ import type {
 } from "../lib/api";
 import {
   IconCheck,
+  IconChevronDown,
   IconCopy,
   IconExternalLink,
   IconKey,
   IconRefresh,
+  IconX,
 } from "../components/Icons";
 import {
   Badge,
@@ -55,6 +57,23 @@ const LOCAL_TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
 ];
 
 const GEMINI_WEB_URL = "https:" + "//gemini.google.com";
+const ACCESS_GUIDE_DISMISSED_KEY = "nexus:access-guide-dismissed:v1";
+
+function readGuideDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(ACCESS_GUIDE_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeGuideDismissed(): void {
+  try {
+    window.localStorage.setItem(ACCESS_GUIDE_DISMISSED_KEY, "1");
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function formatRemainingMmSs(untilMs: number | null, nowMs: number): string | null {
   if (!untilMs || untilMs <= nowMs) return null;
@@ -92,6 +111,9 @@ export function AccessPage({
   const [pairingBusy, setPairingBusy] = useState(false);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
   const [copiedPinJustNow, setCopiedPinJustNow] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState<boolean>(() => readGuideDismissed());
+  const [guideExpanded, setGuideExpanded] = useState(false);
+  const prevActiveClientsRef = useRef<number | null>(null);
   const [confirmNamedRoute, setConfirmNamedRoute] = useState(false);
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
@@ -184,6 +206,22 @@ export function AccessPage({
       classifiedClients.filter((c) => c.state === "in_use" || c.state === "idle").length,
     [classifiedClients]
   );
+
+  // 首次配对成功后自动收起临时引导胶囊
+  useEffect(() => {
+    const prev = prevActiveClientsRef.current;
+    prevActiveClientsRef.current = activeClientCount;
+    if (prev === 0 && activeClientCount > 0 && !guideDismissed) {
+      setGuideDismissed(true);
+      writeGuideDismissed();
+    }
+  }, [activeClientCount, guideDismissed]);
+
+  const handleDismissGuide = () => {
+    setGuideDismissed(true);
+    setGuideExpanded(false);
+    writeGuideDismissed();
+  };
 
   const cleanableClients = useMemo(
     () => classifiedClients.filter((c) => c.state === "failed" || c.state === "expired"),
@@ -586,7 +624,131 @@ export function AccessPage({
         </div>
       )}
 
-      {/* 1. AI 接入卡片（本地模式在同一卡片内收敛公网隧道） */}
+      {/* 1. AI 接入卡片（顶部悬浮临时初次接入胶囊） */}
+      <div className="ac-access-stack">
+        {!guideDismissed && (
+          <div
+            className={`ac-guide-pill${guideExpanded ? " is-expanded" : ""}`}
+            role="region"
+            aria-label="初次使用接入引导"
+          >
+            <div className="ac-guide-pill__bar">
+              <button
+                type="button"
+                className="ac-guide-pill__trigger"
+                aria-expanded={guideExpanded}
+                onClick={() => setGuideExpanded((v) => !v)}
+              >
+                <span className="ac-guide-pill__dot" aria-hidden="true" />
+                <span className="ac-guide-pill__title">初次使用如何接入？</span>
+                <span className="ac-guide-pill__sep" aria-hidden="true" />
+                <span className="ac-guide-pill__summary">
+                  先点「开启配对」拿 6 位码，Gemini 只填网址，ID 与密钥留空
+                </span>
+                <span className="ac-guide-pill__more">
+                  {guideExpanded ? "收起" : "步骤"}
+                  <IconChevronDown
+                    size={13}
+                    className={`ac-guide-pill__chev${guideExpanded ? " is-open" : ""}`}
+                  />
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ac-guide-pill__close"
+                aria-label="关闭引导"
+                title="不再显示"
+                onClick={handleDismissGuide}
+              >
+                <IconX size={13} />
+              </button>
+            </div>
+
+            {guideExpanded && (
+              <div className="ac-guide-pill__steps">
+                <div className="ac-guide-step">
+                  <div className="ac-guide-step__head">
+                    <span className={`ac-guide-step__num${!locked ? " is-done" : ""}`}>
+                      {!locked ? <IconCheck size={11} /> : "1"}
+                    </span>
+                    <span className="ac-guide-step__title">开启配对拿 6 位码</span>
+                  </div>
+                  <p className="ac-guide-step__desc">
+                    点击下方「开启配对」生成一次性验证码，有效期 5 分钟
+                  </p>
+                  <div className="ac-guide-step__act">
+                    {locked ? (
+                      <button
+                        type="button"
+                        className="ac-guide-chip is-accent"
+                        disabled={pairingBusy}
+                        onClick={() => void handlePairing(true)}
+                      >
+                        {pairingBusy ? "开启中…" : "立即开启"}
+                      </button>
+                    ) : pairingCode ? (
+                      <button
+                        type="button"
+                        className="ac-guide-chip is-code"
+                        title="点击复制 6 位配对验证码"
+                        onClick={() => void handleCopyPairingPin()}
+                      >
+                        {pairingCode.length === 6
+                          ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}`
+                          : pairingCode}
+                      </button>
+                    ) : (
+                      <span className="ac-guide-chip is-done">已开启配对</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="ac-guide-step">
+                  <div className="ac-guide-step__head">
+                    <span className="ac-guide-step__num">2</span>
+                    <span className="ac-guide-step__title">Gemini 只填 MCP 网址</span>
+                  </div>
+                  <p className="ac-guide-step__desc">
+                    添加自定义关联应用时仅粘贴 MCP 网址，客户端 ID 与密钥全部留空
+                  </p>
+                  <div className="ac-guide-step__act">
+                    <button
+                      type="button"
+                      className="ac-guide-chip"
+                      disabled={!activeMcpUrl}
+                      onClick={() => void handleCopyEndpoint()}
+                    >
+                      {copiedJustNow ? "已复制网址" : "复制网址"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ac-guide-chip"
+                      onClick={() => {
+                        void openExternalUrl(GEMINI_WEB_URL).then((ok) => {
+                          if (!ok) toast("未能打开浏览器", "error");
+                        });
+                      }}
+                    >
+                      Gemini
+                      <IconExternalLink size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ac-guide-step">
+                  <div className="ac-guide-step__head">
+                    <span className="ac-guide-step__num">3</span>
+                    <span className="ac-guide-step__title">授权页填码批准</span>
+                  </div>
+                  <p className="ac-guide-step__desc">
+                    在打开的授权页输入 6 位验证码并批准，通过后系统自动重新上锁
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
       <Card>
         <CardHead
           title={
@@ -613,7 +775,7 @@ export function AccessPage({
             <div className="nx-row" style={{ gap: 10 }}>
               {!locked ? (
                 <StatusIndicator
-                  tone="warning"
+                  tone="info"
                   label={remainingText ? `配对中 · ${remainingText}` : "配对中"}
                 />
               ) : activeClientCount > 0 ? (
@@ -636,7 +798,7 @@ export function AccessPage({
         />
 
         <div className="ac-bar-wrap">
-          <div className="ac-endpoint-bar">
+          <div className={`ac-endpoint-bar${!locked ? " is-pairing" : ""}`}>
             <div className="ac-endpoint-bar__left">
               <span className="ac-endpoint-url" title={activeMcpUrl}>
                 {activeMcpUrl || "等待就绪…"}
@@ -679,6 +841,7 @@ export function AccessPage({
           {!locked && pairingCode && (
             <div className="ac-pin-bar" role="status" aria-live="polite">
               <div className="ac-pin-bar__left">
+                <span className="ac-pin-bar__dot" aria-hidden="true" />
                 <span className="ac-pin-bar__label">配对验证码</span>
                 <button
                   type="button"
@@ -690,19 +853,19 @@ export function AccessPage({
                     ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}`
                     : pairingCode}
                 </button>
-                <span className="ac-pin-bar__hint">
-                  单次有效 · 授权后自动锁定
-                  {remainingText ? ` · ${remainingText}` : ""}
-                </span>
+                <span className="ac-pin-bar__hint">单次有效 · 授权后自动上锁</span>
               </div>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => void handleCopyPairingPin()}
-              >
-                {copiedPinJustNow ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                {copiedPinJustNow ? "已复制" : "复制"}
-              </Button>
+              <div className="ac-pin-bar__right">
+                {remainingText && <span className="ac-pin-bar__timer">{remainingText}</span>}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => void handleCopyPairingPin()}
+                >
+                  {copiedPinJustNow ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                  {copiedPinJustNow ? "已复制" : "复制"}
+                </Button>
+              </div>
             </div>
           )}
         </div>
@@ -1105,6 +1268,7 @@ export function AccessPage({
           </KvList>
         )}
       </Card>
+      </div>
 
       {/* 2. 已授权客户端 */}
       <TableCard

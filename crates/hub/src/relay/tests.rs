@@ -131,7 +131,7 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
     assert_eq!(admin_status["tenantsEnabled"], json!(true));
     assert_eq!(admin_status["relay"]["role"], json!("admin"));
 
-    // 3. 中继边缘严格白名单：内部路径一律隐身 404，绝不进入反向隧道
+    // 3. 中继边缘严格白名单：内部路径一律隐身 404，绝不进入反向隧道；品牌图标由中继直接自托管
     for forbidden_path in ["/api/status", "/node/ws", "/health", "/"] {
         let r = http
             .get(format!("{relay_base}{forbidden_path}"))
@@ -144,6 +144,30 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
             "中继路径 {forbidden_path} 应直接返回隐身 404"
         );
     }
+    for (icon_path, expected_ct) in [
+        ("/favicon.svg", "image/svg+xml"),
+        ("/icon.png", "image/png"),
+        ("/favicon.ico", "image/png"),
+    ] {
+        let r = http
+            .get(format!("{relay_base}{icon_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "中继应直接返回图标 {icon_path}");
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with(expected_ct), "图标 Content-Type 异常: {ct}");
+    }
+    let bad_tenant_icon = http
+        .get(format!("{relay_base}/t/nonexistent-user/icon.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tenant_icon.status().as_u16(), 404);
 
     // 4. 通过纯中继完成管理员完整 OAuth 2.1 + MCP initialize 链路
     let prm = http

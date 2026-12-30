@@ -220,8 +220,9 @@ impl IngressGuard {
             return None;
         }
 
+        // 品牌图标需供 Gemini 与浏览器直接拉取展示，交由 handle_icon_request 静态响应
         if is_icon_path(pathname) {
-            return Some(stealth_404_response());
+            return None;
         }
 
         if pathname == "/oauth/authorize" {

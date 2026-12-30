@@ -291,7 +291,7 @@ export function UserscriptPage({
               <div className="us-hero__copy">
                 <div className="us-hero__title-row">
                   <h2 className="us-hero__title">Gemini 油猴脚本</h2>
-                  <span className="us-hero__ver">v1.8.4</span>
+                  <span className="us-hero__ver">v1.8.5</span>
                 </div>
               </div>
 
