@@ -4,11 +4,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tauri::async_runtime::Mutex as AsyncMutex;
 
 use nexus_tray::platform;
 use nexus_tray::server_proc::{ManagedServer, ServerLaunchSpec, read_ports_from_config};
@@ -61,6 +62,10 @@ pub struct DesktopSharedState {
     pub server: Arc<StdMutex<Option<ManagedServer>>>,
     pub local_node: StdMutex<Option<ManagedLocalNode>>,
     pub profile: Mutex<PersistedDesktopProfile>,
+    /// 异步串行切换互斥锁：保证配置切换、登录、登出与异步回写按顺序执行
+    pub switch_lock: AsyncMutex<()>,
+    /// 连接配置单调代次：每次连接切换、初始化、登录、登出或令牌更新均递增
+    pub profile_generation: AtomicU64,
     pub remote_http: crate::profile::RemoteHttpClient,
     pub latest_status: Mutex<MappedStatus>,
     pub full_exit_requested: AtomicBool,
@@ -80,6 +85,64 @@ impl DesktopSharedState {
 
     pub fn current_profile(&self) -> PersistedDesktopProfile {
         self.profile.lock().clone()
+    }
+
+    pub fn current_profile_generation(&self) -> u64 {
+        self.profile_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_profile_generation(&self) -> u64 {
+        self.profile_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 校验自 `expected_gen` 以来连接配置代次未变更，且 `initialized` / `mode` / `remote_url` / `remote_username` 保持一致。
+    pub fn matches_profile_snapshot(
+        &self,
+        expected_gen: u64,
+        expected: &PersistedDesktopProfile,
+    ) -> bool {
+        if self.current_profile_generation() != expected_gen {
+            return false;
+        }
+        let current = self.current_profile();
+        current.initialized == expected.initialized
+            && current.mode == expected.mode
+            && current.remote_url == expected.remote_url
+            && current.remote_username == expected.remote_username
+    }
+
+    /// 校验启动期后台配对完成后，当前仍处于同一远端工作节点会话（未切回本地、未登出、未取消挂接、未换账号/主机）。
+    pub fn matches_managed_node_snapshot(
+        &self,
+        expected_gen: u64,
+        expected: &PersistedDesktopProfile,
+    ) -> bool {
+        if !self.matches_profile_snapshot(expected_gen, expected) {
+            return false;
+        }
+        let current = self.current_profile();
+        current.initialized
+            && current.mode == DesktopMode::Remote
+            && current.attach_local_node
+            && current.attach_local_node == expected.attach_local_node
+    }
+
+    /// 仅当连接配置代次与远端会话快照均未变化时，原子更新远端会话令牌并递增代次；否则忽略并返回 `Ok(false)`。
+    pub fn update_remote_token_if_unchanged(
+        &self,
+        expected_gen: u64,
+        expected: &PersistedDesktopProfile,
+        new_token: &str,
+    ) -> Result<bool, String> {
+        if !self.matches_profile_snapshot(expected_gen, expected) {
+            return Ok(false);
+        }
+        let mut updated = self.current_profile();
+        updated.remote_token = new_token.to_string();
+        save_profile(&self.data_dir, &updated)?;
+        *self.profile.lock() = updated;
+        self.bump_profile_generation();
+        Ok(true)
     }
 
     pub fn connection_config(&self) -> DesktopConnectionConfig {
@@ -250,6 +313,7 @@ impl DesktopSharedState {
                 }
                 // 3. 提交内存状态，再关闭不再需要的旧服务
                 *self.profile.lock() = next.clone();
+                self.bump_profile_generation();
                 *self.latest_status.lock() =
                     initial_mapped_status_for_profile(&next, self.spec.mcp_port);
                 if !next.attach_local_node {
@@ -276,6 +340,7 @@ impl DesktopSharedState {
                 }
                 // 3. 提交内存状态，再优雅停掉旧的受管本地工作节点
                 *self.profile.lock() = next.clone();
+                self.bump_profile_generation();
                 *self.latest_status.lock() =
                     initial_mapped_status_for_profile(&next, self.spec.mcp_port);
                 if prev_had_local_node {
@@ -286,7 +351,8 @@ impl DesktopSharedState {
         }
     }
 
-    /// 退出当前连接并返回初始登录引导页（保留本地引擎在线以便立即重新登录中继或切换本机运行）。
+    /// 退出当前连接并返回初始登录引导页：
+    /// 清理受管本地工作节点与 `node.json` 凭据；当具备本地主控时切回 `Local` 引导态并重新拉起本地主控。
     pub fn logout_connection(&self) -> Result<(), String> {
         let prev = self.current_profile();
         let next = PersistedDesktopProfile {
@@ -304,9 +370,23 @@ impl DesktopSharedState {
         };
         save_profile(&self.data_dir, &next)?;
         *self.profile.lock() = next.clone();
+        self.bump_profile_generation();
         *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
         self.stop_local_node();
-        if !local_engine_available() {
+        let node_cfg_path = self.data_dir.join("node.json");
+        if let Err(err) = std::fs::remove_file(&node_cfg_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "[nexus-desktop] 登出清理 {} 失败: {err}",
+                node_cfg_path.display()
+            );
+        }
+        if local_engine_available() {
+            if let Err(err) = self.ensure_local_server_running() {
+                eprintln!("[nexus-desktop] 登出切回本地引导态时拉起本地主控失败: {err}");
+            }
+        } else {
             self.stop_local_server(false);
         }
         Ok(())
@@ -509,6 +589,8 @@ mod tests {
             local_node: StdMutex::new(None),
             latest_status: Mutex::new(initial_mapped_status_for_profile(&profile, 8787)),
             profile: Mutex::new(profile),
+            switch_lock: AsyncMutex::new(()),
+            profile_generation: AtomicU64::new(0),
             remote_http: build_remote_http_client(Duration::from_secs(5)).unwrap(),
             full_exit_requested: AtomicBool::new(false),
             shutdown_timeout: Duration::from_millis(200),
@@ -623,6 +705,118 @@ mod tests {
         assert_eq!(state.current_profile(), initial);
         assert_eq!(load_profile(&dir), initial);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_generation_guards_stale_token_update_and_managed_node_snapshot() {
+        let dir = unique_temp_dir("nexus-state-generation");
+        let state = make_test_state(&dir);
+        let https_prefix = concat!("ht", "tps://");
+
+        let account_a = PersistedDesktopProfile {
+            initialized: true,
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub-a.example.com"),
+            remote_token: "tok-a-old".to_string(),
+            remote_username: "alice".to_string(),
+            remote_role: "user".to_string(),
+            attach_local_node: false,
+        };
+        state.apply_connection_profile(account_a.clone()).unwrap();
+        let gen_a = state.current_profile_generation();
+        assert!(gen_a >= 1);
+
+        // 同一代次内修改密码应成功更新 token 并推进代次
+        assert!(
+            state
+                .update_remote_token_if_unchanged(gen_a, &account_a, "tok-a-new")
+                .unwrap()
+        );
+        assert_eq!(state.current_profile().remote_token, "tok-a-new");
+        let gen_after_pw = state.current_profile_generation();
+        assert_eq!(gen_after_pw, gen_a + 1);
+
+        // 切到账号 B 后，旧代次 gen_after_pw 与旧账号快照均不得覆盖账号 B 的 token
+        let account_b = PersistedDesktopProfile {
+            initialized: true,
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub-b.example.com"),
+            remote_token: "tok-b-live".to_string(),
+            remote_username: "bob".to_string(),
+            remote_role: "user".to_string(),
+            attach_local_node: false,
+        };
+        state.apply_connection_profile(account_b.clone()).unwrap();
+        assert!(
+            !state
+                .update_remote_token_if_unchanged(gen_after_pw, &account_a, "stale-a-tok")
+                .unwrap()
+        );
+        assert_eq!(state.current_profile().remote_token, "tok-b-live");
+        assert_eq!(load_profile(&dir).remote_token, "tok-b-live");
+
+        // 模拟启动后台配对完成后发现已切换账号，matches_managed_node_snapshot 必须返回 false
+        assert!(!state.matches_managed_node_snapshot(gen_after_pw, &account_a));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logout_connection_removes_node_credentials_and_bumps_generation() {
+        let dir = unique_temp_dir("nexus-state-logout-clean");
+        let mut state = make_test_state(&dir);
+        state.spec.panel_port = 0;
+        state.spec.mcp_port = 0;
+        state.shutdown_timeout = Duration::from_millis(50);
+        #[cfg(windows)]
+        {
+            let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            state.spec.program = PathBuf::from(sys_root).join("System32").join("ping.exe");
+            state.spec.args = vec!["-n".to_string(), "10".to_string(), "127.0.0.1".to_string()];
+        }
+        #[cfg(unix)]
+        {
+            state.spec.program = PathBuf::from("/bin/sleep");
+            state.spec.args = vec!["10".to_string()];
+        }
+
+        let https_prefix = concat!("ht", "tps://");
+        let remote = PersistedDesktopProfile {
+            initialized: true,
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}hub.example.com"),
+            remote_token: "tok-remote".to_string(),
+            remote_username: "alice".to_string(),
+            remote_role: "user".to_string(),
+            attach_local_node: false,
+        };
+        state.apply_connection_profile(remote).unwrap();
+
+        let node_json = dir.join("node.json");
+        fs::write(
+            &node_json,
+            r#"{"nodeId":"n1","nodeToken":"secret","hubUrl":"https://hub.example.com"}"#,
+        )
+        .unwrap();
+        let gen_before = state.current_profile_generation();
+
+        state.logout_connection().unwrap();
+
+        assert!(!node_json.exists(), "登出必须清理 node.json 中的节点凭据");
+        assert!(state.current_profile_generation() > gen_before);
+        if local_engine_available() {
+            assert_eq!(state.current_profile().mode, DesktopMode::Local);
+            let server_running = state
+                .server
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|s| s.is_running()))
+                .unwrap_or(false);
+            assert!(server_running, "登出切回 Local 引导态后应重新拉起本地主控");
+        }
+
+        state.shutdown_server(false);
         let _ = fs::remove_dir_all(&dir);
     }
 }

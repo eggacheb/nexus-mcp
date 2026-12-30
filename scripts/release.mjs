@@ -1,6 +1,6 @@
 /**
  * 本地发布与发布说明辅助脚本（支持本地一键发版与 tag 触发的 GitHub Actions 发版）：
- *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check] [--dry-run] [--print-notes]
+ *   node scripts/release.mjs [<semver>] [--subtitle <主题>] [--highlights-file <路径>] [--publish] [--update-draft] [--skip-check] [--skip-build] [--dry-run] [--print-notes]
  *
  * 流程：
  *   1. 若传入 <semver>，校验并同步更新 5 类版本号（package.json、web/package.json、src-tauri/Cargo.toml、src-tauri/tauri.conf.json、crates/{executor,hub,node,server,tray}/Cargo.toml）；
@@ -27,7 +27,7 @@ function step(title) {
   console.log(`\n== ${title}`);
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let targetVersion = "";
   let subtitle = "";
   let highlightsFile = "";
@@ -36,6 +36,7 @@ function parseArgs(argv) {
   let publish = false;
   let updateDraft = false;
   let skipCheck = false;
+  let skipBuild = false;
   let forceCheck = false;
   let dryRun = false;
   let printNotes = false;
@@ -49,6 +50,8 @@ function parseArgs(argv) {
       updateDraft = true;
     } else if (arg === "--skip-check") {
       skipCheck = true;
+    } else if (arg === "--skip-build") {
+      skipBuild = true;
     } else if (arg === "--force-check") {
       forceCheck = true;
     } else if (arg === "--dry-run") {
@@ -82,10 +85,19 @@ function parseArgs(argv) {
     publish,
     updateDraft,
     skipCheck,
+    skipBuild,
     forceCheck,
     dryRun,
     printNotes,
   };
+}
+
+export function buildPackageStepArgs(root, { skipBuild = false } = {}) {
+  const pkgArgs = [path.join(root, "scripts", "package.mjs")];
+  if (skipBuild) {
+    pkgArgs.push("--skip-build");
+  }
+  return pkgArgs;
 }
 
 function resolveGitTarget(root, explicitTarget) {
@@ -162,15 +174,6 @@ export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion
   if (!want) return true;
 
   try {
-    if (typeof probeServerVersion !== "function") {
-      const pkgPath = path.join(root, "package.json");
-      if (existsSync(pkgPath)) {
-        const pkgMtime = statSync(pkgPath).mtimeMs;
-        if (bins.some((b) => statSync(b).mtimeMs + 50 < pkgMtime)) {
-          return false;
-        }
-      }
-    }
     const rawOut =
       typeof probeServerVersion === "function"
         ? String(probeServerVersion(serverExe) ?? "")
@@ -345,6 +348,7 @@ function runReleaseDryRun({
   publish,
   updateDraft,
   skipCheck,
+  skipBuild,
   forceCheck,
 }) {
   const tag = `v${version}`;
@@ -473,6 +477,7 @@ function runReleaseDryRun({
         mismatchedManifests: manifestCheck.mismatched,
         checkStamp: stamp,
         willRunCheck,
+        willSkipBuild: Boolean(skipBuild),
         builtWinBinariesFresh,
         localArtifacts: localArtifacts.map(({ mtimeMs: _m, ...rest }) => rest),
         remoteRelease,
@@ -500,6 +505,7 @@ function main() {
     publish,
     updateDraft,
     skipCheck,
+    skipBuild,
     forceCheck,
     dryRun,
     printNotes,
@@ -555,6 +561,7 @@ function main() {
       publish,
       updateDraft,
       skipCheck,
+      skipBuild,
       forceCheck,
     });
     return;
@@ -573,6 +580,12 @@ function main() {
     fail(`package.json 中的版本号不合法：${version}`);
   }
 
+  const manifestSync = checkManifestVersionSync(root, version);
+  if (!manifestSync.ok) {
+    const details = manifestSync.mismatched.map((m) => `${m.file}=${m.actual}`).join(", ");
+    fail(`清单版本号未与 package.json (${version}) 同步：${details}`);
+  }
+
   if (!skipCheck) {
     const stamp = !forceCheck && !targetVersion ? isCheckStampFresh(root) : { fresh: false };
     if (stamp.fresh) {
@@ -582,14 +595,10 @@ function main() {
       execSync("npm run check", { cwd: root, stdio: "inherit" });
     }
 
-    const freshReleaseBins = hasBuiltArtifacts(root, version);
+    const pkgArgs = buildPackageStepArgs(root, { skipBuild });
     step(
-      `打包 NSIS 安装包与桌面绿色包（scripts/package.mjs${freshReleaseBins ? " --skip-build" : ""}）`,
+      `打包 NSIS 安装包与桌面绿色包（scripts/package.mjs${skipBuild ? " --skip-build" : ""}）`,
     );
-    const pkgArgs = [path.join(root, "scripts", "package.mjs")];
-    if (freshReleaseBins) {
-      pkgArgs.push("--skip-build");
-    }
     execFileSync(process.execPath, pkgArgs, { cwd: root, stdio: "inherit" });
 
     step("验证打包产物冒烟（npm run package:smoke）");

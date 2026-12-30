@@ -16,12 +16,31 @@ pub const LINUX_DESKTOP_ENTRY: &str = "nexus-mcp.desktop";
 /// 开机自启附带静默参数，避免开机自动弹出桌面端面板
 pub const AUTOSTART_ARGS: &str = "--minimized";
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn render_linux_desktop_entry(target_exe: &Path) -> String {
-    let exe = target_exe.to_string_lossy().replace('"', "\\\"");
-    format!(
-        "[Desktop Entry]\nType=Application\nName=Nexus MCP\nExec=\"{exe}\" {AUTOSTART_ARGS}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-    )
+/// 生成 Linux freedesktop `.desktop` 开机自启文件（遵循 Desktop Entry 两阶段转义规范，
+/// 拒绝包含 `\r`、`\n`、`\0` 或为空的可执行路径）。
+pub fn render_linux_desktop_entry(target_exe: &Path) -> io::Result<String> {
+    let raw = target_exe.to_string_lossy();
+    if raw.is_empty() || raw.contains(['\r', '\n', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "开机自启路径不能为空或包含控制字符（CR/LF/NUL）",
+        ));
+    }
+    let mut escaped = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            // freedesktop Desktop Entry 规范：string 值先解一层 `\\` 再按 Exec 双引号内规则解 `\"`/`\$`/`\``/`\\`
+            '\\' => escaped.push_str(r"\\\\"),
+            '"' => escaped.push_str(r#"\\""#),
+            '$' => escaped.push_str(r"\\$"),
+            '`' => escaped.push_str(r"\\`"),
+            '%' => escaped.push_str("%%"),
+            other => escaped.push(other),
+        }
+    }
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Nexus MCP\nExec=\"{escaped}\" {AUTOSTART_ARGS}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    ))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -131,7 +150,8 @@ pub fn set_enabled_in(dir: &Path, target_exe: &Path, enabled: bool) -> io::Resul
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        fs::write(&entry, render_linux_desktop_entry(target_exe))
+        let content = render_linux_desktop_entry(target_exe)?;
+        fs::write(&entry, content)
     }
 }
 
@@ -554,6 +574,34 @@ mod tests {
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<true/>"));
         assert!(plist.contains("Nexus MCP.app/Contents/MacOS/nexus-mcp"));
+    }
+
+    #[test]
+    fn render_linux_desktop_entry_escapes_special_chars_per_freedesktop_spec() {
+        let entry = render_linux_desktop_entry(Path::new(
+            r#"/opt/a\b"c$HOME`id`%f/nexus-mcp"#,
+        ))
+        .expect("合法路径应成功生成 .desktop");
+        let exec_line = entry
+            .lines()
+            .find(|line| line.starts_with("Exec="))
+            .expect("应包含 Exec= 行");
+        assert_eq!(
+            exec_line,
+            r#"Exec="/opt/a\\\\b\\"c\\$HOME\\`id\\`%%f/nexus-mcp" --minimized"#
+        );
+    }
+
+    #[test]
+    fn render_linux_desktop_entry_rejects_control_chars_and_empty_path() {
+        for bad in ["", "/opt/nexus\nExec=evil", "/opt/nexus\rmcp", "/opt/nexus\0mcp"] {
+            let err = render_linux_desktop_entry(Path::new(bad)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "应拒绝非法路径 {bad:?}"
+            );
+        }
     }
 
     #[cfg(windows)]

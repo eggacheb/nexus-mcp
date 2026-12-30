@@ -64,17 +64,184 @@ fn default_true() -> bool {
     true
 }
 
-fn generate_token() -> io::Result<String> {
+/// 使用操作系统 CSPRNG（`getrandom`）生成指定字节长度的小写十六进制随机令牌。
+pub fn generate_random_hex(byte_len: usize) -> io::Result<String> {
     use std::fmt::Write as _;
 
-    let mut bytes = [0u8; 32];
+    let mut bytes = vec![0u8; byte_len];
     getrandom::getrandom(&mut bytes)
-        .map_err(|err| io::Error::other(format!("生成控制令牌失败: {err}")))?;
-    let mut out = String::with_capacity(bytes.len() * 2);
+        .map_err(|err| io::Error::other(format!("生成随机令牌失败: {err}")))?;
+    let mut out = String::with_capacity(byte_len * 2);
     for b in bytes {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
+}
+
+fn generate_token() -> io::Result<String> {
+    generate_random_hex(32)
+}
+
+/// Windows Job Object 封装（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），
+/// 供受管子进程在主动停止或宿主退出时由内核级联树杀整个子进程树。
+#[cfg(windows)]
+pub struct KillOnCloseJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl KillOnCloseJob {
+    pub fn create() -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: 匿名 Job Object 与默认安全属性
+        let raw: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: 句柄已校验非空且有效
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: handle 与 info 均有效
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    pub fn assign(&self, child: &std::process::Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: job 与 child 句柄均有效
+        unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) != 0 }
+    }
+
+    pub fn terminate(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: job 句柄有效
+        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }
+    }
+}
+
+/// Unix 下向受管独立进程组发送 SIGTERM，宽限期内未整组退出则升级为 SIGKILL 树杀。
+#[cfg(unix)]
+pub fn terminate_unix_process_group(child: &mut std::process::Child, grace_period: Duration) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: child 尚未被 wait 回收，pgid 仍归属本进程组，向整组发送 SIGTERM
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + grace_period;
+        let mut direct_exited = false;
+        while Instant::now() < deadline {
+            if !direct_exited {
+                direct_exited = !matches!(child.try_wait(), Ok(None));
+            }
+            let group_gone = unsafe { libc::killpg(pgid, 0) != 0 }
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if direct_exited && group_gone {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        // SAFETY: 宽限期超时，升级 SIGKILL 清理整组子进程树
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn validate_hotswap_binary_path(raw: &str, field: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return Err(format!("{field} is invalid"));
+    }
+    let path = PathBuf::from(raw);
+    let meta = fs::symlink_metadata(&path).map_err(|_| format!("{field} not found"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{field} symlink not allowed"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("{field} must be a regular file"));
+    }
+    Ok(path)
+}
+
+fn validate_spawn_worker_program(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return Err("program is invalid".to_string());
+    }
+    let path = PathBuf::from(raw);
+    let meta = fs::metadata(&path).map_err(|_| "program not found".to_string())?;
+    if !meta.is_file() {
+        return Err("program must be a file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err("program is not executable".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+        if !ext_ok {
+            return Err("program must be an executable binary".to_string());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_spawn_worker_args(args: &[String]) -> Result<(), String> {
+    if args.len() > 64 {
+        return Err("too many worker args".to_string());
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err("worker args contain NUL byte".to_string());
+    }
+    Ok(())
+}
+
+fn validate_spawn_worker_cwd(cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = cwd else {
+        return Ok(None);
+    };
+    if raw.contains(['\0', '\r', '\n']) {
+        return Err("cwd is invalid".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cwd_path = PathBuf::from(trimmed);
+    if !cwd_path.is_dir() {
+        return Err("cwd not found".to_string());
+    }
+    Ok(Some(cwd_path))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -601,28 +768,25 @@ pub fn start_control_server_with_hooks(
                             write_http(stream, 400, "Bad Request", r#"{"error":"invalid json"}"#);
                             continue;
                         };
-                        let new_server = PathBuf::from(&req.server_path);
-                        let new_exec = req.executor_path.as_deref().map(PathBuf::from);
-                        if !new_server.exists() {
-                            write_http(
-                                stream,
-                                400,
-                                "Bad Request",
-                                r#"{"error":"serverPath not found"}"#,
-                            );
-                            continue;
-                        }
-                        if let Some(ex) = &new_exec
-                            && !ex.exists()
-                        {
-                            write_http(
-                                stream,
-                                400,
-                                "Bad Request",
-                                r#"{"error":"executorPath not found"}"#,
-                            );
-                            continue;
-                        }
+                        let new_server = match validate_hotswap_binary_path(&req.server_path, "serverPath") {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(stream, 400, "Bad Request", &err_body);
+                                continue;
+                            }
+                        };
+                        let new_exec = match req.executor_path.as_deref() {
+                            Some(raw_exec) => match validate_hotswap_binary_path(raw_exec, "executorPath") {
+                                Ok(p) => Some(p),
+                                Err(msg) => {
+                                    let err_body = serde_json::json!({ "error": msg }).to_string();
+                                    write_http(stream, 400, "Bad Request", &err_body);
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
                         if busy.swap(true, Ordering::SeqCst) {
                             write_http(
                                 stream,
@@ -697,35 +861,34 @@ pub fn start_control_server_with_hooks(
                             write_http(stream, 400, "Bad Request", r#"{"error":"invalid json"}"#);
                             continue;
                         };
-                        let prog = PathBuf::from(&req.program);
-                        if !prog.is_file() {
-                            write_http(
-                                stream,
-                                400,
-                                "Bad Request",
-                                r#"{"error":"program not found"}"#,
-                            );
+                        let prog = match validate_spawn_worker_program(&req.program) {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(stream, 400, "Bad Request", &err_body);
+                                continue;
+                            }
+                        };
+                        if let Err(msg) = validate_spawn_worker_args(&req.args) {
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(stream, 400, "Bad Request", &err_body);
                             continue;
                         }
+                        let cwd_path = match validate_spawn_worker_cwd(req.cwd.as_deref()) {
+                            Ok(c) => c,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(stream, 400, "Bad Request", &err_body);
+                                continue;
+                            }
+                        };
                         let mut cmd = Command::new(&prog);
                         cmd.args(&req.args)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null());
-                        if let Some(cwd) = &req.cwd
-                            && !cwd.trim().is_empty()
-                        {
-                            let cwd_path = PathBuf::from(cwd.trim());
-                            if !cwd_path.is_dir() {
-                                write_http(
-                                    stream,
-                                    400,
-                                    "Bad Request",
-                                    r#"{"error":"cwd not found"}"#,
-                                );
-                                continue;
-                            }
-                            cmd.current_dir(cwd_path);
+                        if let Some(dir) = cwd_path {
+                            cmd.current_dir(dir);
                         }
                         #[cfg(windows)]
                         {
@@ -814,7 +977,9 @@ pub(crate) fn worker_creation_flags() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlHooks, format_utc_iso8601, start_control_server_with_hooks, worker_creation_flags,
+        ControlHooks, format_utc_iso8601, generate_random_hex, start_control_server_with_hooks,
+        validate_hotswap_binary_path, validate_spawn_worker_args, validate_spawn_worker_cwd,
+        validate_spawn_worker_program, worker_creation_flags,
     };
     use crate::server_proc::ServerLaunchSpec;
     use std::io::{Read, Write};
@@ -964,5 +1129,128 @@ function reqOnce() {
         assert_eq!(format_utc_iso8601(1_709_210_096), "2024-02-29T12:34:56Z");
         // 2026-11-27T09:30:21Z = 1795771821
         assert_eq!(format_utc_iso8601(1_795_771_821), "2026-11-27T09:30:21Z");
+    }
+
+    fn send_control_post(port: u16, token: &str, path: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect control server");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Tray-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn generate_random_hex_returns_expected_length_and_uniqueness() {
+        let a = generate_random_hex(16).expect("csprng hex");
+        let b = generate_random_hex(16).expect("csprng hex");
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hotswap_and_spawn_worker_return_403_when_disabled_while_show_stays_200() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-tray-ctrl-disabled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start_control_server_with_hooks(
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+            dummy_spec(&dir),
+            Arc::new(Mutex::new(None)),
+            Duration::from_secs(1),
+            ControlHooks {
+                on_quit: Arc::new(|_| {}),
+                on_show: Some(Arc::new(|| {})),
+                on_hotswapped: None,
+                allow_hotswap: Some(Arc::new(|| false)),
+            },
+        )
+        .expect("start control server");
+        let port = handle.info.port;
+        let token = handle.info.token.clone();
+
+        let resp_swap = send_control_post(port, &token, "/hotswap", r#"{"serverPath":"x"}"#);
+        assert!(resp_swap.starts_with("HTTP/1.1 403"), "resp={resp_swap}");
+
+        let resp_worker = send_control_post(
+            port,
+            &token,
+            "/spawn-worker",
+            r#"{"program":"node","args":[]}"#,
+        );
+        assert!(resp_worker.starts_with("HTTP/1.1 403"), "resp={resp_worker}");
+
+        let resp_show = send_control_post(port, &token, "/show", "{}");
+        assert!(resp_show.starts_with("HTTP/1.1 200 OK"), "resp={resp_show}");
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotswap_path_and_spawn_worker_validators_reject_unsafe_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-tray-validate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular_file = dir.join("fake-bin.txt");
+        std::fs::write(&regular_file, b"payload").unwrap();
+
+        // hotswap 路径校验：拒绝空路径、NUL、目录、缺失文件；允许普通文件
+        assert!(validate_hotswap_binary_path("", "serverPath").is_err());
+        assert!(validate_hotswap_binary_path("   ", "serverPath").is_err());
+        assert!(validate_hotswap_binary_path("a\0b", "serverPath").is_err());
+        assert!(validate_hotswap_binary_path(&dir.to_string_lossy(), "serverPath").is_err());
+        assert!(validate_hotswap_binary_path(&dir.join("missing").to_string_lossy(), "serverPath").is_err());
+        assert!(validate_hotswap_binary_path(&regular_file.to_string_lossy(), "serverPath").is_ok());
+
+        // 符号链接在支持的环境下必须被拒绝
+        let link_path = dir.join("link-bin");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&regular_file, &link_path).unwrap();
+            assert!(validate_hotswap_binary_path(&link_path.to_string_lossy(), "serverPath").is_err());
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&regular_file, &link_path).is_ok() {
+            assert!(validate_hotswap_binary_path(&link_path.to_string_lossy(), "serverPath").is_err());
+        }
+
+        // spawn-worker 校验：拒绝目录、非可执行文件、NUL 参数与非法 cwd
+        assert!(validate_spawn_worker_program("").is_err());
+        assert!(validate_spawn_worker_program(&dir.to_string_lossy()).is_err());
+        assert!(validate_spawn_worker_program(&regular_file.to_string_lossy()).is_err());
+        let current_exe = std::env::current_exe().expect("current_exe");
+        assert!(validate_spawn_worker_program(&current_exe.to_string_lossy()).is_ok());
+
+        assert!(validate_spawn_worker_args(&["--ok".to_string()]).is_ok());
+        assert!(validate_spawn_worker_args(&["bad\0arg".to_string()]).is_err());
+
+        assert!(validate_spawn_worker_cwd(None).unwrap().is_none());
+        assert!(validate_spawn_worker_cwd(Some(&dir.to_string_lossy())).unwrap().is_some());
+        assert!(validate_spawn_worker_cwd(Some(&regular_file.to_string_lossy())).is_err());
+        assert!(validate_spawn_worker_cwd(Some("bad\0dir")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

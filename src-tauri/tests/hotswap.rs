@@ -212,6 +212,7 @@ fn in_place_hotswap_upgrades_and_bad_binary_rolls_back_preserving_user_data() {
 
     let mut tray = Command::new(tray_bin())
         .env_remove("NEXUS_MCP_LOG_DIR")
+        .env("NEXUS_ENABLE_DEV_HOTSWAP", "1")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_NO_BROWSER", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)
@@ -357,6 +358,7 @@ fn control_server_show_endpoint_returns_ok_with_valid_token() {
 
     let mut tray = Command::new(tray_bin())
         .env_remove("NEXUS_MCP_LOG_DIR")
+        .env("NEXUS_ENABLE_DEV_HOTSWAP", "1")
         .env("NEXUS_TRAY_HEADLESS", "1")
         .env("NEXUS_TRAY_NO_BROWSER", "1")
         .env("NEXUS_TRAY_MUTEX", &mutex_name)

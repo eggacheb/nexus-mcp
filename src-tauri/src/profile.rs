@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -266,20 +267,26 @@ pub(crate) fn validate_connection_input_with_engine(
             if !engine_available {
                 return Err("当前桌面端为纯远程客户端构建，未包含本地引擎".to_string());
             }
-            let remote_url = if input.remote_url.trim().is_empty() {
-                String::new()
-            } else {
-                normalize_remote_url(&input.remote_url).unwrap_or_else(|_| {
-                    input.remote_url.trim().trim_end_matches('/').to_string()
-                })
-            };
+            let (remote_url, remote_token, remote_username, remote_role) =
+                if input.remote_url.trim().is_empty() {
+                    (String::new(), String::new(), String::new(), String::new())
+                } else if let Ok(normalized) = normalize_remote_url(&input.remote_url) {
+                    (
+                        normalized,
+                        remote_token,
+                        input.remote_username.trim().to_string(),
+                        input.remote_role.trim().to_string(),
+                    )
+                } else {
+                    (String::new(), String::new(), String::new(), String::new())
+                };
             Ok(PersistedDesktopProfile {
                 initialized: true,
                 mode: DesktopMode::Local,
                 remote_url,
                 remote_token,
-                remote_username: input.remote_username.trim().to_string(),
-                remote_role: input.remote_role.trim().to_string(),
+                remote_username,
+                remote_role,
                 attach_local_node: input.attach_local_node,
             })
         }
@@ -392,6 +399,8 @@ fn set_owner_only_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn set_owner_only_permissions(_path: &Path) {}
 
+static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn save_private_json_file(target: &Path, payload: &str, label: &str) -> Result<(), String> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
@@ -402,7 +411,8 @@ fn save_private_json_file(target: &Path, payload: &str, label: &str) -> Result<(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "data.json".to_string());
-    let tmp = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp);
 
     let write_tmp = {
@@ -620,16 +630,207 @@ fn local_default_shell_label() -> &'static str {
     }
 }
 
-/// 远程模式启用「本机作为工作节点接入」时，确保 `{data_dir}/node.json` 已配对到当前 `remote_url`：
-/// - 若现有 `node.json` 的 `hubUrl` 与当前远程主控一致且节点仍在服务端注册，则直接复用（返回 `Ok(false)`）；
-/// - 否则自动用当前 `remote_token` 调 `/api/nodes/pair-code` + `/node/pair` 零手工兑换长效凭证落盘（返回 `Ok(true)`）。
+#[cfg(any(test, feature = "remote-client"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrlOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+#[cfg(any(test, feature = "remote-client"))]
+fn authority_has_userinfo(trimmed: &str) -> bool {
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return authority.contains('@');
+    }
+    false
+}
+
+#[cfg(any(test, feature = "remote-client"))]
+fn parse_strict_origin(
+    raw_url: &str,
+    allowed_schemes: &[&str],
+) -> Result<(url::Url, ParsedUrlOrigin), String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("URL 不能为空".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("URL 包含非法控制字符: {trimmed}"));
+    }
+    if authority_has_userinfo(trimmed) {
+        return Err(format!("URL 不允许包含用户信息段: {trimmed}"));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("URL 格式无效 ({trimmed}): {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !allowed_schemes.iter().any(|s| *s == scheme) {
+        return Err(format!(
+            "不支持的 URL 协议 \"{scheme}\"（允许: {}）: {trimmed}",
+            allowed_schemes.join(", ")
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("URL 不允许包含用户信息段: {trimmed}"));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("URL 缺少有效主机名: {trimmed}"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| format!("URL 缺少有效端口: {trimmed}"))?;
+    Ok((parsed, ParsedUrlOrigin { scheme, host, port }))
+}
+
+/// 严格校验受管本机工作节点配对响应中的 `hubUrl` 与 `wsUrl`：
+/// - `hubUrl` 仅允许 `http`/`https`，`wsUrl` 仅允许 `ws`/`wss`，两者均禁止 userinfo；
+/// - `(host, port_or_known_default)` 必须与预期主控地址严格一致；
+/// - 若预期主控为 `https`，强制要求 `hubUrl` 为 `https` 且 `wsUrl` 为 `wss`（防协议降级）。
+#[cfg(any(test, feature = "remote-client"))]
+pub(crate) fn validate_managed_node_pair_urls(
+    expected_remote_url: &str,
+    returned_hub_url: &str,
+    returned_ws_url: &str,
+) -> Result<(String, String), String> {
+    let (_, expected) = parse_strict_origin(expected_remote_url, &["http", "https"])?;
+    let clean_hub = returned_hub_url.trim().trim_end_matches('/').to_string();
+    let clean_ws = returned_ws_url.trim().to_string();
+
+    let (hub_parsed, actual_hub) = parse_strict_origin(&clean_hub, &["http", "https"])?;
+    if hub_parsed.query().is_some() || hub_parsed.fragment().is_some() {
+        return Err(format!(
+            "主控返回的 hubUrl ({clean_hub}) 不允许包含查询参数或锚点"
+        ));
+    }
+    if actual_hub.host != expected.host || actual_hub.port != expected.port {
+        return Err(format!(
+            "主控返回的 hubUrl ({clean_hub}) 与配对目标 ({expected_remote_url}) 的主机或端口不一致，已拒绝跨源重定向"
+        ));
+    }
+    if expected.scheme == "https" && actual_hub.scheme != "https" {
+        return Err(format!(
+            "主控返回的 hubUrl ({clean_hub}) 试图从 https 降级为 http，已拒绝"
+        ));
+    }
+
+    let (ws_parsed, actual_ws) = parse_strict_origin(&clean_ws, &["ws", "wss"])?;
+    if ws_parsed.fragment().is_some() {
+        return Err(format!("主控返回的 wsUrl ({clean_ws}) 不允许包含锚点"));
+    }
+    if actual_ws.host != expected.host || actual_ws.port != expected.port {
+        return Err(format!(
+            "主控返回的 wsUrl ({clean_ws}) 与配对目标 ({expected_remote_url}) 的主机或端口不一致，已拒绝跨源重定向"
+        ));
+    }
+    if expected.scheme == "https" && actual_ws.scheme != "wss" {
+        return Err(format!(
+            "主控返回的 wsUrl ({clean_ws}) 试图从 https 降级为非加密 ws，已拒绝"
+        ));
+    }
+
+    Ok((clean_hub, clean_ws))
+}
+
+#[cfg(any(test, feature = "remote-client"))]
+fn is_valid_space_path(path: &str) -> bool {
+    if path.is_empty() || path == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/t/") else {
+        return false;
+    };
+    let slug = rest.strip_suffix('/').unwrap_or(rest);
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// 严格校验远端登录响应中的 `spaceUrl`：
+/// - `(scheme, host, port_or_known_default)` 与登录目标 `base_url` 的 `origin()` 严格一致（绝不允许 `https` 降级为 `http`）；
+/// - 路径仅允许为空、`/` 或 `/t/<合法slug>`，禁止 `..`、控制字符、查询串、锚点与反斜杠。
+#[cfg(any(test, feature = "remote-client"))]
+pub(crate) fn validate_login_space_url(
+    base_url: &str,
+    raw_space_url: Option<&str>,
+) -> Result<String, String> {
+    let (base_parsed, base_origin) = parse_strict_origin(base_url, &["http", "https"])?;
+    let clean_base = base_url.trim().trim_end_matches('/').to_string();
+
+    let Some(raw) = raw_space_url else {
+        return Ok(clean_base);
+    };
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("服务端返回的 spaceUrl 包含非法控制字符，已拒绝".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(clean_base);
+    }
+    if trimmed.contains('\\') || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("服务端返回的 spaceUrl 包含非法字符 ({trimmed})，已拒绝"));
+    }
+
+    let (space_parsed, space_origin) = parse_strict_origin(trimmed, &["http", "https"])?;
+    if space_parsed.query().is_some() || space_parsed.fragment().is_some() {
+        return Err(format!(
+            "服务端返回的 spaceUrl ({trimmed}) 不允许包含查询参数或锚点，已拒绝"
+        ));
+    }
+    if base_origin.scheme == "https" && space_origin.scheme != "https" {
+        return Err(format!(
+            "服务端返回的 spaceUrl ({trimmed}) 试图从 https 降级为 http，已拒绝"
+        ));
+    }
+    if space_parsed.origin() != base_parsed.origin() || space_origin != base_origin {
+        return Err(format!(
+            "服务端返回的 spaceUrl ({trimmed}) 与登录目标 ({clean_base}) 来源不一致，已拒绝跨源重定向"
+        ));
+    }
+
+    let raw_path = trimmed
+        .split_once("://")
+        .map(|(_, rest)| match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "",
+        })
+        .unwrap_or("");
+    if !is_valid_space_path(raw_path) || !is_valid_space_path(space_parsed.path()) {
+        return Err(format!(
+            "服务端返回的 spaceUrl 路径不合法 ({trimmed})，仅允许根路径或 /t/<slug>"
+        ));
+    }
+
+    Ok(space_parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// 将已校验的受管本机工作节点凭据原子落盘至 `{data_dir}/node.json`。
+pub fn save_managed_local_node_credentials(
+    data_dir: &Path,
+    serialized: &str,
+) -> Result<(), String> {
+    save_private_json_file(&data_dir.join("node.json"), serialized, "本机工作节点凭据")
+}
+
+/// 远程模式启用「本机作为工作节点接入」时，检查并向远程主控准备新配对凭据（不直接落盘）：
+/// - 若现有 `node.json` 的 `hubUrl` 与当前远程主控一致且节点仍在服务端注册，返回 `Ok(None)`；
+/// - 否则完成 `/api/nodes/pair-code` + `/node/pair` 与同源/防降级校验后返回待落盘 JSON（`Ok(Some(json))`），
+///   由调用方在确认连接代次未变更后再落盘与拉起节点。
 #[cfg(feature = "remote-client")]
-pub async fn ensure_managed_local_node_paired(
+pub async fn prepare_managed_local_node_pairing(
     client: &RemoteHttpClient,
     remote_url: &str,
     remote_token: &str,
     data_dir: &Path,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let clean_remote = normalize_remote_url(remote_url)?;
     let token = remote_token.trim();
     if token.is_empty() {
@@ -670,15 +871,15 @@ pub async fn ensure_managed_local_node_paired(
                             .iter()
                             .any(|n| n.get("id").and_then(|v| v.as_str()) == Some(existing_id));
                         if still_registered {
-                            return Ok(false);
+                            return Ok(None);
                         }
                     } else {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 _ => {
                     // 临时网络抖动时保留既有匹配的 node.json，避免重复注册节点
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -758,18 +959,20 @@ pub async fn ensure_managed_local_node_paired(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "配对响应缺少 nodeToken".to_string())?;
-    let hub_url = redeemed
+    let raw_hub_url = redeemed
         .get("hubUrl")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .unwrap_or(clean_remote.as_str());
-    let ws_url = redeemed
+    let raw_ws_url = redeemed
         .get("wsUrl")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "配对响应缺少 wsUrl".to_string())?;
+    let (hub_url, ws_url) =
+        validate_managed_node_pair_urls(&clean_remote, raw_hub_url, raw_ws_url)?;
 
     let mut creds_obj = serde_json::json!({
         "nodeId": node_id,
@@ -786,18 +989,35 @@ pub async fn ensure_managed_local_node_paired(
 
     let serialized = serde_json::to_string_pretty(&creds_obj)
         .map_err(|err| format!("序列化本机工作节点凭据失败: {err}"))?;
-    save_private_json_file(&node_cfg_path, &format!("{serialized}\n"), "本机工作节点凭据")?;
-    Ok(true)
+    Ok(Some(format!("{serialized}\n")))
 }
 
 #[cfg(not(feature = "remote-client"))]
-pub async fn ensure_managed_local_node_paired(
+pub async fn prepare_managed_local_node_pairing(
     _client: &RemoteHttpClient,
     _remote_url: &str,
     _remote_token: &str,
     _data_dir: &Path,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     Err(REMOTE_CLIENT_DISABLED_ERR.to_string())
+}
+
+/// 远程模式启用「本机作为工作节点接入」时，确保 `{data_dir}/node.json` 已配对到当前 `remote_url`：
+/// - 若现有 `node.json` 的 `hubUrl` 与当前远程主控一致且节点仍在服务端注册，则直接复用（返回 `Ok(false)`）；
+/// - 否则自动用当前 `remote_token` 调 `/api/nodes/pair-code` + `/node/pair` 零手工兑换长效凭证落盘（返回 `Ok(true)`）。
+pub async fn ensure_managed_local_node_paired(
+    client: &RemoteHttpClient,
+    remote_url: &str,
+    remote_token: &str,
+    data_dir: &Path,
+) -> Result<bool, String> {
+    match prepare_managed_local_node_pairing(client, remote_url, remote_token, data_dir).await? {
+        Some(serialized) => {
+            save_managed_local_node_credentials(data_dir, &serialized)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// 读取受管本机工作节点（`{data_dir}/node.json`）在当前 `expected_hub_url` 下的 `nodeId`。
@@ -881,13 +1101,8 @@ pub async fn login_remote_account(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .ok_or_else(|| "服务端登录响应缺少会话令牌".to_string())?;
-    let raw_space = parsed
-        .get("spaceUrl")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&base);
-    let space_url = normalize_remote_url(raw_space).unwrap_or(base);
+    let raw_space = parsed.get("spaceUrl").and_then(|v| v.as_str());
+    let space_url = validate_login_space_url(&base, raw_space)?;
     let resp_user = parsed
         .get("username")
         .and_then(|v| v.as_str())
@@ -1038,9 +1253,12 @@ pub fn resolve_local_node_program(bin_dir: &Path) -> Option<(PathBuf, Vec<String
     None
 }
 
-/// 远程模式下按需伴随运行的受管本地节点子进程。
+/// 远程模式下按需伴随运行的受管本地工作节点子进程（Windows 纳入 Job Object，Unix 独立进程组树杀）。
 pub struct ManagedLocalNode {
     child: Child,
+    #[cfg(windows)]
+    job: Option<nexus_tray::hotswap::KillOnCloseJob>,
+    stopped: bool,
 }
 
 impl ManagedLocalNode {
@@ -1067,10 +1285,25 @@ impl ManagedLocalNode {
             cmd.process_group(0);
         }
 
+        #[cfg(windows)]
+        let job = nexus_tray::hotswap::KillOnCloseJob::create();
+
         let child = cmd
             .spawn()
-            .map_err(|err| format!("启动受管本地节点进程失败 ({}): {err}", program.display()))?;
-        Ok(Self { child })
+            .map_err(|err| format!("启动受管本地工作节点进程失败 ({}): {err}", program.display()))?;
+
+        #[cfg(windows)]
+        let job = match job {
+            Some(j) if j.assign(&child) => Some(j),
+            _ => None,
+        };
+
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            stopped: false,
+        })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -1078,11 +1311,28 @@ impl ManagedLocalNode {
     }
 
     pub fn shutdown(&mut self) {
-        if !self.is_running() {
+        if self.stopped {
             return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stopped = true;
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+        #[cfg(unix)]
+        {
+            nexus_tray::hotswap::terminate_unix_process_group(
+                &mut self.child,
+                Duration::from_millis(200),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            if self.is_running() {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -1331,6 +1581,211 @@ mod tests {
         );
         assert_eq!(cfg_val["relay"]["sessionToken"], "nxr_legacy_token_123456");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_managed_node_pair_urls_enforces_origin_scheme_and_no_downgrade() {
+        let https_prefix = concat!("ht", "tps://");
+        let http_prefix = concat!("ht", "tp://");
+
+        // 同源 HTTPS + WSS 放行
+        let (hub, ws) = validate_managed_node_pair_urls(
+            &format!("{https_prefix}hub.example.com/t/alice"),
+            &format!("{https_prefix}hub.example.com/t/alice/"),
+            "wss://hub.example.com/t/alice/node/ws",
+        )
+        .expect("valid https/wss pair");
+        assert_eq!(hub, format!("{https_prefix}hub.example.com/t/alice"));
+        assert_eq!(ws, "wss://hub.example.com/t/alice/node/ws");
+
+        // 同源 HTTP + WS 放行
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{http_prefix}192.168.1.10:8787"),
+                &format!("{http_prefix}192.168.1.10:8787"),
+                "ws://192.168.1.10:8787/node/ws",
+            )
+            .is_ok()
+        );
+
+        // 拒绝跨主机、跨端口
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com"),
+                &format!("{https_prefix}evil.example.com"),
+                "wss://hub.example.com/node/ws",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com"),
+                &format!("{https_prefix}hub.example.com"),
+                "wss://evil.example.com/node/ws",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com:8443"),
+                &format!("{https_prefix}hub.example.com:9443"),
+                "wss://hub.example.com:8443/node/ws",
+            )
+            .is_err()
+        );
+
+        // 拒绝 https 降级为 http 或 ws
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com:8443"),
+                &format!("{http_prefix}hub.example.com:8443"),
+                "wss://hub.example.com:8443/node/ws",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com:8443"),
+                &format!("{https_prefix}hub.example.com:8443"),
+                "ws://hub.example.com:8443/node/ws",
+            )
+            .is_err()
+        );
+
+        // 拒绝 userinfo 与非法协议
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com"),
+                &format!("{https_prefix}user@hub.example.com"),
+                "wss://hub.example.com/node/ws",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com"),
+                &format!("{https_prefix}hub.example.com"),
+                "wss://@hub.example.com/node/ws",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_node_pair_urls(
+                &format!("{https_prefix}hub.example.com"),
+                "file:///etc/passwd",
+                "wss://hub.example.com/node/ws",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_login_space_url_enforces_origin_no_downgrade_and_slug_path() {
+        let https_prefix = concat!("ht", "tps://");
+        let http_prefix = concat!("ht", "tp://");
+        let base = format!("{https_prefix}hub.example.com");
+
+        assert_eq!(validate_login_space_url(&base, None).unwrap(), base);
+        assert_eq!(validate_login_space_url(&base, Some("")).unwrap(), base);
+        assert_eq!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/"))).unwrap(),
+            base
+        );
+        assert_eq!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/t/alice_1-ok")))
+                .unwrap(),
+            format!("{https_prefix}hub.example.com/t/alice_1-ok")
+        );
+
+        // 拒绝跨源、降级、查询串、穿越与非法路径
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}evil.example.com/t/alice")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{http_prefix}hub.example.com/t/alice")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(
+                &format!("{https_prefix}hub.example.com:8443"),
+                Some(&format!("{http_prefix}hub.example.com:8443/t/alice")),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/t/alice?x=1")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/t/alice/../admin")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/t/..")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/other/path")))
+                .is_err()
+        );
+        assert!(
+            validate_login_space_url(&base, Some(&format!("{https_prefix}hub.example.com/t/alice\r\n")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_connection_input_local_clears_invalid_remote_url_and_credentials() {
+        let http_prefix = concat!("ht", "tp://");
+        // Local 模式下传入非法远程地址（如公网 HTTP）时，不得静默落盘非法地址，且必须一并清空远端凭据
+        let bad_local = DesktopConnectionConfigInput {
+            mode: DesktopMode::Local,
+            remote_url: format!("{http_prefix}public-evil.example.com"),
+            remote_token: "stale-secret-token".to_string(),
+            remote_username: "alice".to_string(),
+            remote_role: "admin".to_string(),
+            attach_local_node: false,
+        };
+        let sanitized = validate_connection_input_with_engine(bad_local, true).unwrap();
+        assert_eq!(sanitized.mode, DesktopMode::Local);
+        assert!(sanitized.remote_url.is_empty());
+        assert!(sanitized.remote_token.is_empty());
+        assert!(sanitized.remote_username.is_empty());
+        assert!(sanitized.remote_role.is_empty());
+    }
+
+    #[test]
+    fn save_profile_handles_concurrent_same_process_writes_without_tmp_collision() {
+        let dir = unique_temp_dir("nexus-profile-concurrent-save");
+        let handles: Vec<_> = (0..6)
+            .map(|idx| {
+                let dir_c = dir.clone();
+                std::thread::spawn(move || {
+                    let https_prefix = concat!("ht", "tps://");
+                    for iter in 0..8 {
+                        let prof = PersistedDesktopProfile {
+                            initialized: true,
+                            mode: DesktopMode::Remote,
+                            remote_url: format!("{https_prefix}hub-{idx}.example.com"),
+                            remote_token: format!("tok-{idx}-{iter}"),
+                            remote_username: format!("user{idx}"),
+                            remote_role: "user".to_string(),
+                            attach_local_node: false,
+                        };
+                        save_profile(&dir_c, &prof).expect("并发写入不应因临时文件碰撞失败");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("写线程不应 panic");
+        }
+        let final_prof = load_profile_with_engine(&dir, true);
+        assert!(final_prof.initialized);
+        assert_eq!(final_prof.mode, DesktopMode::Remote);
+        assert!(!final_prof.remote_token.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12,11 +12,12 @@ use std::env;
 use std::io::{self, BufRead};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tauri::async_runtime::Mutex as AsyncMutex;
 use tauri::{Emitter, Manager, WindowEvent};
 
 use nexus_tray::autostart;
@@ -28,9 +29,9 @@ use nexus_tray::single_instance::{self, AcquireResult, DEFAULT_MUTEX_NAME};
 use nexus_tray::status_mapper::{MappedStatus, map_status_json, unreachable_status};
 
 use crate::profile::{
-    DesktopMode, ManagedLocalNode, build_remote_http_client, ensure_managed_local_node_paired,
-    load_profile, local_engine_available, migrate_legacy_remote_profile_to_local_relay,
-    poll_remote_status,
+    DesktopMode, ManagedLocalNode, build_remote_http_client, load_profile, local_engine_available,
+    migrate_legacy_remote_profile_to_local_relay, poll_remote_status,
+    prepare_managed_local_node_pairing, save_managed_local_node_credentials,
 };
 use crate::state::{
     DesktopSharedState, initial_mapped_status_for_profile, resolve_launch_spec, resolve_log_dir,
@@ -38,6 +39,15 @@ use crate::state::{
 };
 
 struct ManagedControlGuard(#[allow(dead_code)] Option<ControlServerHandle>);
+
+pub(crate) fn is_dev_hotswap_enabled_with(is_debug: bool, env_val: Option<&str>) -> bool {
+    is_debug || env_val.map(str::trim) == Some("1")
+}
+
+fn is_dev_hotswap_enabled() -> bool {
+    let env_val = env::var("NEXUS_ENABLE_DEV_HOTSWAP").ok();
+    is_dev_hotswap_enabled_with(cfg!(debug_assertions), env_val.as_deref())
+}
 
 fn poll_once_local(panel_port: u16, mcp_port: u16, token_dir: &std::path::Path) -> MappedStatus {
     let panel_token = http_client::read_panel_token(token_dir);
@@ -91,7 +101,8 @@ fn run_headless_mode(shared: Arc<DesktopSharedState>, watch_stdin: bool) {
 
     let hotswap_state = Arc::clone(&shared);
     let allow_hotswap: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        crate::profile::local_engine_available()
+        is_dev_hotswap_enabled()
+            && crate::profile::local_engine_available()
             && hotswap_state.current_profile().mode == DesktopMode::Local
     });
 
@@ -272,6 +283,8 @@ pub fn run() {
         server: Arc::new(StdMutex::new(initial_server)),
         local_node: StdMutex::new(initial_local_node),
         profile: Mutex::new(initial_profile),
+        switch_lock: AsyncMutex::new(()),
+        profile_generation: AtomicU64::new(0),
         remote_http,
         latest_status: Mutex::new(initial_status),
         full_exit_requested: AtomicBool::new(false),
@@ -329,8 +342,10 @@ pub fn run() {
                 shared_for_setup.start_minimized,
             )?;
 
-            // 远程模式启动时若已勾选本机节点接入但尚未配对 node.json（或远程地址已更换），后台自动补齐配对并拉起节点
+            // 远程模式启动时若已勾选本机工作节点接入但尚未配对 node.json（或远程地址已更换），
+            // 后台补齐配对并在确认连接代次与会话快照未变更后才落盘并拉起节点
             {
+                let boot_gen = shared_for_setup.current_profile_generation();
                 let boot_prof = shared_for_setup.current_profile();
                 if boot_prof.initialized
                     && boot_prof.mode == DesktopMode::Remote
@@ -340,7 +355,7 @@ pub fn run() {
                 {
                     let boot_shared = Arc::clone(&shared_for_setup);
                     tauri::async_runtime::spawn(async move {
-                        match ensure_managed_local_node_paired(
+                        match prepare_managed_local_node_pairing(
                             &boot_shared.remote_http,
                             &boot_prof.remote_url,
                             &boot_prof.remote_token,
@@ -348,14 +363,45 @@ pub fn run() {
                         )
                         .await
                         {
-                            Ok(true) => {
-                                let _ = boot_shared.restart_local_node();
-                            }
-                            Ok(false) => {
-                                let _ = boot_shared.sync_local_node(true);
+                            Ok(maybe_serialized) => {
+                                let _switch_guard = boot_shared.switch_lock.lock().await;
+                                if !boot_shared.matches_managed_node_snapshot(boot_gen, &boot_prof) {
+                                    return;
+                                }
+                                let apply_shared = Arc::clone(&boot_shared);
+                                let apply_prof = boot_prof.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    if !apply_shared
+                                        .matches_managed_node_snapshot(boot_gen, &apply_prof)
+                                    {
+                                        return;
+                                    }
+                                    match maybe_serialized {
+                                        Some(serialized) => {
+                                            if let Err(err) = save_managed_local_node_credentials(
+                                                &apply_shared.data_dir,
+                                                &serialized,
+                                            ) {
+                                                eprintln!(
+                                                    "[nexus-desktop] 启动落盘本机工作节点凭据失败: {err}"
+                                                );
+                                                return;
+                                            }
+                                            if let Err(err) = apply_shared.restart_local_node() {
+                                                eprintln!(
+                                                    "[nexus-desktop] 启动重启本机工作节点失败: {err}"
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            let _ = apply_shared.sync_local_node(true);
+                                        }
+                                    }
+                                })
+                                .await;
                             }
                             Err(err) => {
-                                eprintln!("[nexus-desktop] 启动自动配对本机节点失败: {err}");
+                                eprintln!("[nexus-desktop] 启动自动配对本机工作节点失败: {err}");
                             }
                         }
                     });
@@ -383,7 +429,8 @@ pub fn run() {
 
             let hotswap_state = Arc::clone(&shared_for_setup);
             let allow_hotswap: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                crate::profile::local_engine_available()
+                is_dev_hotswap_enabled()
+                    && crate::profile::local_engine_available()
                     && hotswap_state.current_profile().mode == DesktopMode::Local
             });
 
@@ -555,4 +602,21 @@ pub fn run() {
             let _ = app_handle;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_hotswap_is_disabled_in_release_unless_explicitly_opted_in() {
+        assert!(!is_dev_hotswap_enabled_with(false, None));
+        assert!(!is_dev_hotswap_enabled_with(false, Some("")));
+        assert!(!is_dev_hotswap_enabled_with(false, Some("0")));
+        assert!(!is_dev_hotswap_enabled_with(false, Some("true")));
+        assert!(is_dev_hotswap_enabled_with(false, Some("1")));
+        assert!(is_dev_hotswap_enabled_with(false, Some(" 1 ")));
+        assert!(is_dev_hotswap_enabled_with(true, None));
+        assert!(is_dev_hotswap_enabled_with(true, Some("0")));
+    }
 }

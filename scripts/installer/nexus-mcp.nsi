@@ -80,51 +80,47 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
 
-; 优先经托盘控制端口优雅退出（避免硬杀留孤儿隧道，且兼容旧实例以高权限运行时的跨权限自退），轮询等待进程释放文件锁后再用 taskkill 兜底
-; 注意：NSIS 3.11 默认 NSIS_MAX_STRLEN=1024，整条命令展开后须严格控制在 900 字符以内，防止被静默截断。
+; 优先经托盘控制端口优雅退出（严格校验端口 1..65535 防 URI 注入，并兼容旧实例高权限自退），
+; 随后仅按 $env:NEXUS_INSTDIR 路径前缀等待并终止当前安装目录内残留进程，避免误杀其他目录实例。
+; 注意：NSIS 3.11 默认 NSIS_MAX_STRLEN=1024，每条命令展开后须严格控制在 900 字符以内，防止被静默截断。
 !macro StopRunningApp includeTunnel
   System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", t "$INSTDIR")'
   System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_APPS", t "${APP_EXE};${APP_SERVER};${APP_NODE};${APP_EXECUTOR}")'
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f=Join-Path $$env:NEXUS_INSTDIR '.tray-control.json';$$p=0;if(Test-Path -LiteralPath $$f){try{$$c=Get-Content -LiteralPath $$f -Raw|ConvertFrom-Json;$$p=[int]$$c.pid;$$b=@{includeTunnel=$$${includeTunnel}}|ConvertTo-Json -Compress;Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:'+$$c.port+'/quit') -Headers @{'X-Tray-Token'=[string]$$c.token} -ContentType 'application/json' -Body $$b -TimeoutSec 3|Out-Null}catch{}};$$n=($$env:NEXUS_APPS -split ';')|%{[IO.Path]::GetFileNameWithoutExtension($$_)}|?{$$_};for($$i=0;$$i -lt 40;$$i++){if(!(($$p -gt 0 -and (Get-Process -Id $$p -EA 0)) -or ($$n -and (Get-Process -Name $$n -EA 0)))){break};Start-Sleep -m 200}"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$f=Join-Path $$env:NEXUS_INSTDIR '.tray-control.json';if(Test-Path -LiteralPath $$f){try{$$c=Get-Content -LiteralPath $$f -Raw|ConvertFrom-Json;$$p=[int]$$c.pid;$$pt=[int]$$c.port;if($$pt -ge 1 -and $$pt -le 65535){$$b=@{includeTunnel=$$${includeTunnel}}|ConvertTo-Json -Compress;Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:'+$$pt+'/quit') -Headers @{'X-Tray-Token'=[string]$$c.token} -ContentType 'application/json' -Body $$b -TimeoutSec 3|Out-Null;for($$i=0;$$i -lt 40 -and $$p -gt 0 -and (Get-Process -Id $$p -EA 0);$$i++){Start-Sleep -m 200}}}catch{}}"`
   Pop $0
   Pop $1
-  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", i 0)'
-  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_APPS", i 0)'
-  nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if($$env:NEXUS_INSTDIR){$$d=[IO.Path]::GetFullPath($$env:NEXUS_INSTDIR).TrimEnd('\')+'\';$$n=($$env:NEXUS_APPS -split ';')|%{[IO.Path]::GetFileNameWithoutExtension($$_)}|?{$$_};$$q={@(Get-Process -Name $$n -EA 0|?{$$_.Path -and $$_.Path.StartsWith($$d,[System.StringComparison]::OrdinalIgnoreCase)})};for($$i=0;$$i -lt 15 -and (&$$q).Count -gt 0;$$i++){Start-Sleep -m 200};&$$q|Stop-Process -Force -EA 0;for($$i=0;$$i -lt 15 -and (&$$q).Count -gt 0;$$i++){Start-Sleep -m 100}}"`
   Pop $0
   Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM ${APP_SERVER}'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM ${APP_NODE}'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM ${APP_EXECUTOR}'
-  Pop $0
-  Pop $1
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_INSTDIR", p 0)'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NEXUS_APPS", p 0)'
 !macroend
 
 Section "安装" SecInstall
   SetShellVarContext current
 
-  ; 覆盖安装前先优雅停止托盘（保隧道不断），若无控制文件且旧实例以管理员权限锁定二进制，则在解压任何文件前提示退出
+  ; 覆盖安装前先优雅停止托盘（保隧道不断），随后无论交互模式还是静默模式（/S）均校验文件锁，
+  ; 若旧实例仍占用二进制则禁止半覆盖：静默模式置非零退出码并中止，交互模式提示用户重试或取消。
 retry_stop_running:
   !insertmacro StopRunningApp "false"
-  IfSilent extract_files
   ClearErrors
   IfFileExists "$INSTDIR\${APP_EXE}" 0 check_server_lock
   FileOpen $0 "$INSTDIR\${APP_EXE}" a
-  IfErrors prompt_manual_quit
+  IfErrors handle_locked_binary
   FileClose $0
 check_server_lock:
   ClearErrors
   IfFileExists "$INSTDIR\${APP_SERVER}" 0 extract_files
   FileOpen $0 "$INSTDIR\${APP_SERVER}" a
-  IfErrors prompt_manual_quit
+  IfErrors handle_locked_binary
   FileClose $0
   Goto extract_files
-prompt_manual_quit:
+handle_locked_binary:
   ClearErrors
+  IfSilent 0 prompt_manual_quit
+  SetErrorLevel 1
+  Abort
+prompt_manual_quit:
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到旧版 ${APP_NAME} 仍在运行且无法自动关闭（通常是因为旧实例以管理员权限启动且控制文件缺失）。$\r$\n$\r$\n请先右键右下角托盘图标点击「退出」，再点击「重试」继续安装。" IDRETRY retry_stop_running
   Abort
 extract_files:
@@ -179,6 +175,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${APP_EXECUTOR}.prev"
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\.tray-control.json"
+  Delete "$INSTDIR\.panel-token"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

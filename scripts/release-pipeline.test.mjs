@@ -101,10 +101,23 @@ test("NSIS, deploy-local, package.json and codemagic.yaml satisfy Ticket 08 cont
   assert.equal(pkg.scripts["package:smoke"], "node scripts/package.mjs --smoke");
   assert.equal(pkg.scripts["deploy:fast"], "node scripts/deploy-local.mjs --skip-smoke");
 
-  // NSIS StopRunningApp includes APP_NODE
+  // NSIS StopRunningApp includes APP_NODE, validates port 1..65535, scopes termination by NEXUS_INSTDIR (no global taskkill),
+  // enforces silent-mode lock check with SetErrorLevel 1 + Abort, and Uninstall cleans up .panel-token
   const nsi = readFileSync(path.join(root, "scripts", "installer", "nexus-mcp.nsi"), "utf8");
   const stopMacro = nsi.slice(nsi.indexOf("!macro StopRunningApp"), nsi.indexOf("!macroend"));
-  assert.match(stopMacro, /taskkill \/F \/IM \$\{APP_NODE\}/);
+  assert.match(stopMacro, /\$\{APP_NODE\}/);
+  assert.doesNotMatch(stopMacro, /taskkill\s+\/F\s+\/IM/i, "禁止全局无范围 taskkill /F /IM 误杀其他目录实例");
+  assert.match(stopMacro, /\[int\]\$\$c\.port/, "必须强制转 [int] 校验控制端口防 URI 注入");
+  assert.match(stopMacro, /-ge 1 -and \$\$pt -le 65535/, "控制端口必须限定在 1..65535");
+  assert.match(stopMacro, /StartsWith\(\$\$d,\[System\.StringComparison\]::OrdinalIgnoreCase\)/, "必须按安装目录前缀过滤待终止进程");
+  for (const line of stopMacro.split(/\r?\n/).filter((l) => l.includes("nsExec::ExecToStack"))) {
+    assert.ok(line.length < 900, `NSIS 单条 PowerShell 命令须 <900 字符防截断（当前 ${line.length}）`);
+  }
+  const installSec = nsi.slice(nsi.indexOf('Section "安装"'), nsi.indexOf("SectionEnd"));
+  assert.doesNotMatch(installSec, /IfSilent\s+extract_files/, "静默模式 /S 不得跳过文件锁检测直接覆盖");
+  assert.match(installSec, /IfSilent 0 prompt_manual_quit[\s\S]*SetErrorLevel 1[\s\S]*Abort/);
+  const uninstallSec = nsi.slice(nsi.indexOf('Section "Uninstall"'));
+  assert.match(uninstallSec, /Delete "\$INSTDIR\\\.panel-token"/);
 
   // deploy-local passes targetDir to stopRunningTray, kills nexus-node, tries pwsh.exe first
   const deployLocal = readFileSync(path.join(root, "scripts", "deploy-local.mjs"), "utf8");
@@ -293,7 +306,32 @@ test("release.mjs CLI passes current branch --target, auto --prerelease for hyph
       JSON.stringify({ name: "nexus-mcp", version: "2.0.0-alpha.1" }, null, 2),
       "utf8",
     );
-    execFileSync("git", ["add", "package.json"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
+    mkdirSync(path.join(tmp, "web"), { recursive: true });
+    writeFileSync(
+      path.join(tmp, "web", "package.json"),
+      JSON.stringify({ name: "nexus-mcp-web", version: "2.0.0-alpha.1" }, null, 2),
+      "utf8",
+    );
+    mkdirSync(path.join(tmp, "src-tauri"), { recursive: true });
+    writeFileSync(
+      path.join(tmp, "src-tauri", "tauri.conf.json"),
+      JSON.stringify({ productName: "Nexus MCP", version: "2.0.0-alpha.1" }, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(tmp, "src-tauri", "Cargo.toml"),
+      `[package]\nname = "nexus-desktop"\nversion = "2.0.0-alpha.1"\n`,
+      "utf8",
+    );
+    for (const crate of ["executor", "hub", "node", "server", "tray"]) {
+      mkdirSync(path.join(tmp, "crates", crate), { recursive: true });
+      writeFileSync(
+        path.join(tmp, "crates", crate, "Cargo.toml"),
+        `[package]\nname = "nexus-${crate}"\nversion = "2.0.0-alpha.1"\n`,
+        "utf8",
+      );
+    }
+    execFileSync("git", ["add", "."], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: tmp, env: cleanGitEnv, stdio: "ignore" });
 
     const relDir = path.join(tmp, "release");
@@ -432,10 +470,25 @@ test("package-linux-wsl.mjs packages exact 2-binary headless tar.gz matching pac
   const script = mod.buildWslHeadlessScript({
     version: "2.0.0-alpha.1",
     wslRepo: "/mnt/c/repo/nexus-mcp",
-    targetDir: "/tmp/nexus-mcp-linux-target",
     skipBuild: false,
   });
 
+  assert.match(
+    script,
+    /TARGET_DIR="\$\{XDG_CACHE_HOME:-\$HOME\/\.cache\}\/nexus-mcp-linux-target"/,
+    "默认 targetDir 应位于 XDG 缓存目录而非共享 /tmp",
+  );
+  assert.match(
+    script,
+    /STAGE_DIR="\$\(mktemp -d "\$\{TMPDIR:-\/tmp\}\/nexus-mcp-linux-stage\.XXXXXX"\)"/,
+    "STAGE_DIR 必须由 mktemp -d 创建",
+  );
+  assert.match(
+    script,
+    /trap 'rm -rf "\$STAGE_DIR"' EXIT/,
+    "STAGE_DIR 必须注册 EXIT 清理 trap",
+  );
+  assert.doesNotMatch(script, /STAGE_DIR="\/tmp\/nexus-mcp-linux-stage"/);
   assert.match(
     script,
     /cargo build --release --manifest-path crates\/Cargo\.toml --target "x86_64-unknown-linux-musl" -p nexus-server -p nexus-node(?:\s|$)/m,
@@ -445,7 +498,87 @@ test("package-linux-wsl.mjs packages exact 2-binary headless tar.gz matching pac
     /tar -czf "release\/nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" -C "\$STAGE_DIR" nexus-server nexus-node(?:\s|$)/m,
   );
   assert.doesNotMatch(script, /nexus-executor/);
-  assert.match(script, /sha256sum "nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" > "SHA256SUMS-linux-x64\.txt"/);
+  assert.doesNotMatch(
+    script,
+    /sha256sum "nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz" > "SHA256SUMS-linux-x64\.txt"/,
+    "不得直接重定向覆写整份 SHA256SUMS-linux-x64.txt",
+  );
+  assert.match(
+    script,
+    /awk -v target="nexus-mcp-headless-2\.0\.0-alpha\.1-linux-x64\.tar\.gz"/,
+    "应按文件名幂等更新 SHA256SUMS-linux-x64.txt 以保留同行其他条目",
+  );
+  assert.match(script, /mv -f "\$TMP_SUMS" "SHA256SUMS-linux-x64\.txt"/);
+
+  // 显式指定 targetDir 时仍按单引号安全透传
+  const customTargetScript = mod.buildWslHeadlessScript({
+    version: "2.0.0-alpha.1",
+    wslRepo: "/mnt/c/repo/nexus-mcp",
+    targetDir: "/var/cache/custom-target",
+    skipBuild: true,
+  });
+  assert.match(customTargetScript, /TARGET_DIR='\/var\/cache\/custom-target'/);
+  assert.doesNotMatch(customTargetScript, /cargo build/);
+});
+
+test("release.mjs main enforces manifest version sync and only skips build when --skip-build is explicitly passed", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const mod = await import("./release.mjs");
+  assert.equal(typeof mod.parseArgs, "function");
+  assert.equal(typeof mod.buildPackageStepArgs, "function");
+
+  assert.equal(mod.parseArgs([]).skipBuild, false);
+  assert.equal(mod.parseArgs(["--skip-build"]).skipBuild, true);
+  assert.deepEqual(mod.buildPackageStepArgs("/repo", { skipBuild: false }), [
+    path.join("/repo", "scripts", "package.mjs"),
+  ]);
+  assert.deepEqual(mod.buildPackageStepArgs("/repo", { skipBuild: true }), [
+    path.join("/repo", "scripts", "package.mjs"),
+    "--skip-build",
+  ]);
+
+  const releaseSrc = readFileSync(path.join(root, "scripts", "release.mjs"), "utf8");
+  assert.doesNotMatch(
+    releaseSrc,
+    /freshReleaseBins/,
+    "release.mjs 主流程严禁基于 mtime 自动注入 --skip-build 复用陈旧构建产物",
+  );
+
+  // 清单版本不一致时，release.mjs 主流程必须立即失败退出（即使带 --skip-check）
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "nexus-release-mismatch-"));
+  try {
+    writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "nexus-mcp", version: "2.1.0" }, null, 2),
+      "utf8",
+    );
+    mkdirSync(path.join(tmp, "web"), { recursive: true });
+    writeFileSync(
+      path.join(tmp, "web", "package.json"),
+      JSON.stringify({ name: "nexus-mcp-web", version: "2.0.9" }, null, 2),
+      "utf8",
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [path.join(root, "scripts", "release.mjs"), "--skip-check"],
+          {
+            cwd: tmp,
+            env: { ...process.env, NEXUS_RELEASE_ROOT: tmp, NEXUS_GH_MISSING: "1" },
+            encoding: "utf8",
+            stdio: "pipe",
+          },
+        ),
+      (err) => {
+        const stderr = String(err?.stderr ?? "");
+        assert.match(stderr, /清单版本号未与 package\.json \(2\.1\.0\) 同步/);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("NSIS StopRunningApp macro sends valid JSON POST /quit and waits for running binary to exit before overwrite", async () => {
