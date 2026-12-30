@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   apiDelete,
@@ -14,6 +14,8 @@ import {
 import { openExternalUrl } from "../lib/tauriDesktop";
 import {
   getReleaseTagUrl,
+  isVersionBelow,
+  normalizeReleaseVersion,
   resolveReleaseAsset,
   type LinuxPackageKind,
   type ReleaseOs,
@@ -170,6 +172,11 @@ export function TenantsPage({
   const [minVerInput, setMinVerInput] = useState("");
   const [minVerSaving, setMinVerSaving] = useState(false);
   const [minVerDirty, setMinVerDirty] = useState(false);
+  const [minVerConfirmTarget, setMinVerConfirmTarget] = useState<string | null>(null);
+  const minVerDirtyRef = useRef(false);
+  const minVerSavingRef = useRef(false);
+  const minVerConfirmOpenRef = useRef(false);
+  minVerConfirmOpenRef.current = Boolean(minVerConfirmTarget);
 
   // 新建账号弹窗状态
   const [createOpen, setCreateOpen] = useState(false);
@@ -216,7 +223,11 @@ export function TenantsPage({
         minClientVersion: data.minClientVersion ?? null,
         tenants: data.tenants ?? [],
       });
-      if (!minVerDirty) {
+      if (
+        !minVerDirtyRef.current &&
+        !minVerSavingRef.current &&
+        !minVerConfirmOpenRef.current
+      ) {
         setMinVerInput(data.minClientVersion ?? "");
       }
     } catch (err) {
@@ -226,22 +237,24 @@ export function TenantsPage({
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [toast, minVerDirty]);
+  }, [toast]);
 
-  const handleSaveMinClientVersion = async () => {
+  const commitSaveMinClientVersion = async (nextValue: string) => {
+    if (minVerSavingRef.current) return;
+    minVerSavingRef.current = true;
     setMinVerSaving(true);
     try {
-      const nextRaw = minVerInput.trim();
       const res = await apiPost<{
         ok?: boolean;
         minClientVersion?: string | null;
         kickedCount?: number;
       }>("/api/relay/policy", {
-        minClientVersion: nextRaw,
+        minClientVersion: nextValue,
       });
       const saved = res?.minClientVersion ?? "";
-      setMinVerInput(saved);
+      minVerDirtyRef.current = false;
       setMinVerDirty(false);
+      setMinVerInput(saved);
       setSnapshot((prev) => ({ ...prev, minClientVersion: saved || null }));
       const kicked = res?.kickedCount ?? 0;
       toast(
@@ -252,12 +265,34 @@ export function TenantsPage({
           : "已取消最低客户端版本限制",
         "success"
       );
+      onRefresh();
       await loadTenants(true);
     } catch (err) {
       toast((err as Error).message || "更新版本策略失败", "error");
     } finally {
+      minVerSavingRef.current = false;
       setMinVerSaving(false);
     }
+  };
+
+  const handleRequestSaveMinClientVersion = () => {
+    if (minVerSavingRef.current) return;
+    const nextRaw = minVerInput.trim();
+    if (!nextRaw) {
+      void commitSaveMinClientVersion("");
+      return;
+    }
+    const normalized = normalizeReleaseVersion(nextRaw);
+    if (!normalized) {
+      toast("版本号格式无效，请输入如 2.1.0 或留空取消限制", "error");
+      return;
+    }
+    const currentVer = normalizeReleaseVersion(status?.version);
+    if (currentVer && isVersionBelow(currentVer, normalized)) {
+      setMinVerConfirmTarget(normalized);
+      return;
+    }
+    void commitSaveMinClientVersion(normalized);
   };
 
   useEffect(() => {
@@ -558,16 +593,25 @@ export function TenantsPage({
                 <TextInput
                   size="sm"
                   mono
+                  disabled={minVerSaving}
                   value={minVerInput}
                   onChange={(v) => {
                     setMinVerInput(v);
-                    setMinVerDirty(true);
+                    const dirty = v !== (snapshot.minClientVersion ?? "");
+                    minVerDirtyRef.current = dirty;
+                    setMinVerDirty(dirty);
                   }}
                   placeholder="不限"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !minVerSaving) {
+                    if (
+                      e.key === "Enter" &&
+                      !e.nativeEvent.isComposing &&
+                      !minVerSaving &&
+                      !minVerConfirmTarget &&
+                      (minVerDirty || minVerInput.trim() !== (snapshot.minClientVersion ?? ""))
+                    ) {
                       e.preventDefault();
-                      void handleSaveMinClientVersion();
+                      handleRequestSaveMinClientVersion();
                     }
                   }}
                 />
@@ -576,7 +620,7 @@ export function TenantsPage({
                 size="xs"
                 variant="tonal"
                 disabled={minVerSaving || (!minVerDirty && minVerInput.trim() === (snapshot.minClientVersion ?? ""))}
-                onClick={() => void handleSaveMinClientVersion()}
+                onClick={handleRequestSaveMinClientVersion}
               >
                 {minVerSaving ? "保存中…" : "应用"}
               </Button>
@@ -1234,6 +1278,27 @@ export function TenantsPage({
         confirmLabel="彻底删除"
         onConfirm={() => void handleConfirmDelete()}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* 5. 最低客户端版本防自锁二次确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(minVerConfirmTarget)}
+        danger
+        title="确认提高最低客户端版本"
+        message={
+          minVerConfirmTarget
+            ? `目标最低版本 v${minVerConfirmTarget} 高于本机当前版本 v${normalizeReleaseVersion(status?.version) || status?.version || "未知"}，保存后本机也会被立即断开并要求升级，确定继续吗？`
+            : ""
+        }
+        confirmLabel="仍然保存"
+        onConfirm={() => {
+          const target = minVerConfirmTarget;
+          setMinVerConfirmTarget(null);
+          if (target) {
+            void commitSaveMinClientVersion(target);
+          }
+        }}
+        onCancel={() => setMinVerConfirmTarget(null)}
       />
     </div>
   );

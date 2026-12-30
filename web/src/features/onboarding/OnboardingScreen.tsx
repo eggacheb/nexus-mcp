@@ -11,10 +11,12 @@ import {
 } from "../../components/Icons";
 import { Button, useToast } from "../../components/ui";
 import { apiPost, HttpStatusError } from "../../lib/api";
+import { GITHUB_RELEASES_LATEST_URL, normalizeReleaseVersion } from "../../lib/releaseLinks";
 import { openAppUpdater } from "../updater/UpdateModal";
 import {
   loginRemoteAccount,
   markDesktopInitialized,
+  openExternalUrl,
   type DesktopMode,
   type TauriWindowChromeController,
 } from "../../lib/tauriDesktop";
@@ -33,6 +35,13 @@ const MODE_OPTIONS: { value: DesktopMode; label: string; tip: string }[] = [
   { value: "remote", label: "云端服务", tip: "登录已部署的云端服务，免配公网隧道，数据与记录仅存本机" },
   { value: "local", label: "本机运行", tip: "直接在本机运行，免登录免部署，按需再开隧道" },
 ];
+
+function extractMinVersionFromMessage(msg: string): string | null {
+  const match = msg.match(/\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i);
+  if (!match) return null;
+  const normalized = normalizeReleaseVersion(match[1]);
+  return normalized || null;
+}
 
 export function OnboardingScreen({
   chrome,
@@ -57,18 +66,29 @@ export function OnboardingScreen({
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [upgradeNeeded, setUpgradeNeeded] = useState(false);
+  const [requiredMinVersion, setRequiredMinVersion] = useState<string | null>(null);
 
   const trimmedUrl = serverUrl.trim();
   const trimmedUser = username.trim();
+
+  const clearError = () => {
+    setErrorMsg(null);
+    setUpgradeNeeded(false);
+    setRequiredMinVersion(null);
+  };
 
   const handleSubmitCloud = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
     if (!trimmedUrl) {
+      setUpgradeNeeded(false);
+      setRequiredMinVersion(null);
       setErrorMsg("请填写服务器地址");
       return;
     }
     if (!trimmedUser || !password) {
+      setUpgradeNeeded(false);
+      setRequiredMinVersion(null);
       setErrorMsg("请填写账号和密码");
       return;
     }
@@ -79,8 +99,7 @@ export function OnboardingScreen({
     }
 
     setBusy(true);
-    setErrorMsg(null);
-    setUpgradeNeeded(false);
+    clearError();
     try {
       if (localAvailable) {
         const res = await apiPost<{ ok?: boolean; username?: string }>("/api/relay/login", {
@@ -101,10 +120,15 @@ export function OnboardingScreen({
       setPassword("");
       onCompleted();
     } catch (err) {
-      if (err instanceof HttpStatusError && err.status === 426) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isUpgrade426 =
+        (err instanceof HttpStatusError && err.status === 426) ||
+        /客户端版本过低|升级至\s*v\d+\.\d+\.\d+/i.test(msg);
+      if (isUpgrade426) {
         setUpgradeNeeded(true);
+        setRequiredMinVersion(extractMinVersionFromMessage(msg));
       }
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(msg);
     } finally {
       setBusy(false);
     }
@@ -118,7 +142,7 @@ export function OnboardingScreen({
       return;
     }
     setBusy(true);
-    setErrorMsg(null);
+    clearError();
     try {
       await markDesktopInitialized();
       toast("已进入本机工作台", "success");
@@ -194,7 +218,7 @@ export function OnboardingScreen({
                   className={`ob-mode-seg__btn ${active ? "is-active" : ""}`.trim()}
                   onClick={() => {
                     setTab(opt.value);
-                    setErrorMsg(null);
+                    clearError();
                   }}
                 >
                   <span className="ob-mode-seg__title">{opt.label}</span>
@@ -218,7 +242,17 @@ export function OnboardingScreen({
                 type="button"
                 className="st-cell-link"
                 style={{ marginLeft: 8 }}
-                onClick={() => openAppUpdater({ check: true, required: true })}
+                onClick={() => {
+                  if (localAvailable) {
+                    openAppUpdater({
+                      check: true,
+                      required: true,
+                      minVersion: requiredMinVersion,
+                    });
+                  } else {
+                    void openExternalUrl(GITHUB_RELEASES_LATEST_URL);
+                  }
+                }}
               >
                 立即更新
               </button>
@@ -250,7 +284,7 @@ export function OnboardingScreen({
                     placeholder="https://nexus.example.com"
                     onChange={(e) => {
                       setServerUrl(e.target.value);
-                      setErrorMsg(null);
+                      clearError();
                     }}
                   />
                 </div>
@@ -273,7 +307,7 @@ export function OnboardingScreen({
                     placeholder="用户名"
                     onChange={(e) => {
                       setUsername(e.target.value);
-                      setErrorMsg(null);
+                      clearError();
                     }}
                   />
                 </div>
@@ -296,7 +330,7 @@ export function OnboardingScreen({
                     placeholder="密码"
                     onChange={(e) => {
                       setPassword(e.target.value);
-                      setErrorMsg(null);
+                      clearError();
                     }}
                   />
                   <button

@@ -70,12 +70,13 @@ function Shell() {
       open={updater.open}
       update={updater.update}
       checking={updater.checking}
+      startingInstall={updater.startingInstall}
       required={updater.effectiveRequired}
       minClientVersion={updater.effectiveMinVersion}
       fallbackVersion={status?.version || desktopChrome?.version}
       onCheck={() => void updater.checkNow(false)}
       onInstall={() => void updater.startInstall()}
-      onClose={() => updater.setOpen(false)}
+      onClose={updater.close}
     />
   ) : null;
 

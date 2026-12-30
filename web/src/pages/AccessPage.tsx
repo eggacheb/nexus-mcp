@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiDelete, apiGet, apiPost, parseTimestampMs } from "../lib/api";
+import { apiDelete, apiGet, apiPost, HttpStatusError, parseTimestampMs } from "../lib/api";
+import { normalizeReleaseVersion } from "../lib/releaseLinks";
+import { openAppUpdater } from "../features/updater/UpdateModal";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
   CredentialsPayload,
@@ -492,7 +494,16 @@ export function AccessPage({
       await load(true);
       toast(`已连接云端服务（${res?.username || user}）`, "success");
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || String(err);
+      const isUpgrade426 =
+        (err instanceof HttpStatusError && err.status === 426) ||
+        /客户端版本过低|升级至\s*v\d+\.\d+\.\d+/i.test(msg);
+      if (isUpgrade426) {
+        const match = msg.match(/\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i);
+        const minVersion = match ? normalizeReleaseVersion(match[1]) || null : null;
+        openAppUpdater({ check: true, required: true, minVersion });
+      }
+      toast(msg, "error");
     } finally {
       setRelayBusy(false);
     }

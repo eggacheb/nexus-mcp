@@ -62,12 +62,14 @@ export function resolveLanEndpoints({
   lanDownloadBaseUrl: string;
 } {
   const browserHost = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
+  const browserHostLower = browserHost.toLowerCase();
   const browserIsLan =
-    Boolean(browserHost) &&
-    browserHost !== "localhost" &&
-    browserHost !== "127.0.0.1" &&
-    browserHost !== "::1" &&
-    browserHost !== "[::1]";
+    Boolean(browserHostLower) &&
+    browserHostLower !== "localhost" &&
+    !browserHostLower.endsWith(".localhost") &&
+    browserHostLower !== "127.0.0.1" &&
+    browserHostLower !== "::1" &&
+    browserHostLower !== "[::1]";
   const hubIsNonLoopback =
     Boolean(hubUrl) &&
     !/(^https?:\/\/)(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(hubUrl);
@@ -115,47 +117,60 @@ export function AddNodeModal({
   const [pairLoading, setPairLoading] = useState(false);
   const lastIssuedLabelRef = useRef<string>("");
   const wasOpenRef = useRef(false);
+  const pairReqSeqRef = useRef(0);
 
   const issuePairCode = useCallback(
     async (customLabel?: string) => {
       const normalized = customLabel?.trim() || "";
       lastIssuedLabelRef.current = normalized;
+      const seq = ++pairReqSeqRef.current;
       setPairLoading(true);
       try {
         const res = await apiPost<PairCodePayload>("/api/nodes/pair-code", {
           label: normalized || undefined,
         });
+        if (seq !== pairReqSeqRef.current) return;
         setPairData(res);
       } catch (err) {
+        if (seq !== pairReqSeqRef.current) return;
         toast((err as Error).message, "error");
       } finally {
-        setPairLoading(false);
+        if (seq === pairReqSeqRef.current) {
+          setPairLoading(false);
+        }
       }
     },
     [toast]
   );
 
+  const effectiveTab: PairTab = nodeDistDisabled ? "code" : pairTab;
+
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setPairTab("code");
+      setInstallOs(detectClientOs());
       setWinPkgKind("setup");
       setLinuxPkgKind("headless");
       setPairLabel("");
+      setPairData(null);
       lastIssuedLabelRef.current = "";
       void issuePairCode("");
+    } else if (!open && wasOpenRef.current) {
+      pairReqSeqRef.current += 1;
+      setPairLoading(false);
     }
     wasOpenRef.current = open;
   }, [open, issuePairCode]);
 
   useEffect(() => {
-    if (!open || pairTab !== "code") return;
+    if (!open || effectiveTab !== "code") return;
     const normalized = pairLabel.trim();
     if (normalized === lastIssuedLabelRef.current) return;
     const timer = window.setTimeout(() => {
       void issuePairCode(normalized);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [open, pairTab, pairLabel, issuePairCode]);
+  }, [open, effectiveTab, pairLabel, issuePairCode]);
 
   const { lanCmdBaseUrl } = resolveLanEndpoints({
     mcpPort,
@@ -163,7 +178,6 @@ export function AddNodeModal({
     lanUrls,
   });
 
-  const effectiveTab: PairTab = nodeDistDisabled ? "code" : pairTab;
   const asset = resolveReleaseAsset(installOs, version, winPkgKind, linuxPkgKind);
   const releasesTagUrl = getReleaseTagUrl(version);
 
@@ -219,10 +233,11 @@ export function AddNodeModal({
       toast("GitHub 下载地址无效", "error");
       return;
     }
-    let copiedCode = true;
+    let copiedCode = false;
     if (withPairCode && pairData?.code && navigator.clipboard) {
       try {
         await navigator.clipboard.writeText(pairData.code);
+        copiedCode = true;
       } catch {
         copiedCode = false;
       }
@@ -334,7 +349,11 @@ export function AddNodeModal({
         <Segmented
           size="sm"
           value={installOs}
-          onChange={setInstallOs}
+          onChange={(nextOs) => {
+            setInstallOs(nextOs);
+            setWinPkgKind("setup");
+            setLinuxPkgKind("headless");
+          }}
           options={[
             { value: "windows", label: "Windows" },
             { value: "macos", label: "macOS" },
@@ -349,6 +368,11 @@ export function AddNodeModal({
             {nodeDistDisabled && (
               <span className="nx-muted" style={{ fontSize: 12 }}>
                 桌面端登录后会自动接入当前电脑，此处用于接入其他远程或 Linux Headless 服务器
+              </span>
+            )}
+            {relayTunnelActive && !nodeDistDisabled && (
+              <span className="nx-muted" style={{ fontSize: 12 }}>
+                云端服务仅转发 AI 流量，添加设备将通过本机局域网地址配对接入
               </span>
             )}
 
@@ -393,7 +417,7 @@ export function AddNodeModal({
                 <CopyButton size="xs" variant="tonal" label="复制" text={codeCommandText} />
               </div>
               <pre
-                key={`${installOs}-${nodeDistDisabled ? "nodist" : "dist"}-${relayTunnelActive ? "relay" : "direct"}`}
+                key={`${installOs}-${linuxPkgKind}-${nodeDistDisabled ? "nodist" : "dist"}-${relayTunnelActive ? "relay" : "direct"}`}
                 className="st-code-block nx-fade-in"
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
@@ -421,7 +445,7 @@ export function AddNodeModal({
                 <CopyButton size="xs" variant="tonal" label="复制" text={lanCommandText} />
               </div>
               <pre
-                key={installOs}
+                key={`${installOs}-${linuxPkgKind}`}
                 className="st-code-block nx-fade-in"
                 style={{ border: 0, background: "var(--nx-surface2)" }}
               >
