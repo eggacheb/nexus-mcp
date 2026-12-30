@@ -6,6 +6,7 @@ import {
   type PendingApprovalItem,
   type StatusPayload,
 } from "../../lib/api";
+import { resolveSandboxAccessLevel } from "./ApprovalPromptContent";
 
 export interface ApprovalAttentionController {
   pending: PendingApprovalItem[];
@@ -143,6 +144,7 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     targetPath: "D:/projects/docs/README.md",
     grantScope: "D:/projects/docs",
     writeRequired: false,
+    execRequired: false,
     exactScopeOnly: false,
   };
 
@@ -172,6 +174,7 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     targetPath: "D:/projects/docs/src/components/editor/toolbar.tsx",
     grantScope: "D:/projects/docs",
     writeRequired: true,
+    execRequired: false,
     exactScopeOnly: false,
   };
 
@@ -199,7 +202,8 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     hits: [],
     targetPath: "C:/",
     grantScope: "C:/",
-    writeRequired: true,
+    writeRequired: false,
+    execRequired: true,
     exactScopeOnly: true,
   };
 
@@ -299,9 +303,17 @@ export function useApprovalAttention({
           newest
         ) {
           try {
+            const sandboxLevel =
+              newest.kind === "sandbox_access"
+                ? resolveSandboxAccessLevel(newest)
+                : null;
             const notifTitle =
               newest.kind === "sandbox_access"
-                ? "Nexus MCP 跨目录访问待授权"
+                ? sandboxLevel === "exec"
+                  ? "Nexus MCP 跨目录命令执行待授权"
+                  : sandboxLevel === "write"
+                    ? "Nexus MCP 跨目录写入待授权"
+                    : "Nexus MCP 跨目录只读待授权"
                 : "Nexus MCP 高危命令待授权";
             const n = new Notification(notifTitle, {
               body: `${newest.commandSummary}（${newest.matchedRule}）`,
@@ -387,16 +399,30 @@ export function useApprovalAttention({
     async (id: string, decision: ApprovalDecisionKind, note?: string) => {
       const targetItem = pendingRef.current.find((item) => item.id === id);
       const isSandbox = targetItem?.kind === "sandbox_access";
+      const sandboxLevel =
+        isSandbox && targetItem ? resolveSandboxAccessLevel(targetItem) : null;
+      const sandboxActionNoun =
+        sandboxLevel === "exec"
+          ? "跨目录命令执行"
+          : sandboxLevel === "write"
+            ? "跨目录写入"
+            : "跨目录只读";
+      const sandboxSessionVerb =
+        sandboxLevel === "exec"
+          ? "在该范围执行命令"
+          : sandboxLevel === "write"
+            ? "在该范围读写文件"
+            : "只读访问该范围";
 
       if (previewMode) {
         setPending((prev) => prev.filter((item) => item.id !== id));
         setNowMs(Date.now());
         const msg = isSandbox
           ? decision === "allow_once"
-            ? "预览：已模拟批准本次跨目录访问"
+            ? `预览：已模拟批准本次${sandboxActionNoun}`
             : decision === "allow_session"
-              ? "预览：已模拟 30 分钟内允许该目录"
-              : "预览：已模拟拒绝跨目录访问"
+              ? `预览：已模拟 30 分钟内允许${sandboxSessionVerb}`
+              : `预览：已模拟拒绝${sandboxActionNoun}`
           : decision === "allow_once"
             ? "预览：已模拟批准本次执行"
             : decision === "allow_session"
@@ -406,17 +432,19 @@ export function useApprovalAttention({
         return;
       }
       setDecidingId(id);
+      refreshSeqRef.current += 1;
       try {
         const snap = await decideApproval(id, decision, note);
+        refreshSeqRef.current += 1;
         setPending(snap.pending ?? []);
         setActiveGrants(snap.activeGrants ?? 0);
         setNowMs(Date.now());
         const msg = isSandbox
           ? decision === "allow_once"
-            ? "已批准本次跨目录访问"
+            ? `已批准本次${sandboxActionNoun}`
             : decision === "allow_session"
-              ? "已批准，30 分钟内允许访问该目录"
-              : "已拒绝该跨目录访问"
+              ? `已批准，30 分钟内允许${sandboxSessionVerb}`
+              : `已拒绝该${sandboxActionNoun}`
           : decision === "allow_once"
             ? "已批准本次命令执行"
             : decision === "allow_session"
@@ -431,7 +459,7 @@ export function useApprovalAttention({
         setDecidingId(null);
       }
     },
-    [onAfterDecision, refreshApprovals, toast]
+    [onAfterDecision, previewMode, refreshApprovals, toast]
   );
 
   return {

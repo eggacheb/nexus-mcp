@@ -186,12 +186,29 @@ export function AccessPage({
     if (status?.publicUrl !== undefined) setPublicUrlInput(status.publicUrl);
   }, [status?.publicUrl]);
 
+  const remoteRelayServerUrl =
+    status?.relay?.serverUrl ?? status?.tunnel?.relay?.serverUrl ?? "";
+  const remoteRelayUsername =
+    status?.relay?.username ?? status?.tunnel?.relay?.username ?? "";
+  const syncedRelayServerRef = useRef<string>("");
+  const syncedRelayUserRef = useRef<string>("");
+
   useEffect(() => {
-    const r = status?.relay;
-    if (!r) return;
-    if (r.serverUrl && !relayServerUrl) setRelayServerUrl(r.serverUrl);
-    if (r.username && !relayUsername) setRelayUsername(r.username);
-  }, [status?.relay, relayServerUrl, relayUsername]);
+    if (
+      remoteRelayServerUrl &&
+      remoteRelayServerUrl !== syncedRelayServerRef.current
+    ) {
+      syncedRelayServerRef.current = remoteRelayServerUrl;
+      setRelayServerUrl((prev) => (prev ? prev : remoteRelayServerUrl));
+    }
+    if (
+      remoteRelayUsername &&
+      remoteRelayUsername !== syncedRelayUserRef.current
+    ) {
+      syncedRelayUserRef.current = remoteRelayUsername;
+      setRelayUsername((prev) => (prev ? prev : remoteRelayUsername));
+    }
+  }, [remoteRelayServerUrl, remoteRelayUsername]);
 
   const classifiedClients = useMemo(() => {
     return clients
@@ -569,7 +586,8 @@ export function AccessPage({
 
   const isTenantSpace = Boolean(status?.tenantSlug);
   const isPureRelay = Boolean(status?.localExecutorDisabled);
-  const hideHostTunnel = isTenantSpace || isPureRelay;
+  const isRemoteAdmin = Boolean(status?.remoteAdminMode);
+  const hideHostTunnel = isTenantSpace || isPureRelay || isRemoteAdmin;
   const relayInfo = status?.relay ?? status?.tunnel?.relay ?? null;
   const relayConfigured = Boolean(relayInfo?.configured);
   const activeMcpUrl = creds?.publicUrl || creds?.url || "";

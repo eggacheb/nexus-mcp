@@ -533,6 +533,8 @@ export function JobsPage({
                 loading={Boolean(selectedStream?.loading)}
                 isRunning={selectedMeta.isRunning}
                 spillCapped={Boolean(selectedStream?.spillCapped)}
+                totalBytes={selectedStream?.totalBytes}
+                nextOffset={selectedStream?.nextOffset}
                 onUserInteractionRef={consoleInteractingRef}
                 onPullLatest={pullSelectedLatest}
               />

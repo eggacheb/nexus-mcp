@@ -143,14 +143,18 @@ export function DashboardPage({
                 </>
               )}
               {" · "}
-              <button
-                type="button"
-                className="st-cell-link"
-                title="点击检查最新版本"
-                onClick={() => openAppUpdater({ check: true })}
-              >
-                v{status?.version ?? "2.1.0"}
-              </button>
+              {!status?.tenantSlug ? (
+                <button
+                  type="button"
+                  className="st-cell-link"
+                  title="点击检查最新版本"
+                  onClick={() => openAppUpdater({ check: true })}
+                >
+                  v{status?.version ?? "2.1.0"}
+                </button>
+              ) : (
+                <span>v{status?.version ?? "2.1.0"}</span>
+              )}
             </span>
           </>
         }
@@ -165,30 +169,34 @@ export function DashboardPage({
                 <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
                 重载
               </Button>
-              <Button
-                disabled={svcBusy}
-                onClick={() => onServiceAction("restart")}
-              >
-                重启
-              </Button>
-              {svcRunning ? (
-                <Button
-                  variant="danger"
-                  disabled={svcBusy}
-                  onClick={() => onServiceAction("stop")}
-                >
-                  <IconPower size={15} />
-                  停止
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  disabled={svcBusy}
-                  onClick={() => onServiceAction("start")}
-                >
-                  <IconPower size={15} />
-                  启动
-                </Button>
+              {!status?.remoteAdminMode && (
+                <>
+                  <Button
+                    disabled={svcBusy}
+                    onClick={() => onServiceAction("restart")}
+                  >
+                    重启
+                  </Button>
+                  {svcRunning ? (
+                    <Button
+                      variant="danger"
+                      disabled={svcBusy}
+                      onClick={() => onServiceAction("stop")}
+                    >
+                      <IconPower size={15} />
+                      停止
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      disabled={svcBusy}
+                      onClick={() => onServiceAction("start")}
+                    >
+                      <IconPower size={15} />
+                      启动
+                    </Button>
+                  )}
+                </>
               )}
             </>
           ) : undefined
@@ -254,7 +262,7 @@ export function DashboardPage({
               label="MCP 接入地址"
               actions={
                 <div className="nx-row" style={{ gap: 6 }}>
-                  {!isPureRelay && !isCloudMode && tunnelView.canToggle ? (
+                  {!isPureRelay && !isCloudMode && !status?.remoteAdminMode && tunnelView.canToggle ? (
                     <Button
                       size="xs"
                       variant={tunnelView.running ? "danger" : "primary"}

@@ -229,7 +229,7 @@ function buildSegmentMeta(state: AnsiStyleState): { className: string; style?: R
 
 // 匹配 OSC、非 SGR 的 CSI 控制序列（如光标移动 [1A / 擦行 [2K / 隐藏光标 [?25l）与单字节 ESC 序列
 // eslint-disable-next-line no-control-regex
-const NON_SGR_CONTROL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-LN-Za-z]|\x1b[@-Z\\-_]|[\x07\x08]/g;
+const NON_SGR_CONTROL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[@-Z\\-_]|[\x07\x08]/g;
 // eslint-disable-next-line no-control-regex
 const SGR_RE = /\x1b\[([0-9;]*)m/g;
 // eslint-disable-next-line no-control-regex

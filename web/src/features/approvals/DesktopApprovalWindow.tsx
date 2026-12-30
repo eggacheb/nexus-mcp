@@ -13,6 +13,7 @@ import {
   ApprovalPromptContent,
   getApprovalSessionActionCopy,
   getApprovalSourceMeta,
+  shouldAutoExpandApproval,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
 import { useApprovalAttention } from "./useApprovalAttention";
@@ -20,6 +21,7 @@ import { useApprovalAttention } from "./useApprovalAttention";
 const APPROVAL_WINDOW_WIDTH = 560;
 const APPROVAL_MIN_HEIGHT = 240;
 const APPROVAL_MAX_HEIGHT = 560;
+const SWITCH_GUARD_MS = 350;
 
 export interface DesktopApprovalWindowProps {
   chrome: TauriWindowChromeController | null;
@@ -60,13 +62,17 @@ export function DesktopApprovalWindow({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [confirmSession, setConfirmSession] = useState(false);
+  const [expandedState, setExpandedState] = useState<{
+    id: string | null;
+    value: boolean;
+  }>({ id: null, value: false });
+  const [confirmSessionForId, setConfirmSessionForId] = useState<string | null>(null);
   const [wakeEpoch, setWakeEpoch] = useState(0);
 
   const sheetRef = useRef<HTMLDivElement>(null);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
-  const prevShownIdRef = useRef<string | null>(null);
+  const prevGuardTokenRef = useRef<string | null>(null);
+  const guardUntilRef = useRef<number>(0);
   const prevPendingLenRef = useRef<number>(0);
   const lastHeightRef = useRef<number>(0);
   const dismissSentRef = useRef(false);
@@ -85,6 +91,26 @@ export function DesktopApprovalWindow({
     : -1;
   const current = resolvedIdx >= 0 ? (pending[resolvedIdx] ?? null) : null;
   const currentId = current?.id ?? null;
+  const guardToken = currentId ? `${currentId}@${wakeEpoch}` : null;
+
+  // 渲染期同步感知空队列首次弹出、条目切换与小窗唤醒恢复，首帧即阻断误触
+  const justAppearedOrSwitched =
+    guardToken !== null && guardToken !== prevGuardTokenRef.current;
+  if (justAppearedOrSwitched) {
+    guardUntilRef.current = Date.now() + SWITCH_GUARD_MS;
+  }
+  const effectiveSwitchGuard =
+    switchGuard || justAppearedOrSwitched || Date.now() < guardUntilRef.current;
+
+  const defaultExpanded = shouldAutoExpandApproval(current);
+  const expanded =
+    current && expandedState.id === current.id
+      ? expandedState.value
+      : defaultExpanded;
+  const handleExpandedChange = (next: boolean) => {
+    if (!current) return;
+    setExpandedState({ id: current.id, value: next });
+  };
 
   useEffect(() => {
     if (currentId && selectedId !== currentId) {
@@ -92,33 +118,52 @@ export function DesktopApprovalWindow({
     }
   }, [currentId, selectedId]);
 
-  // 切换条目时重置折叠态与二步确认，并施加 350ms 防误触保护（严格仅依赖 currentId 字符串）
   useEffect(() => {
-    setExpanded(false);
-    setConfirmSession(false);
-    if (!currentId) {
-      prevShownIdRef.current = null;
+    setConfirmSessionForId(null);
+  }, [currentId, wakeEpoch]);
+
+  // 首次弹出、切换条目或窗口唤醒恢复时施加 350ms 同步防误触保护
+  useEffect(() => {
+    if (!guardToken) {
+      prevGuardTokenRef.current = null;
+      guardUntilRef.current = 0;
       setSwitchGuard(false);
       return;
     }
-    const prevId = prevShownIdRef.current;
-    prevShownIdRef.current = currentId;
-    if (prevId && prevId !== currentId) {
-      setSwitchGuard(true);
-      const t = window.setTimeout(() => setSwitchGuard(false), 350);
-      return () => {
-        window.clearTimeout(t);
-        setSwitchGuard(false);
-      };
+    prevGuardTokenRef.current = guardToken;
+    const now = Date.now();
+    if (guardUntilRef.current <= now) {
+      guardUntilRef.current = now + SWITCH_GUARD_MS;
     }
-    setSwitchGuard(false);
-  }, [currentId]);
+    setSwitchGuard(true);
+    let t: number | null = null;
+    const scheduleRelease = () => {
+      const remain = guardUntilRef.current - Date.now();
+      if (remain <= 0) {
+        t = null;
+        setSwitchGuard(false);
+        return;
+      }
+      t = window.setTimeout(scheduleRelease, Math.max(16, remain));
+    };
+    t = window.setTimeout(
+      scheduleRelease,
+      Math.max(16, guardUntilRef.current - now)
+    );
+    return () => {
+      if (t !== null) window.clearTimeout(t);
+    };
+  }, [guardToken]);
 
   useEffect(() => {
-    if (!confirmSession) return;
-    const t = window.setTimeout(() => setConfirmSession(false), 3500);
+    if (!confirmSessionForId) return;
+    const t = window.setTimeout(() => setConfirmSessionForId(null), 3500);
     return () => window.clearTimeout(t);
-  }, [confirmSession]);
+  }, [confirmSessionForId]);
+
+  const isConfirmingSession = Boolean(
+    currentId && confirmSessionForId === currentId
+  );
 
   // 默认聚焦「拒绝」按钮，防止盲按回车或空格误放行高危命令
   useEffect(() => {
@@ -324,7 +369,7 @@ export function DesktopApprovalWindow({
                 <button
                   type="button"
                   className="dt-appr-close"
-                  aria-label="隐藏授权窗口"
+                  aria-label="隐藏审批小窗"
                   title="隐藏至托盘（Esc）"
                   onClick={() => hideToTray?.()}
                 >
@@ -343,30 +388,32 @@ export function DesktopApprovalWindow({
           <ApprovalPromptContent
             item={current}
             expanded={expanded}
-            onExpandedChange={setExpanded}
+            onExpandedChange={handleExpandedChange}
             codeMaxHeight={220}
           />
 
-          <footer className="appr-foot" data-no-drag>
+          <footer key={current.id} className="appr-foot" data-no-drag>
             <button
               type="button"
-              className={`appr-session-pill ${confirmSession ? "is-confirming" : ""}`.trim()}
-              disabled={busy || switchGuard}
+              className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
+              disabled={busy || effectiveSwitchGuard}
               title={
-                confirmSession
+                isConfirmingSession
                   ? "再次点击确认 30 分钟内自动放行"
                   : sessionActionCopy?.title
               }
               onClick={() => {
-                if (!confirmSession) {
-                  setConfirmSession(true);
+                if (busy || Date.now() < guardUntilRef.current) return;
+                const targetId = current.id;
+                if (confirmSessionForId !== targetId) {
+                  setConfirmSessionForId(targetId);
                   return;
                 }
-                setConfirmSession(false);
-                void handleDecide(current.id, "allow_session");
+                setConfirmSessionForId(null);
+                void handleDecide(targetId, "allow_session");
               }}
             >
-              {confirmSession
+              {isConfirmingSession
                 ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
                 : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
             </button>
@@ -378,7 +425,8 @@ export function DesktopApprovalWindow({
                 className="appr-btn appr-btn--deny"
                 disabled={busy}
                 onClick={() => {
-                  setConfirmSession(false);
+                  if (busy) return;
+                  setConfirmSessionForId(null);
                   void handleDecide(current.id, "deny");
                 }}
               >
@@ -387,9 +435,10 @@ export function DesktopApprovalWindow({
               <button
                 type="button"
                 className="appr-btn appr-btn--allow"
-                disabled={busy || switchGuard}
+                disabled={busy || effectiveSwitchGuard}
                 onClick={() => {
-                  setConfirmSession(false);
+                  if (busy || Date.now() < guardUntilRef.current) return;
+                  setConfirmSessionForId(null);
                   void handleDecide(current.id, "allow_once");
                 }}
               >

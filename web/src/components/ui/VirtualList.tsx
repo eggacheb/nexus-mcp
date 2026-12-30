@@ -36,6 +36,39 @@ export interface VirtualListProps<T> {
   onWheel?: React.WheelEventHandler<HTMLDivElement>;
 }
 
+interface VirtualListRowProps {
+  rowKey: string | number;
+  top: number;
+  isLast: boolean;
+  onMountNode: (key: string | number, node: HTMLDivElement | null) => void;
+  children: React.ReactNode;
+}
+
+const VirtualListRow = React.memo(function VirtualListRow({
+  rowKey,
+  top,
+  isLast,
+  onMountNode,
+  children,
+}: VirtualListRowProps) {
+  const refCb = useCallback(
+    (el: HTMLDivElement | null) => {
+      onMountNode(rowKey, el);
+    },
+    [onMountNode, rowKey]
+  );
+
+  return (
+    <div
+      ref={refCb}
+      className={`nx-vlist__row ${isLast ? "is-last-row" : ""}`.trim()}
+      style={{ transform: `translate3d(0, ${top}px, 0)` }}
+    >
+      {children}
+    </div>
+  );
+});
+
 /**
  * Dynamic-height zero-dependency virtual list.
  * Uses one shared ResizeObserver over the ~10-20 mounted rows so expandable
@@ -60,10 +93,12 @@ export function VirtualList<T>({
   const internalViewportRef = useRef<HTMLDivElement | null>(null);
   const heightMapRef = useRef<Map<string | number, number>>(new Map());
   const nodeKeyMapRef = useRef<Map<Element, string | number>>(new Map());
+  const keyNodeMapRef = useRef<Map<string | number, Element>>(new Map());
   const roRef = useRef<ResizeObserver | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const latestScrollTopRef = useRef(0);
   const reachEndLockRef = useRef(false);
+  const prevResetKeyRef = useRef(resetKey);
   const onReachEndRef = useRef(onReachEnd);
   onReachEndRef.current = onReachEnd;
   const onScrollPropRef = useRef(onScrollProp);
@@ -83,14 +118,18 @@ export function VirtualList<T>({
   const [viewportHeight, setViewportHeight] = useState(520);
   const [version, setVersion] = useState(0);
 
-  // Reset scroll cleanly when page / filter changes (skipped if caller manages scroll via viewportRef)
-  useEffect(() => {
+  // Reset scroll and height cache synchronously before initial/subsequent layout measurement
+  useLayoutEffect(() => {
     if (resetKey === undefined) return;
+    if (prevResetKeyRef.current === resetKey) return;
+    prevResetKeyRef.current = resetKey;
     const el = internalViewportRef.current;
     if (el) el.scrollTop = 0;
     latestScrollTopRef.current = 0;
     setScrollTop(0);
     reachEndLockRef.current = false;
+    heightMapRef.current.clear();
+    setVersion((v) => v + 1);
   }, [resetKey]);
 
   // Reset reachEnd lock whenever item count grows
@@ -144,12 +183,33 @@ export function VirtualList<T>({
       if (h > 0) setViewportHeight(h);
       ro.observe(internalViewportRef.current);
     }
+    for (const [key, node] of keyNodeMapRef.current.entries()) {
+      nodeKeyMapRef.current.set(node, key);
+      ro.observe(node);
+    }
     return () => {
       ro.disconnect();
       roRef.current = null;
-      nodeKeyMapRef.current.clear();
     };
   }, [estimateHeight]);
+
+  const handleRowNode = useCallback(
+    (key: string | number, el: HTMLDivElement | null) => {
+      const ro = roRef.current;
+      const prevNode = keyNodeMapRef.current.get(key);
+      if (prevNode && prevNode !== el) {
+        ro?.unobserve(prevNode);
+        nodeKeyMapRef.current.delete(prevNode);
+        keyNodeMapRef.current.delete(key);
+      }
+      if (el && prevNode !== el) {
+        keyNodeMapRef.current.set(key, el);
+        nodeKeyMapRef.current.set(el, key);
+        ro?.observe(el);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -206,7 +266,7 @@ export function VirtualList<T>({
       }
     }
     if (changed) setVersion((v) => v + 1);
-  }, [startIdx, endIdx, estimateHeight]);
+  }, [startIdx, endIdx, estimateHeight, resetKey]);
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -247,27 +307,15 @@ export function VirtualList<T>({
     >
       <div className="nx-vlist__spacer" style={{ height: totalHeight }}>
         {visibleRows.map(({ item, index, key, top }) => (
-          <div
+          <VirtualListRow
             key={key}
-            ref={(el) => {
-              const ro = roRef.current;
-              if (el) {
-                nodeKeyMapRef.current.set(el, key);
-                ro?.observe(el);
-              } else {
-                for (const [node, mappedKey] of nodeKeyMapRef.current.entries()) {
-                  if (mappedKey === key) {
-                    ro?.unobserve(node);
-                    nodeKeyMapRef.current.delete(node);
-                  }
-                }
-              }
-            }}
-            className={`nx-vlist__row ${index === items.length - 1 ? "is-last-row" : ""}`.trim()}
-            style={{ transform: `translate3d(0, ${top}px, 0)` }}
+            rowKey={key}
+            top={top}
+            isLast={index === items.length - 1}
+            onMountNode={handleRowNode}
           >
             {renderItem(item, index)}
-          </div>
+          </VirtualListRow>
         ))}
       </div>
       {footer}

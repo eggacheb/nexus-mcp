@@ -1,20 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
-import { apiGet, type UpstreamItem, type UpstreamsSnapshot } from "../lib/api";
+import {
+  apiGet,
+  type StatusPayload,
+  type UpstreamItem,
+  type UpstreamsSnapshot,
+} from "../lib/api";
 import { useToast } from "../components/ui";
 import { UpstreamsSection } from "../features/advanced/UpstreamsSection";
 
 export function UpstreamsPage({
   active = true,
+  status,
   headMetaSlot,
   headActionsSlot,
 }: {
   active?: boolean;
+  status?: StatusPayload | null;
   headMetaSlot?: HTMLElement | null;
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
   const [upstreams, setUpstreams] = useState<UpstreamItem[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const readOnly = Boolean(status?.remoteAdminMode);
 
   const loadUpstreams = useCallback(
     async (silent = false) => {
@@ -39,6 +47,7 @@ export function UpstreamsPage({
       <UpstreamsSection
         active={active}
         loaded={loaded}
+        readOnly={readOnly}
         upstreams={upstreams}
         setUpstreams={setUpstreams}
         headMetaSlot={headMetaSlot}

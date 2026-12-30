@@ -48,6 +48,7 @@ export interface PendingApprovalItem {
   targetPath?: string;
   grantScope?: string;
   writeRequired?: boolean;
+  execRequired?: boolean;
   exactScopeOnly?: boolean;
 }
 

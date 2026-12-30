@@ -7,9 +7,12 @@ import {
   ApprovalPromptContent,
   getApprovalSessionActionCopy,
   getApprovalSourceMeta,
+  shouldAutoExpandApproval,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
 import type { ApprovalAttentionController } from "./useApprovalAttention";
+
+const SWITCH_GUARD_MS = 350;
 
 export function CommandApprovalModal({
   controller,
@@ -27,11 +30,15 @@ export function CommandApprovalModal({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [confirmSession, setConfirmSession] = useState(false);
+  const [expandedState, setExpandedState] = useState<{
+    id: string | null;
+    value: boolean;
+  }>({ id: null, value: false });
+  const [confirmSessionForId, setConfirmSessionForId] = useState<string | null>(null);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
   const lastActiveRef = useRef<PendingApprovalItem | null>(null);
-  const prevShownIdRef = useRef<string | null>(null);
+  const prevVisibleIdRef = useRef<string | null>(null);
+  const guardUntilRef = useRef<number>(0);
 
   const resolvedIdx = pending.length
     ? Math.max(
@@ -45,6 +52,26 @@ export function CommandApprovalModal({
   }
   const current = activeItem ?? lastActiveRef.current;
   const activeId = activeItem?.id ?? null;
+  const visibleActiveId = !minimized ? activeId : null;
+
+  // 渲染期同步感知空队列首次弹出、条目切换与取消最小化恢复，首帧即阻断误触
+  const justAppearedOrSwitched =
+    visibleActiveId !== null && visibleActiveId !== prevVisibleIdRef.current;
+  if (justAppearedOrSwitched) {
+    guardUntilRef.current = Date.now() + SWITCH_GUARD_MS;
+  }
+  const effectiveSwitchGuard =
+    switchGuard || justAppearedOrSwitched || Date.now() < guardUntilRef.current;
+
+  const defaultExpanded = shouldAutoExpandApproval(current);
+  const expanded =
+    current && expandedState.id === current.id
+      ? expandedState.value
+      : defaultExpanded;
+  const handleExpandedChange = (next: boolean) => {
+    if (!current) return;
+    setExpandedState({ id: current.id, value: next });
+  };
 
   useEffect(() => {
     if (activeId && selectedId !== activeId) {
@@ -52,36 +79,51 @@ export function CommandApprovalModal({
     }
   }, [activeId, selectedId]);
 
-  // 队列切换条目时重置折叠态与二步确认，并加 350ms 防误触保护（严格仅依赖 activeId 字符串）
   useEffect(() => {
-    setExpanded(false);
-    setConfirmSession(false);
-    if (!activeId) {
-      prevShownIdRef.current = null;
+    setConfirmSessionForId(null);
+  }, [activeId]);
+
+  // 首次弹出、切换条目或取消最小化恢复显示时施加 350ms 同步防误触保护
+  useEffect(() => {
+    if (!visibleActiveId) {
+      prevVisibleIdRef.current = null;
+      guardUntilRef.current = 0;
       setSwitchGuard(false);
       return;
     }
-    const prevId = prevShownIdRef.current;
-    prevShownIdRef.current = activeId;
-    if (prevId && prevId !== activeId) {
-      setSwitchGuard(true);
-      const t = window.setTimeout(() => setSwitchGuard(false), 350);
-      return () => {
-        window.clearTimeout(t);
-        setSwitchGuard(false);
-      };
+    prevVisibleIdRef.current = visibleActiveId;
+    const now = Date.now();
+    if (guardUntilRef.current <= now) {
+      guardUntilRef.current = now + SWITCH_GUARD_MS;
     }
-    setSwitchGuard(false);
-  }, [activeId]);
+    setSwitchGuard(true);
+    let t: number | null = null;
+    const scheduleRelease = () => {
+      const remain = guardUntilRef.current - Date.now();
+      if (remain <= 0) {
+        t = null;
+        setSwitchGuard(false);
+        return;
+      }
+      t = window.setTimeout(scheduleRelease, Math.max(16, remain));
+    };
+    t = window.setTimeout(
+      scheduleRelease,
+      Math.max(16, guardUntilRef.current - now)
+    );
+    return () => {
+      if (t !== null) window.clearTimeout(t);
+    };
+  }, [visibleActiveId]);
 
   useEffect(() => {
-    if (!confirmSession) return;
-    const t = window.setTimeout(() => setConfirmSession(false), 3500);
+    if (!confirmSessionForId) return;
+    const t = window.setTimeout(() => setConfirmSessionForId(null), 3500);
     return () => window.clearTimeout(t);
-  }, [confirmSession]);
+  }, [confirmSessionForId]);
 
   useEffect(() => {
-    if (minimized) setConfirmSession(false);
+    if (minimized) setConfirmSessionForId(null);
   }, [minimized]);
 
   useEffect(() => {
@@ -91,6 +133,10 @@ export function CommandApprovalModal({
     });
     return () => window.cancelAnimationFrame(raf);
   }, [activeItem?.id, minimized]);
+
+  const isConfirmingSession = Boolean(
+    activeId && confirmSessionForId === activeId
+  );
 
   const liveRemainingMs = current
     ? Math.max(0, current.expiresAtMs - nowMs)
@@ -200,7 +246,7 @@ export function CommandApprovalModal({
               <button
                 type="button"
                 className="dt-appr-close"
-                aria-label="收起授权弹窗"
+                aria-label="收起审批窗口"
                 title="收起至右下角（Esc）"
                 onClick={() => setMinimized(true)}
               >
@@ -219,30 +265,32 @@ export function CommandApprovalModal({
             <ApprovalPromptContent
               item={current}
               expanded={expanded}
-              onExpandedChange={setExpanded}
+              onExpandedChange={handleExpandedChange}
               codeMaxHeight={220}
             />
 
-            <div className="appr-foot">
+            <div key={current.id} className="appr-foot">
               <button
                 type="button"
-                className={`appr-session-pill ${confirmSession ? "is-confirming" : ""}`.trim()}
-                disabled={busy || switchGuard || !activeItem}
+                className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
+                disabled={busy || effectiveSwitchGuard || !activeItem}
                 title={
-                  confirmSession
+                  isConfirmingSession
                     ? "再次点击确认 30 分钟内自动放行"
                     : sessionActionCopy?.title
                 }
                 onClick={() => {
-                  if (!confirmSession) {
-                    setConfirmSession(true);
+                  if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                  const targetId = activeItem.id;
+                  if (confirmSessionForId !== targetId) {
+                    setConfirmSessionForId(targetId);
                     return;
                   }
-                  setConfirmSession(false);
-                  void handleDecide(current.id, "allow_session");
+                  setConfirmSessionForId(null);
+                  void handleDecide(targetId, "allow_session");
                 }}
               >
-                {confirmSession
+                {isConfirmingSession
                   ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
                   : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
               </button>
@@ -254,8 +302,9 @@ export function CommandApprovalModal({
                   className="appr-btn appr-btn--deny"
                   disabled={busy || !activeItem}
                   onClick={() => {
-                    setConfirmSession(false);
-                    void handleDecide(current.id, "deny");
+                    if (!activeItem || busy) return;
+                    setConfirmSessionForId(null);
+                    void handleDecide(activeItem.id, "deny");
                   }}
                 >
                   {busy ? "处理中…" : "拒绝"}
@@ -263,10 +312,11 @@ export function CommandApprovalModal({
                 <button
                   type="button"
                   className="appr-btn appr-btn--allow"
-                  disabled={busy || switchGuard || !activeItem}
+                  disabled={busy || effectiveSwitchGuard || !activeItem}
                   onClick={() => {
-                    setConfirmSession(false);
-                    void handleDecide(current.id, "allow_once");
+                    if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                    setConfirmSessionForId(null);
+                    void handleDecide(activeItem.id, "allow_once");
                   }}
                 >
                   允许

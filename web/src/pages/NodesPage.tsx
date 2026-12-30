@@ -89,6 +89,7 @@ export function NodesPage({
   }, [active, loadNodes]);
 
   const localDisabled = Boolean(status?.localExecutorDisabled);
+  const blockHostNodeWrite = isRemoteMode && !localDisabled;
   const hasBanners = snapshot.knocks.length > 0;
   useEffect(() => {
     if (active) {
@@ -164,10 +165,12 @@ export function NodesPage({
       >
         <IconRefresh size={15} className={loading ? "is-spinning" : ""} />
       </Button>
-      <Button variant="primary" onClick={() => setAddOpen(true)}>
-        <IconPlus size={16} />
-        添加设备
-      </Button>
+      {!blockHostNodeWrite && (
+        <Button variant="primary" onClick={() => setAddOpen(true)}>
+          <IconPlus size={16} />
+          添加设备
+        </Button>
+      )}
     </>
   );
 
@@ -221,7 +224,8 @@ export function NodesPage({
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={busy}
+                disabled={busy || blockHostNodeWrite}
+                title={blockHostNodeWrite ? "远程管理模式禁止处理局域网敲门接入，请在本机操作" : undefined}
                 onClick={() => void handleRejectKnock(k)}
               >
                 <IconX size={14} />
@@ -348,15 +352,17 @@ export function NodesPage({
                           <IconEdit size={13} />
                           设置
                         </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="nx-btn--hover-danger"
-                          title="移除此节点"
-                          onClick={() => setDeleteNode(node)}
-                        >
-                          <IconTrash size={14} />
-                        </Button>
+                        {!blockHostNodeWrite && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="nx-btn--hover-danger"
+                            title="移除此节点"
+                            onClick={() => setDeleteNode(node)}
+                          >
+                            <IconTrash size={14} />
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>

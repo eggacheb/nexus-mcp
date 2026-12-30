@@ -52,14 +52,16 @@ export const SettingsStage = React.memo(function SettingsStage({
   const isPureRelay = Boolean(status?.localExecutorDisabled);
   const showDevicesTab = !isPureRelay || (status?.nodeCount ?? 0) > 1;
   const showTenantsTab = Boolean(!status?.tenantSlug && status?.tenantsEnabled);
+  const showUpstreamsTab = !status?.tenantSlug;
   const visibleTabs = useMemo(
     () =>
       SETTINGS_TABS.filter((t) => {
         if (t.value === "nodes") return showDevicesTab;
         if (t.value === "tenants") return showTenantsTab;
+        if (t.value === "upstreams") return showUpstreamsTab;
         return true;
       }),
-    [showDevicesTab, showTenantsTab]
+    [showDevicesTab, showTenantsTab, showUpstreamsTab]
   );
 
   const [visitedSettingsTabs, setVisitedSettingsTabs] = useState<Record<SettingsSubTab, boolean>>(
@@ -88,12 +90,13 @@ export const SettingsStage = React.memo(function SettingsStage({
   useEffect(() => {
     if (
       (!showTenantsTab && activeTab === "tenants") ||
-      (!showDevicesTab && activeTab === "nodes")
+      (!showDevicesTab && activeTab === "nodes") ||
+      (!showUpstreamsTab && activeTab === "upstreams")
     ) {
       setActiveTab("access");
       onSyncSettingsTab("access");
     }
-  }, [activeTab, showTenantsTab, showDevicesTab, onSyncSettingsTab]);
+  }, [activeTab, showTenantsTab, showDevicesTab, showUpstreamsTab, onSyncSettingsTab]);
 
   // Keep URL hash (/settings#<tab>) and document title synced without re-rendering WorkspacePage
   useEffect(() => {
@@ -204,10 +207,11 @@ export const SettingsStage = React.memo(function SettingsStage({
           </TabSlidePanel>
         )}
 
-        {(visitedSettingsTabs.upstreams || activeTab === "upstreams") && (
+        {showUpstreamsTab && (visitedSettingsTabs.upstreams || activeTab === "upstreams") && (
           <TabSlidePanel tabKey="upstreams">
             <UpstreamsPage
               active={activeTab === "upstreams"}
+              status={status}
               headMetaSlot={settingsMetaSlot}
               headActionsSlot={settingsActionsSlot}
             />

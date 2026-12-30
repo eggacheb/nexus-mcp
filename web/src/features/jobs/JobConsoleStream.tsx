@@ -12,6 +12,7 @@ import { IconChevronDown } from "../../components/Icons";
 const ESTIMATED_ROW_HEIGHT = 21;
 const OVERSCAN_ROWS = 16;
 const BOTTOM_PIN_THRESHOLD = 28;
+const HEAD_SAMPLE_CHARS = 512;
 
 function findFirstVisibleIndex(offsets: number[], count: number, scrollTop: number): number {
   let lo = 0;
@@ -41,6 +42,8 @@ export interface JobConsoleStreamProps {
   loading: boolean;
   isRunning: boolean;
   spillCapped?: boolean;
+  totalBytes?: number;
+  nextOffset?: number;
   onUserInteractionRef?: React.MutableRefObject<() => boolean>;
   onPullLatest?: () => void;
 }
@@ -51,6 +54,8 @@ export function JobConsoleStream({
   loading,
   isRunning,
   spillCapped = false,
+  totalBytes,
+  nextOffset,
   onUserInteractionRef,
   onPullLatest,
 }: JobConsoleStreamProps) {
@@ -75,7 +80,11 @@ export function JobConsoleStream({
   const programmaticScrollRef = useRef(false);
   const programmaticTimerRef = useRef<number | null>(null);
   const prevJobIdRef = useRef(jobId);
+  const prevTextRef = useRef(text);
   const prevTextLenRef = useRef(text.length);
+  const prevHeadSampleRef = useRef(text.slice(0, HEAD_SAMPLE_CHARS));
+  const prevTotalBytesRef = useRef(totalBytes ?? 0);
+  const prevNextOffsetRef = useRef(nextOffset ?? 0);
 
   const isUserInteracting = useCallback(() => {
     return (
@@ -106,7 +115,11 @@ export function JobConsoleStream({
   useLayoutEffect(() => {
     if (prevJobIdRef.current === jobId) return;
     prevJobIdRef.current = jobId;
+    prevTextRef.current = text;
     prevTextLenRef.current = text.length;
+    prevHeadSampleRef.current = text.slice(0, HEAD_SAMPLE_CHARS);
+    prevTotalBytesRef.current = totalBytes ?? 0;
+    prevNextOffsetRef.current = nextOffset ?? 0;
     heightCacheRef.current.clear();
     rowNodesRef.current.clear();
     forceScrollBottomRef.current = true;
@@ -115,17 +128,48 @@ export function JobConsoleStream({
     setScrollTop(0);
     lastScrollTopRef.current = 0;
     setMeasureVersion((v) => v + 1);
-  }, [jobId, text.length]);
+  }, [jobId, text, totalBytes, nextOffset]);
 
-  // Flag unseen output if bytes arrive while scrolled up or paused
-  useEffect(() => {
+  // Detect head truncation (360 KB rolling window) and unseen new output via byte cursors / text changes
+  useLayoutEffect(() => {
     if (prevJobIdRef.current !== jobId) return;
+    const prevText = prevTextRef.current;
     const prevLen = prevTextLenRef.current;
+    const prevHead = prevHeadSampleRef.current;
+    const prevTotal = prevTotalBytesRef.current;
+    const prevOffset = prevNextOffsetRef.current;
+
+    const headTruncated =
+      prevLen > 0 &&
+      text !== prevText &&
+      (text.length <= prevLen || !text.startsWith(prevHead));
+
+    if (headTruncated) {
+      heightCacheRef.current.clear();
+      setMeasureVersion((v) => v + 1);
+    }
+
+    const hasByteCursor = totalBytes !== undefined || nextOffset !== undefined;
+    const bytesAdvanced =
+      (totalBytes !== undefined && totalBytes > prevTotal) ||
+      (nextOffset !== undefined && nextOffset > prevOffset);
+    const textAdvanced =
+      text !== prevText &&
+      (text.length > prevLen || (text.length > 0 && headTruncated));
+    const hasNewOutput = hasByteCursor
+      ? bytesAdvanced || textAdvanced
+      : textAdvanced;
+
+    prevTextRef.current = text;
     prevTextLenRef.current = text.length;
-    if (text.length > prevLen && (!pinnedRef.current || isUserInteracting())) {
+    prevHeadSampleRef.current = text.slice(0, HEAD_SAMPLE_CHARS);
+    if (totalBytes !== undefined) prevTotalBytesRef.current = totalBytes;
+    if (nextOffset !== undefined) prevNextOffsetRef.current = nextOffset;
+
+    if (hasNewOutput && (!pinnedRef.current || isUserInteracting())) {
       setHasUnseenOutput(true);
     }
-  }, [jobId, text.length, isUserInteracting]);
+  }, [jobId, text, totalBytes, nextOffset, isUserInteracting]);
 
   const lines: AnsiSegment[][] = useMemo(() => parseAnsiLines(text), [text]);
 

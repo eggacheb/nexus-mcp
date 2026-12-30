@@ -67,6 +67,7 @@ function resolveUpstreamStateBadge(u: UpstreamItem): {
 export function UpstreamsSection({
   active = true,
   loaded = true,
+  readOnly = false,
   upstreams,
   setUpstreams,
   headMetaSlot,
@@ -74,6 +75,7 @@ export function UpstreamsSection({
 }: {
   active?: boolean;
   loaded?: boolean;
+  readOnly?: boolean;
   upstreams: UpstreamItem[];
   setUpstreams: (items: UpstreamItem[]) => void;
   headMetaSlot?: HTMLElement | null;
@@ -284,14 +286,16 @@ export function UpstreamsSection({
           <IconRefresh size={useExternalHead ? 15 : 13} className={refreshingUpstreams ? "is-spinning" : ""} />
         </Button>
       )}
-      <Button
-        size={useExternalHead ? "md" : "xs"}
-        variant="primary"
-        onClick={() => setUpModal(true)}
-      >
-        <IconPlus size={useExternalHead ? 16 : 14} />
-        添加上游
-      </Button>
+      {!readOnly && (
+        <Button
+          size={useExternalHead ? "md" : "xs"}
+          variant="primary"
+          onClick={() => setUpModal(true)}
+        >
+          <IconPlus size={useExternalHead ? 16 : 14} />
+          添加上游
+        </Button>
+      )}
     </>
   );
 
@@ -304,6 +308,7 @@ export function UpstreamsSection({
         createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
       {useExternalHead &&
         active &&
+        !readOnly &&
         headActionsSlot &&
         createPortal(
           <div className="nx-row nx-fade-in">{headActionsContent}</div>,
@@ -337,7 +342,7 @@ export function UpstreamsSection({
             />
           </>
         }
-        barRight={!useExternalHead ? headActionsContent : undefined}
+        barRight={!useExternalHead && !readOnly ? headActionsContent : undefined}
       >
         {upstreams.length === 0 ? (
           useExternalHead ? (
@@ -346,11 +351,13 @@ export function UpstreamsSection({
               title={loaded ? "暂无上游 MCP" : "正在加载…"}
               desc={
                 loaded
-                  ? "把其他支持 HTTP 的外部 MCP 服务聚合进来，让网页 AI 通过同一个入口统一调用"
+                  ? readOnly
+                    ? "远程管理模式仅支持查看上游服务，请在宿主机本机配置"
+                    : "把其他支持 HTTP 的外部 MCP 服务聚合进来，让网页 AI 通过同一个入口统一调用"
                   : undefined
               }
               action={
-                loaded ? (
+                loaded && !readOnly ? (
                   <Button size="sm" variant="primary" onClick={() => setUpModal(true)}>
                     <IconPlus size={14} />
                     添加上游
@@ -368,7 +375,7 @@ export function UpstreamsSection({
                   <th>状态</th>
                   <th>工具</th>
                   <th>URL</th>
-                  <th className="is-right" aria-label="操作" />
+                  {!readOnly && <th className="is-right" aria-label="操作" />}
                 </tr>
               </thead>
               <tbody>
@@ -390,33 +397,35 @@ export function UpstreamsSection({
                       <td>
                         <CodeTag title={u.url}>{u.url}</CodeTag>
                       </td>
-                      <td className="is-right">
-                        <div className="st-table-actions" style={{ gap: 10 }}>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => openEditModal(u)}
-                          >
-                            编辑
-                          </Button>
-                          <Switch
-                            checked={u.enabled}
-                            busy={Boolean(togglingUpstreamIds[u.id])}
-                            onChange={(v) => void handleToggleUpstream(u.id, v)}
-                            label={`切换 ${u.id}`}
-                          />
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="nx-btn--hover-danger"
-                            title={`删除上游 ${u.id}`}
-                            disabled={Boolean(deletingUpstreamIds[u.id])}
-                            onClick={() => void handleDeleteUpstream(u.id)}
-                          >
-                            <IconTrash size={14} />
-                          </Button>
-                        </div>
-                      </td>
+                      {!readOnly && (
+                        <td className="is-right">
+                          <div className="st-table-actions" style={{ gap: 10 }}>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => openEditModal(u)}
+                            >
+                              编辑
+                            </Button>
+                            <Switch
+                              checked={u.enabled}
+                              busy={Boolean(togglingUpstreamIds[u.id])}
+                              onChange={(v) => void handleToggleUpstream(u.id, v)}
+                              label={`切换 ${u.id}`}
+                            />
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="nx-btn--hover-danger"
+                              title={`删除上游 ${u.id}`}
+                              disabled={Boolean(deletingUpstreamIds[u.id])}
+                              onClick={() => void handleDeleteUpstream(u.id)}
+                            >
+                              <IconTrash size={14} />
+                            </Button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}

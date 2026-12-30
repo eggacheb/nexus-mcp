@@ -60,7 +60,11 @@ function Shell() {
   const showOnboarding = !approvalMode && (needsDesktopOnboarding || previewOnboarding);
 
   const updater = useAppUpdater({
-    enabled: !approvalMode && !desktopWaitingBoot && !showOnboarding,
+    enabled:
+      !approvalMode &&
+      !desktopWaitingBoot &&
+      !showOnboarding &&
+      !status?.tenantSlug,
     relayUpdateRequired: Boolean(status?.relay?.updateRequired),
     relayMinVersion: status?.relay?.minClientVersion ?? null,
   });
@@ -110,6 +114,7 @@ function Shell() {
     let unlistenSwap: (() => void) | undefined;
     void listenDesktopConnectionChanged(() => {
       if (cancelled) return;
+      statusSeqRef.current += 1;
       setStatus(null);
       setStatusOk(false);
       setConnectionEpoch((n) => n + 1);
@@ -122,6 +127,7 @@ function Shell() {
       .catch(() => {});
     void listenServerHotswapped(() => {
       if (cancelled) return;
+      statusSeqRef.current += 1;
       setStatusOk(false);
       setConnectionEpoch((n) => n + 1);
       void loadStatus();
@@ -152,7 +158,7 @@ function Shell() {
     setSvcBusy(true);
     try {
       const next = await apiPost<StatusPayload>("/api/service", { action });
-      setStatus(next);
+      void loadStatus(next);
       const labels = {
         start: "已启动 MCP 服务",
         stop: "已停止 MCP 服务",

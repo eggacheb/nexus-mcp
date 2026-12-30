@@ -342,6 +342,8 @@ const SessionJobRow = React.memo(function SessionJobRow({
                   loading={Boolean(stream?.loading)}
                   isRunning={isRunning}
                   spillCapped={Boolean(stream?.spillCapped)}
+                  totalBytes={stream?.totalBytes}
+                  nextOffset={stream?.nextOffset}
                   onPullLatest={() => onPull(job.jobId, stream?.nextOffset ?? 0)}
                 />
               </div>

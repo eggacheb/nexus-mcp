@@ -84,6 +84,28 @@
   var MENTION_INJECT_REPLAY_DELAY_MS = 60;
   var MENTION_REPLAY_GUARD_TTL_MS = 1500;
   var MENTION_DRAFT_RECENT_WINDOW_MS = 2500;
+  var MENTION_INJECTED_SESSIONS_LIMIT = 200;
+  var PASSIVE_STREAM_MAX_BYTES = 2 * 1024 * 1024;
+  var PRE_TURN_STREAM_BIND_WINDOW_MS = 15 * 1000;
+  var PRE_TURN_STREAM_MAX_PENDING = 8;
+
+  var UNICODE_WORD_CHAR_RE = (function () {
+    try {
+      return new RegExp("[\\p{L}\\p{N}_-]", "u");
+    } catch (e) {
+      return /[A-Za-z0-9_\-\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+    }
+  })();
+
+  function isMentionAllowedChatRoute(pathname) {
+    if (typeof pathname !== "string" || !pathname) return false;
+    var clean = pathname.split(/[?#]/)[0];
+    var stripped = clean.replace(/^\/u\/\d+(?=\/|$)/, "");
+    if (!stripped) return false;
+    if (stripped === "/app" || stripped.indexOf("/app/") === 0) return true;
+    if (stripped === "/gem" || stripped.indexOf("/gem/") === 0) return true;
+    return false;
+  }
 
   function normalizeMentionName(raw) {
     var trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -116,7 +138,7 @@
 
   function isMentionBoundaryChar(ch) {
     if (!ch) return true;
-    return !/[A-Za-z0-9_-]/.test(ch);
+    return !UNICODE_WORD_CHAR_RE.test(ch);
   }
 
   function hasMentionPrefix(text, mention) {
@@ -2661,17 +2683,20 @@
 
   function canAutoReloadSafely(flags) {
     if (!state.autoReloadOnStall) return false;
-    if (flags && (flags.softError || flags.asyncPlaceholder)) return false;
+    if (!flags || flags.hasBaselineTurnIds !== true) return false;
+    if (flags.softError || flags.asyncPlaceholder) return false;
     if (state.isComposing || state.dragging) return false;
     if (!isComposerInputEmpty()) return false;
     return true;
   }
 
   function tryAutoReloadSafely(wd) {
+    if (!wd || !wd.hasBaselineTurnIds) return false;
     if (
       !canAutoReloadSafely({
-        softError: !!(wd && wd.softError),
-        asyncPlaceholder: !!(wd && wd.asyncPlaceholder),
+        hasBaselineTurnIds: !!wd.hasBaselineTurnIds,
+        softError: !!wd.softError,
+        asyncPlaceholder: !!wd.asyncPlaceholder,
       })
     ) {
       return false;
@@ -3090,7 +3115,7 @@
             settleTurn: true,
           });
           updateStallBannerUi("后台已跑完，点此刷新", true);
-          if (!isGeminiGeneratingInDom()) {
+          if (wd.hasBaselineTurnIds && !isGeminiGeneratingInDom()) {
             tryAutoReloadSafely(wd);
           }
           return;
@@ -3145,7 +3170,7 @@
   var DIAG_RING_CAPACITY = 200;
   var DIAG_FREEZE_WINDOW_MS = 30 * 1000;
   var TURN_DIFF_LIMIT = 20;
-  var SCRIPT_VERSION = "1.8.4";
+  var SCRIPT_VERSION = "1.8.5";
 
   function createDiagRingBuffer(capacity) {
     var cap = isFiniteNum(capacity) && capacity > 0 ? Math.floor(capacity) : DIAG_RING_CAPACITY;
@@ -4132,7 +4157,7 @@
     }
     state.draftPromotedMap[useEpoch] = targetSid;
     if (state.draftMentionInjectedEpoch === useEpoch) {
-      state.mentionInjectedSessions[targetSid] = true;
+      markSessionMentionInjectedById(targetSid);
     }
     if (useEpoch !== state.draftEpoch) return false;
 
@@ -4700,6 +4725,7 @@
       if (!mergedDraftInFlight) {
         stopStallWatchdog();
         state.turnGeneration += 1;
+        prunePendingPreTurnStreams(Date.now(), nextId);
       }
     } else if (nextId === null) {
       // 切回 /app 新建对话：停看门狗并递增草稿代际与 turnGeneration（保留 turnInFlight/未 settled 以兼容 Context 12 跨会话归属）
@@ -4707,10 +4733,12 @@
       state.draftEpoch += 1;
       state.turnGeneration += 1;
       state.sessionDraft = createEmptySessionStats();
+      prunePendingPreTurnStreams(Date.now(), null);
     } else {
       // 普通会话切换：停看门狗并递增 turnGeneration（保留 turnInFlight/未 settled 以兼容 Context 12/13 跨会话归属与结算）
       stopStallWatchdog();
       state.turnGeneration += 1;
+      prunePendingPreTurnStreams(Date.now(), nextId);
     }
 
     if (nextId !== null && !mergedDraftInFlight && needsSessionDomSampling(nextId)) {
@@ -4863,6 +4891,112 @@
     return true;
   }
 
+  function prunePendingPreTurnStreams(nowMs, keepSessionId) {
+    if (!Array.isArray(state.pendingPreTurnStreams) || !state.pendingPreTurnStreams.length) {
+      return;
+    }
+    var now = isFiniteNum(nowMs) ? nowMs : Date.now();
+    var kept = [];
+    for (var i = 0; i < state.pendingPreTurnStreams.length; i++) {
+      var item = state.pendingPreTurnStreams[i];
+      if (!item || item.gen !== null) continue;
+      if (now - item.startedAt > PRE_TURN_STREAM_BIND_WINDOW_MS) continue;
+      if (
+        keepSessionId !== undefined &&
+        item.originSid !== null &&
+        item.originSid !== keepSessionId
+      ) {
+        continue;
+      }
+      kept.push(item);
+    }
+    if (kept.length > PRE_TURN_STREAM_MAX_PENDING) {
+      kept = kept.slice(kept.length - PRE_TURN_STREAM_MAX_PENDING);
+    }
+    state.pendingPreTurnStreams = kept;
+  }
+
+  function registerStreamTurnContext(originSid, originEpoch) {
+    var now = Date.now();
+    var preTurn = !state.turnInFlight || isTurnGenerationSettled(state.turnGeneration);
+    var ctx = {
+      originSid: originSid,
+      originEpoch: originEpoch,
+      startedAt: now,
+      preTurn: preTurn,
+      gen: preTurn ? null : state.turnGeneration,
+      lastProgressDelta: null,
+    };
+    if (preTurn) {
+      prunePendingPreTurnStreams(now);
+      state.pendingPreTurnStreams.push(ctx);
+    }
+    return ctx;
+  }
+
+  function recordPreTurnStreamProgress(streamCtx, delta) {
+    if (!streamCtx || !streamCtx.preTurn || streamCtx.gen !== null || !delta) {
+      return;
+    }
+    var prev = streamCtx.lastProgressDelta;
+    streamCtx.lastProgressDelta = {
+      hasChunk: true,
+      hasThought: !!(delta.hasThought || (prev && prev.hasThought)),
+      hasText: !!(delta.hasText || (prev && prev.hasText)),
+      replyText: delta.replyText || (prev && prev.replyText) || "",
+    };
+  }
+
+  function bindPendingPreTurnStreams(gen, sessionId) {
+    var bound = [];
+    if (!Array.isArray(state.pendingPreTurnStreams) || !state.pendingPreTurnStreams.length) {
+      return bound;
+    }
+    var now = Date.now();
+    var remaining = [];
+    for (var i = 0; i < state.pendingPreTurnStreams.length; i++) {
+      var ctx = state.pendingPreTurnStreams[i];
+      if (!ctx || ctx.gen !== null) continue;
+      if (now - ctx.startedAt > PRE_TURN_STREAM_BIND_WINDOW_MS) continue;
+      var sameSession =
+        ctx.originSid === sessionId ||
+        ctx.originSid === null ||
+        sessionId === null ||
+        (ctx.originEpoch != null && state.draftPromotedMap[ctx.originEpoch] === sessionId);
+      if (sameSession) {
+        ctx.gen = gen;
+        bound.push(ctx);
+      } else {
+        remaining.push(ctx);
+      }
+    }
+    state.pendingPreTurnStreams = remaining;
+    return bound;
+  }
+
+  function resolveStreamOriginGen(streamCtx) {
+    if (!streamCtx) return null;
+    if (streamCtx.gen !== null) return streamCtx.gen;
+    if (
+      streamCtx.preTurn &&
+      state.turnInFlight &&
+      !isTurnGenerationSettled(state.turnGeneration) &&
+      Date.now() - streamCtx.startedAt <= PRE_TURN_STREAM_BIND_WINDOW_MS
+    ) {
+      var activeSid = state.turnSessionId || state.currentSessionId;
+      var sameSession =
+        streamCtx.originSid === activeSid ||
+        streamCtx.originSid === null ||
+        activeSid === null ||
+        (streamCtx.originEpoch != null &&
+          state.draftPromotedMap[streamCtx.originEpoch] === activeSid);
+      if (sameSession) {
+        streamCtx.gen = state.turnGeneration;
+      }
+    }
+    return streamCtx.gen;
+  }
+
   function beginSessionTurn(now, sessionId, level) {
     // 同会话连发或上一轮未正常结算时，先强制将旧轮置 settled = true 再递增 turnGeneration
     if (state.activeTurnTiming && !state.activeTurnTiming.settled) {
@@ -4887,7 +5021,14 @@
       settled: false,
       stages: null,
     };
+    var boundStreams = bindPendingPreTurnStreams(state.turnGeneration, sessionId);
     startStallWatchdogForTurn(state.turnGeneration);
+    for (var bi = 0; bi < boundStreams.length; bi++) {
+      if (boundStreams[bi] && boundStreams[bi].lastProgressDelta) {
+        recordStreamTurnTiming(boundStreams[bi].lastProgressDelta, state.turnGeneration);
+        boundStreams[bi].lastProgressDelta = null;
+      }
+    }
     syncConsentFallbackCadence();
   }
 
@@ -5227,8 +5368,8 @@
         }
         var delta = extractStreamContextDelta(url, text);
         if (!delta) return;
-        // 仅当前代际流帧允许推进 4 阶段计时；跨会话切换的未终结旧流仅归属其原始会话（兼容 Context 07/12）
-        if (originGen == null || originGen === state.turnGeneration) {
+        // 仅当前代际（或未显式传代际）流帧允许推进 4 阶段计时；显式 null 表示未绑定/过期 pre-turn 流，不得污染活跃轮次
+        if (originGen === undefined || originGen === state.turnGeneration) {
           recordStreamTurnTiming(delta, originGen);
         }
         var isSameDraftEpoch =
@@ -5264,8 +5405,11 @@
     syncSessionFromLocation();
     var originSid = state.currentSessionId;
     var originEpoch = state.draftEpoch;
-    var originGen = state.turnGeneration;
     var isStreamTap = url.indexOf(STREAM_GENERATE_MARKER) !== -1;
+    var streamCtx = isStreamTap
+      ? registerStreamTurnContext(originSid, originEpoch)
+      : null;
+    var staticOriginGen = state.turnGeneration;
     try {
       promise
         .then(function (resp) {
@@ -5280,6 +5424,8 @@
             var reader = cloned.body.getReader();
             var decoder = new TextDecoder("utf-8");
             var chunks = [];
+            var bufferedBytes = 0;
+            var bufferCapped = false;
             var lastParseAt = 0;
             var pump = function () {
               return reader
@@ -5287,44 +5433,69 @@
                 .then(function (res) {
                   if (res && res.done) {
                     var tail = decoder.decode();
-                    if (tail) chunks.push(tail);
-                    observePassiveResponse(
-                      url,
-                      chunks.join(""),
-                      originSid,
-                      originEpoch,
-                      originGen
-                    );
+                    if (!bufferCapped && tail && bufferedBytes + tail.length <= PASSIVE_STREAM_MAX_BYTES) {
+                      chunks.push(tail);
+                    }
+                    var joined = chunks.join("");
+                    chunks.length = 0;
+                    if (joined) {
+                      observePassiveResponse(
+                        url,
+                        joined,
+                        originSid,
+                        originEpoch,
+                        resolveStreamOriginGen(streamCtx)
+                      );
+                    }
                     return;
                   }
                   if (res && res.value && res.value.byteLength > 0) {
+                    var byteLen = res.value.byteLength;
                     var piece = decoder.decode(res.value, { stream: true });
-                    if (piece) chunks.push(piece);
+                    if (!bufferCapped) {
+                      if (bufferedBytes + byteLen <= PASSIVE_STREAM_MAX_BYTES) {
+                        if (piece) chunks.push(piece);
+                        bufferedBytes += byteLen;
+                      } else {
+                        bufferCapped = true;
+                      }
+                    }
+                    var activeGen = resolveStreamOriginGen(streamCtx);
                     var nowMs = Date.now();
                     if (piece && nowMs - lastParseAt >= 400) {
                       lastParseAt = nowMs;
                       var parsed = extractStreamContextDelta(url, piece);
-                      recordStreamTurnTiming(
-                        parsed
-                          ? {
-                              hasChunk: true,
-                              hasThought: parsed.hasThought,
-                              hasText: parsed.hasText,
-                              replyText: parsed.replyText,
-                            }
-                          : { hasChunk: true, hasThought: false, hasText: false },
-                        originGen
-                      );
+                      var progressDelta = parsed
+                        ? {
+                            hasChunk: true,
+                            hasThought: parsed.hasThought,
+                            hasText: parsed.hasText,
+                            replyText: parsed.replyText,
+                          }
+                        : { hasChunk: true, hasThought: false, hasText: false };
+                      if (activeGen === null) {
+                        recordPreTurnStreamProgress(streamCtx, progressDelta);
+                      } else {
+                        recordStreamTurnTiming(progressDelta, activeGen);
+                      }
                     } else {
-                      notifyWatchdogStreamProgress(
-                        { hasChunk: true, hasThought: false, hasText: false },
-                        originGen
-                      );
+                      var heartbeatDelta = {
+                        hasChunk: true,
+                        hasThought: false,
+                        hasText: false,
+                      };
+                      if (activeGen === null) {
+                        recordPreTurnStreamProgress(streamCtx, heartbeatDelta);
+                      } else {
+                        notifyWatchdogStreamProgress(heartbeatDelta, activeGen);
+                      }
                     }
                   }
                   return pump();
                 })
-                .catch(function () {});
+                .catch(function () {
+                  chunks.length = 0;
+                });
             };
             pump();
             return;
@@ -5332,7 +5503,13 @@
           cloned
             .text()
             .then(function (txt) {
-              observePassiveResponse(url, txt, originSid, originEpoch, originGen);
+              observePassiveResponse(
+                url,
+                txt,
+                originSid,
+                originEpoch,
+                isStreamTap ? resolveStreamOriginGen(streamCtx) : staticOriginGen
+              );
             })
             .catch(function () {});
         })
@@ -5643,8 +5820,11 @@
               var tapUrl = this._gubUrl;
               var xhrOriginSid = state.currentSessionId;
               var xhrOriginEpoch = state.draftEpoch;
-              var xhrOriginGen = state.turnGeneration;
               var isXhrStreamTap = tapUrl.indexOf(STREAM_GENERATE_MARKER) !== -1;
+              var xhrStreamCtx = isXhrStreamTap
+                ? registerStreamTurnContext(xhrOriginSid, xhrOriginEpoch)
+                : null;
+              var xhrStaticGen = state.turnGeneration;
               var xhrLastProgressLen = 0;
               var xhrLastParseAt = 0;
               if (isXhrStreamTap) {
@@ -5655,26 +5835,35 @@
                     if (curText.length <= xhrLastProgressLen) return;
                     var piece = curText.slice(xhrLastProgressLen);
                     xhrLastProgressLen = curText.length;
+                    var activeXhrGen = resolveStreamOriginGen(xhrStreamCtx);
                     var nowMs = Date.now();
                     if (nowMs - xhrLastParseAt >= 400) {
                       xhrLastParseAt = nowMs;
                       var parsed = extractStreamContextDelta(tapUrl, piece);
-                      recordStreamTurnTiming(
-                        parsed
-                          ? {
-                              hasChunk: true,
-                              hasThought: parsed.hasThought,
-                              hasText: parsed.hasText,
-                              replyText: parsed.replyText,
-                            }
-                          : { hasChunk: true, hasThought: false, hasText: false },
-                        xhrOriginGen
-                      );
+                      var xhrProgressDelta = parsed
+                        ? {
+                            hasChunk: true,
+                            hasThought: parsed.hasThought,
+                            hasText: parsed.hasText,
+                            replyText: parsed.replyText,
+                          }
+                        : { hasChunk: true, hasThought: false, hasText: false };
+                      if (activeXhrGen === null) {
+                        recordPreTurnStreamProgress(xhrStreamCtx, xhrProgressDelta);
+                      } else {
+                        recordStreamTurnTiming(xhrProgressDelta, activeXhrGen);
+                      }
                     } else {
-                      notifyWatchdogStreamProgress(
-                        { hasChunk: true, hasThought: false, hasText: false },
-                        xhrOriginGen
-                      );
+                      var xhrHeartbeatDelta = {
+                        hasChunk: true,
+                        hasThought: false,
+                        hasText: false,
+                      };
+                      if (activeXhrGen === null) {
+                        recordPreTurnStreamProgress(xhrStreamCtx, xhrHeartbeatDelta);
+                      } else {
+                        notifyWatchdogStreamProgress(xhrHeartbeatDelta, activeXhrGen);
+                      }
                     }
                   } catch (eProg) {
                     /* fail-open */
@@ -5691,7 +5880,9 @@
                         xhrSelf.responseText,
                         xhrOriginSid,
                         xhrOriginEpoch,
-                        xhrOriginGen
+                        isXhrStreamTap
+                          ? resolveStreamOriginGen(xhrStreamCtx)
+                          : xhrStaticGen
                       );
                     }
                   } catch (eTap) {
@@ -8300,7 +8491,7 @@
         /* ignore */
       }
       state.wrap = buildPanel();
-      state.wrap.setAttribute("data-gub-version", "1.8.4");
+      state.wrap.setAttribute("data-gub-version", SCRIPT_VERSION);
       document.body.appendChild(state.wrap);
       state.sizesDirty = true;
       applyCurrent(false);
@@ -8420,7 +8611,7 @@
           var hasCircuit = false;
           state.consentRecentClicks.forEach(function (rec) {
             if (!rec) return;
-            if (rec.count >= 3) hasCircuit = true;
+            if (rec.streak >= 3) hasCircuit = true;
             else if (now - rec.lastAt < 1500) hasCooling = true;
           });
           if (hasCircuit) state.consentAudit.circuitBreakerCount += 1;
@@ -8619,9 +8810,54 @@
     }
   }
 
+  var COMPOSER_CONTAINER_SELECTOR =
+    "input-area-v2, .input-area-container, .input-area, rich-textarea";
+  var COMPOSER_EXCLUDED_ANCESTOR_SELECTOR =
+    '[role="dialog"], .cdk-overlay-container, user-query, [data-test-id="user-query"]';
+
+  function isExcludedMentionArea(node) {
+    if (!node || node.nodeType !== 1 || typeof node.closest !== "function") {
+      return false;
+    }
+    return !!node.closest(COMPOSER_EXCLUDED_ANCESTOR_SELECTOR);
+  }
+
+  function findComposerContainerFor(node) {
+    if (!node || node.nodeType !== 1 || typeof node.closest !== "function") {
+      return null;
+    }
+    if (isExcludedMentionArea(node)) return null;
+    var host = node.closest("input-area-v2, .input-area-container, .input-area");
+    if (host && !isExcludedMentionArea(host)) return host;
+    var field = node.closest(".text-input-field");
+    if (
+      field &&
+      !isExcludedMentionArea(field) &&
+      typeof field.querySelector === "function" &&
+      field.querySelector("rich-textarea")
+    ) {
+      return field;
+    }
+    var rich = node.closest("rich-textarea");
+    if (rich && !isExcludedMentionArea(rich)) {
+      if (rich.parentElement && !isExcludedMentionArea(rich.parentElement)) {
+        return rich.parentElement;
+      }
+      return rich;
+    }
+    return null;
+  }
+
   function isComposerEditorNode(node) {
     if (!node || node.nodeType !== 1) return false;
     if (state.wrap && state.wrap.contains(node)) return false;
+    if (isExcludedMentionArea(node)) return false;
+    if (
+      typeof node.closest !== "function" ||
+      !node.closest(COMPOSER_CONTAINER_SELECTOR)
+    ) {
+      return false;
+    }
     var tag = node.tagName ? node.tagName.toUpperCase() : "";
     if (tag === "TEXTAREA") return true;
     var ceAttr = node.getAttribute ? node.getAttribute("contenteditable") : null;
@@ -8633,7 +8869,7 @@
     if (isEditable) {
       if (node.classList && node.classList.contains("ql-editor")) return true;
       if (node.getAttribute && node.getAttribute("role") === "textbox") return true;
-      if (typeof node.closest === "function" && node.closest("rich-textarea")) return true;
+      if (node.closest("rich-textarea")) return true;
     }
     return false;
   }
@@ -8643,10 +8879,17 @@
     var selectors = [
       'rich-textarea .ql-editor[contenteditable="true"]',
       "rich-textarea .ql-editor",
-      '.ql-editor[contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]',
+      'input-area-v2 .ql-editor[contenteditable="true"]',
+      '.input-area-container .ql-editor[contenteditable="true"]',
+      '.input-area .ql-editor[contenteditable="true"]',
       'rich-textarea [role="textbox"]',
-      "textarea",
+      'input-area-v2 [role="textbox"][contenteditable="true"]',
+      '.input-area-container [role="textbox"][contenteditable="true"]',
+      '.input-area [role="textbox"][contenteditable="true"]',
+      "input-area-v2 textarea",
+      ".input-area-container textarea",
+      ".input-area textarea",
+      "rich-textarea textarea",
     ];
     for (var s = 0; s < selectors.length; s++) {
       var nodes = root.querySelectorAll(selectors[s]);
@@ -8673,9 +8916,7 @@
       }
     }
     if (clickedSendBtn && typeof clickedSendBtn.closest === "function") {
-      var inputHost = clickedSendBtn.closest(
-        "input-area-v2, .input-area-container, .input-area, .text-input-field, form, chat-window"
-      );
+      var inputHost = findComposerContainerFor(clickedSendBtn);
       var scopedEd = findComposerEditorInRoot(inputHost);
       if (scopedEd) return scopedEd;
     }
@@ -8719,6 +8960,8 @@
   function isSendButtonNode(btn) {
     if (!btn || btn.nodeType !== 1) return false;
     if (state.wrap && state.wrap.contains(btn)) return false;
+    if (isExcludedMentionArea(btn)) return false;
+    if (!findComposerContainerFor(btn)) return false;
     if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
     var label = (
       (btn.getAttribute("aria-label") || "") +
@@ -8740,7 +8983,6 @@
     if (
       label.indexOf("send-button") !== -1 ||
       label.indexOf("send message") !== -1 ||
-      label.indexOf("submit") !== -1 ||
       label.indexOf("发送") !== -1 ||
       label.indexOf("傳送") !== -1 ||
       /^send(\s|$)/.test((btn.getAttribute("aria-label") || "").trim().toLowerCase())
@@ -8792,6 +9034,8 @@
   }
 
   function findVisibleSendButton(editor) {
+    var host = findComposerContainerFor(editor);
+    if (!host || typeof host.querySelectorAll !== "function") return null;
     var selectors = [
       "button.send-button",
       'button[data-test-id="send-button"]',
@@ -8800,21 +9044,11 @@
       'button[aria-label*="Send"]',
       'button[aria-label*="send"]',
     ];
-    var roots = [];
-    if (editor && typeof editor.closest === "function") {
-      var host = editor.closest(
-        "input-area-v2, .input-area-container, .input-area, form, chat-window"
-      );
-      if (host) roots.push(host);
-    }
-    roots.push(document);
-    for (var r = 0; r < roots.length; r++) {
-      for (var s = 0; s < selectors.length; s++) {
-        var list = roots[r].querySelectorAll(selectors[s]);
-        for (var i = 0; i < list.length; i++) {
-          if (isSendButtonNode(list[i]) && isElementVisibleForMention(list[i])) {
-            return list[i];
-          }
+    for (var s = 0; s < selectors.length; s++) {
+      var list = host.querySelectorAll(selectors[s]);
+      for (var i = 0; i < list.length; i++) {
+        if (isSendButtonNode(list[i]) && isElementVisibleForMention(list[i])) {
+          return list[i];
         }
       }
     }
@@ -8943,15 +9177,15 @@
     return false;
   }
 
-  function collectMentionChipMatches(root, mention, allowAnyExplicitChip) {
+  function inspectMentionChips(root, mention) {
+    var out = { targetCount: 0, otherExplicitCount: 0 };
     if (!root || root.nodeType !== 1 || typeof root.querySelectorAll !== "function") {
-      return 0;
+      return out;
     }
     var normMention = normalizeMentionName(mention);
     var bareLower = normalizeMentionCompareText(normMention).replace(/^@+/, "").trim();
-    if (!bareLower) return 0;
+    if (!bareLower) return out;
 
-    var count = 0;
     try {
       var nodes = root.querySelectorAll("*");
       for (var i = 0; i < nodes.length; i++) {
@@ -8967,7 +9201,7 @@
 
         if (chipLike) {
           if (chipLabelMatchesBareMention(cleanText, bareLower)) {
-            count += 1;
+            out.targetCount += 1;
             continue;
           }
           var attrs = [
@@ -8988,11 +9222,11 @@
             }
           }
           if (attrMatched) {
-            count += 1;
+            out.targetCount += 1;
             continue;
           }
-          if (allowAnyExplicitChip && explicit && cleanText) {
-            count += 1;
+          if (explicit && cleanText) {
+            out.otherExplicitCount += 1;
             continue;
           }
         } else if (
@@ -9002,25 +9236,38 @@
           el.parentElement !== root
         ) {
           // 兜底：无显式 class/contenteditable 的内联胶囊包装元素（仅精确匹配连接器名，不误伤普通段落）
-          count += 1;
+          out.targetCount += 1;
         }
       }
     } catch (e) {
       /* ignore */
     }
-    return count;
+    return out;
+  }
+
+  function inspectComposerMentionState(editor, mention) {
+    if (!editor) {
+      return { hasTargetMention: false, hasOtherExplicitChip: false, targetChipCount: 0 };
+    }
+    var chips = inspectMentionChips(editor, mention);
+    var rawText = getComposerText(editor);
+    var hasTextTarget = hasMentionInText(rawText, mention);
+    if (!hasTextTarget) {
+      var rawContent = typeof editor.textContent === "string" ? editor.textContent : "";
+      if (rawContent && rawContent !== rawText && hasMentionInText(rawContent, mention)) {
+        hasTextTarget = true;
+      }
+    }
+    var hasTargetMention = hasTextTarget || chips.targetCount > 0;
+    return {
+      hasTargetMention: hasTargetMention,
+      hasOtherExplicitChip: !hasTargetMention && chips.otherExplicitCount > 0,
+      targetChipCount: chips.targetCount,
+    };
   }
 
   function hasMentionInComposer(editor, mention) {
-    if (!editor) return false;
-    var rawText = getComposerText(editor);
-    if (hasMentionInText(rawText, mention)) return true;
-    var rawContent = typeof editor.textContent === "string" ? editor.textContent : "";
-    if (rawContent && rawContent !== rawText && hasMentionInText(rawContent, mention)) {
-      return true;
-    }
-    if (collectMentionChipMatches(editor, mention, true) > 0) return true;
-    return false;
+    return inspectComposerMentionState(editor, mention).hasTargetMention;
   }
 
   function sessionAlreadyHasMentionInDom(mention) {
@@ -9033,7 +9280,7 @@
         if (!q) continue;
         var txt = q.textContent ? q.textContent : "";
         if (hasMentionInText(txt, mention)) return true;
-        if (collectMentionChipMatches(q, mention, false) > 0) return true;
+        if (inspectMentionChips(q, mention).targetCount > 0) return true;
       }
     } catch (e) {
       /* ignore */
@@ -9041,8 +9288,26 @@
     return false;
   }
 
+  function markSessionMentionInjectedById(sid) {
+    if (!sid) return;
+    if (state.mentionInjectedSessions[sid]) {
+      delete state.mentionInjectedSessions[sid];
+    }
+    state.mentionInjectedSessions[sid] = true;
+    var keys = Object.keys(state.mentionInjectedSessions);
+    if (keys.length > MENTION_INJECTED_SESSIONS_LIMIT) {
+      var excess = keys.length - MENTION_INJECTED_SESSIONS_LIMIT;
+      for (var i = 0; i < excess; i++) {
+        delete state.mentionInjectedSessions[keys[i]];
+      }
+    }
+  }
+
   function shouldInjectMentionForCurrentSession() {
     if (!state.autoInjectMention) return false;
+    var curPath = typeof location !== "undefined" ? location.pathname : "";
+    if (!isMentionAllowedChatRoute(curPath)) return false;
+
     var scope = normalizeMentionScope(state.mentionScope);
     if (scope === MENTION_SCOPE_EVERY) return true;
 
@@ -9064,7 +9329,7 @@
     }
     if (state.mentionInjectedSessions[sid]) return false;
     if (sessionAlreadyHasMentionInDom(mention)) {
-      state.mentionInjectedSessions[sid] = true;
+      markSessionMentionInjectedById(sid);
       return false;
     }
     return true;
@@ -9074,7 +9339,7 @@
     syncSessionFromLocation();
     var sid = state.currentSessionId;
     if (sid) {
-      state.mentionInjectedSessions[sid] = true;
+      markSessionMentionInjectedById(sid);
     } else {
       state.draftMentionInjectedEpoch = state.draftEpoch;
       state.lastDraftMentionInjectedAt = Date.now();
@@ -9101,7 +9366,10 @@
   }
 
   function insertPrefixIntoComposer(editor, mention) {
-    if (hasMentionInComposer(editor, mention)) return false;
+    var preMentionState = inspectComposerMentionState(editor, mention);
+    if (preMentionState.hasTargetMention || preMentionState.hasOtherExplicitChip) {
+      return false;
+    }
     var current = getComposerText(editor);
     var res = injectMentionIntoPrompt(current, mention);
     if (!res.changed) return false;
@@ -9148,7 +9416,7 @@
       }
 
       var beforeRawContent = typeof editor.textContent === "string" ? editor.textContent : "";
-      var beforeChipCount = collectMentionChipMatches(editor, mention, true);
+      var beforeChipCount = preMentionState.targetChipCount;
 
       var execOk = false;
       try {
@@ -9159,11 +9427,12 @@
         execOk = false;
       }
 
-      var afterHasMention = hasMentionInComposer(editor, mention);
+      var afterState = inspectComposerMentionState(editor, mention);
+      var afterHasMention = afterState.hasTargetMention;
       var afterChanged =
         getComposerText(editor) !== current ||
         (typeof editor.textContent === "string" ? editor.textContent : "") !== beforeRawContent ||
-        collectMentionChipMatches(editor, mention, true) > beforeChipCount;
+        afterState.targetChipCount > beforeChipCount;
 
       if (!afterHasMention && !(execOk && afterChanged)) {
         var targetBlock = firstBlock || editor.querySelector("p") || editor;
@@ -9201,8 +9470,13 @@
     var rawText = getComposerText(editor);
     var mention = normalizeMentionName(state.mentionName);
     if (!rawText || !rawText.trim()) return;
-    if (hasMentionInComposer(editor, mention)) {
+    var mentionState = inspectComposerMentionState(editor, mention);
+    if (mentionState.hasTargetMention) {
       markCurrentSessionMentionInjected();
+      return;
+    }
+    if (mentionState.hasOtherExplicitChip) {
+      // 当前消息已显式带有其他扩展 chip：仅跳过本条消息，不标记本会话已注入目标连接器
       return;
     }
 
@@ -9344,6 +9618,8 @@
     DEFAULT_NEXUS_MENTION: DEFAULT_NEXUS_MENTION,
     normalizeMentionName: normalizeMentionName,
     normalizeMentionScope: normalizeMentionScope,
+    isMentionBoundaryChar: isMentionBoundaryChar,
+    isMentionAllowedChatRoute: isMentionAllowedChatRoute,
     hasMentionPrefix: hasMentionPrefix,
     hasMentionInText: hasMentionInText,
     injectMentionIntoPrompt: injectMentionIntoPrompt,
@@ -9488,6 +9764,7 @@
     turnLevel: null,
     turnGeneration: 0,
     settledGenerations: {},
+    pendingPreTurnStreams: [],
     activeTurnTiming: null,
     lastTurnTiming: null,
     turnHighMatched: false,
@@ -9558,6 +9835,24 @@
       }
     });
 
+    var mo = null;
+    var boot = null;
+    function ensureKeepAliveObserver() {
+      if (mo || typeof MutationObserver === "undefined" || !document.body) {
+        return;
+      }
+      try {
+        mo = new MutationObserver(function () {
+          if (state.wrap && !document.body.contains(state.wrap)) {
+            mount();
+          }
+        });
+        mo.observe(document.body, { childList: true });
+      } catch (eMoInit) {
+        mo = null;
+      }
+    }
+
     window.addEventListener("pageshow", function (ev) {
       state.isComposing = false;
       state.mentionReplayingUntil = 0;
@@ -9565,6 +9860,8 @@
         syncSessionFromLocation();
         installMentionAutoInjector();
         if (ev && ev.persisted) {
+          mount();
+          ensureKeepAliveObserver();
           if (!state.refreshTimer) {
             state.refreshTimer = setInterval(function () {
               if (document.visibilityState === "visible") render(false);
@@ -9613,8 +9910,6 @@
     });
 
     window.addEventListener("resize", clampIntoViewport);
-    var mo = null;
-    var boot = null;
     function cleanupLifecycle() {
       stopStallWatchdog();
       if (state.refreshTimer) {
@@ -9700,14 +9995,7 @@
       startUiSyncWatch();
     }
 
-    if (typeof MutationObserver !== "undefined" && document.body) {
-      mo = new MutationObserver(function () {
-        if (state.wrap && !document.body.contains(state.wrap)) {
-          mount();
-        }
-      });
-      mo.observe(document.body, { childList: true });
-    }
+    ensureKeepAliveObserver();
 
     var tries = 0;
     boot = setInterval(function () {
