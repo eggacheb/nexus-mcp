@@ -1,5 +1,6 @@
 //! Shell 环境变量、登录 PATH 探测、PowerShell 包装与退出信号格式化。
 
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
@@ -255,16 +256,17 @@ fn probe_login_shell_path() -> Option<String> {
                 .map(String::from)
         })?;
 
-    let mut child = Command::new(&candidate)
+    let mut probe_cmd = Command::new(&candidate);
+    probe_cmd
         .args([
             "-lc",
             "printf '__NEXUS_PATH_START__%s__NEXUS_PATH_END__' \"$PATH\"",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    strip_nexus_env_vars_from_keys(&mut probe_cmd, std::env::vars_os().map(|(k, _)| k));
+    let mut child = probe_cmd.spawn().ok()?;
 
     let reader = child.stdout.take().map(|mut stdout| {
         thread::spawn(move || {
@@ -351,6 +353,53 @@ fn validate_shell_program<'a>(kind: &str, program: &'a str) -> Result<&'a str, S
     Ok(trimmed)
 }
 
+/// 允许透传给 shell 子进程的 `NEXUS_*` 环境变量显式安全白名单。
+const SAFE_NEXUS_ENV_ALLOWLIST: &[&str] = &[IN_EXECUTOR_ENV];
+
+/// 无论父进程是否设置，均显式登记移除的敏感 `NEXUS_*` 内部环境变量键名。
+const ALWAYS_STRIPPED_NEXUS_ENV_KEYS: &[&str] = &[
+    output_store::OUTPUT_DIR_ENV,
+    "NEXUS_MCP_TOKEN",
+    "NEXUS_REMOTE_ADMIN_TOKEN",
+    "NEXUS_ADMIN_PASSWORD",
+    "NEXUS_ADMIN_PASSWORD_HASH",
+    "NEXUS_NODE_TOKEN",
+    "NEXUS_PANEL_TOKEN",
+];
+
+/// 判断环境变量键名是否以 `NEXUS_` 开头（ASCII 不区分大小写，兼容 Windows 环境变量大小写不敏感）。
+fn is_nexus_prefixed_env_key(key: &OsStr) -> bool {
+    let lossy = key.to_string_lossy();
+    lossy.len() >= 6 && lossy.as_bytes()[..6].eq_ignore_ascii_case(b"NEXUS_")
+}
+
+/// 判断环境变量键名是否在显式安全白名单内（Windows 不区分大小写，Unix 精确区分大小写）。
+fn is_safe_nexus_env_key(key: &OsStr) -> bool {
+    let lossy = key.to_string_lossy();
+    SAFE_NEXUS_ENV_ALLOWLIST.iter().any(|allowed| {
+        if cfg!(windows) {
+            lossy.eq_ignore_ascii_case(allowed)
+        } else {
+            lossy == *allowed
+        }
+    })
+}
+
+/// 剥离所有未在安全白名单内的 `NEXUS_*` 环境变量（先显式移除已知敏感键以保留规范大小写，再遍历继承键全量清理）。
+fn strip_nexus_env_vars_from_keys<I>(command: &mut Command, inherited_keys: I)
+where
+    I: IntoIterator<Item = OsString>,
+{
+    for &key in ALWAYS_STRIPPED_NEXUS_ENV_KEYS {
+        command.env_remove(key);
+    }
+    for key in inherited_keys {
+        if is_nexus_prefixed_env_key(&key) && !is_safe_nexus_env_key(&key) {
+            command.env_remove(key);
+        }
+    }
+}
+
 /// bash 与 job_start 共用：校验 command/shell kind 并组装 Command（cwd 已由 resolve_work_dir 验根并还原为真实目录）。
 pub(crate) fn build_shell_command(
     kind: &str,
@@ -358,6 +407,25 @@ pub(crate) fn build_shell_command(
     command_line: &str,
     cwd: &Path,
 ) -> Result<Command, String> {
+    build_shell_command_with_env_keys(
+        kind,
+        program,
+        command_line,
+        cwd,
+        std::env::vars_os().map(|(k, _)| k),
+    )
+}
+
+fn build_shell_command_with_env_keys<I>(
+    kind: &str,
+    program: &str,
+    command_line: &str,
+    cwd: &Path,
+    inherited_keys: I,
+) -> Result<Command, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     if command_line.trim().is_empty() {
         return Err("command 不能为空".into());
     }
@@ -394,6 +462,7 @@ pub(crate) fn build_shell_command(
         }
         other => return Err(format!("不支持的 shell kind: {other}")),
     }
+    strip_nexus_env_vars_from_keys(&mut command, inherited_keys);
     command
         .env("NO_COLOR", "1")
         .env("PAGER", "cat")
@@ -402,8 +471,7 @@ pub(crate) fn build_shell_command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("TERM", "dumb")
         .env("COLORTERM", "")
-        .env(IN_EXECUTOR_ENV, "1")
-        .env_remove(output_store::OUTPUT_DIR_ENV);
+        .env(IN_EXECUTOR_ENV, "1");
     command.current_dir(cwd);
     Ok(command)
 }
@@ -452,9 +520,12 @@ pub(crate) fn format_exit_termination(status: &std::process::ExitStatus) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{build_shell_command, IN_EXECUTOR_ENV};
+    use super::{
+        ALWAYS_STRIPPED_NEXUS_ENV_KEYS, IN_EXECUTOR_ENV, build_shell_command,
+        build_shell_command_with_env_keys,
+    };
     use crate::output_store;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
 
     #[test]
     fn build_shell_command_marks_in_executor_and_strips_output_dir() {
@@ -471,5 +542,57 @@ mod tests {
                 .any(|(k, v)| *k == OsStr::new(output_store::OUTPUT_DIR_ENV) && v.is_none()),
             "应继续剔除内部输出目录变量"
         );
+    }
+
+    #[test]
+    fn build_shell_command_strips_all_sensitive_nexus_env_vars_case_insensitively() {
+        let cwd = std::env::temp_dir();
+        let inherited = [
+            "NEXUS_MCP_TOKEN",
+            "nexus_remote_admin_token",
+            "Nexus_Admin_Password",
+            "NEXUS_ADMIN_PASSWORD_HASH",
+            "NEXUS_NODE_TOKEN",
+            "nexus_panel_token",
+            "NEXUS_OUTPUT_DIR",
+            "NEXUS_CUSTOM_SECRET",
+            "nexus_future_internal_flag",
+            IN_EXECUTOR_ENV,
+            "PATH",
+            "HOME",
+            "MY_NEXUS_APP_ENV",
+        ]
+        .into_iter()
+        .map(OsString::from);
+
+        let cmd = build_shell_command_with_env_keys("bash", "bash", "echo hi", &cwd, inherited)
+            .expect("build cmd");
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+
+        for must_strip in ALWAYS_STRIPPED_NEXUS_ENV_KEYS.iter().copied().chain([
+            "NEXUS_CUSTOM_SECRET",
+            "nexus_future_internal_flag",
+        ]) {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case(must_strip) && v.is_none()),
+                "敏感内部环境变量 {must_strip} 必须被剥离"
+            );
+        }
+
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new(IN_EXECUTOR_ENV) && *v == Some(OsStr::new("1"))),
+            "白名单哨兵 {IN_EXECUTOR_ENV} 必须保留并设为 1"
+        );
+
+        for keep in ["HOME", "MY_NEXUS_APP_ENV"] {
+            assert!(
+                !envs
+                    .iter()
+                    .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case(keep) && v.is_none()),
+                "非 NEXUS_ 前缀环境变量 {keep} 不应被误移除"
+            );
+        }
     }
 }

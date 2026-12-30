@@ -9,11 +9,16 @@ use std::path::{Component, Path};
 
 use serde_json::json;
 
-use crate::approvals::{ApprovalCreateParams, ApprovalKind, ApprovalOutcome, normalize_scope_key};
+use crate::approvals::{
+    ApprovalCreateParams, ApprovalKind, ApprovalOutcome, SandboxAccessKind,
+    normalize_scope_key_for_node,
+};
 use crate::config::AppConfig;
 
 use super::formatting::{
-    is_lexically_within, is_windows_style_root, resolve_access_root, strip_win_verbatim_prefix,
+    canonicalize_nearest_ancestor, find_best_local_allowed_grant,
+    has_win_device_or_verbatim_prefix, is_lexically_within, is_windows_style_root,
+    resolve_access_root, strip_win_verbatim_prefix,
 };
 use super::{BuiltinToolsEnv, ResolvedTarget};
 
@@ -126,13 +131,7 @@ fn has_unsafe_path_shape(raw: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let b = trimmed.as_bytes();
-    if b.len() >= 4
-        && matches!(b[0], b'\\' | b'/')
-        && matches!(b[1], b'\\' | b'/')
-        && matches!(b[2], b'.' | b'?')
-        && matches!(b[3], b'\\' | b'/')
-    {
+    if has_win_device_or_verbatim_prefix(trimmed) {
         return true;
     }
     let slash = trimmed.replace('\\', "/");
@@ -181,16 +180,18 @@ fn has_unsafe_path_shape(raw: &str) -> bool {
 }
 
 fn encloses_existing_target(candidate: &str, config: &AppConfig, current_root: &str, fold: bool) -> bool {
-    if is_lexically_within(candidate, current_root, fold) {
+    let canon_current = canonicalize_nearest_ancestor(current_root);
+    if is_lexically_within(candidate, &canon_current, fold) {
         return true;
     }
-    if is_lexically_within(candidate, &config.root, fold) {
+    let canon_cfg_root = canonicalize_nearest_ancestor(&config.root);
+    if is_lexically_within(candidate, &canon_cfg_root, fold) {
         return true;
     }
-    config
-        .targets
-        .values()
-        .any(|t| t.node_id == "local" && is_lexically_within(candidate, &t.path, fold))
+    config.targets.values().any(|t| {
+        t.node_id == "local"
+            && is_lexically_within(candidate, &canonicalize_nearest_ancestor(&t.path), fold)
+    })
 }
 
 fn has_project_marker(dir: &Path) -> bool {
@@ -198,14 +199,16 @@ fn has_project_marker(dir: &Path) -> bool {
 }
 
 fn nearest_existing_local_dir(start: &str) -> Option<String> {
-    let mut cur = normalize_slashes(start);
+    let mut cur = canonicalize_nearest_ancestor(start);
     for _ in 0..32 {
         let p = Path::new(&cur);
         if p.is_dir() {
-            return Some(cur);
+            return Some(canonicalize_nearest_ancestor(&cur));
         }
         let Some(parent) = parent_path_cross_os(&cur) else {
-            return Path::new(&cur).is_dir().then_some(cur);
+            return Path::new(&cur)
+                .is_dir()
+                .then(|| canonicalize_nearest_ancestor(&cur));
         };
         cur = parent;
     }
@@ -213,18 +216,18 @@ fn nearest_existing_local_dir(start: &str) -> Option<String> {
 }
 
 fn first_missing_dir_under(existing_root: &str, deep_dir: &str) -> String {
-    let mut cur = normalize_slashes(deep_dir);
-    let root_norm = normalize_scope_key(existing_root);
+    let mut cur = canonicalize_nearest_ancestor(deep_dir);
+    let root_norm = normalize_scope_key_for_node("local", existing_root);
     for _ in 0..32 {
         let Some(parent) = parent_path_cross_os(&cur) else {
             break;
         };
-        if normalize_scope_key(&parent) == root_norm {
+        if normalize_scope_key_for_node("local", &parent) == root_norm {
             return cur;
         }
         cur = parent;
     }
-    normalize_slashes(deep_dir)
+    canonicalize_nearest_ancestor(deep_dir)
 }
 
 fn infer_local_project_root(
@@ -280,10 +283,19 @@ fn plan_sandbox_access(
     abs_path: &str,
     hint: PathTargetHint,
 ) -> SandboxAccessPlan {
-    let norm_abs = normalize_slashes(abs_path);
-    let fold = is_windows_style_root(&resolved.root)
+    let norm_abs = if resolved.node_id == "local" {
+        canonicalize_nearest_ancestor(abs_path)
+    } else {
+        normalize_slashes(abs_path)
+    };
+    let effective_root = if resolved.node_id == "local" {
+        canonicalize_nearest_ancestor(&resolved.root)
+    } else {
+        normalize_slashes(&resolved.root)
+    };
+    let fold = is_windows_style_root(&effective_root)
         || is_windows_style_root(&norm_abs)
-        || cfg!(target_os = "macos");
+        || (resolved.node_id == "local" && cfg!(target_os = "macos"));
 
     if is_filesystem_root(&norm_abs) {
         return SandboxAccessPlan {
@@ -316,7 +328,7 @@ fn plan_sandbox_access(
         }
 
         if Path::new(&base_dir).is_dir() {
-            let inferred = infer_local_project_root(&base_dir, config, &resolved.root, fold);
+            let inferred = infer_local_project_root(&base_dir, config, &effective_root, fold);
             return SandboxAccessPlan {
                 grant_scope: inferred.clone(),
                 exec_root: inferred,
@@ -376,7 +388,11 @@ fn resolve_exec_root_for_cached_grant(
     abs_path: &str,
     hint: PathTargetHint,
 ) -> String {
-    let norm_grant = normalize_slashes(granted_scope);
+    let norm_grant = if node_id == "local" {
+        canonicalize_nearest_ancestor(granted_scope)
+    } else {
+        normalize_slashes(granted_scope)
+    };
     if exact_only {
         if node_id == "local" && Path::new(&norm_grant).is_dir() {
             return norm_grant;
@@ -402,15 +418,16 @@ fn resolve_exec_root_for_cached_grant(
     norm_grant
 }
 
-fn approval_copy_for_tool(tool_name: &str, write_required: bool) -> (&'static str, &'static str) {
-    match (tool_name, write_required) {
-        ("bash" | "job_start", _) => ("跨目录执行授权", "工作目录超出当前工作区沙箱"),
-        (_, true) => ("跨目录写入授权", "写入目标超出当前工作区沙箱"),
-        (_, false) => ("跨目录读取授权", "目标路径超出当前工作区沙箱"),
+fn approval_copy_for_access(access_kind: SandboxAccessKind) -> (&'static str, &'static str) {
+    match access_kind {
+        SandboxAccessKind::Exec => ("跨目录执行授权", "执行目录超出当前工作区沙箱"),
+        SandboxAccessKind::Write => ("跨目录写入授权", "写入目标超出当前工作区沙箱"),
+        SandboxAccessKind::Read => ("跨目录读取授权", "目标路径超出当前工作区沙箱"),
     }
 }
 
-/// 解析访问根目录；若路径超出当前工作区且未在静态白名单内，则在交互模式下通过客户端弹窗请求授权。
+/// 解析访问根目录；若路径超出当前工作区且未在静态白名单内，则在交互模式下通过审批小窗请求授权。
+/// 保持向后兼容的布尔入参签名（`false` -> `Read`，`true` -> `Write`），供文件与搜索工具调用。
 pub(super) async fn resolve_or_approve_access_root(
     env: &BuiltinToolsEnv<'_>,
     tool_name: &str,
@@ -419,42 +436,95 @@ pub(super) async fn resolve_or_approve_access_root(
     write_required: bool,
     hint: PathTargetHint,
 ) -> Result<String, String> {
-    let fold = is_windows_style_root(&resolved.root)
-        || is_windows_style_root(abs_path)
-        || cfg!(target_os = "macos");
+    let access_kind = if write_required {
+        SandboxAccessKind::Write
+    } else {
+        SandboxAccessKind::Read
+    };
+    resolve_or_approve_access_root_with_kind(
+        env,
+        tool_name,
+        resolved,
+        abs_path,
+        access_kind,
+        hint,
+    )
+    .await
+}
 
-    // 1. 已在当前绑定工作区内，零开销直接放行
-    if is_lexically_within(&resolved.root, abs_path, fold) {
+/// 命令执行工具（`bash` / `job_start`）专用跨目录授权入口，申请独立的 `SandboxAccessKind::Exec` 权限。
+pub(super) async fn resolve_or_approve_exec_root(
+    env: &BuiltinToolsEnv<'_>,
+    tool_name: &str,
+    resolved: &ResolvedTarget,
+    abs_path: &str,
+) -> Result<String, String> {
+    resolve_or_approve_access_root_with_kind(
+        env,
+        tool_name,
+        resolved,
+        abs_path,
+        SandboxAccessKind::Exec,
+        PathTargetHint::Directory,
+    )
+    .await
+}
+
+async fn resolve_or_approve_access_root_with_kind(
+    env: &BuiltinToolsEnv<'_>,
+    tool_name: &str,
+    resolved: &ResolvedTarget,
+    abs_path: &str,
+    access_kind: SandboxAccessKind,
+    hint: PathTargetHint,
+) -> Result<String, String> {
+    // 0. 非法路径形态（含设备前缀、越根 `..`、Windows 保留设备名）在触碰文件系统 canonicalize 前即交回沙箱根硬拒绝
+    if has_unsafe_path_shape(abs_path) {
         return Ok(resolved.root.clone());
     }
 
-    // 2. 先走既有静态外部授权白名单（allowed_paths）校验
-    if resolved.node_id == "local" {
-        let mut best_grant = None;
-        for grant in &env.config.allowed_paths {
-            if is_lexically_within(&grant.path, abs_path, fold)
-                && best_grant.is_none_or(|b: &nexus_executor::PathGrant| grant.path.len() > b.path.len())
-            {
-                best_grant = Some(grant);
-            }
-        }
-        if best_grant.is_some() {
-            return resolve_access_root(
-                &resolved.root,
-                abs_path,
-                &resolved.node_id,
-                &env.config.allowed_paths,
-                write_required,
-            );
-        }
+    let (effective_workspace_root, effective_abs) = if resolved.node_id == "local" {
+        (
+            canonicalize_nearest_ancestor(&resolved.root),
+            canonicalize_nearest_ancestor(abs_path),
+        )
+    } else {
+        (normalize_slashes(&resolved.root), normalize_slashes(abs_path))
+    };
+
+    let fold = is_windows_style_root(&effective_workspace_root)
+        || is_windows_style_root(&effective_abs)
+        || (resolved.node_id == "local" && cfg!(target_os = "macos"));
+
+    // 1. 真实路径已在当前绑定工作区内，零开销直接放行
+    if is_lexically_within(&effective_workspace_root, &effective_abs, fold) {
+        return Ok(resolved.root.clone());
     }
 
-    // 3. 安全硬边界：禁用本机执行器、非法路径形态、远端节点离线或受限节点白名单外均不弹窗
+    // 2. 先走既有静态外部授权白名单（allowed_paths）校验（本机按 canonical 真实路径匹配，防符号链接/8.3 短名绕过 readonly）
+    if resolved.node_id == "local"
+        && find_best_local_allowed_grant(&env.config.allowed_paths, &effective_abs, fold).is_some()
+    {
+        return resolve_access_root(
+            &resolved.root,
+            &effective_abs,
+            &resolved.node_id,
+            &env.config.allowed_paths,
+            access_kind.requires_write_or_exec(),
+        );
+    }
+
+    // 3. 安全硬边界：禁用本机执行器、规范化后非法路径、文件系统根目录、远端节点离线或受限节点白名单外均不放行
     if resolved.node_id == "local" && env.config.effective_disable_local_executor() {
         return Ok(resolved.root.clone());
     }
-    if has_unsafe_path_shape(abs_path) {
+    if has_unsafe_path_shape(&effective_abs) {
         return Ok(resolved.root.clone());
+    }
+    if is_filesystem_root(&effective_abs) {
+        return Err(format!(
+            "禁止对文件系统根目录 \"{effective_abs}\" 请求跨目录沙箱授权，请指定具体子目录路径。"
+        ));
     }
     if resolved.node_id != "local" {
         if !env.router.node_hub().is_node_online(&resolved.node_id) {
@@ -468,8 +538,11 @@ pub(super) async fn resolve_or_approve_access_root(
         {
             let mut matched = None;
             for grant in &node_cfg.grants {
-                if is_lexically_within(&grant.path, abs_path, fold)
-                    && matched.is_none_or(|b: &nexus_executor::PathGrant| grant.path.len() > b.path.len())
+                if is_lexically_within(&grant.path, &effective_abs, fold)
+                    && matched.is_none_or(|b: &nexus_executor::PathGrant| {
+                        grant.path.len() > b.path.len()
+                            || (grant.path.len() == b.path.len() && grant.readonly && !b.readonly)
+                    })
                 {
                     matched = Some(grant);
                 }
@@ -477,7 +550,7 @@ pub(super) async fn resolve_or_approve_access_root(
             let Some(m) = matched else {
                 return Ok(resolved.root.clone());
             };
-            if write_required && m.readonly {
+            if access_kind.requires_write_or_exec() && m.readonly {
                 return Ok(resolved.root.clone());
             }
         }
@@ -489,36 +562,44 @@ pub(super) async fn resolve_or_approve_access_root(
         .unwrap_or_else(|| "stdio".to_string());
     let sid_short: String = sid_full.chars().take(8).collect();
 
-    // 4. 命中 30 分钟跨目录授权缓存直接放行
-    if let Some((granted_scope, exact_only)) =
-        env.approvals
-            .find_sandbox_grant(&resolved.node_id, abs_path, write_required)
-    {
+    // 4. 命中 30 分钟跨目录授权缓存直接放行（Read / Write / Exec 权限严格解耦）
+    if let Some((granted_scope, exact_only)) = env.approvals.find_sandbox_grant_for_kind(
+        &resolved.node_id,
+        &effective_abs,
+        access_kind,
+    ) {
         env.logs.info(
             "approval.sandbox_cached_allow",
             &[
                 ("sid", json!(sid_short)),
                 ("tool", json!(tool_name)),
                 ("scope", json!(granted_scope)),
-                ("write", json!(write_required)),
+                ("write", json!(access_kind.requires_write())),
+                ("exec", json!(access_kind.requires_exec())),
             ],
         );
         return Ok(resolve_exec_root_for_cached_grant(
             &resolved.node_id,
             &granted_scope,
             exact_only,
-            abs_path,
+            &effective_abs,
             hint,
         ));
     }
 
-    // 5. 无面板 stdio 模式不弹窗，回落执行器侧标准越界拒绝
+    // 5. 无面板 stdio 模式不呼出审批小窗，回落执行层标准越界拒绝
     let Some(broker) = env.approvals_opt() else {
         return Ok(resolved.root.clone());
     };
 
-    let plan = plan_sandbox_access(env.config, resolved, abs_path, hint);
-    let (matched_rule, reason) = approval_copy_for_tool(tool_name, write_required);
+    let plan = plan_sandbox_access(env.config, resolved, &effective_abs, hint);
+    if is_filesystem_root(&plan.grant_scope) {
+        return Err(format!(
+            "禁止对文件系统根目录 \"{}\" 请求跨目录沙箱授权，请指定具体子目录路径。",
+            plan.grant_scope
+        ));
+    }
+    let (matched_rule, reason) = approval_copy_for_access(access_kind);
 
     let node_label = if resolved.node_id == "local" {
         "本机主控".to_string()
@@ -542,7 +623,7 @@ pub(super) async fn resolve_or_approve_access_root(
         .and_then(|tid| env.config.targets.get(tid))
         .and_then(|t| t.label.clone());
     let timeout_sec = env.config.command_policy.approval_timeout_sec.clamp(15, 600);
-    let norm_abs = normalize_slashes(abs_path);
+    let display_abs = effective_abs;
 
     env.logs.warn(
         "approval.sandbox_pending",
@@ -550,14 +631,15 @@ pub(super) async fn resolve_or_approve_access_root(
             ("sid", json!(sid_short)),
             ("tool", json!(tool_name)),
             ("node", json!(resolved.node_id)),
-            ("path", json!(norm_abs)),
+            ("path", json!(display_abs)),
             ("scope", json!(plan.grant_scope)),
-            ("write", json!(write_required)),
+            ("write", json!(access_kind.requires_write())),
+            ("exec", json!(access_kind.requires_exec())),
         ],
     );
 
     let outcome = broker
-        .wait_for_approval(
+        .wait_for_approval_with_exec(
             ApprovalCreateParams {
                 kind: ApprovalKind::SandboxAccess,
                 tool_name: tool_name.to_string(),
@@ -566,20 +648,21 @@ pub(super) async fn resolve_or_approve_access_root(
                 is_subagent: meta.is_subagent == Some(true),
                 node_id: resolved.node_id.clone(),
                 node_label,
-                scope_key: normalize_scope_key(&plan.grant_scope),
+                scope_key: normalize_scope_key_for_node(&resolved.node_id, &plan.grant_scope),
                 target_id: resolved.target_id.clone(),
                 target_label,
                 cwd: resolved.root.clone(),
                 shell_kind: tool_name.to_string(),
-                raw_command: format!("{tool_name} {norm_abs}"),
+                raw_command: format!("{tool_name} {display_abs}"),
                 matched_rule: matched_rule.to_string(),
                 reason: reason.to_string(),
                 hits: Vec::new(),
-                target_path: Some(norm_abs.clone()),
+                target_path: Some(display_abs.clone()),
                 grant_scope: Some(plan.grant_scope.clone()),
-                write_required,
+                write_required: access_kind.requires_write(),
                 exact_scope_only: plan.exact_scope_only,
             },
+            access_kind.requires_exec(),
             timeout_sec,
         )
         .await;
@@ -603,7 +686,7 @@ pub(super) async fn resolve_or_approve_access_root(
                 &[
                     ("sid", json!(sid_short)),
                     ("tool", json!(tool_name)),
-                    ("path", json!(norm_abs)),
+                    ("path", json!(display_abs)),
                 ],
             );
             let extra = note
@@ -611,7 +694,7 @@ pub(super) async fn resolve_or_approve_access_root(
                 .map(|n| format!("\n用户备注: {n}"))
                 .unwrap_or_default();
             Err(format!(
-                "用户在审批小窗中拒绝跨目录访问：{norm_abs}（请求范围：{}）。{extra}\n请尊重用户决策，不要重复尝试访问该未授权目录。",
+                "用户在审批小窗中拒绝跨目录访问：{display_abs}（请求范围：{}）。{extra}\n请尊重用户决策，不要重复尝试访问该未授权目录。",
                 plan.grant_scope
             ))
         }
@@ -621,11 +704,11 @@ pub(super) async fn resolve_or_approve_access_root(
                 &[
                     ("sid", json!(sid_short)),
                     ("tool", json!(tool_name)),
-                    ("path", json!(norm_abs)),
+                    ("path", json!(display_abs)),
                 ],
             );
             Err(format!(
-                "等待跨目录访问授权超时（{timeout_sec} 秒未操作，目标路径：{norm_abs}），已拒绝访问。请提醒用户在 Nexus MCP 审批小窗确认后再试。"
+                "等待跨目录访问授权超时（{timeout_sec} 秒未操作，目标路径：{display_abs}），已拒绝访问。请提醒用户在 Nexus MCP 审批小窗确认后再试。"
             ))
         }
         ApprovalOutcome::Cancelled => Err("跨目录访问授权请求已取消，未执行操作。".to_string()),
@@ -665,7 +748,217 @@ mod tests {
         assert!(has_unsafe_path_shape("D:/../secret"));
         assert!(has_unsafe_path_shape("/../etc/passwd"));
         assert!(has_unsafe_path_shape(r"\\.\PhysicalDrive0"));
+        assert!(has_unsafe_path_shape("//./PhysicalDrive0"));
+        assert!(has_unsafe_path_shape("//?/C:/Windows/System32"));
         assert!(!has_unsafe_path_shape("D:/projects/docs/README.md"));
         assert!(!has_unsafe_path_shape("/home/alice/docs/README.md"));
+    }
+
+    #[test]
+    fn plan_sandbox_access_canonicalizes_local_symlink_and_blocks_readonly_subdir_bypass() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-sandbox-gate-test-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        let ws = tmp.join("workspace");
+        let allowed_rw = tmp.join("allowed_rw");
+        let ro_sub = allowed_rw.join("secret_ro");
+        let real_ssh = tmp.join("real_ssh_target");
+        let link_container = tmp.join("harmless_dir");
+        for d in [&ws, &allowed_rw, &ro_sub, &real_ssh, &link_container] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(real_ssh.join("id_rsa"), "dummy").unwrap();
+
+        let cfg_path = tmp.join("config.json");
+        let mut cfg = crate::config::load_config_from_path(&cfg_path).unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        cfg.root = ws.to_string_lossy().into_owned();
+        cfg.allowed_paths = vec![
+            nexus_executor::PathGrant {
+                path: allowed_rw.to_string_lossy().into_owned(),
+                readonly: false,
+                label: None,
+            },
+            nexus_executor::PathGrant {
+                path: ro_sub.to_string_lossy().into_owned(),
+                readonly: true,
+                label: None,
+            },
+        ];
+
+        let resolved = ResolvedTarget {
+            root: cfg.root.clone(),
+            target_id: None,
+            node_id: "local".to_string(),
+            scope: cfg.root.clone(),
+        };
+
+        // 1. RW 父目录与 RO 子目录共存时，即使传入未创建的子文件路径也必须命中 readonly: true
+        let canon_ro_sub = canonicalize_nearest_ancestor(&ro_sub.to_string_lossy());
+        let ro_missing_leaf = ro_sub.join("sub").join("new.txt");
+        let canon_leaf = canonicalize_nearest_ancestor(&ro_missing_leaf.to_string_lossy());
+        let fold = is_windows_style_root(&canon_leaf) || cfg!(target_os = "macos");
+        let best = find_best_local_allowed_grant(&cfg.allowed_paths, &canon_leaf, fold)
+            .expect("应命中只读子目录规则");
+        assert!(best.readonly, "更具体的只读子目录必须优先于 RW 父目录");
+        assert!(
+            resolve_access_root(
+                &resolved.root,
+                &canon_leaf,
+                &resolved.node_id,
+                &cfg.allowed_paths,
+                true,
+            )
+            .is_err(),
+            "只读子目录禁止写入与命令执行"
+        );
+
+        // 2. 若当前平台允许创建目录符号链接，验证符号链接无法掩盖真实目录或绕过 readonly 子目录
+        let ro_link = allowed_rw.join("link_to_ro");
+        let ssh_link = link_container.join("docs_alias");
+        #[cfg(windows)]
+        let (ro_sym_ok, ssh_sym_ok) = (
+            std::os::windows::fs::symlink_dir(&ro_sub, &ro_link).is_ok(),
+            std::os::windows::fs::symlink_dir(&real_ssh, &ssh_link).is_ok(),
+        );
+        #[cfg(unix)]
+        let (ro_sym_ok, ssh_sym_ok) = (
+            std::os::unix::fs::symlink(&ro_sub, &ro_link).is_ok(),
+            std::os::unix::fs::symlink(&real_ssh, &ssh_link).is_ok(),
+        );
+
+        if ro_sym_ok {
+            let via_ro_link = ro_link.join("evil_write.txt");
+            let canon_via = canonicalize_nearest_ancestor(&via_ro_link.to_string_lossy());
+            assert!(
+                canon_via.starts_with(&canon_ro_sub),
+                "符号链接必须解析到真实只读子目录: {canon_via} vs {canon_ro_sub}"
+            );
+            let matched = find_best_local_allowed_grant(&cfg.allowed_paths, &canon_via, fold)
+                .expect("应命中只读子目录规则");
+            assert!(matched.readonly);
+        }
+
+        if ssh_sym_ok {
+            let via_ssh_link = ssh_link.join("id_rsa");
+            let plan = plan_sandbox_access(
+                &cfg,
+                &resolved,
+                &via_ssh_link.to_string_lossy(),
+                PathTargetHint::File,
+            );
+            let canon_ssh = canonicalize_nearest_ancestor(&real_ssh.to_string_lossy());
+            assert_eq!(
+                plan.grant_scope, canon_ssh,
+                "目录符号链接不得掩盖真实目标目录"
+            );
+            assert_eq!(plan.exec_root, canon_ssh);
+        }
+
+        // 3. 文件系统根目录始终被识别为根边界且不允许作为可缓存目录范围
+        for fs_root in ["/", "C:/", "D:\\", "//server/share"] {
+            assert!(is_filesystem_root(fs_root));
+            let plan = plan_sandbox_access(&cfg, &resolved, fs_root, PathTargetHint::Directory);
+            assert!(is_filesystem_root(&plan.grant_scope));
+            assert!(plan.exact_scope_only);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn resolve_or_approve_rejects_filesystem_root_directly() {
+        use std::sync::Arc;
+        use crate::approvals::ApprovalBroker;
+        use crate::log_store::LogStore;
+        use crate::media::MediaLinkStore;
+        use crate::node_hub::NodeHub;
+        use crate::router::ExecutorRouter;
+        use crate::sessions::{ScopedTargetUpdate, SessionWebMeta, SubagentTargetScope, WebSessionPatch};
+        use super::super::SessionBindingContext;
+
+        struct DummySession;
+        impl SessionBindingContext for DummySession {
+            fn session_id(&self) -> Option<String> {
+                Some("sid-root-test".to_string())
+            }
+            fn get_target(&self) -> Option<String> {
+                None
+            }
+            fn set_target(&self, _target_id: Option<String>) {}
+            fn is_default_target_bound(&self) -> bool {
+                false
+            }
+            fn bind_default_target(&self) {}
+            fn get_meta(&self) -> SessionWebMeta {
+                SessionWebMeta::default()
+            }
+            fn set_meta(&self, _patch: Option<&WebSessionPatch>) -> Result<(), String> {
+                Ok(())
+            }
+            fn attribute_scoped_subagent(
+                &self,
+                _target_update: ScopedTargetUpdate<'_>,
+                _match_target_hint: Option<&str>,
+                _scope: &SubagentTargetScope,
+            ) {
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-sandbox-fsroot-test-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = tmp.join("config.json");
+        let mut cfg = crate::config::load_config_from_path(&cfg_path).unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        cfg.root = ws.to_string_lossy().into_owned();
+
+        let logs = Arc::new(LogStore::new(crate::config::LogLevel::Error, None, Vec::new()));
+        let node_hub = NodeHub::new(
+            Arc::new(tokio::sync::RwLock::new(cfg.clone())),
+            cfg_path,
+            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::clone(&logs),
+        );
+        let router = ExecutorRouter::new(node_hub);
+        let media_store = MediaLinkStore::new(1024 * 1024, 4 * 1024 * 1024);
+        let approvals = ApprovalBroker::new();
+        let session = DummySession;
+
+        let env = BuiltinToolsEnv {
+            config: &cfg,
+            router: &router,
+            media_store: &media_store,
+            active_public_origin: None,
+            logs: logs.as_ref(),
+            session: &session,
+            approvals: &approvals,
+            interactive_approvals: true,
+            history_db: None,
+        };
+        let resolved = ResolvedTarget {
+            root: cfg.root.clone(),
+            target_id: None,
+            node_id: "local".to_string(),
+            scope: cfg.root.clone(),
+        };
+
+        for root_path in ["/", "C:/"] {
+            let err = resolve_or_approve_exec_root(&env, "bash", &resolved, root_path)
+                .await
+                .expect_err("文件系统根目录必须被直接拒绝，禁止进入 30 分钟缓存或整盘授权");
+            assert!(err.contains("文件系统根目录"), "unexpected err: {err}");
+        }
+        let (pending, _, active_grants) = approvals.list_snapshot();
+        assert!(pending.is_empty());
+        assert_eq!(active_grants, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

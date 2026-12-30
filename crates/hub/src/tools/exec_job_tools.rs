@@ -20,7 +20,7 @@ use super::formatting::{
     opt_bool, opt_str, opt_u64_range, req_str, resolve_execution_target,
     resolve_execution_target_required, unwrap_exec_response, validate_tool_path_input,
 };
-use super::sandbox_gate::{PathTargetHint, resolve_or_approve_access_root};
+use super::sandbox_gate::resolve_or_approve_exec_root;
 use super::schemas::{DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS};
 
 pub(super) async fn exec_job_start(
@@ -54,15 +54,7 @@ pub(super) async fn exec_job_start(
         };
     let tid = resolved.target_id.clone();
     let dir = lexical_resolve_cross_os(&resolved.root, cwd.as_deref().unwrap_or("."));
-    let effective_root = match resolve_or_approve_access_root(
-        env,
-        "job_start",
-        &resolved,
-        &dir,
-        true,
-        PathTargetHint::Directory,
-    )
-    .await
+    let effective_root = match resolve_or_approve_exec_root(env, "job_start", &resolved, &dir).await
     {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),

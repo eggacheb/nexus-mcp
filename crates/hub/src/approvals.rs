@@ -53,6 +53,28 @@ pub enum ApprovalKind {
     SandboxAccess,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxAccessKind {
+    Read,
+    Write,
+    Exec,
+}
+
+impl SandboxAccessKind {
+    pub const fn requires_write(self) -> bool {
+        matches!(self, Self::Write)
+    }
+
+    pub const fn requires_exec(self) -> bool {
+        matches!(self, Self::Exec)
+    }
+
+    /// 静态目录白名单中的 `readonly: true` 同时禁止文件写入与命令执行。
+    pub const fn requires_write_or_exec(self) -> bool {
+        !matches!(self, Self::Read)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApprovalCreateParams {
     pub kind: ApprovalKind,
@@ -110,8 +132,10 @@ pub struct PendingApprovalView {
     pub target_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_scope: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "writeRequired", default)]
     pub write_required: bool,
+    #[serde(rename = "execRequired", default)]
+    pub exec_required: bool,
     #[serde(default)]
     pub exact_scope_only: bool,
 }
@@ -155,6 +179,7 @@ struct SandboxGrantEntry {
     raw_scope: String,
     expires_at_ms: u64,
     write_allowed: bool,
+    exec_allowed: bool,
     exact_only: bool,
 }
 
@@ -187,22 +212,66 @@ impl Drop for PendingCleanupGuard {
     }
 }
 
-pub fn normalize_scope_key(raw: &str) -> String {
+fn is_windows_drive_or_unc(stripped: &str) -> bool {
+    (stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':')
+        || stripped.starts_with("//")
+}
+
+/// 越界/动态删除规则禁止写入或命中 30 分钟同类放行缓存，每次必须显式确认。
+fn is_non_cacheable_command_grant(grant_key: &str) -> bool {
+    grant_key == "builtin:outside_delete" || grant_key.ends_with("_outside")
+}
+
+/// 判定已规范化的作用域键是否为文件系统根目录（`/`、Windows 盘符根 `C:`/`C:/` 或 UNC 共享根 `//server/share`）。
+fn is_filesystem_root_scope(norm_scope: &str) -> bool {
+    if norm_scope.is_empty() || norm_scope == "/" {
+        return true;
+    }
+    let b = norm_scope.as_bytes();
+    if b.len() >= 2
+        && b.len() <= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/')
+    {
+        return true;
+    }
+    if let Some(unc) = norm_scope.strip_prefix("//") {
+        let segs: Vec<&str> = unc.split('/').filter(|p| !p.is_empty()).collect();
+        return segs.len() <= 2;
+    }
+    false
+}
+
+/// 按节点与路径形态归一化作用域键：
+/// - 含 Windows 盘符或 UNC 前缀的路径始终折叠 ASCII 大小写；
+/// - 本机节点（`node_id == "local"`）按当前宿主平台规则处理（Windows 折叠大小写）；
+/// - 远端非 Windows 节点路径不按 Windows 宿主盲目转小写，保护 Linux 大小写敏感路径隔离。
+pub fn normalize_scope_key_for_node(node_id: &str, raw: &str) -> String {
     let norm = raw.trim().replace('\\', "/");
     let stripped = if norm.len() > 1 {
-        norm.trim_end_matches('/')
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.is_empty() && norm.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        }
     } else {
         norm.as_str()
     };
-    let is_windows_path = cfg!(windows)
-        || (stripped.len() >= 2
-            && stripped.as_bytes()[0].is_ascii_alphabetic()
-            && stripped.as_bytes()[1] == b':');
-    if is_windows_path {
+    let fold_case = is_windows_drive_or_unc(stripped) || (node_id == "local" && cfg!(windows));
+    if fold_case {
         stripped.to_ascii_lowercase()
     } else {
         stripped.to_string()
     }
+}
+
+/// 向后兼容的单参数作用域归一化：仅对 Windows 盘符/UNC 路径折叠大小写，不盲目对远端 POSIX 路径转小写。
+pub fn normalize_scope_key(raw: &str) -> String {
+    normalize_scope_key_for_node("", raw)
 }
 
 impl Default for ApprovalBroker {
@@ -226,13 +295,18 @@ impl ApprovalBroker {
     }
 
     /// 检查当前 `(node_id, scope_key)` 是否对命令中的**全部** `AskHit` 均拥有未过期的工作区级同类放行授权。
-    /// 先只读校验全部命中，仅在 100% 全部命中时才统一续期 TTL，杜绝复合命令部分未命中却误续期已有缓存。
+    /// 先只读校验全部命中，仅在 100% 全部命中时才统一续期 TTL，杜绝复合命令部分未命中却误续期已有缓存；
+    /// 越界/动态删除类 `grant_key` 永不命中 30 分钟缓存。
     pub fn has_scoped_grant(&self, node_id: &str, scope_key: &str, hits: &[AskHit]) -> bool {
-        if hits.is_empty() {
+        if hits.is_empty()
+            || hits
+                .iter()
+                .any(|h| is_non_cacheable_command_grant(&h.grant_key))
+        {
             return false;
         }
         let now = now_ms();
-        let norm_scope = normalize_scope_key(scope_key);
+        let norm_scope = normalize_scope_key_for_node(node_id, scope_key);
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
@@ -259,18 +333,34 @@ impl ApprovalBroker {
         true
     }
 
-    /// 检查当前 `(node_id, abs_path, write_required)` 是否命中尚未过期的 30 分钟跨目录授权缓存。
-    /// - 只读授权绝不覆盖写入/执行请求；写入授权向下兼容只读请求；
-    /// - 命中时自动续期 30 分钟 TTL，并返回对应的规范授权根路径（`raw_scope`）及是否精确单路径授权。
+    /// 向后兼容的跨目录授权缓存查询（`false` -> `Read`，`true` -> `Write`）。
     pub fn find_sandbox_grant(
         &self,
         node_id: &str,
         abs_path: &str,
         write_required: bool,
     ) -> Option<(String, bool)> {
+        let kind = if write_required {
+            SandboxAccessKind::Write
+        } else {
+            SandboxAccessKind::Read
+        };
+        self.find_sandbox_grant_for_kind(node_id, abs_path, kind)
+    }
+
+    /// 检查当前 `(node_id, abs_path, kind)` 是否命中尚未过期的 30 分钟跨目录授权缓存。
+    /// - `Read` 仅需条目存在；`Write` 需 `write_allowed`；`Exec` 需 `exec_allowed`（写入与命令执行严格解耦）；
+    /// - 文件系统根目录永不命中 30 分钟缓存；
+    /// - 命中时自动续期 30 分钟 TTL，并返回对应的规范授权根路径（`raw_scope`）及是否精确单路径授权。
+    pub fn find_sandbox_grant_for_kind(
+        &self,
+        node_id: &str,
+        abs_path: &str,
+        kind: SandboxAccessKind,
+    ) -> Option<(String, bool)> {
         let now = now_ms();
-        let norm_target = normalize_scope_key(abs_path);
-        if norm_target.is_empty() {
+        let norm_target = normalize_scope_key_for_node(node_id, abs_path);
+        if norm_target.is_empty() || is_filesystem_root_scope(&norm_target) {
             return None;
         }
         let Ok(mut guard) = self.inner.lock() else {
@@ -282,20 +372,26 @@ impl ApprovalBroker {
         let mut best_len: usize = 0;
 
         for ((nid, norm_scope), entry) in &guard.sandbox_grants {
-            if nid != node_id {
+            if nid != node_id || is_filesystem_root_scope(norm_scope) {
                 continue;
             }
-            if write_required && !entry.write_allowed {
-                continue;
+            match kind {
+                SandboxAccessKind::Read => {}
+                SandboxAccessKind::Write => {
+                    if !entry.write_allowed {
+                        continue;
+                    }
+                }
+                SandboxAccessKind::Exec => {
+                    if !entry.exec_allowed {
+                        continue;
+                    }
+                }
             }
             let matched = if entry.exact_only {
                 norm_target == *norm_scope
             } else {
                 !norm_scope.is_empty()
-                    && norm_scope != "/"
-                    && !(norm_scope.len() == 2
-                        && norm_scope.as_bytes()[0].is_ascii_alphabetic()
-                        && norm_scope.as_bytes()[1] == b':')
                     && (norm_target == *norm_scope
                         || (norm_target.starts_with(norm_scope.as_str())
                             && norm_target.as_bytes().get(norm_scope.len()) == Some(&b'/')))
@@ -327,6 +423,16 @@ impl ApprovalBroker {
         params: ApprovalCreateParams,
         timeout_sec: u64,
     ) -> ApprovalOutcome {
+        self.wait_for_approval_with_exec(params, false, timeout_sec)
+            .await
+    }
+
+    pub async fn wait_for_approval_with_exec(
+        self: &Arc<Self>,
+        params: ApprovalCreateParams,
+        exec_required: bool,
+        timeout_sec: u64,
+    ) -> ApprovalOutcome {
         let clamped_sec = timeout_sec.clamp(15, 600);
         let now = now_ms();
         let expires_at_ms = now.saturating_add(clamped_sec.saturating_mul(1_000));
@@ -352,6 +458,7 @@ impl ApprovalBroker {
             }
             let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let id = format!("appr-{seq}");
+            let norm_scope = normalize_scope_key_for_node(&params.node_id, &params.scope_key);
             let view = PendingApprovalView {
                 id: id.clone(),
                 seq,
@@ -378,6 +485,7 @@ impl ApprovalBroker {
                 target_path: params.target_path.map(|s| s.replace('\\', "/")),
                 grant_scope: params.grant_scope.map(|s| s.replace('\\', "/")),
                 write_required: params.write_required,
+                exec_required,
                 exact_scope_only: params.exact_scope_only,
             };
             guard.seq_by_id.insert(id, seq);
@@ -385,7 +493,7 @@ impl ApprovalBroker {
                 seq,
                 PendingEntry {
                     view,
-                    scope_key: normalize_scope_key(&params.scope_key),
+                    scope_key: norm_scope,
                     tx,
                 },
             );
@@ -436,43 +544,52 @@ impl ApprovalBroker {
             return Err(format!("授权请求 {trimmed_id} 已结束"));
         };
 
+        let clean_note = note
+            .map(|s| s.trim().chars().take(200).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        // 修复超时/断连竞态：若等待方通道已关闭或结果投递失败，绝不写入 30 分钟授权缓存或成功记录
+        if entry.tx.is_closed() || entry.tx.send((decision, clean_note.clone())).is_err() {
+            return Err(format!("授权请求 {trimmed_id} 已超时或已取消，无法生效"));
+        }
+
         if decision == ApprovalDecisionKind::AllowSession {
             let exp = now.saturating_add(SESSION_GRANT_TTL_MS);
             match entry.view.kind {
                 ApprovalKind::Command => {
                     for h in &entry.view.hits {
-                        guard.scoped_grants.insert(
-                            (
-                                entry.view.node_id.clone(),
-                                entry.scope_key.clone(),
-                                h.grant_key.clone(),
-                            ),
-                            exp,
-                        );
+                        if !is_non_cacheable_command_grant(&h.grant_key) {
+                            guard.scoped_grants.insert(
+                                (
+                                    entry.view.node_id.clone(),
+                                    entry.scope_key.clone(),
+                                    h.grant_key.clone(),
+                                ),
+                                exp,
+                            );
+                        }
                     }
                 }
                 ApprovalKind::SandboxAccess => {
                     if let Some(ref raw_scope) = entry.view.grant_scope {
-                        let norm_scope = normalize_scope_key(raw_scope);
-                        if !norm_scope.is_empty() {
-                            let is_fs_root = norm_scope == "/"
-                                || (norm_scope.len() == 2
-                                    && norm_scope.as_bytes()[0].is_ascii_alphabetic()
-                                    && norm_scope.as_bytes()[1] == b':');
-                            let exact_only = entry.view.exact_scope_only || is_fs_root;
+                        let norm_scope =
+                            normalize_scope_key_for_node(&entry.view.node_id, raw_scope);
+                        if !norm_scope.is_empty() && !is_filesystem_root_scope(&norm_scope) {
                             let key = (entry.view.node_id.clone(), norm_scope);
-                            let prev_write = guard
+                            let (prev_write, prev_exec) = guard
                                 .sandbox_grants
                                 .get(&key)
                                 .filter(|g| g.expires_at_ms > now)
-                                .is_some_and(|g| g.write_allowed);
+                                .map(|g| (g.write_allowed, g.exec_allowed))
+                                .unwrap_or((false, false));
                             guard.sandbox_grants.insert(
                                 key,
                                 SandboxGrantEntry {
                                     raw_scope: raw_scope.clone(),
                                     expires_at_ms: exp,
                                     write_allowed: prev_write || entry.view.write_required,
-                                    exact_only,
+                                    exec_allowed: prev_exec || entry.view.exec_required,
+                                    exact_only: entry.view.exact_scope_only,
                                 },
                             );
                         }
@@ -480,10 +597,6 @@ impl ApprovalBroker {
                 }
             }
         }
-
-        let clean_note = note
-            .map(|s| s.trim().chars().take(200).collect::<String>())
-            .filter(|s| !s.is_empty());
 
         let outcome_str = match decision {
             ApprovalDecisionKind::AllowOnce => "allow_once",
@@ -501,14 +614,13 @@ impl ApprovalBroker {
             cwd: entry.view.cwd.clone(),
             command_summary: entry.view.command_summary.clone(),
             matched_rule: entry.view.matched_rule.clone(),
-            note: clean_note.clone(),
+            note: clean_note,
         };
         if guard.recent.len() >= MAX_RECENT_DECISIONS {
             guard.recent.pop_front();
         }
         guard.recent.push_back(record.clone());
 
-        let _ = entry.tx.send((decision, clean_note));
         Ok(record)
     }
 
@@ -931,5 +1043,464 @@ mod tests {
         broker.clear_all_grants();
         let (_, _, after_clear) = broker.list_snapshot();
         assert_eq!(after_clear, 0);
+    }
+
+    #[tokio::test]
+    async fn approval_broker_decouples_write_and_exec_grants_and_blocks_fs_root_cache() {
+        let broker = ApprovalBroker::new();
+
+        // 1. Write 30 分钟授权：序列化包含 writeRequired=true, execRequired=false；绝不放行 Exec
+        let b_write = Arc::clone(&broker);
+        let w_write = tokio::spawn(async move {
+            b_write
+                .wait_for_approval_with_exec(
+                    ApprovalCreateParams {
+                        kind: ApprovalKind::SandboxAccess,
+                        tool_name: "write".into(),
+                        session_id: "sid-decouple-1".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "local".into(),
+                        node_label: "本机主控".into(),
+                        scope_key: "D:/projects/app".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "D:/workspace".into(),
+                        shell_kind: "write".into(),
+                        raw_command: "write D:/projects/app/a.txt".into(),
+                        matched_rule: "跨目录写入授权".into(),
+                        reason: "写入目标超出当前工作区沙箱".into(),
+                        hits: Vec::new(),
+                        target_path: Some("D:/projects/app/a.txt".into()),
+                        grant_scope: Some("D:/projects/app".into()),
+                        write_required: true,
+                        exact_scope_only: false,
+                    },
+                    false,
+                    30,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (pending_w, _, _) = broker.list_snapshot();
+        assert_eq!(pending_w.len(), 1);
+        let json_w = serde_json::to_value(&pending_w[0]).unwrap();
+        assert_eq!(json_w["writeRequired"], serde_json::json!(true));
+        assert_eq!(json_w["execRequired"], serde_json::json!(false));
+        broker
+            .decide(&pending_w[0].id, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        let _ = w_write.await.unwrap();
+
+        assert!(broker
+            .find_sandbox_grant_for_kind("local", "D:/projects/app/a.txt", SandboxAccessKind::Read)
+            .is_some());
+        assert!(broker
+            .find_sandbox_grant_for_kind("local", "D:/projects/app/a.txt", SandboxAccessKind::Write)
+            .is_some());
+        assert_eq!(
+            broker.find_sandbox_grant_for_kind(
+                "local",
+                "D:/projects/app/a.txt",
+                SandboxAccessKind::Exec
+            ),
+            None,
+            "Write 30 分钟授权绝不能隐式放行 Exec"
+        );
+
+        // 2. Exec 30 分钟授权：序列化包含 writeRequired=false, execRequired=true；绝不放行 Write
+        let b_exec = Arc::clone(&broker);
+        let w_exec = tokio::spawn(async move {
+            b_exec
+                .wait_for_approval_with_exec(
+                    ApprovalCreateParams {
+                        kind: ApprovalKind::SandboxAccess,
+                        tool_name: "bash".into(),
+                        session_id: "sid-decouple-2".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "local".into(),
+                        node_label: "本机主控".into(),
+                        scope_key: "D:/projects/tools".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "D:/workspace".into(),
+                        shell_kind: "bash".into(),
+                        raw_command: "bash D:/projects/tools".into(),
+                        matched_rule: "跨目录执行授权".into(),
+                        reason: "执行目录超出当前工作区沙箱".into(),
+                        hits: Vec::new(),
+                        target_path: Some("D:/projects/tools".into()),
+                        grant_scope: Some("D:/projects/tools".into()),
+                        write_required: false,
+                        exact_scope_only: false,
+                    },
+                    true,
+                    30,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (pending_e, _, _) = broker.list_snapshot();
+        assert_eq!(pending_e.len(), 1);
+        let json_e = serde_json::to_value(&pending_e[0]).unwrap();
+        assert_eq!(json_e["writeRequired"], serde_json::json!(false));
+        assert_eq!(json_e["execRequired"], serde_json::json!(true));
+        broker
+            .decide(&pending_e[0].id, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        let _ = w_exec.await.unwrap();
+
+        assert!(broker
+            .find_sandbox_grant_for_kind("local", "D:/projects/tools", SandboxAccessKind::Read)
+            .is_some());
+        assert!(broker
+            .find_sandbox_grant_for_kind("local", "D:/projects/tools", SandboxAccessKind::Exec)
+            .is_some());
+        assert_eq!(
+            broker.find_sandbox_grant_for_kind(
+                "local",
+                "D:/projects/tools/a.txt",
+                SandboxAccessKind::Write
+            ),
+            None,
+            "Exec 30 分钟授权绝不能隐式放行 Write"
+        );
+
+        // 3. 文件系统根目录即使走 AllowSession 也绝不落表 30 分钟缓存
+        for root_scope in ["/", "C:/"] {
+            let b_root = Arc::clone(&broker);
+            let scope_owned = root_scope.to_string();
+            let w_root = tokio::spawn(async move {
+                b_root
+                    .wait_for_approval_with_exec(
+                        ApprovalCreateParams {
+                            kind: ApprovalKind::SandboxAccess,
+                            tool_name: "read".into(),
+                            session_id: "sid-root".into(),
+                            agent_role: None,
+                            is_subagent: false,
+                            node_id: "local".into(),
+                            node_label: "本机主控".into(),
+                            scope_key: scope_owned.clone(),
+                            target_id: None,
+                            target_label: None,
+                            cwd: "D:/workspace".into(),
+                            shell_kind: "read".into(),
+                            raw_command: format!("read {scope_owned}"),
+                            matched_rule: "跨目录读取授权".into(),
+                            reason: "目标路径超出当前工作区沙箱".into(),
+                            hits: Vec::new(),
+                            target_path: Some(scope_owned.clone()),
+                            grant_scope: Some(scope_owned),
+                            write_required: false,
+                            exact_scope_only: true,
+                        },
+                        false,
+                        30,
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let (pending_r, _, _) = broker.list_snapshot();
+            broker
+                .decide(&pending_r[0].id, ApprovalDecisionKind::AllowSession, None)
+                .unwrap();
+            let _ = w_root.await.unwrap();
+            assert_eq!(
+                broker.find_sandbox_grant_for_kind("local", root_scope, SandboxAccessKind::Read),
+                None,
+                "文件系统根目录 {root_scope} 绝不可进入 30 分钟缓存"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_broker_decide_does_not_persist_grant_when_waiter_channel_closed() {
+        let broker = ApprovalBroker::new();
+        let now = now_ms();
+
+        // 构造已断连/超时的待审条目（rx 立即 drop 使 tx.is_closed() == true）
+        let (tx_cmd, rx_cmd) = oneshot::channel();
+        drop(rx_cmd);
+        let (tx_sb, rx_sb) = oneshot::channel();
+        drop(rx_sb);
+
+        let rm_hit = AskHit {
+            rule: "递归强制删除 (rm -rf)".into(),
+            grant_key: "builtin:rm_rf".into(),
+            executable: "rm".into(),
+            why: "递归删除".into(),
+            segment: "rm -rf dist".into(),
+        };
+
+        {
+            let mut guard = broker.inner.lock().unwrap();
+            guard.seq_by_id.insert("appr-closed-cmd".into(), 101);
+            guard.pending.insert(
+                101,
+                PendingEntry {
+                    view: PendingApprovalView {
+                        id: "appr-closed-cmd".into(),
+                        seq: 101,
+                        kind: ApprovalKind::Command,
+                        created_at_ms: now,
+                        expires_at_ms: now + 30_000,
+                        remaining_ms: 30_000,
+                        tool_name: "bash".into(),
+                        session_id: "sid-closed".into(),
+                        sid: "sid-clos".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "local".into(),
+                        node_label: "本机主控".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "D:/repo".into(),
+                        shell_kind: "git-bash".into(),
+                        command: "rm -rf dist".into(),
+                        command_summary: "rm -rf dist".into(),
+                        matched_rule: "递归强制删除 (rm -rf)".into(),
+                        reason: "递归删除".into(),
+                        hits: vec![rm_hit.clone()],
+                        target_path: None,
+                        grant_scope: None,
+                        write_required: false,
+                        exec_required: false,
+                        exact_scope_only: false,
+                    },
+                    scope_key: normalize_scope_key_for_node("local", "D:/repo"),
+                    tx: tx_cmd,
+                },
+            );
+
+            guard.seq_by_id.insert("appr-closed-sb".into(), 102);
+            guard.pending.insert(
+                102,
+                PendingEntry {
+                    view: PendingApprovalView {
+                        id: "appr-closed-sb".into(),
+                        seq: 102,
+                        kind: ApprovalKind::SandboxAccess,
+                        created_at_ms: now,
+                        expires_at_ms: now + 30_000,
+                        remaining_ms: 30_000,
+                        tool_name: "write".into(),
+                        session_id: "sid-closed".into(),
+                        sid: "sid-clos".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "local".into(),
+                        node_label: "本机主控".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "D:/repo".into(),
+                        shell_kind: "write".into(),
+                        command: "write D:/outside/a.txt".into(),
+                        command_summary: "write D:/outside/a.txt".into(),
+                        matched_rule: "跨目录写入授权".into(),
+                        reason: "写入目标超出当前工作区沙箱".into(),
+                        hits: Vec::new(),
+                        target_path: Some("D:/outside/a.txt".into()),
+                        grant_scope: Some("D:/outside".into()),
+                        write_required: true,
+                        exec_required: false,
+                        exact_scope_only: false,
+                    },
+                    scope_key: normalize_scope_key_for_node("local", "D:/outside"),
+                    tx: tx_sb,
+                },
+            );
+        }
+
+        assert!(
+            broker
+                .decide("appr-closed-cmd", ApprovalDecisionKind::AllowSession, None)
+                .is_err(),
+            "已关闭通道的命令审批必须返回错误"
+        );
+        assert!(
+            broker
+                .decide("appr-closed-sb", ApprovalDecisionKind::AllowSession, None)
+                .is_err(),
+            "已关闭通道的沙箱审批必须返回错误"
+        );
+
+        assert!(!broker.has_scoped_grant("local", "D:/repo", &[rm_hit]));
+        assert_eq!(
+            broker.find_sandbox_grant_for_kind("local", "D:/outside/a.txt", SandboxAccessKind::Write),
+            None
+        );
+        let (_, recent, active_grants) = broker.list_snapshot();
+        assert_eq!(active_grants, 0);
+        assert!(recent.is_empty(), "失败投递不得写入成功审批记录");
+    }
+
+    #[tokio::test]
+    async fn approval_broker_isolates_outside_delete_and_preserves_remote_posix_case() {
+        let broker = ApprovalBroker::new();
+
+        // 1. 远端非 Windows 节点路径严格保留大小写，绝不按 Windows 宿主盲目转小写
+        assert_eq!(
+            normalize_scope_key_for_node("node-linux", "/srv/App"),
+            "/srv/App"
+        );
+        assert_ne!(
+            normalize_scope_key_for_node("node-linux", "/srv/App"),
+            normalize_scope_key_for_node("node-linux", "/srv/app")
+        );
+        assert_eq!(
+            normalize_scope_key_for_node("node-win", "D:\\Projects\\App"),
+            "d:/projects/app"
+        );
+
+        let b_remote = Arc::clone(&broker);
+        let w_remote = tokio::spawn(async move {
+            b_remote
+                .wait_for_approval_with_exec(
+                    ApprovalCreateParams {
+                        kind: ApprovalKind::SandboxAccess,
+                        tool_name: "read".into(),
+                        session_id: "sid-linux".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "node-linux".into(),
+                        node_label: "Linux 工作节点".into(),
+                        scope_key: "/srv/App".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "/srv/workspace".into(),
+                        shell_kind: "read".into(),
+                        raw_command: "read /srv/App/config.toml".into(),
+                        matched_rule: "跨目录读取授权".into(),
+                        reason: "目标路径超出当前工作区沙箱".into(),
+                        hits: Vec::new(),
+                        target_path: Some("/srv/App/config.toml".into()),
+                        grant_scope: Some("/srv/App".into()),
+                        write_required: false,
+                        exact_scope_only: false,
+                    },
+                    false,
+                    30,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (pending_linux, _, _) = broker.list_snapshot();
+        broker
+            .decide(&pending_linux[0].id, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        let _ = w_remote.await.unwrap();
+
+        assert!(broker
+            .find_sandbox_grant_for_kind("node-linux", "/srv/App/config.toml", SandboxAccessKind::Read)
+            .is_some());
+        assert_eq!(
+            broker.find_sandbox_grant_for_kind(
+                "node-linux",
+                "/srv/app/config.toml",
+                SandboxAccessKind::Read
+            ),
+            None,
+            "远端 Linux 节点大小写不同的目录不得交叉命中授权缓存"
+        );
+
+        // 2. 工作区内 builtin:rm_rf 的 30 分钟授权绝不放行 builtin:rm_rf_outside，且 *_outside 永不落表缓存
+        let inside_hit = AskHit {
+            rule: "递归强制删除 (rm -rf)".into(),
+            grant_key: "builtin:rm_rf".into(),
+            executable: "rm".into(),
+            why: "递归删除".into(),
+            segment: "rm -rf ./dist".into(),
+        };
+        let outside_hit = AskHit {
+            rule: "越界递归强制删除 (rm -rf)".into(),
+            grant_key: "builtin:rm_rf_outside".into(),
+            executable: "rm".into(),
+            why: "递归删除且涉及工作区外部/动态路径".into(),
+            segment: "rm -rf /outside".into(),
+        };
+
+        let b_in = Arc::clone(&broker);
+        let in_clone = inside_hit.clone();
+        let w_in = tokio::spawn(async move {
+            b_in.wait_for_approval(
+                ApprovalCreateParams {
+                    kind: ApprovalKind::Command,
+                    tool_name: "bash".into(),
+                    session_id: "sid-rm".into(),
+                    agent_role: None,
+                    is_subagent: false,
+                    node_id: "local".into(),
+                    node_label: "本机主控".into(),
+                    scope_key: "D:/repo".into(),
+                    target_id: None,
+                    target_label: None,
+                    cwd: "D:/repo".into(),
+                    shell_kind: "git-bash".into(),
+                    raw_command: "rm -rf ./dist".into(),
+                    matched_rule: "递归强制删除 (rm -rf)".into(),
+                    reason: "递归删除".into(),
+                    hits: vec![in_clone],
+                    target_path: None,
+                    grant_scope: None,
+                    write_required: false,
+                    exact_scope_only: false,
+                },
+                30,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (pending_in, _, _) = broker.list_snapshot();
+        broker
+            .decide(&pending_in[0].id, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        let _ = w_in.await.unwrap();
+
+        assert!(broker.has_scoped_grant("local", "D:/repo", &[inside_hit]));
+        assert!(!broker.has_scoped_grant("local", "D:/repo", std::slice::from_ref(&outside_hit)));
+
+        let b_out = Arc::clone(&broker);
+        let out_clone = outside_hit.clone();
+        let w_out = tokio::spawn(async move {
+            b_out
+                .wait_for_approval(
+                    ApprovalCreateParams {
+                        kind: ApprovalKind::Command,
+                        tool_name: "bash".into(),
+                        session_id: "sid-rm".into(),
+                        agent_role: None,
+                        is_subagent: false,
+                        node_id: "local".into(),
+                        node_label: "本机主控".into(),
+                        scope_key: "D:/repo".into(),
+                        target_id: None,
+                        target_label: None,
+                        cwd: "D:/repo".into(),
+                        shell_kind: "git-bash".into(),
+                        raw_command: "rm -rf /outside".into(),
+                        matched_rule: "越界递归强制删除 (rm -rf)".into(),
+                        reason: "递归删除且涉及工作区外部/动态路径".into(),
+                        hits: vec![out_clone],
+                        target_path: None,
+                        grant_scope: None,
+                        write_required: false,
+                        exact_scope_only: false,
+                    },
+                    30,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (pending_out, _, _) = broker.list_snapshot();
+        broker
+            .decide(&pending_out[0].id, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        let _ = w_out.await.unwrap();
+        assert!(
+            !broker.has_scoped_grant("local", "D:/repo", &[outside_hit]),
+            "越界递归删除 grant_key 绝不可写入或命中 30 分钟缓存"
+        );
     }
 }

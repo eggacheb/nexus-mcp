@@ -101,10 +101,7 @@ pub(super) fn builtin_ask(
         "rm" => {
             if shell == ShellKind::Pwsh {
                 let parsed = parse_pwsh_remove_item_args(args);
-                if parsed.is_recursive {
-                    return Some(rm_recursive_ask_match(parsed.has_force));
-                }
-                return classify_delete_paths(
+                let path_match = classify_delete_paths(
                     &parsed.paths,
                     segment,
                     shell,
@@ -112,27 +109,33 @@ pub(super) fn builtin_ask(
                     parsed.has_batch_filter,
                     parsed.has_unknown_flag,
                 );
+                if parsed.is_recursive {
+                    let is_outside = path_match
+                        .as_ref()
+                        .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                    return Some(rm_recursive_ask_match(parsed.has_force, is_outside));
+                }
+                return path_match;
             }
             let has_rec = rm_has_flag(args, &['r', 'R'], "--recursive");
+            let paths = extract_posix_delete_paths(args);
+            let path_match = classify_delete_paths(&paths, segment, shell, "rm", false, false);
             if has_rec {
-                Some(rm_recursive_ask_match(rm_has_flag(args, &['f'], "--force")))
+                let is_outside = path_match
+                    .as_ref()
+                    .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                Some(rm_recursive_ask_match(
+                    rm_has_flag(args, &['f'], "--force"),
+                    is_outside,
+                ))
             } else {
-                let paths = extract_posix_delete_paths(args);
-                classify_delete_paths(&paths, segment, shell, "rm", false, false)
+                path_match
             }
         }
         "rmdir" | "rd" => {
             if shell == ShellKind::Pwsh {
                 let parsed = parse_pwsh_remove_item_args(args);
-                if parsed.is_recursive {
-                    return Some(BuiltinAskMatch {
-                        rule: "递归删除目录树 (rmdir /s)",
-                        grant_key: "builtin:rmdir_recursive",
-                        executable: lower,
-                        why: "rmdir / rd 携带递归标记将删除整棵目录树及其中所有文件。",
-                    });
-                }
-                return classify_delete_paths(
+                let path_match = classify_delete_paths(
                     &parsed.paths,
                     segment,
                     shell,
@@ -140,17 +143,23 @@ pub(super) fn builtin_ask(
                     parsed.has_batch_filter,
                     parsed.has_unknown_flag,
                 );
+                if parsed.is_recursive {
+                    let is_outside = path_match
+                        .as_ref()
+                        .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                    return Some(rmdir_recursive_ask_match(lower, is_outside, true));
+                }
+                return path_match;
             }
             let (is_rec, paths) = parse_rmdir_args(args);
+            let path_match = classify_delete_paths(&paths, segment, shell, &lower, false, false);
             if is_rec {
-                Some(BuiltinAskMatch {
-                    rule: "递归删除目录树 (rmdir /s)",
-                    grant_key: "builtin:rmdir_recursive",
-                    executable: lower,
-                    why: "rmdir / rd 携带 /s 将递归删除整棵目录树及其中所有文件。",
-                })
+                let is_outside = path_match
+                    .as_ref()
+                    .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                Some(rmdir_recursive_ask_match(lower, is_outside, false))
             } else {
-                classify_delete_paths(&paths, segment, shell, &lower, false, false)
+                path_match
             }
         }
         "unlink" => {
@@ -166,15 +175,7 @@ pub(super) fn builtin_ask(
         "del" | "erase" => {
             if shell == ShellKind::Pwsh {
                 let parsed = parse_pwsh_remove_item_args(args);
-                if parsed.is_recursive {
-                    return Some(BuiltinAskMatch {
-                        rule: "递归删除文件 (del /s)",
-                        grant_key: "builtin:del_recursive",
-                        executable: lower,
-                        why: "del / erase 携带递归标记将删除所在目录及所有子目录中的目标文件。",
-                    });
-                }
-                return classify_delete_paths(
+                let path_match = classify_delete_paths(
                     &parsed.paths,
                     segment,
                     shell,
@@ -182,37 +183,56 @@ pub(super) fn builtin_ask(
                     parsed.has_batch_filter,
                     parsed.has_unknown_flag,
                 );
+                if parsed.is_recursive {
+                    let is_outside = path_match
+                        .as_ref()
+                        .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                    return Some(del_recursive_ask_match(lower, is_outside, true));
+                }
+                return path_match;
             }
             let (is_rec, paths) = parse_del_args(args);
+            let path_match = classify_delete_paths(&paths, segment, shell, &lower, false, false);
             if is_rec {
-                Some(BuiltinAskMatch {
-                    rule: "递归删除文件 (del /s)",
-                    grant_key: "builtin:del_recursive",
-                    executable: lower,
-                    why: "del / erase 携带 /s 将递归删除所在目录及所有子目录中的目标文件。",
-                })
+                let is_outside = path_match
+                    .as_ref()
+                    .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                Some(del_recursive_ask_match(lower, is_outside, false))
             } else {
-                classify_delete_paths(&paths, segment, shell, &lower, false, false)
+                path_match
             }
         }
         "remove-item" | "ri" => {
             let parsed = parse_pwsh_remove_item_args(args);
+            let path_match = classify_delete_paths(
+                &parsed.paths,
+                segment,
+                shell,
+                "remove-item",
+                parsed.has_batch_filter,
+                parsed.has_unknown_flag,
+            );
             if parsed.is_recursive {
-                Some(BuiltinAskMatch {
-                    rule: "PowerShell 递归删除 (Remove-Item -Recurse)",
-                    grant_key: "builtin:remove_item_recursive",
-                    executable: "remove-item".to_string(),
-                    why: "Remove-Item 携带 -Recurse 将递归删除整棵目录树。",
-                })
+                let is_outside = path_match
+                    .as_ref()
+                    .is_some_and(|m| m.grant_key == "builtin:outside_delete");
+                if is_outside {
+                    Some(BuiltinAskMatch {
+                        rule: "PowerShell 越界递归删除 (Remove-Item -Recurse)",
+                        grant_key: "builtin:remove_item_recursive_outside",
+                        executable: "remove-item".to_string(),
+                        why: "Remove-Item 携带 -Recurse，属于递归删除且涉及工作区外部/动态路径，将递归删除工作区外或无法静态确认的目录树。",
+                    })
+                } else {
+                    Some(BuiltinAskMatch {
+                        rule: "PowerShell 递归删除 (Remove-Item -Recurse)",
+                        grant_key: "builtin:remove_item_recursive",
+                        executable: "remove-item".to_string(),
+                        why: "Remove-Item 携带 -Recurse 将递归删除整棵目录树。",
+                    })
+                }
             } else {
-                classify_delete_paths(
-                    &parsed.paths,
-                    segment,
-                    shell,
-                    "remove-item",
-                    parsed.has_batch_filter,
-                    parsed.has_unknown_flag,
-                )
+                path_match
             }
         }
         "find" if args.iter().any(|a| a == "-delete") => Some(BuiltinAskMatch {
@@ -248,20 +268,89 @@ pub(super) fn builtin_ask(
     }
 }
 
-fn rm_recursive_ask_match(has_force: bool) -> BuiltinAskMatch {
-    if has_force {
-        BuiltinAskMatch {
+fn rm_recursive_ask_match(has_force: bool, is_outside: bool) -> BuiltinAskMatch {
+    match (has_force, is_outside) {
+        (true, true) => BuiltinAskMatch {
+            rule: "越界递归强制删除 (rm -rf)",
+            grant_key: "builtin:rm_rf_outside",
+            executable: "rm".to_string(),
+            why: "rm 同时携带递归与强制标记，属于递归删除且涉及工作区外部/动态路径，将无确认删除工作区外或无法静态确认的目录树。",
+        },
+        (false, true) => BuiltinAskMatch {
+            rule: "越界递归目录删除 (rm -r)",
+            grant_key: "builtin:rm_rf_outside",
+            executable: "rm".to_string(),
+            why: "rm 携带递归标记，属于递归删除且涉及工作区外部/动态路径，将删除工作区外或无法静态确认的目录树。",
+        },
+        (true, false) => BuiltinAskMatch {
             rule: "递归强制删除 (rm -rf)",
             grant_key: "builtin:rm_rf",
             executable: "rm".to_string(),
             why: "rm 同时携带递归与强制标记，将无确认删除目标目录树或文件。",
-        }
-    } else {
-        BuiltinAskMatch {
+        },
+        (false, false) => BuiltinAskMatch {
             rule: "递归目录删除 (rm -r)",
             grant_key: "builtin:rm_rf",
             executable: "rm".to_string(),
             why: "rm 携带递归标记，将删除整棵目录树及其子文件。",
+        },
+    }
+}
+
+fn rmdir_recursive_ask_match(
+    executable: String,
+    is_outside: bool,
+    is_pwsh: bool,
+) -> BuiltinAskMatch {
+    if is_outside {
+        BuiltinAskMatch {
+            rule: "越界递归删除目录树 (rmdir /s)",
+            grant_key: "builtin:rmdir_recursive_outside",
+            executable,
+            why: "rmdir / rd 携带递归标记，属于递归删除且涉及工作区外部/动态路径，将删除工作区外或无法静态确认的整棵目录树。",
+        }
+    } else if is_pwsh {
+        BuiltinAskMatch {
+            rule: "递归删除目录树 (rmdir /s)",
+            grant_key: "builtin:rmdir_recursive",
+            executable,
+            why: "rmdir / rd 携带递归标记将删除整棵目录树及其中所有文件。",
+        }
+    } else {
+        BuiltinAskMatch {
+            rule: "递归删除目录树 (rmdir /s)",
+            grant_key: "builtin:rmdir_recursive",
+            executable,
+            why: "rmdir / rd 携带 /s 将递归删除整棵目录树及其中所有文件。",
+        }
+    }
+}
+
+fn del_recursive_ask_match(
+    executable: String,
+    is_outside: bool,
+    is_pwsh: bool,
+) -> BuiltinAskMatch {
+    if is_outside {
+        BuiltinAskMatch {
+            rule: "越界递归删除文件 (del /s)",
+            grant_key: "builtin:del_recursive_outside",
+            executable,
+            why: "del / erase 携带递归标记，属于递归删除且涉及工作区外部/动态路径，将删除工作区外或无法静态确认的目标文件。",
+        }
+    } else if is_pwsh {
+        BuiltinAskMatch {
+            rule: "递归删除文件 (del /s)",
+            grant_key: "builtin:del_recursive",
+            executable,
+            why: "del / erase 携带递归标记将删除所在目录及所有子目录中的目标文件。",
+        }
+    } else {
+        BuiltinAskMatch {
+            rule: "递归删除文件 (del /s)",
+            grant_key: "builtin:del_recursive",
+            executable,
+            why: "del / erase 携带 /s 将递归删除所在目录及所有子目录中的目标文件。",
         }
     }
 }
@@ -804,5 +893,160 @@ fn git_destructive_ask(args: &[String]) -> Option<BuiltinAskMatch> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CommandPolicySpec, Decision, TargetPlatform, evaluate_for_platform};
+
+    fn win_platform() -> TargetPlatform {
+        TargetPlatform {
+            is_windows: true,
+            fold_case: true,
+        }
+    }
+
+    fn linux_platform() -> TargetPlatform {
+        TargetPlatform {
+            is_windows: false,
+            fold_case: false,
+        }
+    }
+
+    fn assert_recursive_grant(
+        cmd: &str,
+        shell: &str,
+        platform: TargetPlatform,
+        expected_key: &str,
+        expect_outside_reason: bool,
+    ) {
+        let dec = evaluate_for_platform(&CommandPolicySpec::default(), cmd, shell, platform);
+        match dec {
+            Decision::Ask { hits, reason, .. } => {
+                assert!(
+                    hits.iter().any(|h| h.grant_key == expected_key),
+                    "命令 {cmd:?} ({shell}) 预期 grant_key={expected_key}，实际 hits={hits:?}"
+                );
+                if expect_outside_reason {
+                    assert!(
+                        reason.contains("递归删除且涉及工作区外部/动态路径"),
+                        "越界递归删除理由应明确标注外部/动态路径: {reason}"
+                    );
+                }
+            }
+            other => panic!("命令 {cmd:?} ({shell}) 预期 Ask({expected_key})，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recursive_delete_outside_or_dynamic_uses_isolated_outside_grant_keys() {
+        // 工作区内递归删除仍归入常规递归 grant_key
+        assert_recursive_grant("rm -rf ./dist", "git-bash", win_platform(), "builtin:rm_rf", false);
+        assert_recursive_grant("rm -rf dist", "bash", linux_platform(), "builtin:rm_rf", false);
+        assert_recursive_grant(
+            "cmd /c rmdir /s /q build",
+            "git-bash",
+            win_platform(),
+            "builtin:rmdir_recursive",
+            false,
+        );
+        assert_recursive_grant(
+            "cmd /c del /s /q tmp.log",
+            "git-bash",
+            win_platform(),
+            "builtin:del_recursive",
+            false,
+        );
+        assert_recursive_grant(
+            "Remove-Item -Recurse -Force ./dist",
+            "pwsh",
+            win_platform(),
+            "builtin:remove_item_recursive",
+            false,
+        );
+
+        // 越界/动态递归删除绝不复用工作区内 grant_key
+        for cmd in [
+            "rm -rf /outside",
+            "rm -rf ../../other",
+            "rm -r ~/secrets",
+            "rm -rf $TARGET_DIR",
+            "rm -rf {../a,b}",
+            "rm -rf ../*.txt",
+        ] {
+            assert_recursive_grant(cmd, "git-bash", win_platform(), "builtin:rm_rf_outside", true);
+        }
+        assert_recursive_grant(
+            "rm -rf /outside",
+            "bash",
+            linux_platform(),
+            "builtin:rm_rf_outside",
+            true,
+        );
+        assert_recursive_grant(
+            "rm -Recurse -Force ../other",
+            "pwsh",
+            win_platform(),
+            "builtin:rm_rf_outside",
+            true,
+        );
+
+        for cmd in [
+            "cmd /c rmdir /s /q ../other",
+            "cmd /c rd /s C:\\outside",
+            "cmd /c rmdir /s %TEMP%\\dir",
+        ] {
+            assert_recursive_grant(
+                cmd,
+                "git-bash",
+                win_platform(),
+                "builtin:rmdir_recursive_outside",
+                true,
+            );
+        }
+        assert_recursive_grant(
+            "rd -Recurse ../other",
+            "pwsh",
+            win_platform(),
+            "builtin:rmdir_recursive_outside",
+            true,
+        );
+
+        for cmd in [
+            "cmd /c del /s /q ../other\\*.log",
+            "cmd /c erase /s C:\\outside\\a.tmp",
+            "cmd /c del /s %TEMP%\\*.tmp",
+        ] {
+            assert_recursive_grant(
+                cmd,
+                "git-bash",
+                win_platform(),
+                "builtin:del_recursive_outside",
+                true,
+            );
+        }
+        assert_recursive_grant(
+            "del -Recurse ../other",
+            "pwsh",
+            win_platform(),
+            "builtin:del_recursive_outside",
+            true,
+        );
+
+        for cmd in [
+            "Remove-Item -Recurse -Force ../other",
+            "Remove-Item -Recurse C:\\outside",
+            "Remove-Item -Recurse $dir",
+            "ri -r -UnknownFlag ./dist",
+        ] {
+            assert_recursive_grant(
+                cmd,
+                "pwsh",
+                win_platform(),
+                "builtin:remove_item_recursive_outside",
+                true,
+            );
+        }
     }
 }
