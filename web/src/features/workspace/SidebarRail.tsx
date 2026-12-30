@@ -389,10 +389,10 @@ export const SidebarRail = React.memo(function SidebarRail({
                   <small>
                     {status?.tunnel?.mode === "relay" && status?.relay?.configured
                       ? status.relay.connected
-                        ? `中继在线 · v${status?.version ?? desktopConn?.version ?? "2.1.0"}`
+                        ? `云端在线 · v${status?.version ?? desktopConn?.version ?? "2.1.0"}`
                         : status.relay.authFailed
-                          ? "中继登录失效"
-                          : "中继重连中"
+                          ? "云端登录失效"
+                          : "云端连接中"
                       : `v${status?.version ?? desktopConn?.version ?? "2.1.0"}`}
                   </small>
                 </>

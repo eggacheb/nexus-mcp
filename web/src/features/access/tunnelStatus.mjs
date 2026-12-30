@@ -103,7 +103,7 @@ export function deriveTunnelView(status) {
         : "未启用"
       : mode === "relay"
         ? ready
-          ? "已连通"
+          ? "已连接"
           : connecting
             ? "连接中"
             : unconfigured
@@ -111,7 +111,7 @@ export function deriveTunnelView(status) {
               : "已断开"
       : mode === "external"
         ? ready
-          ? "外部中转"
+          ? "外部反代"
           : "待填入口"
         : ready
           ? "已连通"
@@ -127,9 +127,17 @@ export function deriveTunnelView(status) {
   const shortLabel =
     rawLabel && rawLabel.length <= 14
       ? rawLabel
+      : mode === "relay"
+        ? ready
+          ? "已连接"
+          : connecting
+            ? "连接中"
+            : unconfigured
+              ? "待登录"
+              : "已断开"
       : mode === "external"
         ? ready
-          ? "外部中转"
+          ? "外部反代"
           : "待填入口"
         : ready
           ? "已连通"
@@ -154,7 +162,8 @@ export function deriveTunnelView(status) {
     running = ready || connecting;
   }
 
-  const canToggle = mode !== "none" && mode !== "external" && !unconfigured;
+  const canToggle =
+    mode !== "none" && mode !== "relay" && mode !== "external" && !unconfigured;
   /** @type {"start" | "stop"} */
   const nextAction = running ? "stop" : "start";
   /** @type {"启动隧道" | "停止隧道"} */

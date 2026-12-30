@@ -819,7 +819,7 @@ impl TunnelCoordinator {
                         mode: "relay".to_string(),
                         state: "unconfigured".to_string(),
                         label: "待登录".to_string(),
-                        detail: Some("登录云端中继账号后自动打通公网入口，历史记录与工作区仍保存在本机".to_string()),
+                        detail: Some("登录云端服务账号后自动打通公网入口，历史记录与工作区仍保存在本机".to_string()),
                         ephemeral: Some(false),
                         url: None,
                         public_url: None,
@@ -834,8 +834,8 @@ impl TunnelCoordinator {
                     TunnelStatus {
                         mode: "relay".to_string(),
                         state: "up".to_string(),
-                        label: "已连通".to_string(),
-                        detail: Some("云端中继在线，公网请求将通过加密隧道透明转发至本机".to_string()),
+                        label: "已连接".to_string(),
+                        detail: Some("云端服务在线，数据与记录仍保存在本机".to_string()),
                         ephemeral: Some(false),
                         url: space.clone(),
                         public_url: space,
@@ -853,7 +853,7 @@ impl TunnelCoordinator {
                         detail: r
                             .error
                             .clone()
-                            .or_else(|| Some("中继登录凭据已失效，请重新登录".to_string())),
+                            .or_else(|| Some("云端登录凭据已失效，请重新登录".to_string())),
                         ephemeral: Some(false),
                         url: r.space_url.clone(),
                         public_url: r.space_url.clone(),
@@ -871,7 +871,7 @@ impl TunnelCoordinator {
                         detail: r
                             .error
                             .clone()
-                            .or_else(|| Some("正在连接云端中继服务器…".to_string())),
+                            .or_else(|| Some("正在连接云端服务…".to_string())),
                         ephemeral: Some(false),
                         url: r.space_url.clone(),
                         public_url: r.space_url.clone(),
@@ -889,7 +889,7 @@ impl TunnelCoordinator {
                         detail: r
                             .error
                             .clone()
-                            .or_else(|| Some("云端中继未连接".to_string())),
+                            .or_else(|| Some("云端服务未连接".to_string())),
                         ephemeral: Some(false),
                         url: r.space_url.clone(),
                         public_url: r.space_url.clone(),

@@ -29,7 +29,7 @@ export interface OnboardingScreenProps {
 }
 
 const MODE_OPTIONS: { value: DesktopMode; label: string; tip: string }[] = [
-  { value: "remote", label: "云端中继", tip: "连接云端纯中继打通公网，数据与记录仍保存在本机" },
+  { value: "remote", label: "云端服务", tip: "登录已部署的云端服务，免配公网隧道，数据与记录仅存本机" },
   { value: "local", label: "本机运行", tip: "直接在本机运行，免登录免部署，按需再开隧道" },
 ];
 
@@ -86,7 +86,7 @@ export function OnboardingScreen({
           password,
         });
         await markDesktopInitialized();
-        toast(`已连接中继账号 ${res?.username || trimmedUser}`, "success");
+        toast(`已登录 ${res?.username || trimmedUser}`, "success");
       } else {
         const info = await loginRemoteAccount({
           serverUrl: trimmedUrl,
@@ -341,7 +341,7 @@ export function OnboardingScreen({
         </div>
 
         {localAvailable && (
-          <p className="ob-switch-tip">中继与公网隧道可随时在「系统设置」中切换</p>
+          <p className="ob-switch-tip">运行模式可随时在「系统设置」中切换</p>
         )}
       </section>
     </main>

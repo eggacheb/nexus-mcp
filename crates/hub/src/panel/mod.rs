@@ -431,7 +431,9 @@ impl PanelDeps {
         };
 
         let relay_info = self.tunnels.relay_info().await;
-        let relay_admin = relay_info.configured
+        let relay_active = cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay;
+        let relay_admin = relay_active
+            && relay_info.configured
             && relay_info
                 .role
                 .as_deref()

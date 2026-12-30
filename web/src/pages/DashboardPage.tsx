@@ -101,11 +101,17 @@ export function DashboardPage({
   const totalOnlineDevices = isPureRelay ? onlineNodeCount : onlineNodeCount + (execOk ? 1 : 0);
   const totalDevices = isPureRelay ? nodeCount : nodeCount + 1;
   const showDevicesTab = !isPureRelay || nodeCount > 1;
-  const mcpPublicUrl =
+  const rawPublicBase =
     publicUrl ||
     (status?.publicUrl
-      ? `${status.publicUrl.replace(/\/+$/, "")}${status.tenantSlug ? `/t/${status.tenantSlug}` : ""}/mcp`
+      ? `${status.publicUrl.replace(/\/+$/, "")}${status.tenantSlug ? `/t/${status.tenantSlug}` : ""}`
       : "");
+  const mcpPublicUrl = rawPublicBase
+    ? rawPublicBase.endsWith("/mcp")
+      ? rawPublicBase
+      : `${rawPublicBase.replace(/\/+$/, "")}/mcp`
+    : "";
+  const isCloudMode = tunnelView.mode === "relay";
 
   return (
     <div className="st-page-container">
@@ -240,7 +246,7 @@ export function DashboardPage({
               label="MCP 接入地址"
               actions={
                 <div className="nx-row" style={{ gap: 6 }}>
-                  {!isPureRelay && tunnelView.canToggle ? (
+                  {!isPureRelay && !isCloudMode && tunnelView.canToggle ? (
                     <Button
                       size="xs"
                       variant={tunnelView.running ? "danger" : "primary"}
@@ -254,7 +260,7 @@ export function DashboardPage({
                     <CopyButton size="xs" text={mcpPublicUrl} label="复制" />
                   ) : !isPureRelay ? (
                     <Button size="xs" onClick={() => onNavigate("access")}>
-                      配置隧道
+                      {isCloudMode ? "登录云端" : "配置隧道"}
                     </Button>
                   ) : null}
                 </div>

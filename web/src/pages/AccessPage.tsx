@@ -39,13 +39,19 @@ import {
 } from "../features/access/oauthClientState";
 import { deriveTunnelView, type TunnelMode } from "../features/access/tunnelStatus.mjs";
 
-const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
+type RunMode = "cloud" | "local";
+
+const RUN_MODE_OPTIONS: { value: RunMode; label: string }[] = [
+  { value: "cloud", label: "云端服务" },
+  { value: "local", label: "本机运行" },
+];
+
+const LOCAL_TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "none", label: "关闭" },
-  { value: "relay", label: "云端中继" },
-  { value: "external", label: "外部中转" },
   { value: "quick", label: "临时隧道" },
   { value: "tailscale", label: "Tailscale" },
   { value: "named", label: "命名隧道" },
+  { value: "external", label: "外部反代" },
 ];
 
 const GEMINI_WEB_URL = "https:" + "//gemini.google.com";
@@ -90,7 +96,7 @@ export function AccessPage({
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
     null
   );
-  // 云端纯中继登录 / 改密状态
+  // 云端服务登录 / 改密状态
   const [relayEditing, setRelayEditing] = useState(false);
   const [relayServerUrl, setRelayServerUrl] = useState("");
   const [relayUsername, setRelayUsername] = useState("");
@@ -292,13 +298,13 @@ export function AccessPage({
     }
   };
 
-  const handleSwitchTunnelMode = async (mode: TunnelMode) => {
+  const handleSwitchTunnelMode = async (mode: TunnelMode, customToast?: string) => {
     const seq = ++modeReqSeqRef.current;
     setOptimisticMode(mode);
     const labels: Record<TunnelMode, string> = {
       none: "已关闭公网隧道",
-      relay: "已切换至云端中继",
-      external: "已切换至外部中转",
+      relay: "已切换至云端服务",
+      external: "已切换至外部反代",
       quick: "已切换至临时隧道",
       tailscale: "已切换至 Tailscale",
       named: "已切换至命名隧道",
@@ -313,12 +319,22 @@ export function AccessPage({
       }
       if (seq !== modeReqSeqRef.current) return;
       setOptimisticMode(null);
-      toast(labels[mode], "success");
+      toast(customToast ?? labels[mode], "success");
       void load(true);
     } catch (err) {
       if (seq !== modeReqSeqRef.current) return;
       setOptimisticMode(null);
       toast((err as Error).message, "error");
+    }
+  };
+
+  const handleSwitchRunMode = (next: RunMode) => {
+    if (next === displayRunMode) return;
+    setRelayEditing(false);
+    if (next === "cloud") {
+      void handleSwitchTunnelMode("relay", "已切换至云端服务");
+    } else {
+      void handleSwitchTunnelMode("none", "已切换至本机运行");
     }
   };
 
@@ -351,9 +367,9 @@ export function AccessPage({
       }
       if (body.action === "probe" && res?.probe) {
         if (res.probe.ok) {
-          toast(`隧道可达（${res.probe.ms ?? 0}ms）`, "success");
+          toast(`连通正常（${res.probe.ms ?? 0}ms）`, "success");
         } else {
-          toast(`隧道不可达：${res.probe.error || "探测未通过"}`, "error");
+          toast(`连通失败：${res.probe.error || "探测未通过"}`, "error");
         }
       } else if (body.action === "detect-tailscale" && res?.tailscale) {
         const ts = res.tailscale;
@@ -413,7 +429,7 @@ export function AccessPage({
         await onRefresh();
       }
       await load(true);
-      toast(`已连接云端中继（${res?.username || user}）`, "success");
+      toast(`已连接云端服务（${res?.username || user}）`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -434,7 +450,7 @@ export function AccessPage({
         await onRefresh();
       }
       await load(true);
-      toast("已断开并退出云端中继", "success");
+      toast("已退出云端服务并切回本机运行", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -471,7 +487,7 @@ export function AccessPage({
       } else {
         await onRefresh();
       }
-      toast("中继密码已更新，隧道已自动重连", "success");
+      toast("密码已更新，云端连接已自动恢复", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -491,11 +507,13 @@ export function AccessPage({
   const tunnelView = deriveTunnelView(status);
   const currentTunnelMode: TunnelMode = tunnelView.mode;
   const displayTunnelMode: TunnelMode = optimisticMode ?? currentTunnelMode;
+  const displayRunMode: RunMode = displayTunnelMode === "relay" ? "cloud" : "local";
   const showRelayLoginForm =
-    displayTunnelMode === "relay" &&
+    displayRunMode === "cloud" &&
     (!relayConfigured || relayEditing || Boolean(relayInfo?.authFailed));
   const showPublicUrlRow =
-    displayTunnelMode === "external" || displayTunnelMode === "named";
+    displayRunMode === "local" &&
+    (displayTunnelMode === "external" || displayTunnelMode === "named");
   const isModeTransitioning =
     optimisticMode !== null && optimisticMode !== currentTunnelMode;
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
@@ -519,10 +537,11 @@ export function AccessPage({
   }, [active, hideHostTunnel, isModeTransitioning, tunnelView.state, onRefresh, load]);
 
   const selectedModeLabel =
-    TUNNEL_OPTIONS.find((o) => o.value === currentTunnelMode)?.label ?? "";
-  const showTunnelStatus =
+    LOCAL_TUNNEL_OPTIONS.find((o) => o.value === currentTunnelMode)?.label ?? "";
+  const showLocalTunnelStatus =
     !isModeTransitioning &&
     currentTunnelMode !== "none" &&
+    currentTunnelMode !== "relay" &&
     (tunnelTone !== "success" ||
       (Boolean(tunnelShortLabel) && tunnelShortLabel !== selectedModeLabel));
 
@@ -633,161 +652,71 @@ export function AccessPage({
             <KvRow
               label={
                 <>
-                  <span>公网隧道</span>
+                  <span>运行模式</span>
                   <InfoTip
-                    label="公网隧道"
+                    label="运行模式"
                     items={[
                       {
-                        label: "云端中继",
-                        desc: "登录自建纯中继服务打通公网，历史记录与工作区仍保存在本机",
+                        label: "云端服务",
+                        desc: "登录自建云端服务打通公网，历史记录与工作区仍保存在本机",
                       },
                       {
-                        label: "外部中转",
-                        desc: "复用自建 SSH 隧道或反代入口，填好公网 URL 后可点探测验活",
-                      },
-                      {
-                        label: "临时隧道",
-                        desc: "Cloudflare Quick Tunnel 随机公网域名，重启后地址会变化",
-                      },
-                      {
-                        label: "Tailscale",
-                        desc: "通过 Tailscale Funnel 暴露到固定 tailnet 域名",
-                      },
-                      {
-                        label: "命名隧道",
-                        desc: "绑定 Cloudflare Named Tunnel 自定义固定域名",
+                        label: "本机运行",
+                        desc: "不连云端直接本机运行，可按需开启本机公网隧道",
                       },
                     ]}
                   />
                 </>
               }
               actions={
-                !isModeTransitioning ? (
+                !isModeTransitioning && displayRunMode === "cloud" && relayConfigured ? (
                   <div className="nx-row" style={{ gap: 6 }}>
-                    {currentTunnelMode === "tailscale" && (
+                    {tunnelView.state === "down" && !relayInfo?.authFailed && (
                       <Button
                         size="xs"
-                        variant="ghost"
+                        variant="primary"
                         disabled={tunnelBusy}
                         onClick={() =>
-                          void handleTunnelAction({ action: "detect-tailscale" }, "探测完成")
+                          void handleTunnelAction({ action: "start" }, "正在重新连接云端服务")
                         }
                       >
-                        探测 Tailscale
+                        重连
                       </Button>
                     )}
-                    {currentTunnelMode !== "none" && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={tunnelBusy}
-                        onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
-                      >
-                        <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
-                        探测
-                      </Button>
-                    )}
-                    {tunnelView.canToggle && !tailscaleApprovalUrl && (
-                      <Button
-                        size="xs"
-                        variant={tunnelView.running ? "danger" : "primary"}
-                        disabled={tunnelBusy}
-                        onClick={() =>
-                          void handleTunnelAction(
-                            { action: tunnelView.nextAction },
-                            tunnelView.running ? "已停止隧道" : "已启动隧道"
-                          )
-                        }
-                      >
-                        {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
-                      </Button>
-                    )}
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={tunnelBusy}
+                      onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
+                    >
+                      <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
+                      探测
+                    </Button>
                   </div>
                 ) : undefined
               }
             >
               <Segmented
                 size="sm"
-                value={displayTunnelMode}
-                options={TUNNEL_OPTIONS}
-                onChange={(mode) => void handleSwitchTunnelMode(mode)}
+                value={displayRunMode}
+                options={RUN_MODE_OPTIONS}
+                onChange={handleSwitchRunMode}
               />
               {isModeTransitioning ? (
                 <StatusIndicator tone="neutral" label="切换中" />
-              ) : (
-                <>
-                  {showTunnelStatus && (
-                    <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
-                  )}
-                  {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
-                    <>
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        onClick={() => {
-                          void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
-                            if (!ok) toast("无法打开浏览器", "error");
-                          });
-                        }}
-                      >
-                        启用 Funnel
-                      </Button>
-                      <Button
-                        size="xs"
-                        disabled={tunnelBusy}
-                        onClick={() => void handleTunnelAction({ action: "start" }, "已重新启用")}
-                      >
-                        重试
-                      </Button>
-                    </>
-                  )}
-                  {currentTunnelMode !== "none" &&
-                    tunnelAssignedUrl &&
-                    !tailscaleApprovalUrl &&
-                    !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
-                    tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
-                      <CodeTag
-                        title={`${tunnelAssignedUrl}（点击复制）`}
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(tunnelAssignedUrl);
-                          toast("已复制隧道地址", "success");
-                        }}
-                      >
-                        {tunnelAssignedUrl}
-                      </CodeTag>
-                    )}
-                  {tunnelTone !== "success" && status?.tunnel?.detail && (
-                    <span className="nx-muted">{status.tunnel.detail}</span>
-                  )}
-                  {currentTunnelMode === "named" &&
-                    status?.tunnel?.ingressHint &&
-                    savedPublicUrl && (
-                      <>
-                        <span className="nx-muted">{status.tunnel.ingressHint}</span>
-                        {Boolean(status && !status.remoteAdminMode) && (
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            disabled={tunnelBusy}
-                            onClick={() => setConfirmNamedRoute(true)}
-                          >
-                            写入配置并配 DNS
-                          </Button>
-                        )}
-                      </>
-                    )}
-                </>
-              )}
+              ) : displayRunMode === "cloud" && relayConfigured ? (
+                <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
+              ) : null}
             </KvRow>
 
-            {displayTunnelMode === "relay" && (
+            {displayRunMode === "cloud" && (
               <KvRow
                 label={
                   <>
-                    <span>中继账号</span>
+                    <span>云端账号</span>
                     <InfoTip
-                      label="云端纯中继"
-                      summary="云端仅负责转发加密流量，不保存会话记录、代码文件或 OAuth 密钥，本机和局域网设备照常直连"
+                      label="云端账号"
+                      summary="云端服务仅负责转发加密流量，会话记录、工作区与授权凭证均保存在本机"
                     />
                   </>
                 }
@@ -909,6 +838,154 @@ export function AccessPage({
               </KvRow>
             )}
 
+            {displayRunMode === "local" && (
+              <KvRow
+                label={
+                  <>
+                    <span>公网隧道</span>
+                    <InfoTip
+                      label="公网隧道"
+                      items={[
+                        {
+                          label: "临时隧道",
+                          desc: "Cloudflare Quick Tunnel 随机公网域名，重启后地址会变化",
+                        },
+                        {
+                          label: "Tailscale",
+                          desc: "通过 Tailscale Funnel 暴露到固定 tailnet 域名",
+                        },
+                        {
+                          label: "命名隧道",
+                          desc: "绑定 Cloudflare Named Tunnel 自定义固定域名",
+                        },
+                        {
+                          label: "外部反代",
+                          desc: "复用自建 SSH 隧道或反代入口，填好公网 URL 后可点探测验活",
+                        },
+                      ]}
+                    />
+                  </>
+                }
+                actions={
+                  !isModeTransitioning ? (
+                    <div className="nx-row" style={{ gap: 6 }}>
+                      {currentTunnelMode === "tailscale" && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={tunnelBusy}
+                          onClick={() =>
+                            void handleTunnelAction({ action: "detect-tailscale" }, "探测完成")
+                          }
+                        >
+                          探测 Tailscale
+                        </Button>
+                      )}
+                      {currentTunnelMode !== "none" && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={tunnelBusy}
+                          onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
+                        >
+                          <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
+                          探测
+                        </Button>
+                      )}
+                      {tunnelView.canToggle && !tailscaleApprovalUrl && (
+                        <Button
+                          size="xs"
+                          variant={tunnelView.running ? "danger" : "primary"}
+                          disabled={tunnelBusy}
+                          onClick={() =>
+                            void handleTunnelAction(
+                              { action: tunnelView.nextAction },
+                              tunnelView.running ? "已停止隧道" : "已启动隧道"
+                            )
+                          }
+                        >
+                          {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
+                        </Button>
+                      )}
+                    </div>
+                  ) : undefined
+                }
+              >
+                <Segmented
+                  size="sm"
+                  value={displayTunnelMode === "relay" ? "none" : displayTunnelMode}
+                  options={LOCAL_TUNNEL_OPTIONS}
+                  onChange={(mode) => void handleSwitchTunnelMode(mode)}
+                />
+                {isModeTransitioning ? (
+                  <StatusIndicator tone="neutral" label="切换中" />
+                ) : (
+                  <>
+                    {showLocalTunnelStatus && (
+                      <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
+                    )}
+                    {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => {
+                            void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
+                              if (!ok) toast("无法打开浏览器", "error");
+                            });
+                          }}
+                        >
+                          启用 Funnel
+                        </Button>
+                        <Button
+                          size="xs"
+                          disabled={tunnelBusy}
+                          onClick={() => void handleTunnelAction({ action: "start" }, "已重新启用")}
+                        >
+                          重试
+                        </Button>
+                      </>
+                    )}
+                    {currentTunnelMode !== "none" &&
+                      tunnelAssignedUrl &&
+                      !tailscaleApprovalUrl &&
+                      !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
+                      tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
+                        <CodeTag
+                          title={`${tunnelAssignedUrl}（点击复制）`}
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(tunnelAssignedUrl);
+                            toast("已复制隧道地址", "success");
+                          }}
+                        >
+                          {tunnelAssignedUrl}
+                        </CodeTag>
+                      )}
+                    {tunnelTone !== "success" && status?.tunnel?.detail && (
+                      <span className="nx-muted">{status.tunnel.detail}</span>
+                    )}
+                    {currentTunnelMode === "named" &&
+                      status?.tunnel?.ingressHint &&
+                      savedPublicUrl && (
+                        <>
+                          <span className="nx-muted">{status.tunnel.ingressHint}</span>
+                          {Boolean(status && !status.remoteAdminMode) && (
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={tunnelBusy}
+                              onClick={() => setConfirmNamedRoute(true)}
+                            >
+                              写入配置并配 DNS
+                            </Button>
+                          )}
+                        </>
+                      )}
+                  </>
+                )}
+              </KvRow>
+            )}
+
             {showPublicUrlRow && (
               <KvRow
                 label={
@@ -916,7 +993,7 @@ export function AccessPage({
                     <span>公网 URL</span>
                     <InfoTip
                       label="公网 URL"
-                      summary="外部中转或命名隧道模式下填写对外域名，留空则沿用本机或隧道分配地址"
+                      summary="外部反代或命名隧道模式下填写对外域名，留空则沿用本机或隧道分配地址"
                     />
                   </>
                 }
@@ -1062,8 +1139,8 @@ export function AccessPage({
 
       <ConfirmDialog
         open={confirmRelayLogout}
-        title="退出云端中继"
-        message="退出后将断开当前中继隧道并切换为仅本机访问，本机历史记录与工作区不受影响"
+        title="退出云端服务"
+        message="退出后将断开当前云端连接并切回本机运行，本机历史记录与工作区不受影响"
         confirmLabel="退出"
         danger
         onConfirm={() => void handleRelayLogout()}
@@ -1072,7 +1149,7 @@ export function AccessPage({
 
       <Modal
         open={relayPwModalOpen}
-        title="修改云端中继密码"
+        title="修改云端密码"
         width={400}
         onClose={() => !relayPwBusy && setRelayPwModalOpen(false)}
         footer={

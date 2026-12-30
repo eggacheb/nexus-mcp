@@ -454,7 +454,7 @@ export function TenantsPage({
               label="账号管理"
               summary={
                 isRelayMode
-                  ? "为朋友或团队成员分配独立中继通道，各自的数据、历史记录与 Gemini 授权完全保存在各自电脑上"
+                  ? "为朋友或团队成员分配独立云端账号，各自的数据、历史记录与 Gemini 授权完全保存在各自电脑上"
                   : "为朋友或团队成员分配独立隔离空间，各账号的设备、目录、会话与 Gemini 授权互不可见"
               }
               items={[
@@ -468,7 +468,7 @@ export function TenantsPage({
                 },
                 {
                   label: "3. 接入 AI",
-                  desc: "对方登录云端中继后，在其「连接与接入」复制地址并开启配对即可",
+                  desc: "对方登录云端服务后，在其「连接与接入」复制地址并开启配对即可",
                 },
                 {
                   label: "关于管理员",
@@ -504,7 +504,7 @@ export function TenantsPage({
                 <tr>
                   <th>账号</th>
                   <th>启用</th>
-                  <th>{isRelayMode ? "中继状态" : "设备"}</th>
+                  <th>{isRelayMode ? "状态" : "设备"}</th>
                   {!isRelayMode && <th>配对</th>}
                   <th>MCP 地址</th>
                   <th className="is-right" aria-label="操作" />
@@ -1061,7 +1061,7 @@ export function TenantsPage({
         message={
           deleteTarget
             ? isRelayMode
-              ? `确定删除中继账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其当前中继隧道将立即断开且公网入口返回隐身 404，对方电脑上的本地记录不受影响`
+              ? `确定删除账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其当前云端连接将立即断开且公网入口返回隐身 404，对方电脑上的本地记录不受影响`
               : `确定彻底删除账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其所有节点将立即断开，独立配置、OAuth 授权与会话历史目录将被永久清除且不可恢复`
             : ""
         }
