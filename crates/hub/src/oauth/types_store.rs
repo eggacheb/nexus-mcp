@@ -74,6 +74,7 @@ pub(super) struct ConsentNonce {
     pub(super) redirect_uri: String,
     pub(super) code_challenge: String,
     pub(super) cookie_hash: String,
+    pub(super) client_ip: String,
     pub(super) exp: u64,
 }
 
@@ -132,10 +133,12 @@ pub(super) struct OAuthInner {
     pub(super) consent_nonces: HashMap<String, ConsentNonce>,
     pub(super) refresh_grace: HashMap<String, RefreshGraceEntry>,
     pub(super) approval_failures: HashMap<String, (usize, u64)>,
+    pub(super) authorize_get_hits: HashMap<String, Vec<u64>>,
     pub(super) register_hits: HashMap<String, Vec<u64>>,
     pub(super) last_used_persisted_at: HashMap<String, u64>,
     pub(super) pairing_open_until: Option<u64>,
     pub(super) pairing_code: Option<String>,
+    pub(super) pairing_pin_failures: usize,
     pub(super) forced_pairing_lock: bool,
     pub(super) persist_blocked: bool,
     pub(super) recovery_warning: Option<String>,
@@ -209,10 +212,12 @@ impl OAuthProvider {
                 consent_nonces: HashMap::new(),
                 refresh_grace: HashMap::new(),
                 approval_failures: HashMap::new(),
+                authorize_get_hits: HashMap::new(),
                 register_hits: HashMap::new(),
                 last_used_persisted_at: HashMap::new(),
                 pairing_open_until: None,
                 pairing_code: None,
+                pairing_pin_failures: 0,
                 forced_pairing_lock,
                 persist_blocked,
                 recovery_warning,
@@ -278,6 +283,8 @@ impl OAuthProvider {
         {
             state.pairing_open_until = None;
             state.pairing_code = None;
+            state.pairing_pin_failures = 0;
+            state.consent_nonces.clear();
         }
     }
 

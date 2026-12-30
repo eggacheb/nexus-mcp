@@ -573,6 +573,11 @@ impl TunnelCoordinator {
         tokio::spawn(async move {
             let _guard = coord.op_lock.lock().await;
 
+            // 获取 op_lock 后第一时间检查代际序号：若已有更新的切换请求接管，立即退出，避免误停新目标通道
+            if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                return;
+            }
+
             // 先清理与目标模式不同的旧通道
             if next_mode != TunnelMode::Relay {
                 coord.relay.stop().await;
@@ -580,7 +585,10 @@ impl TunnelCoordinator {
             if next_mode != TunnelMode::Quick && coord.quick.is_running() {
                 coord.quick.stop().await;
             }
-            if active_mode == TunnelMode::Tailscale && next_mode != TunnelMode::Tailscale {
+            if (active_mode == TunnelMode::Tailscale
+                || coord.tailscale.cached_info().is_some_and(|t| t.funnel_active))
+                && next_mode != TunnelMode::Tailscale
+            {
                 coord.tailscale.stop().await;
             }
             if next_mode != TunnelMode::Named {
@@ -588,7 +596,7 @@ impl TunnelCoordinator {
             }
             coord.sync_dynamic_urls();
 
-            // 若等待期间用户又切了新模式，直接放弃旧激活任务
+            // 若停旧期间用户又切了新模式，直接放弃旧激活任务
             if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
                 return;
             }

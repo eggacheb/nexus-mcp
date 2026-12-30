@@ -989,3 +989,226 @@ async fn pure_relay_pair_code_uses_local_lan_or_loopback_hub_url() {
     let _ = std::fs::remove_dir_all(&relay_dir);
     let _ = std::fs::remove_dir_all(&client_dir);
 }
+
+#[test]
+fn d1_c2_and_d1_h2_relay_path_whitelist_and_tenant_response_header_isolation() {
+    use axum::http::{HeaderMap, header};
+    use crate::relay::is_relay_forwardable_path;
+    use crate::relay::server::apply_sanitized_relay_res_headers;
+
+    // 1. D1-C2 路径白名单：拒绝遍历、编码点段、多余 well-known 后缀与控制字符
+    for blocked in [
+        "/.well-known/oauth-protected-resource/../../api/status",
+        "/.well-known/oauth-protected-resource/%2e%2e/%2e%2e/api/status",
+        "/.well-known/oauth-protected-resource/extra",
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration/sub",
+        "/media/..",
+        "/media/%2e%2e",
+        "/media/abc/def",
+        "/mcp/.",
+        "/mcp/./",
+        "//mcp",
+        "/mcp\\..\\api",
+        "/mcp?foo=bar",
+        "/mcp#frag",
+    ] {
+        assert!(
+            !is_relay_forwardable_path(blocked),
+            "中继路径白名单必须拒绝: {blocked}"
+        );
+    }
+
+    // 2. D1-H2 服务端响应头白名单与租户隔离（Cookie Path 覆写 + Domain 剥离 + 严禁脚本 CSP）
+    let raw_headers = vec![
+        ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+        ("service-worker-allowed".to_string(), "/".to_string()),
+        ("access-control-allow-origin".to_string(), "*".to_string()),
+        ("access-control-allow-credentials".to_string(), "true".to_string()),
+        ("content-length".to_string(), "9999".to_string()),
+        ("transfer-encoding".to_string(), "chunked".to_string()),
+        ("connection".to_string(), "keep-alive, x-dynamic-hop".to_string()),
+        ("x-dynamic-hop".to_string(), "must-strip".to_string()),
+        ("x-frame-options".to_string(), "ALLOWALL".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src * 'unsafe-inline' 'unsafe-eval'".to_string(),
+        ),
+        (
+            "set-cookie".to_string(),
+            "evil_session=hijack; Path=/; Domain=relay.example.com".to_string(),
+        ),
+        (
+            "set-cookie".to_string(),
+            "nexus_oauth_consent=nxk_secret123; Path=/; Domain=.relay.example.com; Max-Age=300; Secure".to_string(),
+        ),
+        ("location".to_string(), "javascript:alert(1)".to_string()),
+        ("referrer-policy".to_string(), "same-origin".to_string()),
+        ("mcp-session-id".to_string(), "sid-tenant-1".to_string()),
+    ];
+
+    let mut out = HeaderMap::new();
+    apply_sanitized_relay_res_headers(&mut out, &raw_headers, "alice");
+
+    assert!(out.get("service-worker-allowed").is_none());
+    assert!(out.get("access-control-allow-origin").is_none());
+    assert!(out.get("access-control-allow-credentials").is_none());
+    assert!(out.get(header::CONTENT_LENGTH).is_none());
+    assert!(out.get(header::TRANSFER_ENCODING).is_none());
+    assert!(out.get(header::CONNECTION).is_none());
+    assert!(out.get("x-dynamic-hop").is_none());
+    assert!(out.get(header::LOCATION).is_none());
+
+    assert_eq!(
+        out.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        out.get(header::X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let csp = out
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("tenant response must enforce strict CSP");
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("unsafe-eval"));
+
+    assert_eq!(
+        out.get("mcp-session-id").and_then(|v| v.to_str().ok()),
+        Some("sid-tenant-1")
+    );
+    assert_eq!(
+        out.get(header::REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+
+    let cookies: Vec<&str> = out
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(cookies.len(), 1, "租户仅允许下发 nexus_oauth_consent Cookie");
+    assert!(cookies[0].starts_with("nexus_oauth_consent=nxk_secret123;"));
+    assert!(cookies[0].contains("HttpOnly"));
+    assert!(cookies[0].contains("Path=/t/alice/oauth/authorize"));
+    assert!(cookies[0].contains("Max-Age=300"));
+    assert!(cookies[0].contains("Secure"));
+    assert!(!cookies[0].contains("Domain="));
+    assert!(!cookies[0].contains("Path=/;"));
+}
+
+#[tokio::test]
+async fn d1_c2_relay_blocks_encoded_traversal_and_never_downgrades_to_loopback() {
+    let relay_dir = unique_temp_dir("nexus-relay-d1c2-srv");
+    let client_dir = unique_temp_dir("nexus-relay-d1c2-cli");
+
+    let relay_port = free_local_port();
+    let relay_base = format!("http://127.0.0.1:{relay_port}");
+    let relay_handle = start_relay_server(RelayStartOptions {
+        data_dir: relay_dir.clone(),
+        port: relay_port,
+        public_url: Some(relay_base.clone()),
+        trusted_proxies: Vec::new(),
+        admin_username: Some("admin".to_string()),
+        admin_password: Some("RootSecret987!".to_string()),
+        log_level: LogLevel::Warn,
+        min_client_version: None,
+    })
+    .await
+    .expect("start relay server");
+
+    // 桌面端开启严格 google 入口门禁，校验经云端中继到达的流量绝不降级为本机回环直连
+    let (mcp_l, mcp_p, panel_l, panel_p) = HubServer::bind_test_port_pair(false).await;
+    let cfg_path = client_dir.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": client_dir.to_string_lossy().replace('\\', "/"),
+            "port": mcp_p,
+            "panelPort": panel_p,
+            "token": "local_relay_d1c2_google_token_123456",
+            "ingressMode": "google",
+            "lanDiscovery": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: cfg_path,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        mcp_l,
+        Some(panel_l),
+    )
+    .await
+    .expect("start local hub");
+    let panel_url = hub.panel_url().unwrap().to_string();
+    let panel_tok = hub.panel_token().to_string();
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let login_res = http
+        .post(format!("{panel_url}/api/relay/login"))
+        .header("X-Nexus-Panel-Token", &panel_tok)
+        .json(&json!({
+            "serverUrl": relay_base,
+            "username": "admin",
+            "password": "RootSecret987!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status().as_u16(), 200);
+    let _ = wait_until_relay_connected(&http, &panel_url, &panel_tok).await;
+
+    // 1. 路径归一化穿透与编码点段全部在边缘返回 404
+    for bad in [
+        "/.well-known/oauth-protected-resource/extra",
+        "/.well-known/oauth-protected-resource/%2e%2e/%2e%2e/api/status",
+        "/media/%2e%2e",
+    ] {
+        let r = http.get(format!("{relay_base}{bad}")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "路径 {bad} 必须被拒");
+    }
+
+    // 2. 即使请求在纯中继侧来自回环（is_public=false, client_ip=127.0.0.1），
+    //    桌面端转发必须无条件注入公网代理头与不可路由占位 IP，严守 google 门禁与配对锁（返回 404，绝不放行 200）
+    let non_google_prm = http
+        .get(format!("{relay_base}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        non_google_prm.status().as_u16(),
+        404,
+        "经云端中继到达桌面端的流量绝不能降级为本机回环直连绕过 google 入口门禁"
+    );
+
+    let locked_auth = http
+        .get(format!(
+            "{relay_base}/oauth/authorize?client_id=test&redirect_uri=https://gemini.google.com/cb"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        locked_auth.status().as_u16(),
+        404,
+        "配对锁开启时经云端中继访问 /oauth/authorize 必须返回隐身 404"
+    );
+
+    hub.shutdown(true).await;
+    relay_handle.stop().await;
+    let _ = std::fs::remove_dir_all(&relay_dir);
+    let _ = std::fs::remove_dir_all(&client_dir);
+}

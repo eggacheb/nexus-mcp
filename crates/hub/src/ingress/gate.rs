@@ -23,6 +23,8 @@ const INVALID_TOKEN_WINDOW_MS: u64 = 60_000;
 const INVALID_TOKEN_LIMIT: usize = 10;
 const INVALID_TOKEN_LOCK_MS: u64 = 5 * 60 * 1000;
 const MAX_TRACKED_AUTH_IPS: usize = 1_000;
+const MAX_TRACKED_AUTH_ACCOUNTS: usize = 1_000;
+const LOGIN_ACCOUNT_KEY_PREFIX: &str = "login_acct:";
 
 fn required_google_ua(pathname: &str) -> Option<&'static str> {
     if pathname == "/mcp"
@@ -90,6 +92,71 @@ struct BruteLockState {
     locked_until: HashMap<String, u64>,
 }
 
+impl BruteLockState {
+    fn new() -> Self {
+        Self {
+            hits: HashMap::new(),
+            locked_until: HashMap::new(),
+        }
+    }
+
+    fn is_locked(&mut self, key: &str, now: u64) -> bool {
+        if let Some(&until) = self.locked_until.get(key) {
+            if now < until {
+                return true;
+            }
+            self.locked_until.remove(key);
+        }
+        false
+    }
+
+    fn record_failure(&mut self, key: &str, now: u64, max_entries: usize) -> bool {
+        let cutoff = now.saturating_sub(INVALID_TOKEN_WINDOW_MS);
+        if self.hits.len() >= max_entries {
+            self.hits.retain(|_, v| v.last().is_some_and(|&ts| ts > cutoff));
+            if !self.hits.contains_key(key) && self.hits.len() >= max_entries {
+                let to_evict = self.hits.len() - max_entries + 1;
+                let mut oldest: Vec<(u64, String)> = self
+                    .hits
+                    .iter()
+                    .map(|(k, v)| (v.last().copied().unwrap_or(0), k.clone()))
+                    .collect();
+                oldest.sort_by_key(|(ts, _)| *ts);
+                for (_, old_key) in oldest.into_iter().take(to_evict) {
+                    self.hits.remove(&old_key);
+                }
+            }
+        }
+        let exceeded = {
+            let hits = self.hits.entry(key.to_string()).or_default();
+            hits.retain(|&ts| ts > cutoff);
+            hits.push(now);
+            hits.len() > INVALID_TOKEN_LIMIT
+        };
+        if exceeded {
+            if self.locked_until.len() >= max_entries {
+                self.locked_until.retain(|_, &mut u| u > now);
+                if !self.locked_until.contains_key(key) && self.locked_until.len() >= max_entries {
+                    let to_evict = self.locked_until.len() - max_entries + 1;
+                    let mut oldest: Vec<(u64, String)> = self
+                        .locked_until
+                        .iter()
+                        .map(|(k, &u)| (u, k.clone()))
+                        .collect();
+                    oldest.sort_by_key(|(u, _)| *u);
+                    for (_, old_key) in oldest.into_iter().take(to_evict) {
+                        self.locked_until.remove(&old_key);
+                    }
+                }
+            }
+            self.locked_until
+                .insert(key.to_string(), now + INVALID_TOKEN_LOCK_MS);
+            return true;
+        }
+        false
+    }
+}
+
 pub struct IngressGuard {
     google_cidr: Arc<GoogleCidrMatcher>,
     trusted_proxies: Arc<TrustedProxyMatcher>,
@@ -97,6 +164,7 @@ pub struct IngressGuard {
     blocked_count: AtomicU64,
     dynamic_public_urls: RwLock<Vec<String>>,
     brute: Mutex<BruteLockState>,
+    account_brute: Mutex<BruteLockState>,
 }
 
 impl IngressGuard {
@@ -114,11 +182,15 @@ impl IngressGuard {
             probe_secret: random_token_b64url("nxprobe_"),
             blocked_count: AtomicU64::new(0),
             dynamic_public_urls: RwLock::new(Vec::new()),
-            brute: Mutex::new(BruteLockState {
-                hits: HashMap::new(),
-                locked_until: HashMap::new(),
-            }),
+            brute: Mutex::new(BruteLockState::new()),
+            account_brute: Mutex::new(BruteLockState::new()),
         }
+    }
+
+    pub fn is_trusted_proxy_peer(&self, remote_addr: Option<SocketAddr>) -> bool {
+        remote_addr.is_some_and(|sa| {
+            is_loopback_ip(sa.ip()) || self.trusted_proxies.matches_ip(sa.ip())
+        })
     }
 
     pub fn extract_client_ip(
@@ -265,6 +337,9 @@ impl IngressGuard {
     }
 
     /// 阶段 ②：OAuth 配对锁。
+    /// - 公网路径在锁定态下统一返回隐身 404；
+    /// - 本机/非公网路径在锁定态下同样拒绝 `/oauth/register`（403），
+    ///   `/oauth/authorize` 交由 `OAuthProvider` 在锁内严格校验活跃配对窗口 + 6 位验证码（或显式 MCP 令牌）。
     pub fn enforce_pairing_lock(
         &self,
         remote_addr: Option<SocketAddr>,
@@ -273,17 +348,37 @@ impl IngressGuard {
         is_pairing_open: bool,
         logs: &LogStore,
     ) -> Option<Response> {
-        if !is_public_request(remote_addr, headers) {
-            return None;
-        }
         if pathname != "/oauth/register" && pathname != "/oauth/authorize" {
             return None;
         }
         if is_pairing_open {
             return None;
         }
-        logs.debug("pairing.block", &[("path", json!(pathname))]);
-        Some(stealth_404_response())
+        if is_public_request(remote_addr, headers) {
+            logs.debug("pairing.block", &[("path", json!(pathname))]);
+            return Some(stealth_404_response());
+        }
+        if pathname == "/oauth/register" {
+            logs.debug("pairing.block_local", &[("path", json!(pathname))]);
+            let body = serde_json::to_vec(&json!({
+                "error": "access_denied",
+                "error_description": "配对锁已开启，请先在桌面端面板开启限时配对窗口后再注册新连接器",
+            }))
+            .unwrap_or_default();
+            let mut resp = (StatusCode::FORBIDDEN, body).into_response();
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            return Some(resp);
+        }
+        None
     }
 
     /// 阶段 ⑥：`/mcp` Host 与 Origin 校验。
@@ -515,66 +610,27 @@ impl IngressGuard {
     }
 
     pub fn is_ip_locked(&self, ip: &str, now: u64) -> bool {
-        let Ok(mut guard) = self.brute.lock() else {
+        let lock_table = if ip.starts_with(LOGIN_ACCOUNT_KEY_PREFIX) {
+            &self.account_brute
+        } else {
+            &self.brute
+        };
+        let Ok(mut guard) = lock_table.lock() else {
             return false;
         };
-        if let Some(&until) = guard.locked_until.get(ip) {
-            if now < until {
-                return true;
-            }
-            guard.locked_until.remove(ip);
-        }
-        false
+        guard.is_locked(ip, now)
     }
 
     pub fn record_invalid_token(&self, ip: &str, now: u64) -> bool {
-        let Ok(mut guard) = self.brute.lock() else {
+        let (lock_table, cap) = if ip.starts_with(LOGIN_ACCOUNT_KEY_PREFIX) {
+            (&self.account_brute, MAX_TRACKED_AUTH_ACCOUNTS)
+        } else {
+            (&self.brute, MAX_TRACKED_AUTH_IPS)
+        };
+        let Ok(mut guard) = lock_table.lock() else {
             return false;
         };
-        let cutoff = now.saturating_sub(INVALID_TOKEN_WINDOW_MS);
-        if guard.hits.len() >= MAX_TRACKED_AUTH_IPS {
-            guard.hits.retain(|_, v| v.last().is_some_and(|&ts| ts > cutoff));
-            if !guard.hits.contains_key(ip) && guard.hits.len() >= MAX_TRACKED_AUTH_IPS {
-                let to_evict = guard.hits.len() - MAX_TRACKED_AUTH_IPS + 1;
-                let mut oldest: Vec<(u64, String)> = guard
-                    .hits
-                    .iter()
-                    .map(|(k, v)| (v.last().copied().unwrap_or(0), k.clone()))
-                    .collect();
-                oldest.sort_by_key(|(ts, _)| *ts);
-                for (_, old_ip) in oldest.into_iter().take(to_evict) {
-                    guard.hits.remove(&old_ip);
-                }
-            }
-        }
-        let exceeded = {
-            let hits = guard.hits.entry(ip.to_string()).or_default();
-            hits.retain(|&ts| ts > cutoff);
-            hits.push(now);
-            hits.len() > INVALID_TOKEN_LIMIT
-        };
-        if exceeded {
-            if guard.locked_until.len() >= MAX_TRACKED_AUTH_IPS {
-                guard.locked_until.retain(|_, &mut u| u > now);
-                if !guard.locked_until.contains_key(ip)
-                    && guard.locked_until.len() >= MAX_TRACKED_AUTH_IPS
-                {
-                    let to_evict = guard.locked_until.len() - MAX_TRACKED_AUTH_IPS + 1;
-                    let mut oldest: Vec<(u64, String)> = guard
-                        .locked_until
-                        .iter()
-                        .map(|(k, &u)| (u, k.clone()))
-                        .collect();
-                    oldest.sort_by_key(|(u, _)| *u);
-                    for (_, old_ip) in oldest.into_iter().take(to_evict) {
-                        guard.locked_until.remove(&old_ip);
-                    }
-                }
-            }
-            guard.locked_until.insert(ip.to_string(), now + INVALID_TOKEN_LOCK_MS);
-            return true;
-        }
-        false
+        guard.record_failure(ip, now, cap)
     }
 }
 

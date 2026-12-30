@@ -99,16 +99,22 @@ fn json_simple(status: StatusCode, val: &Value) -> Response {
 }
 
 fn is_cross_site_login_request(headers: &HeaderMap, expected_origin: &str) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(sfs) = val.to_str() else {
+            return true;
+        };
         let v = sfs.trim().to_ascii_lowercase();
         if !v.is_empty() && v != "same-origin" && v != "none" {
             return true;
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    for val in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = val.to_str() else {
+            return true;
+        };
         let raw = origin.trim();
         if raw.is_empty() {
-            return false;
+            return true;
         }
         let Ok(parsed_orig) = url::Url::parse(raw) else {
             return true;
@@ -128,6 +134,7 @@ fn resolve_request_public_base_url(
     cfg: &AppConfig,
     tun_pub: &str,
     mcp_port: u16,
+    trust_forwarded_proto: bool,
 ) -> String {
     if cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay && !tun_pub.trim().is_empty()
     {
@@ -162,16 +169,36 @@ fn resolve_request_public_base_url(
             .trim_end_matches('/')
             .to_string();
     }
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-        && !host.trim().is_empty()
-    {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(',').next().unwrap_or("http").trim())
-            .filter(|&s| s == "https" || s == "http")
-            .unwrap_or("http");
-        return format!("{proto}://{}", host.trim());
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty()
+            && !trimmed.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '/' | '\\' | '@' | '?' | '#')
+            })
+        {
+            let proto = if trust_forwarded_proto {
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.split(',').next().unwrap_or("http").trim())
+                    .filter(|&s| s == "https" || s == "http")
+                    .unwrap_or("http")
+            } else {
+                "http"
+            };
+            let candidate = format!("{proto}://{trimmed}");
+            if let Ok(parsed) = url::Url::parse(&candidate)
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+            {
+                return candidate;
+            }
+        }
     }
     format!("http://127.0.0.1:{mcp_port}")
 }
@@ -188,20 +215,34 @@ fn rewrite_request_path(req: &mut Request, new_path: &str) {
 
 async fn resolve_scoped_base_urls(
     state: &MainHttpState,
+    remote_addr: SocketAddr,
     headers: &HeaderMap,
     cfg_snapshot: &AppConfig,
 ) -> (String, String) {
     let mcp_port = state.mcp_port.load(Ordering::Relaxed);
+    let trust_forwarded_proto = state.ingress.is_trusted_proxy_peer(Some(remote_addr));
     let root_origin = if let Some(ref root_cfg_lock) = state.root_config {
         let root_cfg = root_cfg_lock.read().await.clone();
         let root_tun = match state.root_tunnels {
             Some(ref rt) => rt.active_public_url().await,
             None => state.tunnels.active_public_url().await,
         };
-        resolve_request_public_base_url(headers, &root_cfg, &root_tun, mcp_port)
+        resolve_request_public_base_url(
+            headers,
+            &root_cfg,
+            &root_tun,
+            mcp_port,
+            trust_forwarded_proto,
+        )
     } else {
         let tun_pub = state.tunnels.active_public_url().await;
-        resolve_request_public_base_url(headers, cfg_snapshot, &tun_pub, mcp_port)
+        resolve_request_public_base_url(
+            headers,
+            cfg_snapshot,
+            &tun_pub,
+            mcp_port,
+            trust_forwarded_proto,
+        )
     };
     let clean_origin = root_origin.trim_end_matches('/').to_string();
     let effective_base = match state.tenant_slug.as_deref() {
@@ -286,7 +327,8 @@ async fn handle_scoped_request(
         let query = req.uri().query().map(String::from);
         let headers = req.headers().clone();
         let cfg_snapshot = state.config.read().await.clone();
-        let (_, hub_base) = resolve_scoped_base_urls(&state, &headers, &cfg_snapshot).await;
+        let (_, hub_base) =
+            resolve_scoped_base_urls(&state, remote_addr, &headers, &cfg_snapshot).await;
         return handle_node_dist_request(
             &pathname,
             query.as_deref(),
@@ -367,7 +409,12 @@ async fn handle_scoped_request(
         };
         return state
             .node_hub
-            .handle_pair_redeem(Some(remote_addr), &parts.headers, pair_req)
+            .handle_pair_redeem_with_ingress(
+                Some(remote_addr),
+                &parts.headers,
+                pair_req,
+                &state.ingress,
+            )
             .await;
     }
 
@@ -476,7 +523,8 @@ async fn handle_scoped_request(
         }
 
         let cfg_snap = state.config.read().await.clone();
-        let (clean_origin, _) = resolve_scoped_base_urls(&state, &parts.headers, &cfg_snap).await;
+        let (clean_origin, _) =
+            resolve_scoped_base_urls(&state, remote_addr, &parts.headers, &cfg_snap).await;
 
         // 拦截跨站浏览器发起的登录请求（桌面原生客户端无 Origin / Sec-Fetch-Site 头，不受影响）
         if is_cross_site_login_request(&parts.headers, &clean_origin) {
@@ -699,7 +747,8 @@ async fn handle_scoped_request(
 
         let root_public_base = {
             let cfg_snap = state.config.read().await.clone();
-            let (origin, _) = resolve_scoped_base_urls(&state, req.headers(), &cfg_snap).await;
+            let (origin, _) =
+                resolve_scoped_base_urls(&state, remote_addr, req.headers(), &cfg_snap).await;
             Some(origin)
         };
 
@@ -776,7 +825,8 @@ async fn handle_scoped_request(
         return icon_resp;
     }
 
-    let (_, public_base_url) = resolve_scoped_base_urls(&state, &headers, &cfg_snapshot).await;
+    let (_, public_base_url) =
+        resolve_scoped_base_urls(&state, remote_addr, &headers, &cfg_snapshot).await;
 
     // ========================================================================
     // D. 阶段 ② & ③：OAuth 2.1 动态注册、PKCE 授权与并发宽限期刷新

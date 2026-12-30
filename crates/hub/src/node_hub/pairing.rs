@@ -9,7 +9,7 @@ use nexus_executor::wire::{
 use serde_json::json;
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{extract_client_ip, is_lan_direct_request, is_public_request};
+use crate::ingress::{IngressGuard, extract_client_ip, is_lan_direct_request, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
@@ -125,8 +125,35 @@ impl NodeHub {
         headers: &HeaderMap,
         req: PairRedeemRequest,
     ) -> Response {
+        self.handle_pair_redeem_inner(remote_addr, headers, req, None)
+            .await
+    }
+
+    pub async fn handle_pair_redeem_with_ingress(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+        req: PairRedeemRequest,
+        ingress: &IngressGuard,
+    ) -> Response {
+        self.handle_pair_redeem_inner(remote_addr, headers, req, Some(ingress))
+            .await
+    }
+
+    async fn handle_pair_redeem_inner(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+        req: PairRedeemRequest,
+        ingress: Option<&IngressGuard>,
+    ) -> Response {
         let is_pub = is_public_request(remote_addr, headers);
-        let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .map_or_else(
+                || extract_client_ip(remote_addr, headers),
+                |guard| guard.extract_client_ip(remote_addr, headers),
+            )
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
 
         // 防爆破：单 IP 每分钟错误尝试不超过 10 次（上限 1024 个活跃 IP）

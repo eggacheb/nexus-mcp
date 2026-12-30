@@ -18,10 +18,15 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::config::{AppConfig, IngressMode, RelayConfig, VERSION};
+use crate::ingress::{is_loopback_ip, normalize_ip_addr};
 use crate::log_store::LogStore;
-use crate::relay::wire::MAX_CONCURRENT_STREAMS_PER_TUNNEL;
+use crate::relay::wire::{
+    MAX_BINARY_FRAME_BYTES, MAX_CONCURRENT_STREAMS_PER_TUNNEL, RELAY_STREAM_CHANNEL_CAP,
+    collect_connection_hop_headers, should_strip_forwarded_req_header,
+};
 use crate::relay::{
     CHUNK_REQ, CHUNK_RES, MAX_CHUNK_BYTES, RelayControlFrame, decode_chunk_frame,
     encode_chunk_frame, is_relay_forwardable_path, sanitize_forwarded_res_headers,
@@ -32,9 +37,10 @@ use crate::updater::{
 };
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_WS_READ_TIMEOUT: Duration = Duration::from_secs(75);
 const RELAY_BACKOFF_SECS: &[u64] = &[1, 2, 5, 10];
 const RELAY_WS_OUT_CAP: usize = 256;
-const LOCAL_REQ_BODY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_FALLBACK_PUBLIC_IP: &str = "192.0.2.1";
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -393,10 +399,15 @@ async fn run_relay_reconnect_loop(
         return;
     };
 
-    let forwarded_proto = if relay_cfg.server_url.starts_with("https://") {
-        "https"
-    } else {
+    let forwarded_proto = if relay_cfg
+        .server_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://")
+    {
         "http"
+    } else {
+        "https"
     };
     let forwarded_host = url::Url::parse(&relay_cfg.server_url)
         .ok()
@@ -440,7 +451,14 @@ async fn run_relay_reconnect_loop(
                 .insert(HeaderName::from_static(CLIENT_VERSION_HEADER), ver_val);
         }
 
-        let connect_fut = tokio_tungstenite::connect_async(req);
+        #[allow(deprecated)]
+        let ws_cfg = WebSocketConfig {
+            max_frame_size: Some(MAX_BINARY_FRAME_BYTES),
+            max_message_size: Some(MAX_BINARY_FRAME_BYTES),
+            ..WebSocketConfig::default()
+        };
+        let connect_fut =
+            tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false);
         let connect_res = tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
@@ -657,7 +675,10 @@ async fn run_connected_session<S>(
                     }
                 }
             }
-            msg = ws_reader.next() => {
+            timed_msg = tokio::time::timeout(RELAY_WS_READ_TIMEOUT, ws_reader.next()) => {
+                let Ok(msg) = timed_msg else {
+                    break;
+                };
                 match msg {
                     Some(Ok(WsMessage::Text(txt))) => {
                         let Ok(frame) = serde_json::from_str::<RelayControlFrame>(&txt) else {
@@ -704,7 +725,7 @@ async fn run_connected_session<S>(
                                 query,
                                 headers,
                                 client_ip,
-                                is_public,
+                                is_public: _,
                                 has_body,
                             } => {
                                 if !is_relay_forwardable_path(&path) {
@@ -734,7 +755,9 @@ async fn run_connected_session<S>(
                                     continue;
                                 }
                                 let (body_tx, body_rx) = if has_body {
-                                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(
+                                        RELAY_STREAM_CHANNEL_CAP,
+                                    );
                                     (Some(tx), Some(rx))
                                 } else {
                                     (None, None)
@@ -756,7 +779,6 @@ async fn run_connected_session<S>(
                                         query,
                                         headers,
                                         client_ip,
-                                        is_public,
                                         body_rx,
                                         out_tx_task,
                                         logs_task,
@@ -806,12 +828,7 @@ async fn run_connected_session<S>(
                                 .ok()
                                 .and_then(|m| m.get(&stream_id).and_then(|e| e.body_tx.clone()));
                             if let Some(tx) = tx_opt
-                                && tokio::time::timeout(
-                                    LOCAL_REQ_BODY_BACKPRESSURE_TIMEOUT,
-                                    tx.send(Ok(Bytes::copy_from_slice(payload))),
-                                )
-                                .await
-                                .is_err()
+                                && tx.try_send(Ok(Bytes::copy_from_slice(payload))).is_err()
                             {
                                 let removed = active_reqs
                                     .lock()
@@ -823,7 +840,7 @@ async fn run_connected_session<S>(
                                 if let Ok(cancel_txt) =
                                     serde_json::to_string(&RelayControlFrame::StreamCancel {
                                         stream_id,
-                                        reason: Some("本地转发请求体写入超时".to_string()),
+                                        reason: Some("本地转发请求体缓冲已满".to_string()),
                                     })
                                 {
                                     let _ = out_tx.try_send(WsMessage::Text(cancel_txt));
@@ -862,7 +879,6 @@ async fn execute_local_forward(
     query: Option<String>,
     headers: Vec<(String, String)>,
     client_ip: Option<String>,
-    is_public: bool,
     body_rx: Option<mpsc::Receiver<Result<Bytes, std::io::Error>>>,
     out_tx: mpsc::Sender<WsMessage>,
     logs: Arc<LogStore>,
@@ -871,6 +887,18 @@ async fn execute_local_forward(
         Some(q) => format!("http://127.0.0.1:{local_port}{path}?{q}"),
         None => format!("http://127.0.0.1:{local_port}{path}"),
     };
+    let Ok(parsed_url) = url::Url::parse(&url) else {
+        send_res_error(&out_tx, stream_id, 404).await;
+        return;
+    };
+    if parsed_url.scheme() != "http"
+        || parsed_url.host_str() != Some("127.0.0.1")
+        || parsed_url.port() != Some(local_port)
+        || !is_relay_forwardable_path(parsed_url.path())
+    {
+        send_res_error(&out_tx, stream_id, 404).await;
+        return;
+    }
     let req_method = match reqwest::Method::from_bytes(method.as_bytes()) {
         Ok(m) => m,
         Err(_) => {
@@ -879,14 +907,13 @@ async fn execute_local_forward(
         }
     };
 
-    let mut req_builder = client.request(req_method, &url);
+    let dynamic_hop = collect_connection_hop_headers(
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    let mut req_builder = client.request(req_method, parsed_url.as_str());
     for (k, v) in headers {
         let lower = k.to_ascii_lowercase();
-        if lower == "host"
-            || lower == "content-length"
-            || lower == "x-forwarded-for"
-            || lower == "x-forwarded-proto"
-        {
+        if should_strip_forwarded_req_header(&lower, &dynamic_hop) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -896,17 +923,23 @@ async fn execute_local_forward(
             req_builder = req_builder.header(hn, hv);
         }
     }
-    if is_public {
-        if !forwarded_host.trim().is_empty() {
-            req_builder = req_builder.header(reqwest::header::HOST, forwarded_host.trim());
-        }
-        if let Some(ref ip) = client_ip
-            && !ip.trim().is_empty()
-        {
-            req_builder = req_builder.header("x-forwarded-for", ip.trim());
-        }
-        req_builder = req_builder.header("x-forwarded-proto", forwarded_proto);
+    // 对所有经云端中继 WSS 隧道进入本地主控的流量无条件注入公网代理标识，
+    // 绝不信任对端 is_public 或回环 client_ip，彻底防止降级为本机回环直连。
+    if !forwarded_host.trim().is_empty() {
+        req_builder = req_builder.header(reqwest::header::HOST, forwarded_host.trim());
     }
+    let effective_client_ip = client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            normalize_ip_addr(raw)
+                .filter(|ip| !is_loopback_ip(*ip))
+                .map(|ip| ip.to_string())
+        })
+        .unwrap_or_else(|| RELAY_FALLBACK_PUBLIC_IP.to_string());
+    req_builder = req_builder.header("x-forwarded-for", effective_client_ip);
+    req_builder = req_builder.header("x-forwarded-proto", forwarded_proto);
 
     if let Some(rx) = body_rx {
         let body_stream = futures_util::stream::unfold(rx, |mut r| async move {

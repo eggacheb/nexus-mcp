@@ -117,35 +117,30 @@ pub fn normalize_ip_addr(raw: &str) -> Option<IpAddr> {
     }
 }
 
+const MIN_IPV4_CIDR_PREFIX: u32 = 8;
+const MIN_IPV6_CIDR_PREFIX: u32 = 16;
+
 fn parse_cidr_rule(cidr: &str) -> Option<Result<Ipv4Rule, Ipv6Rule>> {
     let (addr_str, prefix_str) = cidr.trim().split_once('/')?;
     let prefix: u32 = prefix_str.trim().parse().ok()?;
     match normalize_ip_addr(addr_str)? {
         IpAddr::V4(v4) => {
-            if prefix > 32 {
+            if !(MIN_IPV4_CIDR_PREFIX..=32).contains(&prefix) {
                 return None;
             }
             let bits = u32::from(v4);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                !0u32 << (32 - prefix)
-            };
+            let mask = !0u32 << (32 - prefix);
             Some(Ok(Ipv4Rule {
                 network: bits & mask,
                 mask,
             }))
         }
         IpAddr::V6(v6) => {
-            if prefix > 128 {
+            if !(MIN_IPV6_CIDR_PREFIX..=128).contains(&prefix) {
                 return None;
             }
             let bits = u128::from(v6);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                !0u128 << (128 - prefix)
-            };
+            let mask = !0u128 << (128 - prefix);
             Some(Err(Ipv6Rule {
                 network: bits & mask,
                 mask,
@@ -482,27 +477,51 @@ impl TrustedProxyMatcher {
     }
 }
 
+fn trust_cloudflare_headers() -> bool {
+    std::env::var("NEXUS_TRUST_CLOUDFLARE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 /// 提取真实客户端 IP：仅当物理连接来自本机回环或显式配置的可信反向代理网段（如 Docker 网桥）时才采信转发头，
 /// 彻底阻断公网直连攻击者伪造 `CF-Connecting-IP` / `X-Forwarded-For` 穿透门禁或防爆破锁。
+/// 默认不凭 `CF-Ray` 采信 `CF-Connecting-IP`（仅在显式配置 `NEXUS_TRUST_CLOUDFLARE=1|true` 时启用）。
 pub fn extract_client_ip_with_trusted(
     remote_addr: Option<SocketAddr>,
     headers: &HeaderMap,
     trusted_proxies: Option<&TrustedProxyMatcher>,
+) -> Option<String> {
+    extract_client_ip_with_trusted_and_cf(
+        remote_addr,
+        headers,
+        trusted_proxies,
+        trust_cloudflare_headers(),
+    )
+}
+
+/// 提取真实客户端 IP（允许显式控制是否采信 Cloudflare 转发头，便于单测验证与无竞态调用）。
+pub fn extract_client_ip_with_trusted_and_cf(
+    remote_addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: Option<&TrustedProxyMatcher>,
+    trust_cloudflare: bool,
 ) -> Option<String> {
     let is_trusted_hop = |ip: IpAddr| -> bool {
         is_loopback_ip(ip) || trusted_proxies.is_some_and(|tp| tp.matches_ip(ip))
     };
     let trust_forwarded = remote_addr.is_none_or(|sa| is_trusted_hop(sa.ip()));
     if trust_forwarded {
-        let has_cf_ray = headers
-            .get("cf-ray")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_cf_ray
-            && let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok())
-            && let Some(ip) = parse_header_ip(cf)
-        {
-            return Some(ip.to_string());
+        if trust_cloudflare {
+            let has_cf_ray = headers
+                .get("cf-ray")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_cf_ray
+                && let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok())
+                && let Some(ip) = parse_header_ip(cf)
+            {
+                return Some(ip.to_string());
+            }
         }
         let mut xff_last_valid: Option<IpAddr> = None;
         let mut xff_rightmost_untrusted: Option<IpAddr> = None;

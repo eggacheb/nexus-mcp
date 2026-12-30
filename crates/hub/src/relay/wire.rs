@@ -6,10 +6,12 @@
 //!   - `CHUNK_REQ (0x01)`：中继 → 桌面端本地引擎（HTTP 请求体分片）
 //!   - `CHUNK_RES (0x02)`：桌面端本地引擎 → 中继（HTTP 响应体分片）
 
+use std::collections::HashSet;
+
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
-use crate::ingress::{is_icon_path, is_media_link_path};
+use crate::ingress::is_icon_path;
 
 pub const RELAY_PROTOCOL_VERSION: u32 = 1;
 pub const CHUNK_REQ: u8 = 0x01;
@@ -19,7 +21,7 @@ pub const MAX_CONCURRENT_STREAMS_PER_TUNNEL: usize = 64;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_BINARY_FRAME_BYTES: usize = 256 * 1024 + 9;
 pub const MAX_RELAY_REQ_BODY_BYTES: usize = 25 * 1024 * 1024;
-pub const RELAY_STREAM_CHANNEL_CAP: usize = 64;
+pub const RELAY_STREAM_CHANNEL_CAP: usize = 16;
 pub const RELAY_WS_TX_CAP: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,31 +117,60 @@ pub fn decode_chunk_frame(bytes: &[u8]) -> Option<(u8, u64, &[u8])> {
     Some((kind, stream_id, &bytes[9..]))
 }
 
-/// 严格白名单：中继仅允许转发公网 AI / OAuth / 临时媒体与品牌图标路径，
-/// 彻底封堵 `/api/*`、`/node/*`、`/health`、`/relay/*` 等内部接口，绝不进入反向隧道。
+/// 严格白名单：中继仅允许转发公网 AI / OAuth / 临时媒体链与品牌图标路径，
+/// 彻底封堵 WHATWG URL 归一化穿透、编码点段、`/api/*`、`/node/*`、`/health`、`/relay/*` 等内部接口。
 pub fn is_relay_forwardable_path(inner_path: &str) -> bool {
-    inner_path == "/mcp"
-        || inner_path == "/oauth/register"
-        || inner_path == "/oauth/authorize"
-        || inner_path == "/oauth/token"
-        || inner_path == "/oauth/revoke"
-        || inner_path == "/.well-known/oauth-protected-resource"
-        || inner_path.starts_with("/.well-known/oauth-protected-resource/")
-        || inner_path == "/.well-known/oauth-authorization-server"
-        || inner_path.starts_with("/.well-known/oauth-authorization-server/")
-        || inner_path == "/.well-known/openid-configuration"
-        || inner_path.starts_with("/.well-known/openid-configuration/")
-        || is_media_link_path(inner_path)
-        || is_icon_path(inner_path)
+    if !inner_path.starts_with('/')
+        || inner_path.contains("..")
+        || inner_path.contains("/./")
+        || inner_path.ends_with("/.")
+        || inner_path.contains("//")
+        || inner_path.contains('\\')
+        || inner_path.contains('?')
+        || inner_path.contains('#')
+        || inner_path.contains('%')
+        || inner_path
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    if matches!(
+        inner_path,
+        "/mcp"
+            | "/oauth/register"
+            | "/oauth/authorize"
+            | "/oauth/token"
+            | "/oauth/revoke"
+            | "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server"
+            | "/.well-known/openid-configuration"
+    ) || is_icon_path(inner_path)
+    {
+        return true;
+    }
+
+    if let Some(tok) = inner_path.strip_prefix("/media/") {
+        return !tok.is_empty()
+            && tok.len() <= 128
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    }
+
+    false
 }
 
-fn is_hop_by_hop_header(lower_name: &str) -> bool {
+pub fn is_hop_by_hop_header(lower_name: &str) -> bool {
     matches!(
         lower_name,
         "connection"
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
+            | "proxy-connection"
             | "te"
             | "trailer"
             | "transfer-encoding"
@@ -147,21 +178,55 @@ fn is_hop_by_hop_header(lower_name: &str) -> bool {
     )
 }
 
-/// 清洗透传给桌面端本地引擎的请求头：剔除 hop-by-hop 与伪造内部管理头，保留鉴权/OAuth/Cookie/Origin/MCP 会话头。
+pub fn collect_connection_hop_headers<'a, I>(headers: I) -> HashSet<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut out = HashSet::new();
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in val.split(',') {
+                let clean = token.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    out.insert(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn should_strip_forwarded_req_header(lower_name: &str, dynamic_hop: &HashSet<String>) -> bool {
+    is_hop_by_hop_header(lower_name)
+        || dynamic_hop.contains(lower_name)
+        || lower_name == "host"
+        || lower_name == "content-length"
+        || lower_name == "forwarded"
+        || lower_name == "x-original-forwarded-for"
+        || lower_name == "x-real-ip"
+        || lower_name == "true-client-ip"
+        || lower_name == "x-client-ip"
+        || lower_name == "fly-client-ip"
+        || lower_name == "fastly-client-ip"
+        || lower_name == "x-nexus-panel-token"
+        || lower_name == "x-nexus-probe"
+        || lower_name.starts_with("x-nexus-relay-")
+        || lower_name.starts_with("cf-")
+        || lower_name.starts_with("x-forwarded-")
+        || lower_name.starts_with("tailscale-")
+}
+
+/// 清洗透传给桌面端本地主控的请求头：剔除静态/动态 hop-by-hop、所有代理转发头与内部敏感头，保留鉴权/OAuth/Cookie/Origin/MCP 会话头。
 pub fn sanitize_forwarded_req_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let dynamic_hop = collect_connection_hop_headers(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+    );
     let mut out = Vec::with_capacity(headers.len());
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_header(&lower)
-            || lower == "host"
-            || lower == "content-length"
-            || lower == "x-nexus-panel-token"
-            || lower.starts_with("x-nexus-relay-")
-            || lower == "x-forwarded-for"
-            || lower == "x-real-ip"
-            || lower == "cf-connecting-ip"
-            || lower == "forwarded"
-        {
+        if should_strip_forwarded_req_header(&lower, &dynamic_hop) {
             continue;
         }
         if let Ok(v) = value.to_str() {
@@ -171,12 +236,22 @@ pub fn sanitize_forwarded_req_headers(headers: &HeaderMap) -> Vec<(String, Strin
     out
 }
 
-/// 清洗桌面端本地引擎返回给公网客户端的响应头（保留 `Set-Cookie`、`Location`、`WWW-Authenticate`、`Mcp-Session-Id` 等）。
+/// 清洗桌面端本地主控返回给公网客户端的响应头（剥离 hop-by-hop、CORS 与 Service-Worker 扩权头）。
 pub fn sanitize_forwarded_res_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let dynamic_hop = collect_connection_hop_headers(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+    );
     let mut out = Vec::with_capacity(headers.len());
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_header(&lower) || lower == "content-length" {
+        if is_hop_by_hop_header(&lower)
+            || dynamic_hop.contains(&lower)
+            || lower == "content-length"
+            || lower == "service-worker-allowed"
+            || lower.starts_with("access-control-")
+        {
             continue;
         }
         if let Ok(v) = value.to_str() {
@@ -189,6 +264,7 @@ pub fn sanitize_forwarded_res_headers(headers: &HeaderMap) -> Vec<(String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{HeaderName, HeaderValue};
 
     #[test]
     fn chunk_frame_roundtrip_and_whitelist_guards() {
@@ -203,7 +279,10 @@ mod tests {
         assert!(is_relay_forwardable_path("/mcp"));
         assert!(is_relay_forwardable_path("/oauth/authorize"));
         assert!(is_relay_forwardable_path("/.well-known/oauth-protected-resource"));
-        assert!(is_relay_forwardable_path("/media/nxm_abc123"));
+        assert!(is_relay_forwardable_path("/.well-known/oauth-protected-resource/mcp"));
+        assert!(is_relay_forwardable_path("/.well-known/oauth-authorization-server"));
+        assert!(is_relay_forwardable_path("/.well-known/openid-configuration"));
+        assert!(is_relay_forwardable_path("/media/nxm_abc123-XYZ"));
         assert!(is_relay_forwardable_path("/favicon.svg"));
 
         assert!(!is_relay_forwardable_path("/api/status"));
@@ -212,5 +291,33 @@ mod tests {
         assert!(!is_relay_forwardable_path("/relay/ws"));
         assert!(!is_relay_forwardable_path("/health"));
         assert!(!is_relay_forwardable_path("/"));
+        assert!(!is_relay_forwardable_path("/.well-known/oauth-protected-resource/../../api/status"));
+        assert!(!is_relay_forwardable_path("/.well-known/oauth-protected-resource/%2e%2e/api/status"));
+        assert!(!is_relay_forwardable_path("/.well-known/oauth-protected-resource/extra"));
+        assert!(!is_relay_forwardable_path("/.well-known/oauth-authorization-server/mcp"));
+        assert!(!is_relay_forwardable_path("/media/.."));
+        assert!(!is_relay_forwardable_path("/media/%2e%2e"));
+        assert!(!is_relay_forwardable_path("/mcp?x=1"));
+        assert!(!is_relay_forwardable_path("/mcp#frag"));
+        assert!(!is_relay_forwardable_path("/mcp/."));
+        assert!(!is_relay_forwardable_path("//mcp"));
+        assert!(!is_relay_forwardable_path("/mcp\\..\\api"));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(HeaderName::from_static("connection"), HeaderValue::from_static("keep-alive, x-custom-hop"));
+        hdrs.insert(HeaderName::from_static("x-custom-hop"), HeaderValue::from_static("strip-me"));
+        hdrs.insert(HeaderName::from_static("cf-ray"), HeaderValue::from_static("fake-ray"));
+        hdrs.insert(HeaderName::from_static("cf-connecting-ip"), HeaderValue::from_static("8.8.8.8"));
+        hdrs.insert(HeaderName::from_static("x-forwarded-host"), HeaderValue::from_static("evil.test"));
+        hdrs.insert(HeaderName::from_static("true-client-ip"), HeaderValue::from_static("1.2.3.4"));
+        hdrs.insert(HeaderName::from_static("x-client-ip"), HeaderValue::from_static("1.2.3.4"));
+        hdrs.insert(HeaderName::from_static("fly-client-ip"), HeaderValue::from_static("1.2.3.4"));
+        hdrs.insert(HeaderName::from_static("fastly-client-ip"), HeaderValue::from_static("1.2.3.4"));
+        hdrs.insert(HeaderName::from_static("tailscale-user-login"), HeaderValue::from_static("admin"));
+        hdrs.insert(HeaderName::from_static("x-nexus-panel-token"), HeaderValue::from_static("secret"));
+        hdrs.insert(HeaderName::from_static("x-nexus-probe"), HeaderValue::from_static("probe"));
+        hdrs.insert(HeaderName::from_static("authorization"), HeaderValue::from_static("Bearer tok"));
+        let cleaned = sanitize_forwarded_req_headers(&hdrs);
+        assert_eq!(cleaned, vec![("authorization".to_string(), "Bearer tok".to_string())]);
     }
 }

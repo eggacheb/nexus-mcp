@@ -125,6 +125,8 @@ impl OAuthProvider {
         if let Ok(mut state) = self.inner.lock() {
             state.pairing_open_until = Some(now + dur);
             state.pairing_code = Some(generate_pairing_pin());
+            state.pairing_pin_failures = 0;
+            state.consent_nonces.clear();
         }
         self.pairing_status()
     }
@@ -134,6 +136,8 @@ impl OAuthProvider {
         if let Ok(mut state) = self.inner.lock() {
             state.pairing_open_until = None;
             state.pairing_code = None;
+            state.pairing_pin_failures = 0;
+            state.consent_nonces.clear();
             state.forced_pairing_lock = true;
             if !state.store.pairing_locked {
                 state.store.pairing_locked = true;
@@ -333,10 +337,12 @@ impl OAuthProvider {
         state.store = OAuthStore::default();
         state.store.pairing_locked = true;
         state.codes.clear();
+        state.consent_nonces.clear();
         state.refresh_grace.clear();
         state.last_used_persisted_at.clear();
         state.pairing_open_until = None;
         state.pairing_code = None;
+        state.pairing_pin_failures = 0;
         state.forced_pairing_lock = true;
         self.persist_locked(&mut state, now);
         RevokeAllResult {

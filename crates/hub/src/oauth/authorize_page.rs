@@ -16,6 +16,11 @@ use super::{
 
 const APPROVAL_FAILURE_WINDOW_MS: u64 = 60_000;
 const APPROVAL_FAILURE_LIMIT: usize = 5;
+const PAIRING_PIN_FAILURE_LIMIT: usize = 10;
+const CONSENT_GET_RATE_WINDOW_MS: u64 = 60_000;
+const CONSENT_GET_RATE_LIMIT: usize = 20;
+const MAX_CONSENT_NONCES_PER_IP: usize = 8;
+const MAX_CONSENT_NONCES_TOTAL: usize = 512;
 const CONSENT_COOKIE_NAME: &str = "nexus_oauth_consent";
 
 fn extract_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -44,27 +49,45 @@ fn format_consent_cookie(secret: &str, base: &str, max_age_secs: u32) -> String 
     } else {
         ""
     };
+    let raw_path = authorize_form_action(base);
+    let cookie_path = if raw_path.starts_with('/')
+        && !raw_path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ';')
+    {
+        raw_path
+    } else {
+        "/oauth/authorize".to_string()
+    };
     format!(
-        "{CONSENT_COOKIE_NAME}={secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_part}"
+        "{CONSENT_COOKIE_NAME}={secret}; HttpOnly; SameSite=Lax; Path={cookie_path}; Max-Age={max_age_secs}{secure_part}"
     )
 }
 
 fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
-    let sfs = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    if let Some(ref v) = sfs
-        && v != "same-origin"
-    {
-        return true;
+    let mut saw_same_origin_sfs = false;
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(raw) = val.to_str() else {
+            return true;
+        };
+        let v = raw.trim().to_ascii_lowercase();
+        if !v.is_empty() {
+            if v != "same-origin" {
+                return true;
+            }
+            saw_same_origin_sfs = true;
+        }
     }
     let Ok(base_url) = url::Url::parse(base) else {
         return false;
     };
     let expected_origin = base_url.origin();
-    if let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    let mut saw_origin = false;
+    for val in headers.get_all(header::ORIGIN) {
+        saw_origin = true;
+        let Ok(orig) = val.to_str() else {
+            return true;
+        };
         let raw = orig.trim();
         if raw.is_empty() {
             return true;
@@ -72,20 +95,33 @@ fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
         if raw.eq_ignore_ascii_case("null") {
             // 部分浏览器隐私扩展或旧版策略会在同源表单 POST 上发 Origin: null，
             // 仅在浏览器不可伪造头 Sec-Fetch-Site: same-origin 明确到场时放行
-            return sfs.as_deref() != Some("same-origin");
+            if !saw_same_origin_sfs {
+                return true;
+            }
+            continue;
         }
         let Ok(parsed) = url::Url::parse(raw) else {
             return true;
         };
-        return parsed.origin() != expected_origin;
+        if parsed.origin() != expected_origin {
+            return true;
+        }
     }
-    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+    if saw_origin {
+        return false;
+    }
+    for val in headers.get_all(header::REFERER) {
+        let Ok(referer) = val.to_str() else {
+            return true;
+        };
         let raw = referer.trim();
         if !raw.is_empty() {
             let Ok(parsed) = url::Url::parse(raw) else {
                 return true;
             };
-            return parsed.origin() != expected_origin;
+            if parsed.origin() != expected_origin {
+                return true;
+            }
         }
     }
     false
@@ -120,7 +156,14 @@ fn is_valid_pkce_challenge(ch: &str) -> bool {
 }
 
 impl OAuthProvider {
-    pub(super) fn handle_authorize_get(&self, query: Option<&str>, base: &str) -> Response {
+
+    pub fn handle_authorize_get_for_ip(
+        &self,
+        query: Option<&str>,
+        client_ip: &str,
+        base: &str,
+    ) -> Response {
+        let base = base.trim_end_matches('/');
         let params = parse_query_map(query.unwrap_or(""));
         if !params.contains_key("client_id") && !params.contains_key("redirect_uri") {
             let auth_url = format!("{base}/oauth/authorize");
@@ -128,7 +171,7 @@ impl OAuthProvider {
             let html = render_page(
                 "OAuth 2.1 授权端点",
                 "is-cyan",
-                Some("由 MCP 客户端自动发起跳转进入，在配对窗口开放期间可直接确认授权"),
+                Some("由 MCP 连接器自动发起跳转进入，在配对窗口开放期间输入 6 位验证码即可完成授权"),
                 &format!(
                     "<div class=\"island\">\
 <div class=\"kv-row\"><span class=\"kv-k\">授权端点</span><span class=\"kv-v mono\">{}</span></div>\
@@ -153,15 +196,75 @@ impl OAuthProvider {
                 ),
             );
         };
+        Self::expire_window_locked(&mut state, now);
+        let window_active = state.pairing_open_until.is_some_and(|u| now < u)
+            && state.pairing_code.is_some();
+        if !window_active {
+            return oauth_html_response(
+                StatusCode::FORBIDDEN,
+                render_page(
+                    "配对窗口未开启",
+                    "is-danger",
+                    Some("当前处于配对锁保护状态，请先在桌面端面板开启限时配对窗口后再授权新连接器"),
+                    "",
+                ),
+            );
+        }
+
+        // 单 IP 授权页打开频率限制（60s 内最多 20 次，上限 1024 个活跃 IP）
+        let cutoff = now.saturating_sub(CONSENT_GET_RATE_WINDOW_MS);
+        state.authorize_get_hits.retain(|_, v| {
+            v.retain(|&ts| ts > cutoff);
+            !v.is_empty()
+        });
+        if state.authorize_get_hits.len() >= 1024
+            && !state.authorize_get_hits.contains_key(client_ip)
+        {
+            return oauth_html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_page(
+                    "请求过于频繁",
+                    "is-danger",
+                    Some("打开授权页过于频繁，请稍后再试"),
+                    "",
+                ),
+            );
+        }
+        let get_hits = state
+            .authorize_get_hits
+            .entry(client_ip.to_string())
+            .or_default();
+        if get_hits.len() >= CONSENT_GET_RATE_LIMIT {
+            return oauth_html_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_page(
+                    "请求过于频繁",
+                    "is-danger",
+                    Some("打开授权页过于频繁，请一分钟后再试"),
+                    "",
+                ),
+            );
+        }
+        get_hits.push(now);
+
         match validate_authorize_params(&state.store, &params) {
             Ok(client) => {
-                Self::expire_window_locked(&mut state, now);
-                let require_pin = state.pairing_code.is_some();
-                let (nonce, cookie_secret) =
-                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let Some((nonce, cookie_secret)) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, client_ip, now)
+                else {
+                    return oauth_html_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        render_page(
+                            "请求过于频繁",
+                            "is-danger",
+                            Some("当前待确认授权会话已达上限，请稍后再试"),
+                            "",
+                        ),
+                    );
+                };
                 let mut resp = oauth_html_response(
                     StatusCode::OK,
-                    render_consent(&params, &client, base, Some(&nonce), require_pin, None),
+                    render_consent(&params, &client, base, Some(&nonce), true, None),
                 );
                 if let Ok(hv) =
                     HeaderValue::from_str(&format_consent_cookie(&cookie_secret, base, 300))
@@ -179,7 +282,7 @@ impl OAuthProvider {
                     render_page(
                         "授权请求无效",
                         "is-danger",
-                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        Some("连接器携带的 OAuth 参数未通过校验"),
                         &format!("<div class=\"alert\">{}</div>", escape_html(&msg)),
                     ),
                 )
@@ -221,12 +324,29 @@ impl OAuthProvider {
                     render_page(
                         "授权请求无效",
                         "is-danger",
-                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        Some("连接器携带的 OAuth 参数未通过校验"),
                         &format!("<div class=\"alert\">{}</div>", escape_html(&msg)),
                     ),
                 );
             }
         };
+
+        // 1) 浏览器跨站 CSRF 拦截（前置在 approve 与 deny 之前）：若携带 Origin / Referer / Sec-Fetch-Site，必须严格同源
+        if is_cross_site_consent_post(headers, base) {
+            logs.warn(
+                "oauth.authorize.cross_site_reject",
+                &[("client_id", json!(client.client_id))],
+            );
+            return oauth_html_response(
+                StatusCode::FORBIDDEN,
+                render_page(
+                    "跨站请求已被拦截",
+                    "is-danger",
+                    Some("OAuth 授权确认仅允许从当前服务同源页面提交"),
+                    "",
+                ),
+            );
+        }
 
         let mut redirect = match url::Url::parse(params.get("redirect_uri").map(String::as_str).unwrap_or("")) {
             Ok(u) => u,
@@ -236,7 +356,7 @@ impl OAuthProvider {
                     render_page(
                         "授权请求无效",
                         "is-danger",
-                        Some("客户端携带的 OAuth 参数未通过校验"),
+                        Some("连接器携带的 OAuth 参数未通过校验"),
                         "<div class=\"alert\">redirect_uri 非法</div>",
                     ),
                 );
@@ -259,60 +379,50 @@ impl OAuthProvider {
             return redirect_302(redirect.as_str());
         }
 
-        // 1) 浏览器跨站 CSRF 拦截：若携带 Origin / Referer / Sec-Fetch-Site，必须严格同源
-        if is_cross_site_consent_post(headers, base) {
-            logs.warn(
-                "oauth.authorize.cross_site_reject",
-                &[("client_id", json!(client.client_id))],
-            );
-            return oauth_html_response(
-                StatusCode::FORBIDDEN,
-                render_page(
-                    "跨站请求已被拦截",
-                    "is-danger",
-                    Some("OAuth 授权确认仅允许从当前服务同源页面提交"),
-                    "",
-                ),
-            );
-        }
-
-        // 2) 校验一次性 CSRF 确认票据 + 浏览器 HttpOnly Cookie 绑定 + 一次性 6 位配对验证码
+        // 2) 强制校验活跃配对窗口 + 一次性 CSRF 确认票据 + 浏览器 HttpOnly Cookie 绑定 + 一次性 6 位配对验证码
         // 3) 向后兼容旧版脚本/单测直接 POST approval_token == approval_secret
         Self::expire_window_locked(&mut state, now);
         state.consent_nonces.retain(|_, v| v.exp > now);
-        let expected_pin = state.pairing_code.clone();
-        let require_pin = expected_pin.is_some();
+        let window_active = state.pairing_open_until.is_some_and(|u| now < u)
+            && state.pairing_code.is_some();
+        let expected_pin = if window_active {
+            state.pairing_code.clone()
+        } else {
+            None
+        };
         let req_redirect = params.get("redirect_uri").map(String::as_str).unwrap_or("");
         let req_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
         let is_browser_submission = headers.contains_key(header::ORIGIN)
             || headers.contains_key("sec-fetch-site")
             || headers.contains_key(header::COOKIE);
         let cookie_val = extract_cookie_value(headers, CONSENT_COOKIE_NAME);
-        let nonce_ok = params
-            .get("consent_nonce")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .is_some_and(|raw_nonce| {
-                let h = sha256_hex(raw_nonce);
-                match state.consent_nonces.remove(&h) {
-                    Some(entry) => {
-                        let cookie_matches = if is_browser_submission {
-                            cookie_val.is_some_and(|cv| {
-                                safe_equal(&sha256_hex(cv), &entry.cookie_hash)
-                            })
-                        } else {
-                            true
-                        };
-                        entry.exp > now
-                            && cookie_matches
-                            && entry.client_id == client.client_id
-                            && entry.redirect_uri == req_redirect
-                            && entry.code_challenge == req_challenge
+        let nonce_ok = window_active
+            && params
+                .get("consent_nonce")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .is_some_and(|raw_nonce| {
+                    let h = sha256_hex(raw_nonce);
+                    match state.consent_nonces.remove(&h) {
+                        Some(entry) => {
+                            let cookie_matches = if is_browser_submission {
+                                cookie_val.is_some_and(|cv| {
+                                    safe_equal(&sha256_hex(cv), &entry.cookie_hash)
+                                })
+                            } else {
+                                true
+                            };
+                            entry.exp > now
+                                && cookie_matches
+                                && entry.client_id == client.client_id
+                                && entry.redirect_uri == req_redirect
+                                && entry.code_challenge == req_challenge
+                        }
+                        None => false,
                     }
-                    None => false,
-                }
-            });
+                });
 
+        // 绝不允许 expected_pin == None 时放行（防止配对窗口过期或锁定态绕过 6 位 PIN）
         let pin_ok = match expected_pin.as_deref() {
             Some(expected) => {
                 let typed_pin = normalize_pairing_pin_input(
@@ -320,69 +430,74 @@ impl OAuthProvider {
                 );
                 !typed_pin.is_empty() && safe_equal(&typed_pin, expected)
             }
-            None => true,
+            None => false,
         };
 
-        let consent_passed = nonce_ok && pin_ok;
+        let consent_passed = window_active && nonce_ok && pin_ok;
 
         if !consent_passed {
             // 试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
             state
                 .approval_failures
                 .retain(|_, (_, win_start)| now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS);
-            if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
-                let (fresh, fresh_cookie) =
-                    issue_consent_nonce_locked(&mut state, &params, &client, now);
-                let mut resp = oauth_html_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    render_consent(
-                        &params,
-                        &client,
-                        base,
-                        Some(&fresh),
-                        require_pin,
-                        Some("尝试次数过多，请一分钟后再试"),
-                    ),
-                );
-                if let Ok(hv) =
-                    HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
-                {
-                    resp.headers_mut().append(header::SET_COOKIE, hv);
+            let ip_saturated = state.approval_failures.len() >= 1024
+                && !state.approval_failures.contains_key(client_ip);
+            let ip_limited = state
+                .approval_failures
+                .get(client_ip)
+                .is_some_and(|(count, win_start)| {
+                    now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS
+                        && *count >= APPROVAL_FAILURE_LIMIT
+                });
+            if ip_saturated || ip_limited {
+                if ip_limited {
+                    self.record_client_error_locked(
+                        &mut state,
+                        &client.client_id,
+                        "授权确认连续失败（已触发限流）",
+                        now,
+                    );
+                    logs.warn(
+                        "oauth.authorize.reject",
+                        &[
+                            ("client_id", json!(client.client_id)),
+                            ("reason", json!("rate_limited")),
+                        ],
+                    );
                 }
-                return resp;
-            }
-            if let Some((count, win_start)) = state.approval_failures.get(client_ip)
-                && now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS
-                && *count >= APPROVAL_FAILURE_LIMIT
-            {
-                self.record_client_error_locked(
-                    &mut state,
-                    &client.client_id,
-                    "授权确认连续失败（已触发限流）",
-                    now,
-                );
-                logs.warn(
-                    "oauth.authorize.reject",
-                    &[
-                        ("client_id", json!(client.client_id)),
-                        ("reason", json!("rate_limited")),
-                    ],
-                );
-                let (fresh, fresh_cookie) =
-                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                if window_active
+                    && let Some((fresh, fresh_cookie)) =
+                        issue_consent_nonce_locked(&mut state, &params, &client, client_ip, now)
+                {
+                    let mut resp = oauth_html_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        render_consent(
+                            &params,
+                            &client,
+                            base,
+                            Some(&fresh),
+                            true,
+                            Some("尝试次数过多，请一分钟后再试"),
+                        ),
+                    );
+                    if let Ok(hv) =
+                        HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
+                    {
+                        resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                    return resp;
+                }
                 let mut resp = oauth_html_response(
                     StatusCode::TOO_MANY_REQUESTS,
-                    render_consent(
-                        &params,
-                        &client,
-                        base,
-                        Some(&fresh),
-                        require_pin,
+                    render_page(
+                        "尝试次数过多",
+                        "is-danger",
                         Some("尝试次数过多，请一分钟后再试"),
+                        "",
                     ),
                 );
-                if let Ok(hv) =
-                    HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
+                if !window_active
+                    && let Ok(hv) = HeaderValue::from_str(&format_consent_cookie("", base, 0))
                 {
                     resp.headers_mut().append(header::SET_COOKIE, hv);
                 }
@@ -400,6 +515,75 @@ impl OAuthProvider {
                 } else {
                     entry.0 += 1;
                 }
+
+                // 未提供有效 MCP 令牌且配对窗口已关闭或过期：直接拒绝，绝不续签新票据
+                if !window_active {
+                    self.record_client_error_locked(
+                        &mut state,
+                        &client.client_id,
+                        "配对窗口已锁定或已过期",
+                        now,
+                    );
+                    logs.warn(
+                        "oauth.authorize.reject",
+                        &[
+                            ("client_id", json!(client.client_id)),
+                            ("reason", json!("pairing_window_closed")),
+                        ],
+                    );
+                    let mut resp = oauth_html_response(
+                        StatusCode::UNAUTHORIZED,
+                        render_page(
+                            "配对窗口已关闭",
+                            "is-danger",
+                            Some("配对窗口已锁定或已过期，请在桌面端面板重新开启限时配对窗口后重试"),
+                            "",
+                        ),
+                    );
+                    if let Ok(hv) = HeaderValue::from_str(&format_consent_cookie("", base, 0)) {
+                        resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                    return resp;
+                }
+
+                // 当前活跃 6 位验证码的全局连续失败上限（防分布式多 IP 爆破）
+                state.pairing_pin_failures = state.pairing_pin_failures.saturating_add(1);
+                if state.pairing_pin_failures >= PAIRING_PIN_FAILURE_LIMIT {
+                    state.pairing_open_until = None;
+                    state.pairing_code = None;
+                    state.pairing_pin_failures = 0;
+                    state.consent_nonces.clear();
+                    state.forced_pairing_lock = true;
+                    state.store.pairing_locked = true;
+                    self.persist_locked(&mut state, now);
+                    self.record_client_error_locked(
+                        &mut state,
+                        &client.client_id,
+                        "配对验证码连续错误次数过多，配对窗口已自动锁定",
+                        now,
+                    );
+                    logs.warn(
+                        "oauth.authorize.reject",
+                        &[
+                            ("client_id", json!(client.client_id)),
+                            ("reason", json!("pairing_pin_lockout")),
+                        ],
+                    );
+                    let mut resp = oauth_html_response(
+                        StatusCode::FORBIDDEN,
+                        render_page(
+                            "配对窗口已自动锁定",
+                            "is-danger",
+                            Some("6 位配对验证码连续错误次数过多，本次验证码已失效，请在桌面端面板重新开启配对窗口"),
+                            "",
+                        ),
+                    );
+                    if let Ok(hv) = HeaderValue::from_str(&format_consent_cookie("", base, 0)) {
+                        resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                    return resp;
+                }
+
                 let (reason_tag, client_err, ui_err) = if nonce_ok && !pin_ok {
                     (
                         "invalid_pairing_code",
@@ -421,8 +605,19 @@ impl OAuthProvider {
                         ("reason", json!(reason_tag)),
                     ],
                 );
-                let (fresh, fresh_cookie) =
-                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let Some((fresh, fresh_cookie)) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, client_ip, now)
+                else {
+                    return oauth_html_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        render_page(
+                            "请求过于频繁",
+                            "is-danger",
+                            Some("当前待确认授权会话已达上限，请稍后再试"),
+                            "",
+                        ),
+                    );
+                };
                 let mut resp = oauth_html_response(
                     StatusCode::UNAUTHORIZED,
                     render_consent(
@@ -430,7 +625,7 @@ impl OAuthProvider {
                         &client,
                         base,
                         Some(&fresh),
-                        require_pin,
+                        true,
                         Some(ui_err),
                     ),
                 );
@@ -457,9 +652,11 @@ impl OAuthProvider {
             c.last_error = None;
             c.last_error_at = None;
         }
-        // 配对批准后立即自动锁定配对窗口并销毁一次性 6 位验证码，防止同窗口被二次蹭连
+        // 配对批准后立即自动锁定配对窗口、清空全部待确认票据并销毁一次性 6 位验证码，防止同窗口被二次蹭连
         state.pairing_open_until = None;
         state.pairing_code = None;
+        state.pairing_pin_failures = 0;
+        state.consent_nonces.clear();
         state.forced_pairing_lock = true;
         state.store.pairing_locked = true;
         self.persist_locked(&mut state, now);
@@ -549,19 +746,28 @@ fn issue_consent_nonce_locked(
     state: &mut super::types_store::OAuthInner,
     params: &HashMap<String, String>,
     client: &OAuthClient,
+    client_ip: &str,
     now: u64,
-) -> (String, String) {
+) -> Option<(String, String)> {
     state.consent_nonces.retain(|_, v| v.exp > now);
-    if state.consent_nonces.len() >= 512 {
-        // 清理最早过期项，防止恶意高频 GET 撑爆内存
-        if let Some(oldest_key) = state
+    // 单 IP 槽位隔离上限：超出时仅淘汰同一 IP 最早签发的票据，绝不驱逐其他合法 IP 正在填写验证码的票据
+    let same_ip_count = state
+        .consent_nonces
+        .values()
+        .filter(|v| v.client_ip == client_ip)
+        .count();
+    if same_ip_count >= MAX_CONSENT_NONCES_PER_IP
+        && let Some(oldest_same_ip) = state
             .consent_nonces
             .iter()
+            .filter(|(_, v)| v.client_ip == client_ip)
             .min_by_key(|(_, v)| v.exp)
             .map(|(k, _)| k.clone())
-        {
-            state.consent_nonces.remove(&oldest_key);
-        }
+    {
+        state.consent_nonces.remove(&oldest_same_ip);
+    }
+    if state.consent_nonces.len() >= MAX_CONSENT_NONCES_TOTAL {
+        return None;
     }
     let raw = random_token_b64url("nxc_");
     let cookie_secret = random_token_b64url("nxk_");
@@ -572,10 +778,11 @@ fn issue_consent_nonce_locked(
             redirect_uri: params.get("redirect_uri").cloned().unwrap_or_default(),
             code_challenge: params.get("code_challenge").cloned().unwrap_or_default(),
             cookie_hash: sha256_hex(&cookie_secret),
+            client_ip: client_ip.to_string(),
             exp: now + AUTH_CODE_TTL_MS,
         },
     );
-    (raw, cookie_secret)
+    Some((raw, cookie_secret))
 }
 
 fn render_consent(

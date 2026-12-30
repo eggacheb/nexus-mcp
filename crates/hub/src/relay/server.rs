@@ -3,7 +3,7 @@
 //! - 仅承载：账号密码登录/改密、管理员子账号管理、Google CIDR 隐身门禁，以及基于反向 WSS 的多路复用流式 HTTP 透明转发。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,16 +38,19 @@ use crate::updater::{
 
 use super::store::{RelayAccountStore, RelayAuthIdentity};
 use super::wire::{
-    CHUNK_REQ, CHUNK_RES, MAX_CHUNK_BYTES, MAX_CONCURRENT_STREAMS_PER_TUNNEL,
-    MAX_RELAY_REQ_BODY_BYTES, RELAY_PROTOCOL_VERSION, RELAY_STREAM_CHANNEL_CAP, RELAY_WS_TX_CAP,
-    RelayControlFrame, decode_chunk_frame, encode_chunk_frame, is_relay_forwardable_path,
+    CHUNK_REQ, CHUNK_RES, MAX_BINARY_FRAME_BYTES, MAX_CHUNK_BYTES,
+    MAX_CONCURRENT_STREAMS_PER_TUNNEL, MAX_RELAY_REQ_BODY_BYTES, RELAY_PROTOCOL_VERSION,
+    RELAY_STREAM_CHANNEL_CAP, RELAY_WS_TX_CAP, RelayControlFrame, collect_connection_hop_headers,
+    decode_chunk_frame, encode_chunk_frame, is_relay_forwardable_path,
     sanitize_forwarded_req_headers,
 };
 
 const MAX_API_BODY_BYTES: usize = 64 * 1024;
 const RELAY_HEAD_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(25);
-const STREAM_BODY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_WS_READ_TIMEOUT: Duration = Duration::from_secs(75);
+const RELAY_REQ_BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const STRICT_RELAY_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action *; frame-ancestors 'none'";
 
 #[derive(Debug, Clone)]
 pub struct RelayStartOptions {
@@ -151,10 +154,8 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
     // 纯内存 LogStore（不向磁盘写 service.log，彻底零日志落盘）
     let logs = Arc::new(LogStore::new(opts.log_level, None, Vec::new()));
 
-    let google_cidr = GoogleCidrMatcher::new(
-        std::env::temp_dir().join("nexus-relay-google-cidr.json"),
-        None,
-    );
+    let google_cidr = GoogleCidrMatcher::new(opts.data_dir.join("google-cidr-cache.json"), None);
+    google_cidr.spawn_background_refresh();
     let trusted = Arc::new(
         TrustedProxyMatcher::new(&opts.trusted_proxies)
             .unwrap_or_else(|_| TrustedProxyMatcher::empty()),
@@ -164,10 +165,16 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
         trusted,
     ));
 
-    let bind_addr = format!("0.0.0.0:{}", opts.port);
-    let listener = TcpListener::bind(&bind_addr)
+    let bind_ip = match std::env::var("NEXUS_MCP_HOST") {
+        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<IpAddr>().map_err(|_| {
+            format!("环境变量 NEXUS_MCP_HOST 非法（必须是合法 IPv4/IPv6 地址）: {raw:?}")
+        })?,
+        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    };
+    let bind_addr = SocketAddr::new(bind_ip, opts.port);
+    let listener = TcpListener::bind(bind_addr)
         .await
-        .map_err(|e| format!("中继端口 {bind_addr} 绑定失败: {e}"))?;
+        .map_err(|e| format!("中继地址 {bind_addr} 绑定失败: {e}"))?;
     let actual_port = listener
         .local_addr()
         .map(|a| a.port())
@@ -192,8 +199,9 @@ pub async fn start_relay_server(opts: RelayStartOptions) -> Result<RelayServerHa
         .or_else(|| opts.min_client_version.as_deref().and_then(normalize_semver));
 
     let admin_user = store.admin_username().await;
+    let display_bind = SocketAddr::new(bind_ip, actual_port);
     eprintln!(
-        "[nexus-relay] v{VERSION} 纯中继模式已就绪（0.0.0.0:{actual_port}，管理员：{admin_user}，零历史落盘{}）",
+        "[nexus-relay] v{VERSION} 纯中继模式已就绪（{display_bind}，管理员：{admin_user}，零历史落盘{}）",
         initial_min_client_ver
             .as_deref()
             .map(|v| format!("，最低客户端版本：v{v}"))
@@ -274,20 +282,44 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-fn resolve_public_base(state: &RelayState, headers: &HeaderMap) -> String {
+fn resolve_public_base(
+    state: &RelayState,
+    remote_addr: SocketAddr,
+    headers: &HeaderMap,
+) -> String {
     if let Some(ref pub_u) = state.public_url {
         return pub_u.clone();
     }
+    let trust_forwarded_proto = state.ingress.is_trusted_proxy_peer(Some(remote_addr));
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let trimmed = host.trim();
-        if !trimmed.is_empty() && !trimmed.contains(['/', '\\', '@', ' ', '\t', '\r', '\n']) {
-            let proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(',').next().unwrap_or("http").trim())
-                .filter(|&s| s == "https" || s == "http")
-                .unwrap_or("http");
-            return format!("{proto}://{trimmed}");
+        if !trimmed.is_empty()
+            && !trimmed.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '/' | '\\' | '@' | '?' | '#')
+            })
+        {
+            let proto = if trust_forwarded_proto {
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.split(',').next().unwrap_or("http").trim())
+                    .filter(|&s| s == "https" || s == "http")
+                    .unwrap_or("http")
+            } else {
+                "http"
+            };
+            let candidate = format!("{proto}://{trimmed}");
+            if let Ok(parsed) = url::Url::parse(&candidate)
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+            {
+                return candidate;
+            }
         }
     }
     format!("{}127.0.0.1:{}", concat!("ht", "tp://"), state.port)
@@ -462,7 +494,16 @@ async fn handle_relay_request(
         );
     };
 
-    forward_http_over_tunnel(&state, remote_addr, is_pub, tunnel, &inner_path, req).await
+    forward_http_over_tunnel(
+        &state,
+        remote_addr,
+        is_pub,
+        &account_key,
+        tunnel,
+        &inner_path,
+        req,
+    )
+    .await
 }
 
 fn offline_authorize_html() -> Response {
@@ -502,7 +543,7 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
         .extract_client_ip(Some(remote_addr), req.headers())
         .unwrap_or_else(|| "unknown".to_string());
     let now = now_ms();
-    let expected_origin = resolve_public_base(state, req.headers());
+    let expected_origin = resolve_public_base(state, remote_addr, req.headers());
     if is_cross_site_auth_request(req.headers(), &expected_origin) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -580,7 +621,7 @@ async fn handle_login(state: &RelayState, remote_addr: SocketAddr, req: Request)
         );
     };
 
-    let base = resolve_public_base(state, &parts.headers);
+    let base = resolve_public_base(state, remote_addr, &parts.headers);
     let clean_base = base.trim_end_matches('/');
     let space_url = if res.is_admin {
         clean_base.to_string()
@@ -677,7 +718,7 @@ async fn handle_policy_api(
         Ok(i) => i,
         Err(r) => return r,
     };
-    let expected_origin = resolve_public_base(state, req.headers());
+    let expected_origin = resolve_public_base(state, remote_addr, req.headers());
     if is_cross_site_auth_request(req.headers(), &expected_origin) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -847,7 +888,7 @@ async fn handle_change_password(
         Ok(i) => i,
         Err(r) => return r,
     };
-    let expected_origin = resolve_public_base(state, req.headers());
+    let expected_origin = resolve_public_base(state, remote_addr, req.headers());
     if is_cross_site_auth_request(req.headers(), &expected_origin) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -896,7 +937,7 @@ async fn handle_accounts_api(
         Ok(i) => i,
         Err(r) => return r,
     };
-    let base = resolve_public_base(state, req.headers());
+    let base = resolve_public_base(state, remote_addr, req.headers());
     if is_cross_site_auth_request(req.headers(), &base) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -1116,7 +1157,7 @@ async fn handle_ws_upgrade(
         Ok(i) => i,
         Err(r) => return r,
     };
-    let base = resolve_public_base(&state, req.headers());
+    let base = resolve_public_base(&state, remote_addr, req.headers());
     if is_cross_site_auth_request(req.headers(), &base) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -1138,9 +1179,11 @@ async fn handle_ws_upgrade(
             );
         }
     };
-    ws.on_upgrade(move |socket| {
-        run_relay_tunnel_session(state, ident, base, client_version, socket)
-    })
+    ws.max_frame_size(MAX_BINARY_FRAME_BYTES)
+        .max_message_size(MAX_BINARY_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            run_relay_tunnel_session(state, ident, base, client_version, socket)
+        })
 }
 
 async fn run_relay_tunnel_session(
@@ -1256,7 +1299,10 @@ async fn run_relay_tunnel_session(
     loop {
         tokio::select! {
             _ = cancel_rx.changed() => break,
-            maybe_frame = ws_rx.next() => {
+            timed_frame = tokio::time::timeout(RELAY_WS_READ_TIMEOUT, ws_rx.next()) => {
+                let Ok(maybe_frame) = timed_frame else {
+                    break;
+                };
                 match maybe_frame {
                     Some(Ok(Message::Text(txt))) => {
                         let Ok(ctrl) = serde_json::from_str::<RelayControlFrame>(&txt) else {
@@ -1322,20 +1368,14 @@ async fn run_relay_tunnel_session(
                                 .and_then(|m| m.get(&stream_id).map(|s| s.body_tx.clone()));
                             if let Some(body_tx) = body_tx_opt {
                                 let chunk = Bytes::copy_from_slice(payload);
-                                if tokio::time::timeout(
-                                    STREAM_BODY_BACKPRESSURE_TIMEOUT,
-                                    body_tx.send(Ok(chunk)),
-                                )
-                                .await
-                                .is_err()
-                                {
+                                if body_tx.try_send(Ok(chunk)).is_err() {
                                     if let Ok(mut m) = pending.lock() {
                                         m.remove(&stream_id);
                                     }
                                     if let Ok(cancel_txt) = serde_json::to_string(
                                         &RelayControlFrame::StreamCancel {
                                             stream_id,
-                                            reason: Some("客户端读取超时".to_string()),
+                                            reason: Some("客户端读取过慢，缓冲已满".to_string()),
                                         },
                                     ) {
                                         let _ = tx.try_send(Message::Text(cancel_txt));
@@ -1364,11 +1404,28 @@ async fn run_relay_tunnel_session(
     }
 }
 
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn take(&mut self) -> Option<tokio::task::AbortHandle> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct RelayResponseStream {
     rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
     stream_id: u64,
     ended: bool,
     tunnel: Arc<ActiveRelayTunnel>,
+    req_body_abort: Option<tokio::task::AbortHandle>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1389,6 +1446,9 @@ impl Stream for RelayResponseStream {
 
 impl Drop for RelayResponseStream {
     fn drop(&mut self) {
+        if let Some(handle) = self.req_body_abort.take() {
+            handle.abort();
+        }
         if let Ok(mut m) = self.tunnel.pending.lock() {
             m.remove(&self.stream_id);
         }
@@ -1403,10 +1463,178 @@ impl Drop for RelayResponseStream {
     }
 }
 
+fn is_safe_relay_res_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "content-type"
+            | "cache-control"
+            | "pragma"
+            | "expires"
+            | "location"
+            | "www-authenticate"
+            | "mcp-session-id"
+            | "etag"
+            | "last-modified"
+            | "content-disposition"
+            | "vary"
+            | "retry-after"
+            | "referrer-policy"
+            | "x-robots-tag"
+            | "allow"
+            | "set-cookie"
+    )
+}
+
+fn is_safe_location_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:"))
+}
+
+fn is_safe_referrer_policy_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "no-referrer"
+            | "same-origin"
+            | "strict-origin"
+            | "strict-origin-when-cross-origin"
+            | "origin"
+    )
+}
+
+fn sanitize_scoped_set_cookie(raw: &str, account_key: &str) -> Option<String> {
+    let mut parts = raw.split(';');
+    let name_val = parts.next()?.trim();
+    let (name, val) = name_val.split_once('=')?;
+    if name.trim() != "nexus_oauth_consent" {
+        return None;
+    }
+    let clean_val = val.trim();
+    if clean_val.chars().any(|c| c.is_control() || c == ';') {
+        return None;
+    }
+    let mut same_site = "Lax";
+    let mut max_age: Option<u32> = None;
+    let mut secure = false;
+    for attr in parts {
+        let trimmed = attr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            match k_low.as_str() {
+                "path" | "domain" => {}
+                "samesite" => {
+                    if v_trim.eq_ignore_ascii_case("strict") {
+                        same_site = "Strict";
+                    } else if v_trim.eq_ignore_ascii_case("lax") {
+                        same_site = "Lax";
+                    }
+                }
+                "max-age" => {
+                    if let Ok(secs) = v_trim.parse::<u32>() {
+                        max_age = Some(secs);
+                    }
+                }
+                _ => {}
+            }
+        } else if trimmed.eq_ignore_ascii_case("secure") {
+            secure = true;
+        }
+    }
+    let enforced_path = if account_key.is_empty() {
+        "/oauth/authorize".to_string()
+    } else {
+        format!("/t/{account_key}/oauth/authorize")
+    };
+    let mut out = format!(
+        "nexus_oauth_consent={clean_val}; HttpOnly; SameSite={same_site}; Path={enforced_path}"
+    );
+    if let Some(secs) = max_age {
+        out.push_str(&format!("; Max-Age={secs}"));
+    }
+    if secure {
+        out.push_str("; Secure");
+    }
+    Some(out)
+}
+
+pub(super) fn apply_sanitized_relay_res_headers(
+    out_headers: &mut HeaderMap,
+    raw_headers: &[(String, String)],
+    account_key: &str,
+) {
+    let dynamic_hop = collect_connection_hop_headers(
+        raw_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    let mut content_type_lower: Option<String> = None;
+
+    for (k, v) in raw_headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if !is_safe_relay_res_header(&lower) || dynamic_hop.contains(&lower) {
+            continue;
+        }
+        if lower == "set-cookie" {
+            if let Some(clean_cookie) = sanitize_scoped_set_cookie(v, account_key)
+                && let Ok(hv) = HeaderValue::from_str(&clean_cookie)
+            {
+                out_headers.append(header::SET_COOKIE, hv);
+            }
+            continue;
+        }
+        if lower == "location" && !is_safe_location_value(v) {
+            continue;
+        }
+        if lower == "referrer-policy" && !is_safe_referrer_policy_value(v) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            if lower == "content-type" && content_type_lower.is_none() {
+                content_type_lower = Some(v.to_ascii_lowercase());
+            }
+            out_headers.append(hn, hv);
+        }
+    }
+
+    out_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out_headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+
+    let is_tenant = !account_key.is_empty();
+    let is_document_or_unknown = match content_type_lower.as_deref() {
+        None => true,
+        Some(ct) => {
+            ct.contains("html")
+                || ct.contains("svg")
+                || ct.contains("xml")
+                || ct.contains("xhtml")
+        }
+    };
+    if is_tenant || is_document_or_unknown {
+        out_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(STRICT_RELAY_CSP),
+        );
+    }
+}
+
 async fn forward_http_over_tunnel(
     state: &RelayState,
     remote_addr: SocketAddr,
     is_public: bool,
+    account_key: &str,
     tunnel: Arc<ActiveRelayTunnel>,
     inner_path: &str,
     req: Request,
@@ -1469,12 +1697,32 @@ async fn forward_http_over_tunnel(
         );
     }
 
-    if has_body {
+    let mut req_body_guard = if has_body {
         let tx_body = tunnel.tx.clone();
-        tokio::spawn(async move {
+        let jh = tokio::spawn(async move {
             let mut stream = body.into_data_stream();
             let mut total = 0usize;
-            while let Some(next_chunk) = stream.next().await {
+            loop {
+                let next_chunk = match tokio::time::timeout(
+                    RELAY_REQ_BODY_CHUNK_TIMEOUT,
+                    stream.next(),
+                )
+                .await
+                {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if let Ok(cancel_txt) = serde_json::to_string(
+                            &RelayControlFrame::StreamCancel {
+                                stream_id,
+                                reason: Some("读取请求体分块超时".to_string()),
+                            },
+                        ) {
+                            let _ = tx_body.try_send(Message::Text(cancel_txt));
+                        }
+                        return;
+                    }
+                };
                 match next_chunk {
                     Ok(bytes) => {
                         if bytes.is_empty() {
@@ -1488,13 +1736,20 @@ async fn forward_http_over_tunnel(
                                     reason: Some("请求体超出上限".to_string()),
                                 },
                             ) {
-                                let _ = tx_body.send(Message::Text(cancel_txt)).await;
+                                let _ = tx_body.try_send(Message::Text(cancel_txt));
                             }
                             return;
                         }
                         for slice in bytes.chunks(MAX_CHUNK_BYTES) {
                             let frame = encode_chunk_frame(CHUNK_REQ, stream_id, slice);
-                            if tx_body.send(Message::Binary(frame)).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    RELAY_REQ_BODY_CHUNK_TIMEOUT,
+                                    tx_body.send(Message::Binary(frame)),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 return;
                             }
                         }
@@ -1506,7 +1761,7 @@ async fn forward_http_over_tunnel(
                                 reason: Some("读取请求体失败".to_string()),
                             },
                         ) {
-                            let _ = tx_body.send(Message::Text(cancel_txt)).await;
+                            let _ = tx_body.try_send(Message::Text(cancel_txt));
                         }
                         return;
                     }
@@ -1516,7 +1771,10 @@ async fn forward_http_over_tunnel(
                 let _ = tx_body.send(Message::Text(end_txt)).await;
             }
         });
-    }
+        AbortOnDrop(Some(jh.abort_handle()))
+    } else {
+        AbortOnDrop(None)
+    };
 
     let head = match tokio::time::timeout(RELAY_HEAD_WAIT_TIMEOUT, head_rx).await {
         Ok(Ok(h)) => h,
@@ -1553,6 +1811,7 @@ async fn forward_http_over_tunnel(
             stream_id,
             ended: false,
             tunnel,
+            req_body_abort: req_body_guard.take(),
             _permit: permit,
         })
     } else {
@@ -1562,14 +1821,6 @@ async fn forward_http_over_tunnel(
 
     let mut resp = Response::new(resp_body);
     *resp.status_mut() = status;
-    let out_headers = resp.headers_mut();
-    for (k, v) in head.headers {
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
-        ) {
-            out_headers.append(hn, hv);
-        }
-    }
+    apply_sanitized_relay_res_headers(resp.headers_mut(), &head.headers, account_key);
     resp
 }

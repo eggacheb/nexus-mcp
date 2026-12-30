@@ -89,7 +89,7 @@ impl OAuthProvider {
         }
 
         if pathname == "/oauth/authorize" && *method == Method::GET {
-            return self.handle_authorize_get(query, base);
+            return self.handle_authorize_get_for_ip(query, client_ip, base);
         }
 
         if pathname == "/oauth/authorize" && *method == Method::POST {
