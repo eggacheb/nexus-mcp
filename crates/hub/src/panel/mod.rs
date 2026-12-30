@@ -12,6 +12,7 @@ mod history_queries_api;
 mod jobs_api;
 mod nodes_api;
 mod oauth_api;
+mod relay_api;
 mod service_tunnel_api;
 mod sessions_api;
 mod status_settings;
@@ -215,6 +216,9 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
     if let Some(ref rat) = cfg.remote_admin_token {
         push_secret_variants(&mut out, rat, 1);
     }
+    if let Some(ref relay) = cfg.relay {
+        push_secret_variants(&mut out, &relay.session_token, 1);
+    }
     for up in cfg.upstreams.values() {
         if let Ok(parsed) = url::Url::parse(up.url.trim()) {
             if let Some(pw) = parsed.password() {
@@ -307,13 +311,24 @@ impl PanelDeps {
         }
 
         let cfg = self.config.read().await;
-        if let Some(pub_u) = cfg.external_public_url() {
+        if cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay {
+            drop(cfg);
+            let tun_url = self.tunnels.active_public_url().await;
+            if !tun_url.trim().is_empty() {
+                let cleaned = strip_mcp(&tun_url);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        } else if let Some(pub_u) = cfg.external_public_url() {
             let cleaned = strip_mcp(pub_u);
             if !cleaned.is_empty() {
                 return cleaned;
             }
+            drop(cfg);
+        } else {
+            drop(cfg);
         }
-        drop(cfg);
         if self.tunnels.active_mode().await != crate::config::TunnelMode::None {
             let tun_url = self.tunnels.active_public_url().await;
             if !tun_url.trim().is_empty() {
@@ -415,6 +430,30 @@ impl PanelDeps {
             cfg.public_url.clone().unwrap_or_default()
         };
 
+        let relay_info = self.tunnels.relay_info().await;
+        let relay_admin = relay_info.configured
+            && relay_info
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("admin"));
+        let effective_tenants_enabled =
+            relay_admin || (local_disabled && !self.is_tenant() && self.tenants.is_some());
+        let account_username = relay_info
+            .username
+            .clone()
+            .or_else(|| cfg.admin_username.clone())
+            .or_else(|| self.tenant_slug.clone());
+        let account_role = if relay_info.configured {
+            relay_info
+                .role
+                .clone()
+                .unwrap_or_else(|| "user".to_string())
+        } else if !self.is_tenant() && self.tenants.is_some() && local_disabled {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        };
+
         json!({
             "service": {
                 "state": if running { "running" } else { "stopped" },
@@ -425,6 +464,7 @@ impl PanelDeps {
             },
             "executor": executor,
             "tunnel": tunnel,
+            "relay": relay_info,
             "root": if local_disabled { "" } else { cfg.root.as_str() },
             "panelPort": self.panel_port,
             "version": identity.version,
@@ -455,10 +495,10 @@ impl PanelDeps {
             "localExecutorDisabled": local_disabled,
             "nodeDistDisabled": self.disable_node_dist,
             "tenantSlug": self.tenant_slug,
-            "tenantsEnabled": self.tenants.is_some(),
-            "accountUsername": cfg.admin_username.clone().or_else(|| self.tenant_slug.clone()),
-            "accountRole": if !self.is_tenant() && self.tenants.is_some() { "admin" } else { "user" },
-            "passwordAuthEnabled": cfg.admin_password_hash.is_some(),
+            "tenantsEnabled": effective_tenants_enabled,
+            "accountUsername": account_username,
+            "accountRole": account_role,
+            "passwordAuthEnabled": relay_info.configured || cfg.admin_password_hash.is_some(),
             "oauthRecoveryWarning": self.oauth.recovery_warning(),
         })
     }
@@ -480,6 +520,8 @@ impl PanelDeps {
 
         let active_base = if self.is_tenant() {
             self.effective_hub_base_url().await
+        } else if mode == crate::config::TunnelMode::Relay {
+            tun_pub
         } else {
             let cfg = self.config.read().await;
             cfg.external_public_url()
@@ -720,6 +762,11 @@ pub async fn dispatch_panel_api_request(
 
             if pathname == "/api/tenants" || pathname.starts_with("/api/tenants/") {
                 return tenants_api::handle_tenants_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
+
+            if pathname == "/api/relay" || pathname.starts_with("/api/relay/") {
+                return relay_api::handle_relay_route(deps, method, &pathname, &headers, body)
                     .await;
             }
 

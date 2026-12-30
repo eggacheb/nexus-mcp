@@ -587,6 +587,7 @@ impl HubServer {
                 ingress_for_tunnel.set_dynamic_public_urls(urls);
             }),
         );
+        tunnels.set_probe_token(ingress.probe_token().to_string());
 
         let mcp_port = Arc::new(AtomicU16::new(initial_port));
         let panel_port = Arc::new(AtomicU16::new(initial_panel_port));
@@ -752,7 +753,7 @@ impl HubServer {
             }
         });
 
-        tunnels.auto_start_if_configured().await;
+        tunnels.auto_start_if_configured(bound_mcp_port).await;
 
         logs.info(
             "service.ready",

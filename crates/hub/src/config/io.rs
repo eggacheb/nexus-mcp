@@ -304,6 +304,14 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
     );
     set_or_remove(
         &mut map,
+        "relay",
+        config
+            .relay
+            .as_ref()
+            .and_then(|r| serde_json::to_value(r).ok()),
+    );
+    set_or_remove(
+        &mut map,
         "upstreams",
         if config.upstreams.is_empty() {
             None

@@ -1,0 +1,399 @@
+//! 云端纯中继 + 本地 `HubServer` 反向 WSS 隧道端到端集成测试。
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::LogLevel;
+use crate::hub_runtime::{HubServer, HubStartOptions};
+use crate::relay::{RelayStartOptions, start_relay_server};
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    dir
+}
+
+fn free_local_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap().port()
+}
+
+fn write_local_hub_config(dir: &std::path::Path, mcp_port: u16, panel_port: u16) -> PathBuf {
+    let cfg_path = dir.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "root": dir.to_string_lossy().replace('\\', "/"),
+            "port": mcp_port,
+            "panelPort": panel_port,
+            "token": "local_relay_e2e_mcp_token_1234567890",
+            "ingressMode": "any",
+            "lanDiscovery": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    cfg_path
+}
+
+async fn wait_until_relay_connected(
+    client: &reqwest::Client,
+    panel_url: &str,
+    panel_token: &str,
+) -> Value {
+    for _ in 0..80 {
+        if let Ok(resp) = client
+            .get(format!("{panel_url}/api/status"))
+            .header("X-Nexus-Panel-Token", panel_token)
+            .send()
+            .await
+            && let Ok(val) = resp.json::<Value>().await
+            && val["relay"]["connected"] == json!(true)
+        {
+            return val;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("等待本机 HubServer 连上云端中继超时");
+}
+
+#[tokio::test]
+async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
+    let relay_dir = unique_temp_dir("nexus-relay-e2e-srv");
+    let admin_dir = unique_temp_dir("nexus-relay-e2e-admin");
+    let alice_dir = unique_temp_dir("nexus-relay-e2e-alice");
+
+    let relay_port = free_local_port();
+    let relay_base = format!("http://127.0.0.1:{relay_port}");
+    let relay_handle = start_relay_server(RelayStartOptions {
+        data_dir: relay_dir.clone(),
+        port: relay_port,
+        public_url: Some(relay_base.clone()),
+        trusted_proxies: Vec::new(),
+        admin_username: Some("admin".to_string()),
+        admin_password: Some("RootSecret987!".to_string()),
+        log_level: LogLevel::Warn,
+    })
+    .await
+    .expect("start relay server");
+
+    // 1. 启动管理员本机 HubServer
+    let (admin_mcp_l, admin_mcp_p, admin_panel_l, admin_panel_p) =
+        HubServer::bind_test_port_pair(false).await;
+    let admin_cfg = write_local_hub_config(&admin_dir, admin_mcp_p, admin_panel_p);
+    let mut admin_hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: admin_cfg,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        admin_mcp_l,
+        Some(admin_panel_l),
+    )
+    .await
+    .expect("start admin local hub");
+    let admin_panel_url = admin_hub.panel_url().unwrap().to_string();
+    let admin_panel_tok = admin_hub.panel_token().to_string();
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 2. 管理员本机登录云端纯中继
+    let login_resp = http
+        .post(format!("{admin_panel_url}/api/relay/login"))
+        .header("X-Nexus-Panel-Token", &admin_panel_tok)
+        .json(&json!({
+            "serverUrl": relay_base,
+            "username": "admin",
+            "password": "RootSecret987!"
+        }))
+        .send()
+        .await
+        .expect("admin relay login");
+    assert_eq!(login_resp.status().as_u16(), 200);
+
+    let admin_status = wait_until_relay_connected(&http, &admin_panel_url, &admin_panel_tok).await;
+    assert_eq!(admin_status["tunnel"]["mode"], json!("relay"));
+    assert_eq!(admin_status["tunnel"]["state"], json!("up"));
+    assert_eq!(admin_status["tenantsEnabled"], json!(true));
+    assert_eq!(admin_status["relay"]["role"], json!("admin"));
+
+    // 3. 中继边缘严格白名单：内部路径一律隐身 404，绝不进入反向隧道
+    for forbidden_path in ["/api/status", "/node/ws", "/health", "/"] {
+        let r = http
+            .get(format!("{relay_base}{forbidden_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            404,
+            "中继路径 {forbidden_path} 应直接返回隐身 404"
+        );
+    }
+
+    // 4. 通过纯中继完成管理员完整 OAuth 2.1 + MCP initialize 链路
+    let prm = http
+        .get(format!("{relay_base}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prm.status().as_u16(), 200);
+    let prm_json: Value = prm.json().await.unwrap();
+    assert_eq!(prm_json["resource"], json!(format!("{relay_base}/mcp")));
+
+    // 开放本机配对窗口
+    let open_pair = http
+        .post(format!("{admin_panel_url}/api/pairing/open"))
+        .header("X-Nexus-Panel-Token", &admin_panel_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_pair.status().as_u16(), 200);
+
+    // 动态注册客户端
+    let reg = http
+        .post(format!("{relay_base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Relay E2E Client",
+            "redirect_uris": ["https://gemini.google.com/callback"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status().as_u16(), 201);
+    let reg_json: Value = reg.json().await.unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap().to_string();
+
+    // PKCE S256
+    let verifier = "relay_e2e_pkce_verifier_0123456789abcdef0123456789";
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+
+    let auth_get = http
+        .get(format!(
+            "{relay_base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fgemini.google.com%2Fcallback&state=st1&code_challenge={challenge}&code_challenge_method=S256"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_get.status().as_u16(), 200);
+    let cookie_hdr = auth_get
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("nexus_oauth_consent="))
+        .expect("consent cookie set")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html = auth_get.text().await.unwrap();
+    let nonce_marker = "name=\"consent_nonce\" value=\"";
+    let start = html.find(nonce_marker).expect("consent_nonce input") + nonce_marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let consent_nonce = &html[start..end];
+
+    let auth_post = http
+        .post(format!("{relay_base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, &cookie_hdr)
+        .header(reqwest::header::ORIGIN, &relay_base)
+        .form(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("state", "st1"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("consent_nonce", consent_nonce),
+            ("action", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_post.status().as_u16(), 302);
+    let location = auth_post
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = url::Url::parse(location).unwrap();
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("authorization code");
+
+    let tok_resp = http
+        .post(format!("{relay_base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status().as_u16(), 200);
+    let tok_json: Value = tok_resp.json().await.unwrap();
+    let access_token = tok_json["access_token"].as_str().unwrap().to_string();
+
+    // 通过中继向本机 MCP 发 initialize
+    let mcp_resp = http
+        .post(format!("{relay_base}/mcp"))
+        .bearer_auth(&access_token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "relay-e2e", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status().as_u16(), 200);
+    let mcp_body = mcp_resp.text().await.unwrap();
+    assert!(
+        mcp_body.contains("nexus-mcp"),
+        "经中继转发的 MCP initialize 响应异常: {mcp_body}"
+    );
+
+    // 5. 管理员经本地代理 /api/tenants 创建子账号 alice
+    let create_alice = http
+        .post(format!("{admin_panel_url}/api/tenants"))
+        .header("X-Nexus-Panel-Token", &admin_panel_tok)
+        .json(&json!({
+            "slug": "alice",
+            "password": "Wonderland987!",
+            "label": "Alice",
+            "ingressMode": "any"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_alice.status().as_u16(), 200);
+    let create_json: Value = create_alice.json().await.unwrap();
+    assert_eq!(
+        create_json["credentials"]["mcpUrl"],
+        json!(format!("{relay_base}/t/alice/mcp"))
+    );
+
+    // 启动 Alice 自己的本地 HubServer 并连上中继
+    let (alice_mcp_l, alice_mcp_p, alice_panel_l, alice_panel_p) =
+        HubServer::bind_test_port_pair(false).await;
+    let alice_cfg = write_local_hub_config(&alice_dir, alice_mcp_p, alice_panel_p);
+    let mut alice_hub = HubServer::start_with_listeners(
+        HubStartOptions {
+            config_path: alice_cfg,
+            enable_panel: true,
+            open_panel: false,
+            enable_lan_discovery: false,
+        },
+        alice_mcp_l,
+        Some(alice_panel_l),
+    )
+    .await
+    .expect("start alice local hub");
+    let alice_panel_url = alice_hub.panel_url().unwrap().to_string();
+    let alice_panel_tok = alice_hub.panel_token().to_string();
+
+    let alice_login = http
+        .post(format!("{alice_panel_url}/api/relay/login"))
+        .header("X-Nexus-Panel-Token", &alice_panel_tok)
+        .json(&json!({
+            "serverUrl": relay_base,
+            "username": "alice",
+            "password": "Wonderland987!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_login.status().as_u16(), 200);
+
+    let alice_status = wait_until_relay_connected(&http, &alice_panel_url, &alice_panel_tok).await;
+    assert_eq!(alice_status["tenantsEnabled"], json!(false));
+    assert_eq!(
+        alice_status["tunnel"]["publicUrl"],
+        json!(format!("{relay_base}/t/alice"))
+    );
+
+    // 验证 RFC 9728 路径插入式 /.well-known/oauth-protected-resource/t/alice/mcp 返回精确 /t/alice 资源地址
+    let alice_prm = http
+        .get(format!(
+            "{relay_base}/.well-known/oauth-protected-resource/t/alice/mcp"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_prm.status().as_u16(), 200);
+    let alice_prm_json: Value = alice_prm.json().await.unwrap();
+    assert_eq!(
+        alice_prm_json["resource"],
+        json!(format!("{relay_base}/t/alice/mcp"))
+    );
+
+    // 6. 管理员停用 alice -> 立即踢断中继并隐身 404
+    let disable_alice = http
+        .post(format!("{admin_panel_url}/api/tenants/alice"))
+        .header("X-Nexus-Panel-Token", &admin_panel_tok)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_alice.status().as_u16(), 200);
+
+    let disabled_prm = http
+        .get(format!(
+            "{relay_base}/.well-known/oauth-protected-resource/t/alice/mcp"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_prm.status().as_u16(), 404);
+
+    // 7. 核验云端纯中继目录零历史落盘（无 history.db / oauth-store.json / logs 目录）
+    assert!(relay_dir.join("relay-users.json").is_file());
+    assert!(
+        !relay_dir.join("history.db").exists(),
+        "纯中继绝不能生成 history.db"
+    );
+    assert!(
+        !relay_dir.join("oauth-store.json").exists(),
+        "纯中继绝不能生成 oauth-store.json"
+    );
+    assert!(
+        !relay_dir.join("logs").exists(),
+        "纯中继绝不能落盘用户日志目录"
+    );
+
+    alice_hub.shutdown(true).await;
+    admin_hub.shutdown(true).await;
+    relay_handle.stop().await;
+    let _ = std::fs::remove_dir_all(&relay_dir);
+    let _ = std::fs::remove_dir_all(&admin_dir);
+    let _ = std::fs::remove_dir_all(&alice_dir);
+}

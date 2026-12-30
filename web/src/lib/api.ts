@@ -158,6 +158,19 @@ export interface OAuthClientItem {
   stateDetail?: string;
 }
 
+export interface RelayTunnelInfo {
+  configured: boolean;
+  connected: boolean;
+  connecting: boolean;
+  serverUrl?: string | null;
+  username?: string | null;
+  role?: string | null;
+  slug?: string | null;
+  spaceUrl?: string | null;
+  error?: string | null;
+  authFailed?: boolean;
+}
+
 export interface StatusPayload {
   service: {
     state: "running" | "stopped";
@@ -189,7 +202,9 @@ export interface StatusPayload {
       approvalUrl?: string;
       error?: string;
     };
+    relay?: RelayTunnelInfo;
   };
+  relay?: RelayTunnelInfo;
   root: string;
   panelPort: number;
   version: string;
@@ -247,6 +262,8 @@ export interface TenantSummaryItem {
   authorizedClients: number;
   nodeCount: number;
   onlineNodeCount: number;
+  online?: boolean;
+  connectedAt?: number | null;
   targetCount: number;
   activeSessions: number;
   pendingApprovalsCount: number;
@@ -254,6 +271,7 @@ export interface TenantSummaryItem {
 
 export interface TenantsListResponse {
   hubBaseUrl: string;
+  relayMode?: boolean;
   localExecutorDisabled: boolean;
   nodeDistDisabled?: boolean;
   tenants: TenantSummaryItem[];

@@ -1282,6 +1282,7 @@ mod tests {
             tailscale_url: None,
             tunnel_mode: None,
             tunnel: None,
+            relay: None,
             upstreams: BTreeMap::new(),
             upstream_media: None,
             targets: BTreeMap::new(),

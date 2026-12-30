@@ -55,6 +55,7 @@ impl LogLevel {
 pub enum TunnelMode {
     #[default]
     None,
+    Relay,
     External,
     Quick,
     Tailscale,
@@ -65,6 +66,7 @@ impl TunnelMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Relay => "relay",
             Self::External => "external",
             Self::Quick => "quick",
             Self::Tailscale => "tailscale",
@@ -75,15 +77,35 @@ impl TunnelMode {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "none" => Ok(Self::None),
+            "relay" => Ok(Self::Relay),
             "external" => Ok(Self::External),
             "quick" => Ok(Self::Quick),
             "tailscale" => Ok(Self::Tailscale),
             "named" => Ok(Self::Named),
             other => Err(format!(
-                "config.json 的 tunnelMode 只支持 \"none\" / \"external\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
+                "config.json 的 tunnelMode 只支持 \"none\" / \"relay\" / \"external\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
             )),
         }
     }
+}
+
+/// 桌面端连接极简云端纯中继服务的持久化凭据（反向出站 WSS 隧道配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayConfig {
+    pub server_url: String,
+    pub username: String,
+    #[serde(default = "default_relay_role")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_url: Option<String>,
+    pub session_token: String,
+}
+
+fn default_relay_role() -> String {
+    "user".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -320,6 +342,8 @@ pub struct AppConfig {
     pub tunnel_mode: Option<TunnelMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayConfig>,
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -135,11 +135,15 @@ export function TenantsPage({
   const toast = useToast();
   const [snapshot, setSnapshot] = useState<TenantsListResponse>({
     hubBaseUrl: "",
+    relayMode: false,
     localExecutorDisabled: Boolean(status?.localExecutorDisabled),
     nodeDistDisabled: Boolean(status?.nodeDistDisabled),
     tenants: [],
   });
-  const nodeDistDisabled = Boolean(snapshot.nodeDistDisabled || status?.nodeDistDisabled);
+  const isRelayMode = Boolean(snapshot.relayMode);
+  const nodeDistDisabled = Boolean(
+    isRelayMode || snapshot.nodeDistDisabled || status?.nodeDistDisabled
+  );
   const [loading, setLoading] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
 
@@ -179,6 +183,7 @@ export function TenantsPage({
       const data = await apiGet<TenantsListResponse>("/api/tenants");
       setSnapshot({
         hubBaseUrl: data.hubBaseUrl ?? "",
+        relayMode: Boolean(data.relayMode),
         localExecutorDisabled: Boolean(data.localExecutorDisabled),
         nodeDistDisabled: Boolean(data.nodeDistDisabled),
         tenants: data.tenants ?? [],
@@ -372,7 +377,10 @@ export function TenantsPage({
   };
 
   const enabledCount = snapshot.tenants.filter((t) => t.enabled).length;
-  const totalOnlineNodes = snapshot.tenants.reduce((sum, t) => sum + (t.onlineNodeCount || 0), 0);
+  const totalOnlineNodes = snapshot.tenants.reduce(
+    (sum, t) => sum + (isRelayMode ? (t.online ? 1 : 0) : t.onlineNodeCount || 0),
+    0
+  );
   const previewBase = (snapshot.hubBaseUrl || status?.publicUrl || "https://nexus.example.com").replace(/\/+$/, "");
   const previewSlug = createSlug.trim().toLowerCase() || "alice";
 
@@ -444,7 +452,11 @@ export function TenantsPage({
             )}
             <InfoTip
               label="账号管理"
-              summary="为朋友或团队成员分配独立隔离空间，各账号的设备、目录、会话与 Gemini 授权互不可见"
+              summary={
+                isRelayMode
+                  ? "为朋友或团队成员分配独立中继通道，各自的数据、历史记录与 Gemini 授权完全保存在各自电脑上"
+                  : "为朋友或团队成员分配独立隔离空间，各账号的设备、目录、会话与 Gemini 授权互不可见"
+              }
               items={[
                 {
                   label: "1. 新建账号",
@@ -456,7 +468,7 @@ export function TenantsPage({
                 },
                 {
                   label: "3. 接入 AI",
-                  desc: "对方登录后本机自动接入，在其「连接与接入」复制地址并配对 Gemini 即可",
+                  desc: "对方登录云端中继后，在其「连接与接入」复制地址并开启配对即可",
                 },
                 {
                   label: "关于管理员",
@@ -492,8 +504,8 @@ export function TenantsPage({
                 <tr>
                   <th>账号</th>
                   <th>启用</th>
-                  <th>设备</th>
-                  <th>配对</th>
+                  <th>{isRelayMode ? "中继状态" : "设备"}</th>
+                  {!isRelayMode && <th>配对</th>}
                   <th>MCP 地址</th>
                   <th className="is-right" aria-label="操作" />
                 </tr>
@@ -523,25 +535,33 @@ export function TenantsPage({
                         />
                       </td>
                       <td>
-                        <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
-                          {t.onlineNodeCount}/{t.nodeCount} · {t.activeSessions} 会话
-                        </span>
-                      </td>
-                      <td>
-                        <div className="nx-row" style={{ gap: 6 }}>
-                          <Badge tone={t.pairingLocked ? "neutral" : "warning"}>
-                            {t.pairingLocked ? `${t.authorizedClients} 已授权` : "配对开放"}
+                        {isRelayMode ? (
+                          <Badge tone={t.online ? "success" : "neutral"}>
+                            {t.online ? "在线" : "离线"}
                           </Badge>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={!t.enabled || isBusy}
-                            onClick={() => void handleTogglePairing(t)}
-                          >
-                            {t.pairingLocked ? "开放" : "锁定"}
-                          </Button>
-                        </div>
+                        ) : (
+                          <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                            {t.onlineNodeCount}/{t.nodeCount} · {t.activeSessions} 会话
+                          </span>
+                        )}
                       </td>
+                      {!isRelayMode && (
+                        <td>
+                          <div className="nx-row" style={{ gap: 6 }}>
+                            <Badge tone={t.pairingLocked ? "neutral" : "warning"}>
+                              {t.pairingLocked ? `${t.authorizedClients} 已授权` : "配对开放"}
+                            </Badge>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={!t.enabled || isBusy}
+                              onClick={() => void handleTogglePairing(t)}
+                            >
+                              {t.pairingLocked ? "开放" : "锁定"}
+                            </Button>
+                          </div>
+                        </td>
+                      )}
                       <td>
                         <div className="nx-row" style={{ gap: 6, flexWrap: "nowrap" }}>
                           <CodeTag title={t.mcpUrl}>{t.mcpUrl}</CodeTag>
@@ -730,26 +750,28 @@ export function TenantsPage({
               />
             </SettingRow>
 
-            <SettingRow
-              title={
-                <>
-                  <span>OAuth 配对窗口</span>
-                  <InfoTip
-                    label="OAuth 配对窗口"
-                    summary="创建后自动开放 OAuth 配对的时长，设为 0 表示保持锁定，稍后再手动开放"
-                  />
-                </>
-              }
-            >
-              <NumberStepper
-                value={createPairingMinutes}
-                onChange={setCreatePairingMinutes}
-                min={0}
-                max={120}
-                step={5}
-                unit="分钟"
-              />
-            </SettingRow>
+            {!isRelayMode && (
+              <SettingRow
+                title={
+                  <>
+                    <span>OAuth 配对窗口</span>
+                    <InfoTip
+                      label="OAuth 配对窗口"
+                      summary="创建后自动开放 OAuth 配对的时长，设为 0 表示保持锁定，稍后再手动开放"
+                    />
+                  </>
+                }
+              >
+                <NumberStepper
+                  value={createPairingMinutes}
+                  onChange={setCreatePairingMinutes}
+                  min={0}
+                  max={120}
+                  step={5}
+                  unit="分钟"
+                />
+              </SettingRow>
+            )}
 
             {!nodeDistDisabled && (
               <SettingRow
@@ -1006,25 +1028,27 @@ export function TenantsPage({
             />
           </div>
 
-          <div className="st-setting-list st-dlg-divider-list">
-            <SettingRow
-              title={
-                <>
-                  <span>吊销已授权 OAuth</span>
-                  <InfoTip
-                    label="吊销已授权 OAuth"
-                    summary="同时使该账号已绑定的 Gemini OAuth 令牌失效，需要重新配对授权"
-                  />
-                </>
-              }
-            >
-              <Switch
-                checked={resetRevokeOAuth}
-                onChange={setResetRevokeOAuth}
-                label="吊销已授权 OAuth"
-              />
-            </SettingRow>
-          </div>
+          {!isRelayMode && (
+            <div className="st-setting-list st-dlg-divider-list">
+              <SettingRow
+                title={
+                  <>
+                    <span>吊销已授权 OAuth</span>
+                    <InfoTip
+                      label="吊销已授权 OAuth"
+                      summary="同时使该账号已绑定的 Gemini OAuth 令牌失效，需要重新配对授权"
+                    />
+                  </>
+                }
+              >
+                <Switch
+                  checked={resetRevokeOAuth}
+                  onChange={setResetRevokeOAuth}
+                  label="吊销已授权 OAuth"
+                />
+              </SettingRow>
+            </div>
+          )}
           <button type="submit" hidden aria-hidden="true" />
         </form>
       </Modal>
@@ -1036,7 +1060,9 @@ export function TenantsPage({
         title="删除同伴账号"
         message={
           deleteTarget
-            ? `确定彻底删除账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其所有节点将立即断开，独立配置、OAuth 授权与会话历史目录将被永久清除且不可恢复`
+            ? isRelayMode
+              ? `确定删除中继账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其当前中继隧道将立即断开且公网入口返回隐身 404，对方电脑上的本地记录不受影响`
+              : `确定彻底删除账号「${deleteTarget.label}」（/t/${deleteTarget.slug}）吗？其所有节点将立即断开，独立配置、OAuth 授权与会话历史目录将被永久清除且不可恢复`
             : ""
         }
         confirmLabel="彻底删除"

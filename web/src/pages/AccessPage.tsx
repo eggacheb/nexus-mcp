@@ -10,6 +10,7 @@ import {
   IconCheck,
   IconCopy,
   IconExternalLink,
+  IconKey,
   IconRefresh,
 } from "../components/Icons";
 import {
@@ -22,6 +23,7 @@ import {
   InfoTip,
   KvList,
   KvRow,
+  Modal,
   PageHead,
   Segmented,
   StatusIndicator,
@@ -39,6 +41,7 @@ import { deriveTunnelView, type TunnelMode } from "../features/access/tunnelStat
 
 const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "none", label: "关闭" },
+  { value: "relay", label: "云端中继" },
   { value: "external", label: "外部中转" },
   { value: "quick", label: "临时隧道" },
   { value: "tailscale", label: "Tailscale" },
@@ -87,6 +90,18 @@ export function AccessPage({
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
     null
   );
+  // 云端纯中继登录 / 改密状态
+  const [relayEditing, setRelayEditing] = useState(false);
+  const [relayServerUrl, setRelayServerUrl] = useState("");
+  const [relayUsername, setRelayUsername] = useState("");
+  const [relayPassword, setRelayPassword] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [confirmRelayLogout, setConfirmRelayLogout] = useState(false);
+  const [relayPwModalOpen, setRelayPwModalOpen] = useState(false);
+  const [relayCurPw, setRelayCurPw] = useState("");
+  const [relayNewPw, setRelayNewPw] = useState("");
+  const [relayNewPw2, setRelayNewPw2] = useState("");
+  const [relayPwBusy, setRelayPwBusy] = useState(false);
 
   const loadSeqRef = useRef(0);
   const load = useCallback(
@@ -138,6 +153,13 @@ export function AccessPage({
   useEffect(() => {
     if (status?.publicUrl !== undefined) setPublicUrlInput(status.publicUrl);
   }, [status?.publicUrl]);
+
+  useEffect(() => {
+    const r = status?.relay;
+    if (!r) return;
+    if (r.serverUrl && !relayServerUrl) setRelayServerUrl(r.serverUrl);
+    if (r.username && !relayUsername) setRelayUsername(r.username);
+  }, [status?.relay, relayServerUrl, relayUsername]);
 
   const classifiedClients = useMemo(() => {
     return clients
@@ -275,6 +297,7 @@ export function AccessPage({
     setOptimisticMode(mode);
     const labels: Record<TunnelMode, string> = {
       none: "已关闭公网隧道",
+      relay: "已切换至云端中继",
       external: "已切换至外部中转",
       quick: "已切换至临时隧道",
       tailscale: "已切换至 Tailscale",
@@ -367,9 +390,100 @@ export function AccessPage({
     }
   };
 
+  const handleRelayLogin = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (relayBusy) return;
+    const srv = relayServerUrl.trim();
+    const user = relayUsername.trim();
+    if (!srv || !user || !relayPassword) {
+      toast("请填写服务器地址、账号和密码", "error");
+      return;
+    }
+    setRelayBusy(true);
+    try {
+      const res = await apiPost<{ ok?: boolean; username?: string; status?: StatusPayload }>(
+        "/api/relay/login",
+        { serverUrl: srv, username: user, password: relayPassword }
+      );
+      setRelayPassword("");
+      setRelayEditing(false);
+      if (res?.status) {
+        await onRefresh(res.status);
+      } else {
+        await onRefresh();
+      }
+      await load(true);
+      toast(`已连接云端中继（${res?.username || user}）`, "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleRelayLogout = async () => {
+    setRelayBusy(true);
+    try {
+      const res = await apiPost<{ ok?: boolean; status?: StatusPayload }>("/api/relay/logout", {});
+      setConfirmRelayLogout(false);
+      setRelayEditing(false);
+      setRelayPassword("");
+      if (res?.status) {
+        await onRefresh(res.status);
+      } else {
+        await onRefresh();
+      }
+      await load(true);
+      toast("已断开并退出云端中继", "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleRelayChangePassword = async () => {
+    if (relayPwBusy) return;
+    if (!relayCurPw || !relayNewPw) {
+      toast("请填写当前密码与新密码", "error");
+      return;
+    }
+    if (relayNewPw.length < 8) {
+      toast("新密码长度至少需要 8 位", "error");
+      return;
+    }
+    if (relayNewPw !== relayNewPw2) {
+      toast("两次输入的新密码不一致", "error");
+      return;
+    }
+    setRelayPwBusy(true);
+    try {
+      const res = await apiPost<{ ok?: boolean; status?: StatusPayload }>(
+        "/api/relay/change-password",
+        { currentPassword: relayCurPw, newPassword: relayNewPw }
+      );
+      setRelayPwModalOpen(false);
+      setRelayCurPw("");
+      setRelayNewPw("");
+      setRelayNewPw2("");
+      if (res?.status) {
+        await onRefresh(res.status);
+      } else {
+        await onRefresh();
+      }
+      toast("中继密码已更新，隧道已自动重连", "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setRelayPwBusy(false);
+    }
+  };
+
   const isTenantSpace = Boolean(status?.tenantSlug);
   const isPureRelay = Boolean(status?.localExecutorDisabled);
   const hideHostTunnel = isTenantSpace || isPureRelay;
+  const relayInfo = status?.relay ?? status?.tunnel?.relay ?? null;
+  const relayConfigured = Boolean(relayInfo?.configured);
   const activeMcpUrl = creds?.publicUrl || creds?.url || "";
   const savedPublicUrl = (status?.publicUrl ?? "").trim();
   const urlDirty = publicUrlInput.trim() !== savedPublicUrl;
@@ -377,6 +491,11 @@ export function AccessPage({
   const tunnelView = deriveTunnelView(status);
   const currentTunnelMode: TunnelMode = tunnelView.mode;
   const displayTunnelMode: TunnelMode = optimisticMode ?? currentTunnelMode;
+  const showRelayLoginForm =
+    displayTunnelMode === "relay" &&
+    (!relayConfigured || relayEditing || Boolean(relayInfo?.authFailed));
+  const showPublicUrlRow =
+    displayTunnelMode === "external" || displayTunnelMode === "named";
   const isModeTransitioning =
     optimisticMode !== null && optimisticMode !== currentTunnelMode;
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
@@ -519,6 +638,10 @@ export function AccessPage({
                     label="公网隧道"
                     items={[
                       {
+                        label: "云端中继",
+                        desc: "登录自建纯中继服务打通公网，历史记录与工作区仍保存在本机",
+                      },
+                      {
                         label: "外部中转",
                         desc: "复用自建 SSH 隧道或反代入口，填好公网 URL 后可点探测验活",
                       },
@@ -657,53 +780,184 @@ export function AccessPage({
               )}
             </KvRow>
 
-            <KvRow
-              label={
-                <>
-                  <span>公网 URL</span>
-                  <InfoTip
-                    label="公网 URL"
-                    summary="外部中转或命名隧道模式下填写对外域名，留空则沿用本机或隧道分配地址"
-                  />
-                </>
-              }
-              actions={
-                urlDirty ? (
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    disabled={savingUrl}
-                    onClick={() => void handleSavePublicUrl(publicUrlInput)}
+            {displayTunnelMode === "relay" && (
+              <KvRow
+                label={
+                  <>
+                    <span>中继账号</span>
+                    <InfoTip
+                      label="云端纯中继"
+                      summary="云端仅负责转发加密流量，不保存会话记录、代码文件或 OAuth 密钥，本机和局域网设备照常直连"
+                    />
+                  </>
+                }
+                actions={
+                  relayConfigured && !showRelayLoginForm ? (
+                    <div className="nx-row" style={{ gap: 6 }}>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={relayBusy}
+                        onClick={() => {
+                          setRelayCurPw("");
+                          setRelayNewPw("");
+                          setRelayNewPw2("");
+                          setRelayPwModalOpen(true);
+                        }}
+                      >
+                        <IconKey size={13} />
+                        改密
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={relayBusy}
+                        onClick={() => {
+                          setRelayServerUrl(relayInfo?.serverUrl ?? "");
+                          setRelayUsername(relayInfo?.username ?? "");
+                          setRelayPassword("");
+                          setRelayEditing(true);
+                        }}
+                      >
+                        切换
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="nx-btn--hover-danger"
+                        disabled={relayBusy}
+                        onClick={() => setConfirmRelayLogout(true)}
+                      >
+                        退出
+                      </Button>
+                    </div>
+                  ) : undefined
+                }
+              >
+                {showRelayLoginForm ? (
+                  <form
+                    className="ac-relay-form"
+                    onSubmit={(e) => void handleRelayLogin(e)}
                   >
-                    {savingUrl ? "保存中…" : "保存"}
-                  </Button>
-                ) : savedPublicUrl ? (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={savingUrl}
-                    onClick={() => void handleSavePublicUrl("")}
-                  >
-                    清空
-                  </Button>
-                ) : undefined
-              }
-            >
-              <TextInput
-                size="sm"
-                mono
-                className="st-url-input"
-                value={publicUrlInput}
-                onChange={setPublicUrlInput}
-                placeholder="mcp.yourdomain.com"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
-                    e.preventDefault();
-                    void handleSavePublicUrl(publicUrlInput);
-                  }
-                }}
-              />
-            </KvRow>
+                    <TextInput
+                      size="sm"
+                      mono
+                      className="ac-relay-form__url"
+                      value={relayServerUrl}
+                      onChange={setRelayServerUrl}
+                      placeholder="https://nexus.example.com"
+                      disabled={relayBusy}
+                    />
+                    <TextInput
+                      size="sm"
+                      mono
+                      className="ac-relay-form__user"
+                      value={relayUsername}
+                      onChange={setRelayUsername}
+                      placeholder="账号"
+                      disabled={relayBusy}
+                    />
+                    <input
+                      type="password"
+                      className="nx-input nx-input--sm nx-mono ac-relay-form__pw"
+                      value={relayPassword}
+                      onChange={(e) => setRelayPassword(e.target.value)}
+                      placeholder="密码"
+                      autoComplete="current-password"
+                      disabled={relayBusy}
+                    />
+                    <div className="nx-row" style={{ gap: 6 }}>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        type="submit"
+                        disabled={
+                          relayBusy ||
+                          !relayServerUrl.trim() ||
+                          !relayUsername.trim() ||
+                          !relayPassword
+                        }
+                      >
+                        {relayBusy ? "连接中…" : "登录"}
+                      </Button>
+                      {relayConfigured && relayEditing && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          type="button"
+                          disabled={relayBusy}
+                          onClick={() => {
+                            setRelayEditing(false);
+                            setRelayPassword("");
+                          }}
+                        >
+                          取消
+                        </Button>
+                      )}
+                    </div>
+                  </form>
+                ) : (
+                  <div className="ac-relay-summary">
+                    <CodeTag title={relayInfo?.serverUrl ?? ""}>
+                      {relayInfo?.serverUrl || "未配置"}
+                    </CodeTag>
+                    <span className="nx-muted">·</span>
+                    <span className="nx-strong">{relayInfo?.username || "—"}</span>
+                    {relayInfo?.role === "admin" && <Badge tone="brand">管理员</Badge>}
+                  </div>
+                )}
+              </KvRow>
+            )}
+
+            {showPublicUrlRow && (
+              <KvRow
+                label={
+                  <>
+                    <span>公网 URL</span>
+                    <InfoTip
+                      label="公网 URL"
+                      summary="外部中转或命名隧道模式下填写对外域名，留空则沿用本机或隧道分配地址"
+                    />
+                  </>
+                }
+                actions={
+                  urlDirty ? (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={savingUrl}
+                      onClick={() => void handleSavePublicUrl(publicUrlInput)}
+                    >
+                      {savingUrl ? "保存中…" : "保存"}
+                    </Button>
+                  ) : savedPublicUrl ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={savingUrl}
+                      onClick={() => void handleSavePublicUrl("")}
+                    >
+                      清空
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <TextInput
+                  size="sm"
+                  mono
+                  className="st-url-input"
+                  value={publicUrlInput}
+                  onChange={setPublicUrlInput}
+                  placeholder="mcp.yourdomain.com"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && urlDirty) {
+                      e.preventDefault();
+                      void handleSavePublicUrl(publicUrlInput);
+                    }
+                  }}
+                />
+              </KvRow>
+            )}
           </KvList>
         )}
       </Card>
@@ -805,6 +1059,92 @@ export function AccessPage({
           </div>
         )}
       </TableCard>
+
+      <ConfirmDialog
+        open={confirmRelayLogout}
+        title="退出云端中继"
+        message="退出后将断开当前中继隧道并切换为仅本机访问，本机历史记录与工作区不受影响"
+        confirmLabel="退出"
+        danger
+        onConfirm={() => void handleRelayLogout()}
+        onCancel={() => setConfirmRelayLogout(false)}
+      />
+
+      <Modal
+        open={relayPwModalOpen}
+        title="修改云端中继密码"
+        width={400}
+        onClose={() => !relayPwBusy && setRelayPwModalOpen(false)}
+        footer={
+          <>
+            <Button size="sm" disabled={relayPwBusy} onClick={() => setRelayPwModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={relayPwBusy}
+              onClick={() => void handleRelayChangePassword()}
+            >
+              {relayPwBusy ? "提交中…" : "确认修改"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          className="nx-stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleRelayChangePassword();
+          }}
+        >
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="relay-cur-pw">
+              当前密码
+            </label>
+            <input
+              id="relay-cur-pw"
+              type="password"
+              autoFocus
+              className="nx-input nx-input--sm nx-mono"
+              value={relayCurPw}
+              onChange={(e) => setRelayCurPw(e.target.value)}
+              autoComplete="current-password"
+              disabled={relayPwBusy}
+            />
+          </div>
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="relay-new-pw">
+              新密码
+            </label>
+            <input
+              id="relay-new-pw"
+              type="password"
+              className="nx-input nx-input--sm nx-mono"
+              value={relayNewPw}
+              onChange={(e) => setRelayNewPw(e.target.value)}
+              placeholder="至少 8 位，需含字母与数字"
+              autoComplete="new-password"
+              disabled={relayPwBusy}
+            />
+          </div>
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="relay-new-pw2">
+              确认新密码
+            </label>
+            <input
+              id="relay-new-pw2"
+              type="password"
+              className="nx-input nx-input--sm nx-mono"
+              value={relayNewPw2}
+              onChange={(e) => setRelayNewPw2(e.target.value)}
+              autoComplete="new-password"
+              disabled={relayPwBusy}
+            />
+          </div>
+          <button type="submit" hidden aria-hidden="true" />
+        </form>
+      </Modal>
 
       <ConfirmDialog
         open={confirmNamedRoute}

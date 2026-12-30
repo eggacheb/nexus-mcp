@@ -29,7 +29,8 @@ use nexus_tray::status_mapper::{MappedStatus, map_status_json, unreachable_statu
 
 use crate::profile::{
     DesktopMode, ManagedLocalNode, build_remote_http_client, ensure_managed_local_node_paired,
-    load_profile, poll_remote_status,
+    load_profile, local_engine_available, migrate_legacy_remote_profile_to_local_relay,
+    poll_remote_status,
 };
 use crate::state::{
     DesktopSharedState, initial_mapped_status_for_profile, resolve_launch_spec, resolve_log_dir,
@@ -202,7 +203,12 @@ pub fn run() {
     let spec = resolve_launch_spec(&bin_dir, &data_dir);
     let log_dir = resolve_log_dir(&data_dir, spec.config_path.as_deref().unwrap_or(&data_dir));
     let start_minimized = env::args().any(|a| a == "--minimized");
-    let initial_profile = load_profile(&data_dir);
+    let mut initial_profile = load_profile(&data_dir);
+    let cfg_path = spec
+        .config_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join("config.json"));
+    migrate_legacy_remote_profile_to_local_relay(&data_dir, &cfg_path, &mut initial_profile);
 
     let custom_mutex = env::var("NEXUS_TRAY_MUTEX")
         .ok()
@@ -226,8 +232,8 @@ pub fn run() {
     let headless_mode = env::var("NEXUS_TRAY_HEADLESS").ok();
     let is_headless = matches!(headless_mode.as_deref(), Some("1") | Some("detached"));
 
-    let initial_server = if initial_profile.mode == DesktopMode::Local
-        && (initial_profile.initialized || is_headless)
+    let initial_server = if local_engine_available()
+        && (initial_profile.mode == DesktopMode::Local || is_headless)
     {
         spawn_initial_local_server(&spec)
     } else {
@@ -303,6 +309,7 @@ pub fn run() {
             commands::desktop_get_info,
             commands::desktop_get_connection_config,
             commands::desktop_save_connection_config,
+            commands::desktop_mark_initialized,
             commands::desktop_login_remote,
             commands::desktop_change_remote_password,
             commands::desktop_logout,

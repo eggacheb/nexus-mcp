@@ -286,23 +286,29 @@ impl DesktopSharedState {
         }
     }
 
-    /// 退出当前连接并返回初始登录引导页（清除会话令牌与本机节点/服务，保留服务器地址与用户名方便再次登录）。
+    /// 退出当前连接并返回初始登录引导页（保留本地引擎在线以便立即重新登录中继或切换本机运行）。
     pub fn logout_connection(&self) -> Result<(), String> {
         let prev = self.current_profile();
         let next = PersistedDesktopProfile {
             initialized: false,
-            mode: prev.mode,
+            mode: if local_engine_available() {
+                DesktopMode::Local
+            } else {
+                prev.mode
+            },
             remote_url: prev.remote_url,
             remote_token: String::new(),
             remote_username: prev.remote_username,
             remote_role: String::new(),
-            attach_local_node: prev.attach_local_node,
+            attach_local_node: false,
         };
         save_profile(&self.data_dir, &next)?;
         *self.profile.lock() = next.clone();
         *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
         self.stop_local_node();
-        self.stop_local_server(false);
+        if !local_engine_available() {
+            self.stop_local_server(false);
+        }
         Ok(())
     }
 

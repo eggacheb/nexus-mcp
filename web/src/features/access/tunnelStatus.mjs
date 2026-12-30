@@ -5,10 +5,11 @@
 
 /**
  * @param {string | undefined | null} mode
- * @returns {"none" | "external" | "quick" | "tailscale" | "named"}
+ * @returns {"none" | "relay" | "external" | "quick" | "tailscale" | "named"}
  */
 export function normalizeTunnelMode(mode) {
   if (
+    mode === "relay" ||
     mode === "external" ||
     mode === "quick" ||
     mode === "tailscale" ||
@@ -36,7 +37,7 @@ function firstNonEmptyString(...values) {
 /**
  * @param {any} status
  * @returns {{
- *   mode: "none" | "external" | "quick" | "tailscale" | "named",
+ *   mode: "none" | "relay" | "external" | "quick" | "tailscale" | "named",
  *   state: string,
  *   publicUrl: string,
  *   tailscaleApprovalUrl: string,
@@ -60,11 +61,10 @@ export function deriveTunnelView(status) {
     !autoRestarting &&
     (rawState === "up" || rawState === "connecting");
   const state = processExplicitlyStopped ? "down" : rawState;
-  const publicUrl = firstNonEmptyString(
-    status?.publicUrl,
-    tunnel?.publicUrl,
-    tunnel?.url
-  );
+  const publicUrl =
+    mode === "relay"
+      ? firstNonEmptyString(tunnel?.publicUrl, tunnel?.url, status?.relay?.spaceUrl)
+      : firstNonEmptyString(status?.publicUrl, tunnel?.publicUrl, tunnel?.url);
   const rawLabel = processExplicitlyStopped
     ? ""
     : typeof tunnel?.label === "string"
@@ -101,6 +101,14 @@ export function deriveTunnelView(status) {
       ? publicUrl
         ? "外部入口"
         : "未启用"
+      : mode === "relay"
+        ? ready
+          ? "已连通"
+          : connecting
+            ? "连接中"
+            : unconfigured
+              ? "待登录"
+              : "已断开"
       : mode === "external"
         ? ready
           ? "外部中转"

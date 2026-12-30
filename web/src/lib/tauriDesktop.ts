@@ -265,6 +265,10 @@ export async function getDesktopConnectionConfig(): Promise<DesktopConnectionCon
   return invoke<DesktopConnectionConfig>("desktop_get_connection_config");
 }
 
+export async function markDesktopInitialized(): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_mark_initialized");
+}
+
 export async function enterLocalMode(preservedRemoteUrl = ""): Promise<DesktopInfo> {
   return invoke<DesktopInfo>("desktop_save_connection_config", {
     config: {

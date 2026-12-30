@@ -338,6 +338,41 @@ pub async fn desktop_save_connection_config(
 }
 
 #[tauri::command]
+pub async fn desktop_mark_initialized(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+) -> Result<DesktopInfoPayload, String> {
+    ensure_main_window(&window)?;
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        if crate::profile::local_engine_available() {
+            shared.ensure_local_server_running()?;
+        }
+        let mut next = shared.current_profile();
+        next.initialized = true;
+        if crate::profile::local_engine_available() {
+            next.mode = DesktopMode::Local;
+            next.attach_local_node = false;
+        }
+        save_profile(&shared.data_dir, &next)?;
+        *shared.profile.lock() = next.clone();
+        *shared.latest_status.lock() = crate::state::initial_mapped_status_for_profile(
+            &next,
+            shared.spec.mcp_port,
+        );
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
+    let (maximized, always_on_top) = read_main_window_flags(&app);
+    let payload = state.info_payload(maximized, always_on_top);
+    let _ = app.emit("desktop://connection-changed", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
 pub async fn desktop_login_remote(
     window: WebviewWindow,
     app: AppHandle,

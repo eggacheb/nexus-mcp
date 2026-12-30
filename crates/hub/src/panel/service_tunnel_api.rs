@@ -155,7 +155,7 @@ pub(super) async fn handle_service_tunnel_route(
                 let Some(mode_raw) = body_map.get("mode").and_then(Value::as_str) else {
                     return panel_json(
                         StatusCode::BAD_REQUEST,
-                        &json!({ "error": "缺少合法的 mode 参数（none / external / quick / tailscale / named）" }),
+                        &json!({ "error": "缺少合法的 mode 参数（none / relay / external / quick / tailscale / named）" }),
                     );
                 };
                 let next_mode = match TunnelMode::parse_str(mode_raw) {

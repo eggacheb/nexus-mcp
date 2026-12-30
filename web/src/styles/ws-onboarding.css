@@ -449,3 +449,33 @@
 .ac-local-kv {
   border-top: 1px solid var(--nx-border);
 }
+
+.ac-relay-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ac-relay-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.ac-relay-form__url {
+  flex: 1.5 1 190px;
+  min-width: 160px;
+}
+
+.ac-relay-form__user {
+  flex: 1 1 110px;
+  min-width: 96px;
+}
+
+.ac-relay-form__pw {
+  flex: 1 1 120px;
+  min-width: 104px;
+}

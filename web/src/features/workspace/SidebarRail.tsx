@@ -386,7 +386,15 @@ export const SidebarRail = React.memo(function SidebarRail({
               ) : (
                 <>
                   <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
-                  <small>v{status?.version ?? desktopConn?.version ?? "2.1.0"}</small>
+                  <small>
+                    {status?.tunnel?.mode === "relay" && status?.relay?.configured
+                      ? status.relay.connected
+                        ? `中继在线 · v${status?.version ?? desktopConn?.version ?? "2.1.0"}`
+                        : status.relay.authFailed
+                          ? "中继登录失效"
+                          : "中继重连中"
+                      : `v${status?.version ?? desktopConn?.version ?? "2.1.0"}`}
+                  </small>
                 </>
               )}
             </span>

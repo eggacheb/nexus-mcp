@@ -129,6 +129,14 @@ fn resolve_request_public_base_url(
     tun_pub: &str,
     mcp_port: u16,
 ) -> String {
+    if cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay && !tun_pub.trim().is_empty()
+    {
+        return tun_pub
+            .trim()
+            .trim_end_matches("/mcp")
+            .trim_end_matches('/')
+            .to_string();
+    }
     if let Some(ref pub_u) = cfg.public_url
         && !pub_u.trim().is_empty()
     {

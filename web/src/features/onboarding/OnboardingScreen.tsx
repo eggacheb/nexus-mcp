@@ -10,9 +10,10 @@ import {
   IconSun,
 } from "../../components/Icons";
 import { Button, useToast } from "../../components/ui";
+import { apiPost } from "../../lib/api";
 import {
-  enterLocalMode,
   loginRemoteAccount,
+  markDesktopInitialized,
   type DesktopMode,
   type TauriWindowChromeController,
 } from "../../lib/tauriDesktop";
@@ -28,8 +29,8 @@ export interface OnboardingScreenProps {
 }
 
 const MODE_OPTIONS: { value: DesktopMode; label: string; tip: string }[] = [
-  { value: "remote", label: "云端服务", tip: "连接已部署的云端服务端，登录即用" },
-  { value: "local", label: "本机运行", tip: "在当前电脑直接启动服务，无需云主机" },
+  { value: "remote", label: "云端中继", tip: "连接云端纯中继打通公网，数据与记录仍保存在本机" },
+  { value: "local", label: "本机运行", tip: "直接在本机运行，免登录免部署，按需再开隧道" },
 ];
 
 export function OnboardingScreen({
@@ -78,12 +79,22 @@ export function OnboardingScreen({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const info = await loginRemoteAccount({
-        serverUrl: trimmedUrl,
-        username: trimmedUser,
-        password,
-      });
-      toast(`已登录 ${info.remoteUsername || trimmedUser}`, "success");
+      if (localAvailable) {
+        const res = await apiPost<{ ok?: boolean; username?: string }>("/api/relay/login", {
+          serverUrl: trimmedUrl,
+          username: trimmedUser,
+          password,
+        });
+        await markDesktopInitialized();
+        toast(`已连接中继账号 ${res?.username || trimmedUser}`, "success");
+      } else {
+        const info = await loginRemoteAccount({
+          serverUrl: trimmedUrl,
+          username: trimmedUser,
+          password,
+        });
+        toast(`已登录 ${info.remoteUsername || trimmedUser}`, "success");
+      }
       setPassword("");
       onCompleted();
     } catch (err) {
@@ -103,8 +114,8 @@ export function OnboardingScreen({
     setBusy(true);
     setErrorMsg(null);
     try {
-      await enterLocalMode(chrome.remoteUrl);
-      toast("已启动本机服务", "success");
+      await markDesktopInitialized();
+      toast("已进入本机工作台", "success");
       onCompleted();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -330,7 +341,7 @@ export function OnboardingScreen({
         </div>
 
         {localAvailable && (
-          <p className="ob-switch-tip">运行模式可随时在「系统设置」中更改</p>
+          <p className="ob-switch-tip">中继与公网隧道可随时在「系统设置」中切换</p>
         )}
       </section>
     </main>

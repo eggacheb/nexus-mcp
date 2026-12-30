@@ -444,6 +444,91 @@ pub fn save_profile(data_dir: &Path, profile: &PersistedDesktopProfile) -> Resul
     save_private_json_file(&profile_file_path(data_dir), &payload, "桌面连接配置")
 }
 
+/// 架构升级平滑迁移：当桌面端内置本地引擎且旧版 `desktop-profile.json` 处于 `mode == "remote"` 时，
+/// 自动把远端连接信息迁移写入 `{data_dir}/config.json` 的 `relay` + `tunnelMode: "relay"`，
+/// 并将桌面端切回纯本地引擎模式，确保既有本地 `history.db` 历史会话立即可见且云端中继不断线。
+pub fn migrate_legacy_remote_profile_to_local_relay(
+    data_dir: &Path,
+    config_path: &Path,
+    profile: &mut PersistedDesktopProfile,
+) -> bool {
+    if !local_engine_available() || profile.mode != DesktopMode::Remote {
+        return false;
+    }
+
+    let raw_url = profile.remote_url.trim().to_string();
+    let raw_token = profile.remote_token.trim().to_string();
+
+    if !raw_url.is_empty()
+        && !raw_token.is_empty()
+        && let Ok(parsed) = reqwest::Url::parse(&raw_url)
+    {
+        let origin = parsed.origin().ascii_serialization();
+        let path_trimmed = parsed.path().trim_matches('/');
+        let slug = path_trimmed
+            .strip_prefix("t/")
+            .map(|rest| rest.split('/').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let space_url = match slug.as_deref() {
+            Some(s) => format!("{origin}/t/{s}"),
+            None => origin.clone(),
+        };
+        let username = if !profile.remote_username.trim().is_empty() {
+            profile.remote_username.trim().to_string()
+        } else if let Some(ref s) = slug {
+            s.clone()
+        } else {
+            "admin".to_string()
+        };
+        let role = if !profile.remote_role.trim().is_empty() {
+            profile.remote_role.trim().to_string()
+        } else if slug.is_some() {
+            "user".to_string()
+        } else {
+            "admin".to_string()
+        };
+
+        let mut cfg_map = fs::read_to_string(config_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+
+        if !cfg_map.contains_key("relay") {
+            let mut relay_obj = serde_json::Map::new();
+            relay_obj.insert("serverUrl".into(), serde_json::Value::String(origin));
+            relay_obj.insert("username".into(), serde_json::Value::String(username));
+            relay_obj.insert("role".into(), serde_json::Value::String(role));
+            if let Some(s) = slug {
+                relay_obj.insert("slug".into(), serde_json::Value::String(s));
+            }
+            relay_obj.insert("spaceUrl".into(), serde_json::Value::String(space_url));
+            relay_obj.insert("sessionToken".into(), serde_json::Value::String(raw_token));
+            cfg_map.insert("relay".into(), serde_json::Value::Object(relay_obj));
+            cfg_map.insert(
+                "tunnelMode".into(),
+                serde_json::Value::String("relay".to_string()),
+            );
+            if let Ok(serialized) = serde_json::to_string_pretty(&serde_json::Value::Object(cfg_map))
+            {
+                let _ = save_private_json_file(
+                    config_path,
+                    &format!("{serialized}\n"),
+                    "迁移后的本地服务配置",
+                );
+            }
+        }
+        profile.initialized = true;
+    }
+
+    profile.mode = DesktopMode::Local;
+    profile.remote_token.clear();
+    profile.attach_local_node = false;
+    let _ = save_profile(data_dir, profile);
+    true
+}
+
 fn decode_base64url_no_pad(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim().trim_end_matches('=');
     let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
@@ -1130,5 +1215,62 @@ mod tests {
             attach_local_node: false,
         };
         assert!(validate_connection_input_with_engine(local_without_engine, false).is_err());
+    }
+
+    #[test]
+    fn migrate_legacy_remote_profile_seeds_config_relay_and_switches_to_local() {
+        if !local_engine_available() {
+            return;
+        }
+        let dir = unique_temp_dir("nexus-profile-migrate-relay");
+        let cfg_path = dir.join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "root": "D:/demo",
+                "port": 8787,
+                "panelPort": 8788,
+                "token": "existing_local_mcp_token"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let https_prefix = concat!("ht", "tps://");
+        let mut prof = PersistedDesktopProfile {
+            initialized: true,
+            mode: DesktopMode::Remote,
+            remote_url: format!("{https_prefix}relay.example.com/t/alice"),
+            remote_token: "nxr_legacy_token_123456".to_string(),
+            remote_username: "alice".to_string(),
+            remote_role: "user".to_string(),
+            attach_local_node: true,
+        };
+
+        let migrated = migrate_legacy_remote_profile_to_local_relay(&dir, &cfg_path, &mut prof);
+        assert!(migrated);
+        assert_eq!(prof.mode, DesktopMode::Local);
+        assert!(prof.initialized);
+        assert!(prof.remote_token.is_empty());
+        assert!(!prof.attach_local_node);
+
+        let cfg_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg_val["token"], "existing_local_mcp_token");
+        assert_eq!(cfg_val["tunnelMode"], "relay");
+        assert_eq!(
+            cfg_val["relay"]["serverUrl"],
+            format!("{https_prefix}relay.example.com")
+        );
+        assert_eq!(cfg_val["relay"]["username"], "alice");
+        assert_eq!(cfg_val["relay"]["role"], "user");
+        assert_eq!(cfg_val["relay"]["slug"], "alice");
+        assert_eq!(
+            cfg_val["relay"]["spaceUrl"],
+            format!("{https_prefix}relay.example.com/t/alice")
+        );
+        assert_eq!(cfg_val["relay"]["sessionToken"], "nxr_legacy_token_123456");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

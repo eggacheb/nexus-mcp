@@ -582,7 +582,8 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: ts,
-                ingress_hint: None,
+                relay: None,
+            ingress_hint: None,
             };
         }
 
@@ -599,7 +600,8 @@ impl TailscaleManager {
                     process: None,
                     quick: None,
                     tailscale: None,
-                    ingress_hint: None,
+                    relay: None,
+            ingress_hint: None,
                 };
             };
             match *g {
@@ -636,7 +638,8 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: None,
-                ingress_hint: None,
+                relay: None,
+            ingress_hint: None,
             };
         };
         let ts_url = ts
@@ -656,6 +659,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            relay: None,
             ingress_hint: None,
             };
         }
@@ -671,6 +675,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            relay: None,
             ingress_hint: None,
             };
         }
@@ -690,6 +695,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            relay: None,
             ingress_hint: None,
             };
         }
@@ -707,6 +713,7 @@ impl TailscaleManager {
                 process: None,
                 quick: None,
                 tailscale: Some(ts),
+            relay: None,
             ingress_hint: None,
             };
         }
@@ -726,6 +733,7 @@ impl TailscaleManager {
             process: None,
             quick: None,
             tailscale: Some(ts),
+            relay: None,
             ingress_hint: None,
         }
     }

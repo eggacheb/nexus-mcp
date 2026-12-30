@@ -7,6 +7,7 @@ mod cloudflared_bin;
 mod named_tunnel;
 mod probe;
 mod quick_tunnel;
+mod relay_tunnel;
 mod tailscale;
 
 use std::path::PathBuf;
@@ -17,12 +18,15 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::RwLock;
 
-use crate::config::{AppConfig, TunnelMode, save_config_to_path};
+use crate::config::{AppConfig, IngressMode, TunnelMode, save_config_to_path};
 use crate::log_store::LogStore;
 
 use self::named_tunnel::NamedManager;
 use self::quick_tunnel::QuickManager;
+use self::relay_tunnel::RelayTunnelManager;
 use self::tailscale::TailscaleManager;
+
+pub use self::relay_tunnel::RelayTunnelInfo;
 
 pub use cloudflared_bin::{
     CLOUDFLARED_DARWIN_ARM64_SHA256, CLOUDFLARED_DARWIN_ARM64_URL, CLOUDFLARED_VERSION,
@@ -158,6 +162,8 @@ pub struct TunnelStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayTunnelInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress_hint: Option<String>,
 }
 
@@ -173,6 +179,7 @@ pub struct TunnelCoordinator {
     quick: QuickManager,
     named: NamedManager,
     tailscale: TailscaleManager,
+    relay: RelayTunnelManager,
     on_public_urls_change: Arc<dyn Fn(Vec<String>) + Send + Sync>,
     logs: Arc<LogStore>,
 }
@@ -195,11 +202,37 @@ impl TunnelCoordinator {
             op_lock: tokio::sync::Mutex::new(()),
             mode_gen: Arc::new(AtomicU64::new(0)),
             quick: QuickManager::new(Arc::clone(&logs)),
-            named: NamedManager::new(data_dir, log_dir, config, Arc::clone(&logs)),
+            named: NamedManager::new(data_dir, log_dir, Arc::clone(&config), Arc::clone(&logs)),
             tailscale: TailscaleManager::new(Arc::clone(&logs)),
+            relay: RelayTunnelManager::new(config, Arc::clone(&logs)),
             on_public_urls_change,
             logs,
         })
+    }
+
+    pub fn set_probe_token(&self, token: String) {
+        self.relay.set_probe_token(token);
+    }
+
+    pub fn sync_relay_ingress(&self, mode: IngressMode) {
+        self.relay.sync_ingress_mode(mode);
+    }
+
+    pub async fn relay_info(&self) -> RelayTunnelInfo {
+        let cfg = self.config.read().await;
+        self.relay.info(&cfg)
+    }
+
+    pub async fn reconnect_relay(self: &Arc<Self>, local_port: u16) {
+        let coord = Arc::clone(self);
+        let on_change = Arc::new(move || coord.sync_dynamic_urls());
+        self.relay.start(local_port, on_change).await;
+        self.sync_dynamic_urls();
+    }
+
+    pub async fn disconnect_relay(&self) {
+        self.relay.stop().await;
+        self.sync_dynamic_urls();
     }
 
     pub async fn active_mode(&self) -> TunnelMode {
@@ -373,6 +406,7 @@ impl TunnelCoordinator {
         let cfg = self.config.read().await;
         match cfg.effective_tunnel_mode() {
             TunnelMode::None => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
+            TunnelMode::Relay => self.relay.current_url(&cfg).unwrap_or_default(),
             TunnelMode::External => cfg.external_public_url().unwrap_or("").to_string(),
             TunnelMode::Quick => self.quick.current_url().unwrap_or_default(),
             TunnelMode::Named => cfg.tunnel_url.as_deref().unwrap_or("").trim().to_string(),
@@ -387,7 +421,7 @@ impl TunnelCoordinator {
         }
     }
 
-    /// 供临时媒体链签发使用的活跃公网入口纯 Origin（如 `https://mcp.example.com`，自动剥离 `/mcp` 等尾路径；Tailscale 仅在 `funnel_active == true` 时返回）。
+    /// 供临时媒体链签发使用的活跃公网入口（中继模式保留 `/t/<slug>` 前缀，其他模式自动剥离 `/mcp` 等尾路径；Tailscale 仅在 `funnel_active == true` 时返回）。
     pub async fn active_media_url(&self) -> Option<String> {
         fn normalize_media_origin(raw: &str) -> Option<String> {
             let trimmed = raw.trim();
@@ -415,6 +449,15 @@ impl TunnelCoordinator {
         }
 
         let cfg = self.config.read().await;
+        if cfg.effective_tunnel_mode() == TunnelMode::Relay {
+            return self.relay.current_url(&cfg).map(|u| {
+                u.trim()
+                    .trim_end_matches('/')
+                    .trim_end_matches("/mcp")
+                    .trim_end_matches('/')
+                    .to_string()
+            });
+        }
         if let Some(ref pub_url) = cfg.public_url
             && let Some(origin) = normalize_media_origin(pub_url)
         {
@@ -422,6 +465,7 @@ impl TunnelCoordinator {
         }
         match cfg.effective_tunnel_mode() {
             TunnelMode::None => None,
+            TunnelMode::Relay => None,
             TunnelMode::External => cfg.external_public_url().and_then(normalize_media_origin),
             TunnelMode::Named => cfg
                 .tunnel_url
@@ -443,6 +487,9 @@ impl TunnelCoordinator {
 
     fn sync_dynamic_urls(&self) {
         let mut urls = Vec::new();
+        if let Some(u) = self.relay.cached_url() {
+            urls.push(u);
+        }
         if let Some(u) = self.quick.current_url() {
             urls.push(u);
         }
@@ -491,20 +538,30 @@ impl TunnelCoordinator {
                 self.quick.clear_starting();
                 self.tailscale.mark_activating(false);
                 self.named.mark_starting(false);
+                self.relay.mark_connecting(false);
+            }
+            TunnelMode::Relay => {
+                self.quick.clear_starting();
+                self.tailscale.mark_activating(false);
+                self.named.mark_starting(false);
+                self.relay.mark_connecting(cfg_snapshot.relay.is_some());
             }
             TunnelMode::Quick => {
                 self.tailscale.mark_activating(false);
                 self.named.mark_starting(false);
+                self.relay.mark_connecting(false);
                 self.quick.mark_starting();
             }
             TunnelMode::Tailscale => {
                 self.quick.clear_starting();
                 self.named.mark_starting(false);
+                self.relay.mark_connecting(false);
                 self.tailscale.mark_activating(true);
             }
             TunnelMode::Named => {
                 self.quick.clear_starting();
                 self.tailscale.mark_activating(false);
+                self.relay.mark_connecting(false);
                 let named_ready = cfg_snapshot.tunnel.is_some()
                     && cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot).is_some();
                 self.named.mark_starting(named_ready);
@@ -517,6 +574,9 @@ impl TunnelCoordinator {
             let _guard = coord.op_lock.lock().await;
 
             // 先清理与目标模式不同的旧通道
+            if next_mode != TunnelMode::Relay {
+                coord.relay.stop().await;
+            }
             if next_mode != TunnelMode::Quick && coord.quick.is_running() {
                 coord.quick.stop().await;
             }
@@ -535,6 +595,20 @@ impl TunnelCoordinator {
 
             match next_mode {
                 TunnelMode::None | TunnelMode::External => {}
+                TunnelMode::Relay => {
+                    if cfg_snapshot.relay.is_some() {
+                        let coord_cb = Arc::clone(&coord);
+                        coord
+                            .relay
+                            .start(local_port, Arc::new(move || coord_cb.sync_dynamic_urls()))
+                            .await;
+                        if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                            coord.relay.stop().await;
+                        }
+                    } else {
+                        coord.relay.mark_connecting(false);
+                    }
+                }
                 TunnelMode::Quick => {
                     if let Err(err) = coord.quick.start(local_port, &cfg_snapshot).await {
                         coord.logs.warn(
@@ -600,7 +674,7 @@ impl TunnelCoordinator {
         Ok((active_mode, next_mode))
     }
 
-    pub async fn start(&self, local_port: u16) -> Result<TunnelStartResult, TunnelOpError> {
+    pub async fn start(self: &Arc<Self>, local_port: u16) -> Result<TunnelStartResult, TunnelOpError> {
         let _guard = self.op_lock.lock().await;
         let cfg_snapshot = self.config.read().await.clone();
         let mode = cfg_snapshot.effective_tunnel_mode();
@@ -609,6 +683,22 @@ impl TunnelCoordinator {
                 return Err(TunnelOpError::bad_request(
                     "当前未启用隧道管理（请先选择一种隧道渠道）",
                 ));
+            }
+            TunnelMode::Relay => {
+                if cfg_snapshot.relay.is_none() {
+                    return Err(TunnelOpError::bad_request("请先登录云端中继账号"));
+                }
+                let coord_cb = Arc::clone(self);
+                self.relay
+                    .start(local_port, Arc::new(move || coord_cb.sync_dynamic_urls()))
+                    .await;
+                TunnelStartResult {
+                    started: Some(true),
+                    pid: None,
+                    reason: None,
+                    active: Some(true),
+                    tailscale_url: None,
+                }
             }
             TunnelMode::External => {
                 return Err(TunnelOpError::bad_request(
@@ -661,6 +751,7 @@ impl TunnelCoordinator {
                     "外部中转隧道由本机 SSH 隧道或外部反代托管，无需在面板内停止",
                 ));
             }
+            TunnelMode::Relay => self.relay.stop().await,
             TunnelMode::Quick => self.quick.stop().await,
             TunnelMode::Tailscale => self.tailscale.stop().await,
             TunnelMode::Named => self.named.stop_managed().await,
@@ -717,7 +808,97 @@ impl TunnelCoordinator {
                     process: None,
                     quick: Some(self.quick.info()),
                     tailscale: None,
+                    relay: Some(self.relay.info(&cfg)),
                     ingress_hint: None,
+                }
+            }
+            TunnelMode::Relay => {
+                let r = self.relay.info(&cfg);
+                if !r.configured {
+                    TunnelStatus {
+                        mode: "relay".to_string(),
+                        state: "unconfigured".to_string(),
+                        label: "待登录".to_string(),
+                        detail: Some("登录云端中继账号后自动打通公网入口，历史记录与工作区仍保存在本机".to_string()),
+                        ephemeral: Some(false),
+                        url: None,
+                        public_url: None,
+                        process: None,
+                        quick: None,
+                        tailscale: None,
+                        relay: Some(r),
+                        ingress_hint: None,
+                    }
+                } else if r.connected {
+                    let space = r.space_url.clone();
+                    TunnelStatus {
+                        mode: "relay".to_string(),
+                        state: "up".to_string(),
+                        label: "已连通".to_string(),
+                        detail: Some("云端中继在线，公网请求将通过加密隧道透明转发至本机".to_string()),
+                        ephemeral: Some(false),
+                        url: space.clone(),
+                        public_url: space,
+                        process: None,
+                        quick: None,
+                        tailscale: None,
+                        relay: Some(r),
+                        ingress_hint: None,
+                    }
+                } else if r.auth_failed {
+                    TunnelStatus {
+                        mode: "relay".to_string(),
+                        state: "down".to_string(),
+                        label: "登录失效".to_string(),
+                        detail: r
+                            .error
+                            .clone()
+                            .or_else(|| Some("中继登录凭据已失效，请重新登录".to_string())),
+                        ephemeral: Some(false),
+                        url: r.space_url.clone(),
+                        public_url: r.space_url.clone(),
+                        process: None,
+                        quick: None,
+                        tailscale: None,
+                        relay: Some(r),
+                        ingress_hint: None,
+                    }
+                } else if r.connecting {
+                    TunnelStatus {
+                        mode: "relay".to_string(),
+                        state: "connecting".to_string(),
+                        label: "连接中".to_string(),
+                        detail: r
+                            .error
+                            .clone()
+                            .or_else(|| Some("正在连接云端中继服务器…".to_string())),
+                        ephemeral: Some(false),
+                        url: r.space_url.clone(),
+                        public_url: r.space_url.clone(),
+                        process: None,
+                        quick: None,
+                        tailscale: None,
+                        relay: Some(r),
+                        ingress_hint: None,
+                    }
+                } else {
+                    TunnelStatus {
+                        mode: "relay".to_string(),
+                        state: "down".to_string(),
+                        label: "已断开".to_string(),
+                        detail: r
+                            .error
+                            .clone()
+                            .or_else(|| Some("云端中继未连接".to_string())),
+                        ephemeral: Some(false),
+                        url: r.space_url.clone(),
+                        public_url: r.space_url.clone(),
+                        process: None,
+                        quick: None,
+                        tailscale: None,
+                        relay: Some(r),
+                        ingress_hint: None,
+                    }
                 }
             }
             TunnelMode::External => {
@@ -737,6 +918,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(self.quick.info()),
                         tailscale: None,
+                        relay: None,
                         ingress_hint: None,
                     }
                 } else {
@@ -754,6 +936,7 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(self.quick.info()),
                         tailscale: None,
+                        relay: None,
                         ingress_hint: None,
                     }
                 }
@@ -772,7 +955,8 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
-                    ingress_hint: None,
+                        relay: None,
+                        ingress_hint: None,
                     }
                 } else if q.running
                     && let Some(ref u) = q.url
@@ -788,7 +972,8 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
-                    ingress_hint: None,
+                        relay: None,
+                        ingress_hint: None,
                     }
                 } else if q.running || self.quick.is_starting() {
                     TunnelStatus {
@@ -802,7 +987,8 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
-                    ingress_hint: None,
+                        relay: None,
+                        ingress_hint: None,
                     }
                 } else {
                     let detail = q
@@ -820,7 +1006,8 @@ impl TunnelCoordinator {
                         process: None,
                         quick: Some(q),
                         tailscale: None,
-                    ingress_hint: None,
+                        relay: None,
+                        ingress_hint: None,
                     }
                 }
             }
@@ -858,9 +1045,17 @@ impl TunnelCoordinator {
         st
     }
 
-    pub async fn auto_start_if_configured(&self) {
+    pub async fn auto_start_if_configured(self: &Arc<Self>, local_port: u16) {
         let _guard = self.op_lock.lock().await;
         let cfg = self.config.read().await.clone();
+        if cfg.effective_tunnel_mode() == TunnelMode::Relay && cfg.relay.is_some() {
+            let coord_cb = Arc::clone(self);
+            self.relay
+                .start(local_port, Arc::new(move || coord_cb.sync_dynamic_urls()))
+                .await;
+            self.sync_dynamic_urls();
+            return;
+        }
         if cfg.effective_tunnel_mode() == TunnelMode::Named
             && let Some(ref tun) = cfg.tunnel
             && tun.auto_start != Some(false)
@@ -886,12 +1081,13 @@ impl TunnelCoordinator {
     }
 
     /// 优雅关停隧道进程：
-    /// - 临时隧道（`quick`）依附当前进程生命周期，始终退出回收；
+    /// - 云端中继（`relay`）与临时隧道（`quick`）依附当前进程生命周期，始终退出回收；
     /// - 命名隧道（`named`）仅在 `include_tunnel == true` 时停止受管子进程（热切换 `include_tunnel == false` 时保留隧道不断线！）；
     /// - Tailscale Funnel 由系统守护进程维护，退出时不主动关闭。
     pub async fn shutdown(&self, include_tunnel: bool) {
         self.mode_gen.fetch_add(1, Ordering::SeqCst);
         let _guard = self.op_lock.lock().await;
+        self.relay.stop().await;
         self.quick.stop().await;
         if include_tunnel {
             self.named.stop_managed().await;
@@ -903,6 +1099,7 @@ impl TunnelCoordinator {
     /// 供热切换 / 快速退出使用的非阻塞关停：不等待 `op_lock` 且最多等待 200ms，确保 `/api/shutdown` 在 `<300ms` 内完成。
     pub async fn shutdown_fast(&self, include_tunnel: bool) {
         self.mode_gen.fetch_add(1, Ordering::SeqCst);
+        self.relay.stop_fast().await;
         self.quick.stop_fast().await;
         if include_tunnel {
             self.named.stop_managed_fast().await;

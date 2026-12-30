@@ -557,6 +557,10 @@ pub(super) async fn handle_status_settings_route(
             changed
         };
 
+        if let Some(im) = next_ingress {
+            deps.tunnels.sync_relay_ingress(im);
+        }
+
         if notify_tools_changed {
             deps.sessions.notify_tools_list_changed();
         }

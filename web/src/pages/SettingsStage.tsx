@@ -20,6 +20,7 @@ import { TenantsPage } from "./TenantsPage";
 import { UpstreamsPage } from "./UpstreamsPage";
 import { UserscriptPage } from "./UserscriptPage";
 import { DesktopModeSection } from "../features/settings/DesktopModeSection";
+import { useDesktopConnectionInfo } from "../lib/tauriDesktop";
 
 export interface SettingsStageProps {
   initialSettingsTab: SettingsSubTab;
@@ -46,11 +47,11 @@ export const SettingsStage = React.memo(function SettingsStage({
   const [activeTab, setActiveTab] = useState<SettingsSubTab>(initialSettingsTab);
   const lastNavEpochRef = useRef(settingsNavEpoch);
 
+  const desktopConn = useDesktopConnectionInfo();
+  const isLegacyRemoteDesktop = desktopConn?.mode === "remote";
   const isPureRelay = Boolean(status?.localExecutorDisabled);
   const showDevicesTab = !isPureRelay || (status?.nodeCount ?? 0) > 1;
-  const showTenantsTab = Boolean(
-    isPureRelay && !status?.tenantSlug && status?.tenantsEnabled
-  );
+  const showTenantsTab = Boolean(!status?.tenantSlug && status?.tenantsEnabled);
   const visibleTabs = useMemo(
     () =>
       SETTINGS_TABS.filter((t) => {
@@ -152,7 +153,9 @@ export const SettingsStage = React.memo(function SettingsStage({
         {(visitedSettingsTabs.access || activeTab === "access") && (
           <TabSlidePanel tabKey="access">
             <div className="st-stage-body">
-              <DesktopModeSection status={status} onConnectionChanged={onRefreshStatus} />
+              {isLegacyRemoteDesktop && (
+                <DesktopModeSection status={status} onConnectionChanged={onRefreshStatus} />
+              )}
               <AccessPage
                 active={activeTab === "access"}
                 status={status}

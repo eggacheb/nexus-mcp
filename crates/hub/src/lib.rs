@@ -16,6 +16,7 @@ pub mod node_dist;
 pub mod node_hub;
 pub mod oauth;
 pub mod panel;
+pub mod relay;
 pub mod router;
 pub mod sessions;
 pub mod tenants;
@@ -60,6 +61,7 @@ pub(crate) struct ParsedHubCliArgs {
     pub enable_lan_discovery: bool,
     pub disable_local_executor: bool,
     pub disable_node_dist: bool,
+    pub relay_mode: bool,
 }
 
 pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, String> {
@@ -68,6 +70,7 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
     let mut open_panel = false;
     let mut no_panel = false;
     let mut hub_only_mode = false;
+    let mut explicit_relay_mode = false;
     let mut disable_local_executor = false;
     let mut disable_node_dist = false;
 
@@ -81,10 +84,15 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
             }
             "--mode" if i + 1 < args.len() => {
                 let m = args[i + 1].as_str();
-                if m.eq_ignore_ascii_case("hub") {
+                if m.eq_ignore_ascii_case("relay") {
+                    explicit_relay_mode = true;
+                    hub_only_mode = true;
+                } else if m.eq_ignore_ascii_case("hub") {
                     hub_only_mode = true;
                 } else if !m.eq_ignore_ascii_case("all") {
-                    return Err(format!("未知的 --mode 参数: {m}（支持 hub / all / node）"));
+                    return Err(format!(
+                        "未知的 --mode 参数: {m}（支持 relay / hub / all / node）"
+                    ));
                 }
                 i += 2;
                 continue;
@@ -120,6 +128,18 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
         }
     }
 
+    let env_relay = std::env::var("NEXUS_MODE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("relay"));
+    let legacy_hub = std::env::var("NEXUS_LEGACY_HUB")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // `--mode relay` 或旧云端部署参数 `--mode hub --disable-local-executor --disable-node-dist`
+    // 默认直接进入极简零落盘纯中继模式（除非显式设置 NEXUS_LEGACY_HUB=1）
+    let relay_mode = explicit_relay_mode
+        || env_relay
+        || (!legacy_hub && hub_only_mode && disable_local_executor && disable_node_dist);
+
     // `--mode hub` 云端无头主控预设：默认关闭本地回环管理端口（等价 --no-panel）且关闭局域网 UDP 广播发现
     let enable_panel = !no_panel && !hub_only_mode;
     let enable_lan_discovery = !hub_only_mode;
@@ -132,13 +152,115 @@ pub(crate) fn parse_hub_cli_args(args: &[String]) -> Result<ParsedHubCliArgs, St
         enable_lan_discovery,
         disable_local_executor,
         disable_node_dist,
+        relay_mode,
     })
 }
 
-/// CLI 启动入口（支持默认全功能模式、`--mode hub` 无头主控模式与 `--stdio` 直连模式）。
+fn resolve_relay_start_options(cfg_path: &std::path::Path) -> Result<relay::RelayStartOptions, String> {
+    let data_dir = crate::config::resolve_data_dir_from_config(cfg_path);
+    let file_map = std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned());
+
+    let port: u16 = std::env::var("NEXUS_PORT")
+        .or_else(|_| std::env::var("NEXUS_MCP_PORT"))
+        .or_else(|_| std::env::var("PORT"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            file_map
+                .as_ref()
+                .and_then(|m| m.get("port"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&p| p > 0)
+        })
+        .unwrap_or(8787);
+
+    let public_url = std::env::var("NEXUS_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            file_map
+                .as_ref()
+                .and_then(|m| m.get("publicUrl").or_else(|| m.get("tunnelUrl")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let public_url = match public_url {
+        Some(raw) => crate::config::normalize_public_url(Some(&raw))
+            .map_err(|e| format!("公网入口 publicUrl 非法: {e}"))?,
+        None => None,
+    };
+
+    let mut trusted_proxies: Vec<String> = Vec::new();
+    if let Some(arr) = file_map
+        .as_ref()
+        .and_then(|m| m.get("trustedProxies"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Ok(valid) = crate::ingress::validate_trusted_proxy_entry(s)
+            {
+                trusted_proxies.push(valid);
+            }
+        }
+    }
+    if let Ok(env_tp) = std::env::var("NEXUS_TRUSTED_PROXIES")
+        && !env_tp.trim().is_empty()
+    {
+        for raw_item in env_tp.split([',', ';', ' ', '\t', '\r', '\n']) {
+            let trimmed = raw_item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let valid = crate::ingress::validate_trusted_proxy_entry(trimmed)?;
+            if !trusted_proxies.iter().any(|e| e == &valid) {
+                trusted_proxies.push(valid);
+            }
+        }
+    }
+
+    let admin_username = std::env::var("NEXUS_ADMIN_USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let admin_password = std::env::var("NEXUS_ADMIN_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let log_level = std::env::var("NEXUS_MCP_LOG_LEVEL")
+        .ok()
+        .and_then(|s| crate::config::LogLevel::parse_str(&s))
+        .unwrap_or(crate::config::LogLevel::Info);
+
+    Ok(relay::RelayStartOptions {
+        data_dir,
+        port,
+        public_url,
+        trusted_proxies,
+        admin_username,
+        admin_password,
+        log_level,
+    })
+}
+
+/// CLI 启动入口（支持默认全功能模式、`--mode relay` 极简无状态纯中继模式、`--mode hub` 无头主控模式与 `--stdio` 直连模式）。
 pub async fn run_hub_cli(args: &[String]) -> Result<(), String> {
     let parsed = parse_hub_cli_args(args)?;
     let cfg_path = parsed.config_path;
+
+    if parsed.relay_mode && !parsed.force_stdio {
+        let opts = resolve_relay_start_options(&cfg_path)?;
+        let handle = relay::start_relay_server(opts).await?;
+        handle.wait_for_shutdown().await;
+        return Ok(());
+    }
 
     let cfg = load_config_from_path(&cfg_path)?;
     let log_dir = resolve_log_dir(&cfg_path);
@@ -207,5 +329,12 @@ mod cli_tests {
         let relay_parsed = parse_hub_cli_args(&relay_args).unwrap();
         assert!(relay_parsed.disable_local_executor);
         assert!(relay_parsed.disable_node_dist);
+        assert!(relay_parsed.relay_mode);
+
+        let explicit_relay_args: Vec<String> = vec!["--mode".into(), "relay".into()];
+        let explicit_relay = parse_hub_cli_args(&explicit_relay_args).unwrap();
+        assert!(explicit_relay.relay_mode);
+        assert!(!explicit_relay.enable_panel);
+        assert!(!explicit_relay.enable_lan_discovery);
     }
 }

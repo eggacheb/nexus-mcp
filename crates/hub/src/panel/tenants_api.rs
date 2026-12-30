@@ -1,18 +1,96 @@
 //! 主控级多租户管理 API（`/api/tenants*`）：
-//! 仅在根主控上挂载（`deps.tenants.is_some()`）；租户空间自身的 `PanelDeps.tenants` 恒为 `None`，绝对不可见、不可调用。
+//! - 当本机面板以管理员身份登录云端纯中继时，透明代理至 `{relay.serverUrl}/relay/accounts*`；
+//! - 否则仅在根主控（legacy `deps.tenants.is_some()`）上生效，租户空间不可见、不可调用。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
 
-use crate::config::IngressMode;
+use crate::config::{IngressMode, RelayConfig};
 use crate::tenants::{CreateTenantInput, UpdateTenantInput};
 
 use super::PanelDeps;
 use super::guards::{check_unsafe_origin, decode_path_segment, panel_json, parse_write_json};
+
+async fn proxy_tenants_to_relay(
+    deps: &Arc<PanelDeps>,
+    relay: &RelayConfig,
+    method: Method,
+    pathname: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    if !relay.role.eq_ignore_ascii_case("admin") {
+        return panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "仅云端中继管理员账号可管理多用户账号" }),
+        );
+    }
+
+    let suffix = pathname.strip_prefix("/api/tenants").unwrap_or("");
+    let target_path = if suffix.is_empty() {
+        "/relay/accounts".to_string()
+    } else {
+        format!("/relay/accounts{suffix}")
+    };
+    let target_url = format!("{}{}", relay.server_url.trim_end_matches('/'), target_path);
+
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+    else {
+        return panel_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": "初始化中继管理请求客户端失败" }),
+        );
+    };
+
+    let req_builder = match method {
+        Method::GET => client.get(&target_url),
+        Method::DELETE => {
+            if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
+                return r;
+            }
+            client.delete(&target_url)
+        }
+        Method::POST => {
+            let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+                Ok(m) => m,
+                Err(r) => return r,
+            };
+            client.post(&target_url).json(&Value::Object(body_map))
+        }
+        _ => {
+            return panel_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "error": "不支持的请求方法" }),
+            );
+        }
+    };
+
+    let resp = match req_builder.bearer_auth(&relay.session_token).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return panel_json(
+                StatusCode::BAD_GATEWAY,
+                &json!({ "error": format!("连接云端中继账号管理接口失败: {e}") }),
+            );
+        }
+    };
+
+    let status_code =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let payload: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "云端中继返回了非 JSON 响应" }));
+    panel_json(status_code, &payload)
+}
 
 pub(super) async fn handle_tenants_route(
     deps: &Arc<PanelDeps>,
@@ -21,6 +99,11 @@ pub(super) async fn handle_tenants_route(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
+    let relay_opt = { deps.config.read().await.relay.clone() };
+    if let Some(ref relay) = relay_opt {
+        return proxy_tenants_to_relay(deps, relay, method, pathname, headers, body).await;
+    }
+
     let Some(ref manager) = deps.tenants else {
         return panel_json(
             StatusCode::FORBIDDEN,

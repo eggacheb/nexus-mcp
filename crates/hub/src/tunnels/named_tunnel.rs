@@ -1339,6 +1339,7 @@ impl NamedManager {
                 process: None,
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         };
@@ -1413,6 +1414,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1428,6 +1430,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1445,7 +1448,8 @@ impl NamedManager {
                     process: Some(proc_info),
                     quick: None,
                     tailscale: None,
-                    ingress_hint: None,
+                    relay: None,
+                ingress_hint: None,
                 };
             }
             let detail = if auto_restarting {
@@ -1477,6 +1481,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1548,6 +1553,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         };
@@ -1566,7 +1572,8 @@ impl NamedManager {
                     process: Some(proc_info),
                     quick: None,
                     tailscale: None,
-                    ingress_hint: None,
+                    relay: None,
+                ingress_hint: None,
                 };
             }
             return TunnelStatus {
@@ -1582,6 +1589,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1608,6 +1616,7 @@ impl NamedManager {
             process: Some(proc_info),
             quick: None,
             tailscale: None,
+            relay: None,
             ingress_hint: None,
         }
     }

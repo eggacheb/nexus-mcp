@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use super::io::resolve_data_dir_from_config;
 use super::shell::validate_shell;
 use super::types::{
-    AppConfig, IngressMode, LogLevel, NodeConfig, TargetConfig, ToolAnnotationMode, TunnelConfig,
-    TunnelMode, UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
+    AppConfig, IngressMode, LogLevel, NodeConfig, RelayConfig, TargetConfig, ToolAnnotationMode,
+    TunnelConfig, TunnelMode, UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 7;
@@ -575,6 +575,25 @@ pub(super) fn parse_config_map(
         ),
     };
 
+    let relay: Option<RelayConfig> = match raw.get("relay") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let mut r: RelayConfig = serde_json::from_value(v.clone())
+                .map_err(|e| format!("config.json 的 relay 格式非法: {e}"))?;
+            let norm_server = normalize_public_url(Some(&r.server_url))
+                .map_err(|e| format!("config.json 的 relay.serverUrl 非法: {e}"))?
+                .ok_or_else(|| "config.json 的 relay.serverUrl 不能为空".to_string())?;
+            r.server_url = norm_server;
+            r.username = r.username.trim().to_string();
+            r.session_token = r.session_token.trim().to_string();
+            if r.username.is_empty() || r.session_token.is_empty() {
+                None
+            } else {
+                Some(r)
+            }
+        }
+    };
+
     let mut upstreams = BTreeMap::new();
     if let Some(v) = raw.get("upstreams")
         && !v.is_null()
@@ -802,6 +821,7 @@ pub(super) fn parse_config_map(
         tailscale_url,
         tunnel_mode,
         tunnel,
+        relay,
         upstreams,
         upstream_media,
         targets,
