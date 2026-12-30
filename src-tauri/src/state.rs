@@ -39,6 +39,7 @@ pub struct DesktopInfoPayload {
     pub version: String,
     pub maximized: bool,
     pub always_on_top: bool,
+    pub initialized: bool,
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token_configured: bool,
@@ -113,6 +114,7 @@ impl DesktopSharedState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             maximized,
             always_on_top,
+            initialized: prof.initialized,
             mode: prof.mode,
             remote_url: prof.remote_url,
             remote_token_configured: !prof.remote_token.trim().is_empty(),
@@ -284,6 +286,26 @@ impl DesktopSharedState {
         }
     }
 
+    /// 退出当前连接并返回初始登录引导页（清除会话令牌与本机节点/服务，保留服务器地址与用户名方便再次登录）。
+    pub fn logout_connection(&self) -> Result<(), String> {
+        let prev = self.current_profile();
+        let next = PersistedDesktopProfile {
+            initialized: false,
+            mode: prev.mode,
+            remote_url: prev.remote_url,
+            remote_token: String::new(),
+            remote_username: prev.remote_username,
+            remote_role: String::new(),
+            attach_local_node: prev.attach_local_node,
+        };
+        save_profile(&self.data_dir, &next)?;
+        *self.profile.lock() = next.clone();
+        *self.latest_status.lock() = initial_mapped_status_for_profile(&next, self.spec.mcp_port);
+        self.stop_local_node();
+        self.stop_local_server(false);
+        Ok(())
+    }
+
     /// 桌面端退出时统一关闭本地服务与受管本地节点。
     pub fn shutdown_server(&self, include_tunnel: bool) {
         self.full_exit_requested.store(true, Ordering::SeqCst);
@@ -409,6 +431,19 @@ pub fn initial_mapped_status_for_profile(
     profile: &PersistedDesktopProfile,
     mcp_port: u16,
 ) -> MappedStatus {
+    if !profile.initialized {
+        return MappedStatus {
+            color: LightColor::Yellow,
+            tooltip: "Nexus MCP · 等待初始化配置".to_string(),
+            tunnel_configured: false,
+            tunnel_running: false,
+            server_instance_key: String::new(),
+            pending_approvals_count: 0,
+            pending_approval_latest_seq: 0,
+            pending_approval_summary: None,
+            pending_approval_rule: None,
+        };
+    }
     match profile.mode {
         DesktopMode::Local => initial_mapped_status(mcp_port),
         DesktopMode::Remote => MappedStatus {
@@ -481,6 +516,7 @@ mod tests {
 
         let https_prefix = concat!("ht", "tps://");
         let target = PersistedDesktopProfile {
+            initialized: true,
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),
@@ -494,6 +530,7 @@ mod tests {
         assert_eq!(reloaded, target);
 
         let info = state.info_payload(true, false);
+        assert!(info.initialized);
         assert_eq!(info.mode, DesktopMode::Remote);
         assert_eq!(info.remote_url, target.remote_url);
         assert!(info.remote_token_configured);
@@ -501,6 +538,7 @@ mod tests {
         assert_eq!(info.local_engine_available, local_engine_available());
 
         let json_val = serde_json::to_value(&info).unwrap();
+        assert_eq!(json_val["initialized"], true);
         assert_eq!(json_val["mode"], "remote");
         assert_eq!(json_val["remoteTokenConfigured"], true);
         assert_eq!(json_val["attachLocalNode"], false);
@@ -509,10 +547,17 @@ mod tests {
         assert_eq!(json_val["mcpPort"], 8787);
 
         let conn_val = serde_json::to_value(state.connection_config()).unwrap();
+        assert_eq!(conn_val["initialized"], true);
         assert_eq!(conn_val["mode"], "remote");
         assert_eq!(conn_val["remoteToken"], "");
         assert_eq!(conn_val["remoteTokenConfigured"], true);
         assert_eq!(conn_val["localEngineAvailable"], local_engine_available());
+
+        state.logout_connection().unwrap();
+        let after_logout = state.info_payload(false, false);
+        assert!(!after_logout.initialized);
+        assert!(!after_logout.remote_token_configured);
+        assert_eq!(after_logout.remote_url, target.remote_url);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -524,6 +569,7 @@ mod tests {
 
         let https_prefix = concat!("ht", "tps://");
         let remote = PersistedDesktopProfile {
+            initialized: true,
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),
@@ -535,6 +581,7 @@ mod tests {
 
         // 切回 Local，但 spec.program 指向不存在的 missing-server -> 必须失败且完整保留 Remote 配置与状态
         let to_local = PersistedDesktopProfile {
+            initialized: true,
             mode: DesktopMode::Local,
             remote_url: remote.remote_url.clone(),
             remote_token: remote.remote_token.clone(),
@@ -558,6 +605,7 @@ mod tests {
         let https_prefix = concat!("ht", "tps://");
         // bin_dir 下没有 nexus-node 可执行文件，attach_local_node=true 必然启动失败 -> 不得污染持久化与内存状态
         let bad_remote = PersistedDesktopProfile {
+            initialized: true,
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}hub.example.com:8788"),
             remote_token: "secret-token".to_string(),

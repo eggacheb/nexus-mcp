@@ -762,16 +762,26 @@ impl TenantManager {
             ));
         }
 
-        let root_ingress = self.root_config.read().await.ingress_mode;
+        let (root_ingress, root_admin_user) = {
+            let rc = self.root_config.read().await;
+            (rc.ingress_mode, rc.admin_username.clone())
+        };
+        if root_admin_user
+            .as_deref()
+            .unwrap_or("admin")
+            .eq_ignore_ascii_case(&slug)
+        {
+            return Err(format!("账号「{slug}」与管理员账号冲突，请换一个标识"));
+        }
         let ingress_mode = input.ingress_mode.unwrap_or(root_ingress);
         let plain_password = match input.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(pw) => {
-                crate::auth::validate_password(pw)?;
+                crate::auth::validate_password_for_user(pw, Some(&slug))?;
                 pw.to_string()
             }
             None => crate::auth::generate_random_password(),
         };
-        let password_hash = crate::auth::hash_password(&plain_password);
+        let password_hash = crate::auth::hash_password_async(plain_password.clone()).await;
         let mcp_token = random_token_b64url("nxm_");
         let remote_admin_token = random_token_b64url("nxr_");
 
@@ -1157,33 +1167,51 @@ impl TenantManager {
         }))
     }
 
-    /// 统一登录接口调用：按用户名匹配启用中的租户空间并做恒定时间密码校验。
+    /// 统一登录接口调用：按用户名匹配启用中的租户空间并在阻塞线程池做恒定时间密码校验。
+    /// 返回 `(ran_pbkdf2, login_payload)`，确保调用方精确执行一次 PBKDF2，杜绝用户名枚举耗时侧信道。
     pub async fn authenticate_tenant_login(
         &self,
         raw_username: &str,
         password: &str,
         root_origin: &str,
-    ) -> Option<Value> {
+    ) -> (bool, Option<Value>) {
         let slug = raw_username.trim().to_ascii_lowercase();
-        let rt = self.runtimes.read().await.get(&slug).cloned()?;
-        let cfg = rt.state.config.read().await;
-        let stored_hash = cfg.admin_password_hash.as_deref()?;
-        if !crate::auth::verify_password(password, stored_hash) {
-            return None;
+        let Some(rt) = self.runtimes.read().await.get(&slug).cloned() else {
+            return (false, None);
+        };
+        let (stored_hash, session_token) = {
+            let cfg = rt.state.config.read().await;
+            let Some(h) = cfg.admin_password_hash.clone() else {
+                return (false, None);
+            };
+            let Some(tok) = cfg
+                .validated_remote_admin_token()
+                .ok()
+                .flatten()
+                .map(String::from)
+            else {
+                return (false, None);
+            };
+            (h, tok)
+        };
+        if !crate::auth::verify_password_async(password.to_string(), stored_hash).await {
+            return (true, None);
         }
-        let session_token = cfg.validated_remote_admin_token().ok()??.to_string();
         let clean_origin = root_origin.trim_end_matches('/');
         let space_url = format!("{clean_origin}/t/{slug}");
         let mcp_url = format!("{space_url}/mcp");
-        Some(json!({
-            "ok": true,
-            "role": "user",
-            "username": slug,
-            "tenantSlug": slug,
-            "spaceUrl": space_url,
-            "mcpUrl": mcp_url,
-            "sessionToken": session_token,
-        }))
+        (
+            true,
+            Some(json!({
+                "ok": true,
+                "role": "user",
+                "username": slug,
+                "tenantSlug": slug,
+                "spaceUrl": space_url,
+                "mcpUrl": mcp_url,
+                "sessionToken": session_token,
+            })),
+        )
     }
 
     /// 管理员重置指定租户登录密码（同时轮换内部会话令牌，立即踢出旧设备登录态；可选同步吊销 OAuth）。
@@ -1205,12 +1233,12 @@ impl TenantManager {
 
         let plain_password = match new_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(pw) => {
-                crate::auth::validate_password(pw)?;
+                crate::auth::validate_password_for_user(pw, Some(slug))?;
                 pw.to_string()
             }
             None => crate::auth::generate_random_password(),
         };
-        let password_hash = crate::auth::hash_password(&plain_password);
+        let password_hash = crate::auth::hash_password_async(plain_password.clone()).await;
         let new_remote = random_token_b64url("nxr_");
         let cfg_path = self.tenant_dir(slug).join("config.json");
 

@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { apiDelete, apiGet, apiPost } from "../lib/api";
+import { apiDelete, apiGet, apiPost, parseTimestampMs } from "../lib/api";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
   CredentialsPayload,
   OAuthClientItem,
   StatusPayload,
 } from "../lib/api";
-import { IconEye, IconEyeOff, IconRefresh } from "../components/Icons";
+import {
+  IconCheck,
+  IconCopy,
+  IconExternalLink,
+  IconRefresh,
+} from "../components/Icons";
 import {
   Badge,
   Button,
@@ -15,7 +19,6 @@ import {
   CardHead,
   CodeTag,
   ConfirmDialog,
-  CopyButton,
   InfoTip,
   KvList,
   KvRow,
@@ -42,6 +45,16 @@ const TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "named", label: "命名隧道" },
 ];
 
+const GEMINI_WEB_URL = "https:" + "//gemini.google.com";
+
+function formatRemainingMmSs(untilMs: number | null, nowMs: number): string | null {
+  if (!untilMs || untilMs <= nowMs) return null;
+  const sec = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
 export function AccessPage({
   active = true,
   status,
@@ -63,9 +76,10 @@ export function AccessPage({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [pruningClients, setPruningClients] = useState(false);
   const [publicUrlInput, setPublicUrlInput] = useState("");
-  const [showToken, setShowToken] = useState(false);
   const [savingUrl, setSavingUrl] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [copiedJustNow, setCopiedJustNow] = useState(false);
   const [confirmNamedRoute, setConfirmNamedRoute] = useState(false);
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
@@ -108,6 +122,17 @@ export function AccessPage({
     return () => clearInterval(timer);
   }, [active, load]);
 
+  const pairingOpenUntil = status?.security?.openUntil ?? null;
+  const locked = status?.security?.locked ?? true;
+
+  useEffect(() => {
+    if (!active || locked || !pairingOpenUntil) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, locked, pairingOpenUntil]);
+
   useEffect(() => {
     if (status?.publicUrl !== undefined) setPublicUrlInput(status.publicUrl);
   }, [status?.publicUrl]);
@@ -121,6 +146,12 @@ export function AccessPage({
         return (b.lastUsedAtMs || b.createdAtMs) - (a.lastUsedAtMs || a.createdAtMs);
       });
   }, [clients, nowMs]);
+
+  const activeClientCount = useMemo(
+    () =>
+      classifiedClients.filter((c) => c.state === "in_use" || c.state === "idle").length,
+    [classifiedClients]
+  );
 
   const cleanableClients = useMemo(
     () => classifiedClients.filter((c) => c.state === "failed" || c.state === "expired"),
@@ -155,7 +186,7 @@ export function AccessPage({
         } else if (succeeded > 0) {
           toast(`已清理 ${succeeded} 条，另有 ${failed} 条失败`, "error");
         } else {
-          toast("清理失效记录失败，请稍后重试", "error");
+          toast("清理失效记录失败", "error");
         }
       }
       onRefresh();
@@ -174,7 +205,7 @@ export function AccessPage({
       });
       const nextUrl = res?.publicUrl ?? val.trim();
       setPublicUrlInput(nextUrl);
-      toast(nextUrl ? "自定义公网 URL 已保存" : "已清空自定义公网 URL", "success");
+      toast(nextUrl ? "公网 URL 已保存" : "已清空公网 URL", "success");
       await load(true);
       onRefresh();
     } catch (err) {
@@ -185,12 +216,27 @@ export function AccessPage({
   };
 
   const handlePairing = async (open: boolean) => {
+    setPairingBusy(true);
     try {
       await apiPost(open ? "/api/pairing/open" : "/api/pairing/lock");
       toast(open ? "配对窗口已开启（5 分钟）" : "配对已锁定", "success");
-      onRefresh();
+      await onRefresh();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleCopyEndpoint = async () => {
+    if (!activeMcpUrl) return;
+    try {
+      await navigator.clipboard.writeText(activeMcpUrl);
+      setCopiedJustNow(true);
+      window.setTimeout(() => setCopiedJustNow(false), 1800);
+      toast("已复制地址", "success");
+    } catch {
+      toast("复制失败", "error");
     }
   };
 
@@ -248,23 +294,20 @@ export function AccessPage({
         if (ts.error) {
           toast(`Tailscale 探测失败：${ts.error}`, "error");
         } else if (!ts.installed) {
-          toast("未检测到 Tailscale 客户端", "info");
+          toast("未检测到 Tailscale", "info");
         } else if (!ts.loggedIn) {
-          toast("已安装 Tailscale，但尚未登录", "info");
+          toast("Tailscale 尚未登录", "info");
         } else if (ts.funnelActive) {
           toast(
             `Tailscale Funnel 已就绪${ts.url ? `：${ts.url}` : ts.dnsName ? `（${ts.dnsName}）` : ""}`,
             "success"
           );
         } else {
-          toast(
-            `Tailscale 已登录${ts.dnsName ? `（${ts.dnsName}）` : ""}，Funnel 尚未启用`,
-            "info"
-          );
+          toast(`Tailscale 已登录，Funnel 尚未启用`, "info");
         }
       } else if (body.action === "configure-named-route" && res?.route) {
         toast(
-          res.route.dnsNote || `已写入 ${res.route.hostname || "域名"} 转发规则并重启隧道`,
+          res.route.dnsNote || `已写入 ${res.route.hostname || "域名"} 规则并重启隧道`,
           res.route.dnsRouted ? "success" : "info"
         );
       } else {
@@ -277,21 +320,16 @@ export function AccessPage({
         await load(true);
         await onRefresh();
       } catch {
-        // 刷新失败时仍释放按钮禁用态，避免界面卡死
+        // ignore
       } finally {
         setTunnelBusy(false);
       }
     }
   };
 
-  const locked = status?.security?.locked ?? true;
   const isTenantSpace = Boolean(status?.tenantSlug);
   const isPureRelay = Boolean(status?.localExecutorDisabled);
   const hideHostTunnel = isTenantSpace || isPureRelay;
-  const hideMcpToken =
-    isPureRelay ||
-    Boolean(creds?.tokenHidden) ||
-    (!isTenantSpace && (!status || Boolean(status.remoteAdminMode)));
   const activeMcpUrl = creds?.publicUrl || creds?.url || "";
   const savedPublicUrl = (status?.publicUrl ?? "").trim();
   const urlDirty = publicUrlInput.trim() !== savedPublicUrl;
@@ -302,8 +340,11 @@ export function AccessPage({
   const tailscaleApprovalUrl = tunnelView.tailscaleApprovalUrl;
   const tunnelTone = tunnelView.tone;
   const tunnelShortLabel = tunnelView.shortLabel;
+  const isLocalOnlyEndpoint =
+    !hideHostTunnel &&
+    (!activeMcpUrl ||
+      /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(activeMcpUrl));
 
-  const pairingOpenUntil = status?.security?.openUntil ?? null;
   const selectedModeLabel =
     TUNNEL_OPTIONS.find((o) => o.value === currentTunnelMode)?.label ?? "";
   const showTunnelStatus =
@@ -311,23 +352,8 @@ export function AccessPage({
     (tunnelTone !== "success" ||
       (Boolean(tunnelShortLabel) && tunnelShortLabel !== selectedModeLabel));
 
-  const headMetaContent = !locked ? (
-    <StatusIndicator
-      tone="warning"
-      label={pairingOpenUntil ? "配对开放中" : "首次配对开放"}
-    />
-  ) : null;
-
-  const headActionsContent = locked ? (
-    <Button variant="primary" onClick={() => void handlePairing(true)}>
-      开启配对
-    </Button>
-  ) : (
-    <Button variant="tonal" onClick={() => void handlePairing(false)}>
-      锁定配对
-    </Button>
-  );
-
+  const pairingOpenUntilMs = parseTimestampMs(pairingOpenUntil);
+  const remainingText = !locked ? formatRemainingMmSs(pairingOpenUntilMs, nowMs) : null;
   const useExternalHead = headMetaSlot !== undefined || headActionsSlot !== undefined;
 
   return (
@@ -335,53 +361,101 @@ export function AccessPage({
       className={useExternalHead ? "st-stage-body" : "st-page-container"}
       style={!useExternalHead && !active ? { display: "none" } : undefined}
     >
-      {active &&
-        headMetaSlot &&
-        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
-      {active &&
-        headActionsSlot &&
-        createPortal(
-          <div className="nx-row nx-fade-in">{headActionsContent}</div>,
-          headActionsSlot
-        )}
-
-      {!useExternalHead && (
-        <PageHead
-          meta={
-            <>
-              {tabSwitcher}
-              {headMetaContent}
-            </>
-          }
-          actions={headActionsContent}
-        />
-      )}
+      {!useExternalHead && <PageHead meta={tabSwitcher} />}
 
       {status?.oauthRecoveryWarning && (
         <div className="st-banner" role="alert">
-          <StatusIndicator tone="warning" label="OAuth 存储异常已降级保护" />
+          <StatusIndicator tone="warning" label="OAuth 存储异常" />
           <span className="nx-muted">{status.oauthRecoveryWarning}</span>
         </div>
       )}
 
-      {/* 统一端点、隧道与令牌键值卡 */}
+      {/* 1. AI 接入卡片（本地模式在同一卡片内收敛公网隧道） */}
       <Card>
-        <CardHead title="Gemini 接入" />
-        <KvList>
-          <KvRow
-            label="MCP 地址"
-            actions={
-              activeMcpUrl ? <CopyButton size="xs" text={activeMcpUrl} label="复制" /> : undefined
-            }
-          >
-            {activeMcpUrl ? (
-              <CodeTag title={activeMcpUrl}>{activeMcpUrl}</CodeTag>
-            ) : (
-              <span className="nx-muted">未就绪</span>
-            )}
-          </KvRow>
+        <CardHead
+          title={
+            <span className="nx-row" style={{ gap: 6 }}>
+              <span>AI 接入</span>
+              <InfoTip
+                label="接入步骤"
+                items={[
+                  { label: "1. 复制地址", desc: "复制下方 MCP 地址" },
+                  { label: "2. 开启配对", desc: "点击开启配对临时开放 5 分钟授权窗口" },
+                  { label: "3. 粘贴授权", desc: "在 Gemini 添加自定义 MCP 并在授权页点击批准" },
+                ]}
+              />
+            </span>
+          }
+          trailing={
+            <div className="nx-row" style={{ gap: 10 }}>
+              {!locked ? (
+                <StatusIndicator
+                  tone="warning"
+                  label={remainingText ? `配对中 · ${remainingText}` : "配对中"}
+                />
+              ) : activeClientCount > 0 ? (
+                <StatusIndicator tone="success" label={`已连 ${activeClientCount}`} />
+              ) : null}
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  void openExternalUrl(GEMINI_WEB_URL).then((ok) => {
+                    if (!ok) toast("未能打开浏览器", "error");
+                  });
+                }}
+              >
+                Gemini
+                <IconExternalLink size={12} />
+              </Button>
+            </div>
+          }
+        />
 
-          {!hideHostTunnel && (
+        <div className="ac-bar-wrap">
+          <div className="ac-endpoint-bar">
+            <div className="ac-endpoint-bar__left">
+              <span className="ac-endpoint-url" title={activeMcpUrl}>
+                {activeMcpUrl || "等待就绪…"}
+              </span>
+              {isLocalOnlyEndpoint && <Badge tone="warning">仅本机</Badge>}
+            </div>
+
+            <div className="ac-endpoint-actions">
+              <Button
+                size="sm"
+                variant="standard"
+                disabled={!activeMcpUrl}
+                onClick={() => void handleCopyEndpoint()}
+              >
+                {copiedJustNow ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                {copiedJustNow ? "已复制" : "复制"}
+              </Button>
+              {locked ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={pairingBusy}
+                  onClick={() => void handlePairing(true)}
+                >
+                  {pairingBusy ? "开启中…" : "开启配对"}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="tonal"
+                  disabled={pairingBusy}
+                  onClick={() => void handlePairing(false)}
+                >
+                  {pairingBusy ? "锁定中…" : "锁定"}
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {!hideHostTunnel && (
+          <KvList className="ac-local-kv">
             <KvRow
               label={
                 <>
@@ -391,11 +465,11 @@ export function AccessPage({
                     items={[
                       {
                         label: "外部中转",
-                        desc: "复用自建 SSH 隧道或反代入口，需转发 /mcp、/.well-known/、/oauth/ 与 /media/，填好公网 URL 后可点「探测」验活",
+                        desc: "复用自建 SSH 隧道或反代入口，填好公网 URL 后可点探测验活",
                       },
                       {
                         label: "临时隧道",
-                        desc: "Cloudflare Quick Tunnel 随机公网域名，免配置即开即用，重启后地址会变化",
+                        desc: "Cloudflare Quick Tunnel 随机公网域名，重启后地址会变化",
                       },
                       {
                         label: "Tailscale",
@@ -417,7 +491,7 @@ export function AccessPage({
                       variant="ghost"
                       disabled={tunnelBusy}
                       onClick={() =>
-                        void handleTunnelAction({ action: "detect-tailscale" }, "Tailscale 探测完成")
+                        void handleTunnelAction({ action: "detect-tailscale" }, "探测完成")
                       }
                     >
                       探测 Tailscale
@@ -428,7 +502,7 @@ export function AccessPage({
                       size="xs"
                       variant="ghost"
                       disabled={tunnelBusy}
-                      onClick={() => void handleTunnelAction({ action: "probe" }, "链路探测完成")}
+                      onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
                     >
                       <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
                       探测
@@ -442,7 +516,7 @@ export function AccessPage({
                       onClick={() =>
                         void handleTunnelAction(
                           { action: tunnelView.nextAction },
-                          tunnelView.running ? "已停止公网隧道" : "已启动公网隧道"
+                          tunnelView.running ? "已停止隧道" : "已启动隧道"
                         )
                       }
                     >
@@ -460,7 +534,7 @@ export function AccessPage({
                 onChange={(mode) => {
                   const labels: Record<TunnelMode, string> = {
                     none: "已关闭公网隧道",
-                    external: "已切换外部中转隧道",
+                    external: "已切换外部中转",
                     quick: "已切换临时隧道",
                     tailscale: "已切换 Tailscale",
                     named: "已切换命名隧道",
@@ -478,20 +552,18 @@ export function AccessPage({
                     variant="primary"
                     onClick={() => {
                       void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
-                        if (!ok) toast("无法打开系统浏览器，请手动访问授权链接", "error");
+                        if (!ok) toast("无法打开浏览器", "error");
                       });
                     }}
                   >
-                    启用 Funnel 授权
+                    启用 Funnel
                   </Button>
                   <Button
                     size="xs"
                     disabled={tunnelBusy}
-                    onClick={() =>
-                      void handleTunnelAction({ action: "start" }, "已重新检测并启用 Tailscale Funnel")
-                    }
+                    onClick={() => void handleTunnelAction({ action: "start" }, "已重新启用")}
                   >
-                    重新启用
+                    重试
                   </Button>
                 </>
               )}
@@ -504,7 +576,7 @@ export function AccessPage({
                     title={`${tunnelAssignedUrl}（点击复制）`}
                     onClick={() => {
                       void navigator.clipboard?.writeText(tunnelAssignedUrl);
-                      toast("已复制隧道分配地址", "success");
+                      toast("已复制隧道地址", "success");
                     }}
                   >
                     {tunnelAssignedUrl}
@@ -531,16 +603,14 @@ export function AccessPage({
                   </>
                 )}
             </KvRow>
-          )}
 
-          {!hideHostTunnel && (
             <KvRow
               label={
                 <>
                   <span>公网 URL</span>
                   <InfoTip
                     label="公网 URL"
-                    summary="对外生成 MCP 地址、OAuth 回调与临时媒体链的公网基址，外部中转或命名隧道模式下必填，留空则沿用本机或隧道自动分配的地址"
+                    summary="外部中转或命名隧道模式下填写对外域名，留空则沿用本机或隧道分配地址"
                   />
                 </>
               }
@@ -581,40 +651,15 @@ export function AccessPage({
                 }}
               />
             </KvRow>
-          )}
-
-          {!isPureRelay && (
-            <KvRow
-              label="MCP 令牌"
-              actions={
-                hideMcpToken ? undefined : (
-                  <>
-                    <Button size="xs" variant="ghost" onClick={() => setShowToken(!showToken)}>
-                      {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
-                      {showToken ? "隐藏" : "显示"}
-                    </Button>
-                    <CopyButton size="xs" text={creds?.token ?? ""} label="复制" />
-                  </>
-                )
-              }
-            >
-              {hideMcpToken ? (
-                <span className="nx-muted">远程模式已隐藏</span>
-              ) : (
-                <CodeTag>
-                  {creds?.token ? (showToken ? creds.token : "••••••••••••••••••••••••") : "加载中…"}
-                </CodeTag>
-              )}
-            </KvRow>
-          )}
-        </KvList>
+          </KvList>
+        )}
       </Card>
 
-      {/* Nexus UI 标准数据表格展示 OAuth 授权客户端 */}
+      {/* 2. 已授权客户端 */}
       <TableCard
         barLeft={
           <>
-            <strong>OAuth 客户端</strong>
+            <strong>已授权客户端</strong>
             {classifiedClients.length > 0 && (
               <span className="nx-muted">{classifiedClients.length}</span>
             )}
@@ -649,7 +694,7 @@ export function AccessPage({
       >
         {classifiedClients.length === 0 ? (
           <div className="st-table-foot-hint">
-            <span>暂无已授权连接器</span>
+            <span>暂无已授权客户端</span>
           </div>
         ) : (
           <div className="st-table-wrap">
@@ -710,9 +755,9 @@ export function AccessPage({
 
       <ConfirmDialog
         open={confirmNamedRoute}
-        title="一键配置命名隧道域名"
-        message={`将自动备份并更新 ${status?.tunnel?.process?.configPath || "~/.cloudflared/config.yml"}（把 ${savedPublicUrl} 转发到本机端口 ${status?.service?.port ?? ""}），尝试运行 cloudflared tunnel route dns 添加 DNS CNAME，并重启命名隧道（同隧道下其他在线域名会短时重连）。是否继续？`}
-        confirmLabel="确认写入并重启"
+        title="配置命名隧道域名"
+        message={`将备份并更新 ${status?.tunnel?.process?.configPath || "~/.cloudflared/config.yml"} 并重启命名隧道，确定继续吗？`}
+        confirmLabel="确认"
         onConfirm={() => {
           setConfirmNamedRoute(false);
           void handleTunnelAction(
@@ -725,9 +770,9 @@ export function AccessPage({
 
       <ConfirmDialog
         open={confirmRevokeAll}
-        title="吊销全部 OAuth 客户端"
-        message="确认吊销所有客户端的访问凭证？当前活跃会话也将立即断开，需重新配对接入。"
-        confirmLabel="确认吊销"
+        title="吊销全部客户端"
+        message="确认吊销所有客户端凭证？活跃会话将立即断开"
+        confirmLabel="吊销"
         danger
         onConfirm={() => void handleRevokeAll()}
         onCancel={() => setConfirmRevokeAll(false)}
@@ -735,13 +780,13 @@ export function AccessPage({
 
       <ConfirmDialog
         open={Boolean(confirmActiveRevoke)}
-        title="吊销正在使用的客户端"
+        title="吊销活跃客户端"
         message={
           confirmActiveRevoke
-            ? `客户端「${confirmActiveRevoke.raw.clientName || confirmActiveRevoke.raw.clientId}」正在活跃通信中（${confirmActiveRevoke.detailText}）。吊销后当前 AI 会话将立即断开，确定继续吗？`
+            ? `客户端「${confirmActiveRevoke.raw.clientName || confirmActiveRevoke.raw.clientId}」正在通信中，吊销后当前会话将断开`
             : ""
         }
-        confirmLabel="仍要吊销"
+        confirmLabel="吊销"
         danger
         onConfirm={() => {
           if (confirmActiveRevoke) {

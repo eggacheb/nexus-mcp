@@ -19,6 +19,7 @@ import "./styles/ws-approvals.css";
 import "./styles/ws-history.css";
 import "./styles/ws-userscript.css";
 import "./styles/ws-desktop.css";
+import "./styles/ws-onboarding.css";
 
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";

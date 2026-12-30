@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,7 @@ impl Default for DesktopMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersistedDesktopProfile {
+    pub initialized: bool,
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token: String,
@@ -53,6 +54,7 @@ impl PersistedDesktopProfile {
             None
         };
         DesktopConnectionConfig {
+            initialized: self.initialized,
             mode: self.mode,
             remote_url: self.remote_url.clone(),
             remote_token: String::new(),
@@ -69,6 +71,7 @@ impl PersistedDesktopProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopConnectionConfig {
+    pub initialized: bool,
     pub mode: DesktopMode,
     pub remote_url: String,
     pub remote_token: String,
@@ -116,17 +119,6 @@ pub struct RemoteLoginOutcome {
     pub username: String,
     pub space_url: String,
     pub session_token: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteConnectionTestResult {
-    pub ok: bool,
-    pub version: Option<String>,
-    pub mcp_port: Option<u16>,
-    pub node_count: Option<usize>,
-    pub latency_ms: u64,
-    pub error: Option<String>,
 }
 
 pub fn profile_file_path(data_dir: &Path) -> PathBuf {
@@ -271,6 +263,7 @@ pub(crate) fn validate_connection_input_with_engine(
                 })
             };
             Ok(PersistedDesktopProfile {
+                initialized: true,
                 mode: DesktopMode::Local,
                 remote_url,
                 remote_token,
@@ -285,6 +278,7 @@ pub(crate) fn validate_connection_input_with_engine(
                 return Err("远程模式必须填写访问令牌".to_string());
             }
             Ok(PersistedDesktopProfile {
+                initialized: true,
                 mode: DesktopMode::Remote,
                 remote_url,
                 remote_token,
@@ -296,6 +290,32 @@ pub(crate) fn validate_connection_input_with_engine(
     }
 }
 
+fn has_existing_local_install_state(data_dir: &Path) -> bool {
+    if data_dir.join("oauth.json").is_file() {
+        return true;
+    }
+    let cfg_path = data_dir.join("config.json");
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let has_targets = val
+        .get("targets")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    let has_nodes = val
+        .get("nodes")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    let has_public_url = val
+        .get("publicUrl")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    has_targets || has_nodes || has_public_url
+}
+
 pub fn load_profile(data_dir: &Path) -> PersistedDesktopProfile {
     load_profile_with_engine(data_dir, local_engine_available())
 }
@@ -305,17 +325,35 @@ pub(crate) fn load_profile_with_engine(
     engine_available: bool,
 ) -> PersistedDesktopProfile {
     let path = profile_file_path(data_dir);
-    let mut profile = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedDesktopProfile>(&raw).ok())
-        .unwrap_or_else(|| PersistedDesktopProfile {
+    let mut profile = if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Ok(mut parsed) = serde_json::from_value::<PersistedDesktopProfile>(val.clone())
+    {
+        // 兼容 v2.0.0 旧版 desktop-profile.json（未落盘 initialized 字段）
+        let has_explicit_flag = val
+            .as_object()
+            .is_some_and(|m| m.contains_key("initialized"));
+        if !has_explicit_flag {
+            parsed.initialized = match parsed.mode {
+                DesktopMode::Local => true,
+                DesktopMode::Remote => {
+                    !parsed.remote_token.trim().is_empty() && !parsed.remote_url.trim().is_empty()
+                }
+            };
+        }
+        parsed
+    } else {
+        let legacy_local = engine_available && has_existing_local_install_state(data_dir);
+        PersistedDesktopProfile {
+            initialized: legacy_local,
             mode: if engine_available {
                 DesktopMode::Local
             } else {
                 DesktopMode::Remote
             },
             ..PersistedDesktopProfile::default()
-        });
+        }
+    };
 
     if !engine_available {
         profile.mode = DesktopMode::Remote;
@@ -326,6 +364,11 @@ pub(crate) fn load_profile_with_engine(
         profile.remote_url = normalized;
     }
     profile.remote_token = profile.remote_token.trim().to_string();
+    if profile.mode == DesktopMode::Remote
+        && (profile.remote_token.is_empty() || profile.remote_url.is_empty())
+    {
+        profile.initialized = false;
+    }
     profile
 }
 
@@ -800,125 +843,6 @@ pub async fn remote_api_request(
     Ok((status, text))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteStatusSummary {
-    pub version: Option<String>,
-    pub mcp_port: Option<u16>,
-    pub node_count: Option<usize>,
-}
-
-pub fn parse_remote_status_summary(raw: &str) -> Result<RemoteStatusSummary, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|err| format!("远程 /api/status 响应不是有效 JSON: {err}"))?;
-    let version = val
-        .get("version")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let mcp_port = val
-        .get("service")
-        .and_then(|s| s.get("port"))
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u16::try_from(n).ok());
-    let node_count = val
-        .get("nodeCount")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok());
-    Ok(RemoteStatusSummary {
-        version,
-        mcp_port,
-        node_count,
-    })
-}
-
-pub async fn test_remote_connection(
-    remote_url: &str,
-    remote_token: &str,
-) -> Result<RemoteConnectionTestResult, String> {
-    let base = match normalize_remote_url(remote_url) {
-        Ok(url) => url,
-        Err(err) => {
-            return Ok(RemoteConnectionTestResult {
-                ok: false,
-                version: None,
-                mcp_port: None,
-                node_count: None,
-                latency_ms: 0,
-                error: Some(err),
-            });
-        }
-    };
-    let token = remote_token.trim();
-    if token.is_empty() {
-        return Ok(RemoteConnectionTestResult {
-            ok: false,
-            version: None,
-            mcp_port: None,
-            node_count: None,
-            latency_ms: 0,
-            error: Some("远程访问令牌不能为空".to_string()),
-        });
-    }
-
-    let client = build_remote_http_client(Duration::from_secs(8))?;
-    let started = Instant::now();
-    let result = remote_api_request(&client, &base, token, "GET", "/api/status", None).await;
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    match result {
-        Ok((200, body)) => match parse_remote_status_summary(&body) {
-            Ok(summary) => Ok(RemoteConnectionTestResult {
-                ok: true,
-                version: summary.version,
-                mcp_port: summary.mcp_port,
-                node_count: summary.node_count,
-                latency_ms,
-                error: None,
-            }),
-            Err(err) => Ok(RemoteConnectionTestResult {
-                ok: false,
-                version: None,
-                mcp_port: None,
-                node_count: None,
-                latency_ms,
-                error: Some(err),
-            }),
-        },
-        Ok((401 | 403, _)) => Ok(RemoteConnectionTestResult {
-            ok: false,
-            version: None,
-            mcp_port: None,
-            node_count: None,
-            latency_ms,
-            error: Some("远程主控鉴权失败，请检查访问令牌".to_string()),
-        }),
-        Ok((status, _)) => {
-            let msg = match status {
-                404 => format!("远程主控返回 HTTP {status}（接口不存在，请检查服务端地址）"),
-                500..=599 => format!("远程主控返回 HTTP {status}（服务端内部错误）"),
-                _ => format!("远程主控返回 HTTP {status}（连接校验未通过）"),
-            };
-            Ok(RemoteConnectionTestResult {
-                ok: false,
-                version: None,
-                mcp_port: None,
-                node_count: None,
-                latency_ms,
-                error: Some(msg),
-            })
-        }
-        Err(err) => Ok(RemoteConnectionTestResult {
-            ok: false,
-            version: None,
-            mcp_port: None,
-            node_count: None,
-            latency_ms,
-            error: Some(err),
-        }),
-    }
-}
-
 pub fn unreachable_remote_status(remote_url: &str) -> MappedStatus {
     let target = remote_url.trim();
     let tooltip = if target.is_empty() {
@@ -1117,16 +1041,19 @@ mod tests {
     fn profile_persistence_roundtrip_and_missing_defaults() {
         let dir = unique_temp_dir("nexus-desktop-profile");
         let initial = load_profile_with_engine(&dir, true);
+        assert!(!initial.initialized);
         assert_eq!(initial.mode, DesktopMode::Local);
         assert!(initial.remote_url.is_empty());
         assert!(!initial.attach_local_node);
 
-        // 无本地引擎构建强制默认 Remote
+        // 无本地引擎构建强制默认 Remote 且未初始化
         let remote_only = load_profile_with_engine(&dir, false);
+        assert!(!remote_only.initialized);
         assert_eq!(remote_only.mode, DesktopMode::Remote);
 
         let https_prefix = concat!("ht", "tps://");
         let saved = PersistedDesktopProfile {
+            initialized: true,
             mode: DesktopMode::Remote,
             remote_url: format!("{https_prefix}remote.nexus.local:8788"),
             remote_token: "tok-secret-123".to_string(),
@@ -1147,6 +1074,16 @@ mod tests {
         save_profile(&dir, &local_disk).unwrap();
         let coerced = load_profile_with_engine(&dir, false);
         assert_eq!(coerced.mode, DesktopMode::Remote);
+        assert!(coerced.initialized);
+
+        // 旧版未落盘 initialized 字段的 profile 应兼容视为已初始化
+        fs::write(
+            profile_file_path(&dir),
+            r#"{"mode":"local","remoteUrl":"","remoteToken":"","attachLocalNode":false}"#,
+        )
+        .unwrap();
+        let legacy = load_profile_with_engine(&dir, true);
+        assert!(legacy.initialized);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1193,18 +1130,5 @@ mod tests {
             attach_local_node: false,
         };
         assert!(validate_connection_input_with_engine(local_without_engine, false).is_err());
-    }
-
-    #[test]
-    fn parse_remote_status_summary_extracts_version_port_and_nodes() {
-        let body = r#"{
-            "version": "0.7.0",
-            "service": { "state": "running", "port": 8787 },
-            "nodeCount": 3
-        }"#;
-        let summary = parse_remote_status_summary(body).unwrap();
-        assert_eq!(summary.version.as_deref(), Some("0.7.0"));
-        assert_eq!(summary.mcp_port, Some(8787));
-        assert_eq!(summary.node_count, Some(3));
     }
 }

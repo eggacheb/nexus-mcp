@@ -89,7 +89,7 @@ export function NodesPage({
   }, [active, loadNodes]);
 
   const localDisabled = Boolean(status?.localExecutorDisabled);
-  const hasBanners = snapshot.knocks.length > 0 || localDisabled;
+  const hasBanners = snapshot.knocks.length > 0;
   useEffect(() => {
     if (active) {
       onFusedChange?.(!hasBanners);
@@ -201,16 +201,6 @@ export function NodesPage({
         />
       )}
 
-      {localDisabled && (
-        <div className="st-banner">
-          <div className="nx-row" style={{ gap: 10 }}>
-            <StatusIndicator tone="success" label="纯远端中继" />
-            {status?.tenantSlug && <CodeTag>{`/t/${status.tenantSlug}`}</CodeTag>}
-            <span className="nx-muted">已禁用宿主机执行器，仅操作已接入节点</span>
-          </div>
-        </div>
-      )}
-
       {snapshot.knocks.map((k) => {
         const busy = knockBusyId === k.id;
         return (
@@ -257,11 +247,11 @@ export function NodesPage({
           <table className="st-table">
             <thead>
               <tr>
-                <th>节点</th>
+                <th>设备</th>
                 <th>状态</th>
                 <th>环境</th>
                 <th>地址</th>
-                <th>隔离</th>
+                <th>目录范围</th>
                 <th className="is-right" aria-label="操作" />
               </tr>
             </thead>
@@ -270,7 +260,7 @@ export function NodesPage({
                 <tr>
                   <td>
                     <div className="nx-row" style={{ gap: 8 }}>
-                      <span className="nx-strong">本机主控</span>
+                      <span className="nx-strong">本机</span>
                       <CodeTag>local</CodeTag>
                     </div>
                   </td>
@@ -281,7 +271,7 @@ export function NodesPage({
                     />
                   </td>
                   <td>
-                    <span className="nx-muted">宿主进程内 · v{status?.version ?? "0.7.0"}</span>
+                    <span className="nx-muted">宿主进程内 · v{status?.version ?? "2.1.0"}</span>
                   </td>
                   <td>
                     <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
@@ -378,7 +368,7 @@ export function NodesPage({
 
         {localDisabled && snapshot.nodes.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>暂无工作节点</span>
+            <span>暂无已接入设备</span>
           </div>
         )}
       </TableCard>
@@ -402,10 +392,10 @@ export function NodesPage({
       <ConfirmDialog
         open={Boolean(deleteNode)}
         danger
-        title="移除设备节点"
+        title="移除设备"
         message={
           deleteNode
-            ? `确定移除设备节点「${deleteNode.label || deleteNode.id}」吗？移除后该节点的连接凭证将立即失效。`
+            ? `确定移除设备「${deleteNode.label || deleteNode.id}」吗？移除后该设备将立即断开连接`
             : ""
         }
         confirmLabel="移除"

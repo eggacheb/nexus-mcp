@@ -59,12 +59,12 @@ export const INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
 
 export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
   { value: "access", label: "连接与接入" },
-  { value: "nodes", label: "设备节点" },
+  { value: "nodes", label: "我的设备" },
   { value: "policy", label: "命令闸门" },
   { value: "advanced", label: "运行参数" },
   { value: "upstreams", label: "上游 MCP" },
   { value: "userscript", label: "油猴脚本" },
-  { value: "tenants", label: "多租户" },
+  { value: "tenants", label: "账号管理" },
   { value: "logs", label: "服务日志" },
 ];
 

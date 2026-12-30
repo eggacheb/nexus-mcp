@@ -1,10 +1,51 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use nexus_executor::CommandPolicySpec;
 use serde_json::{Value, json};
+
+const CHANGE_PW_FAIL_WINDOW_MS: u64 = 60_000;
+const CHANGE_PW_FAIL_LIMIT: usize = 5;
+
+fn change_pw_failures() -> &'static Mutex<HashMap<String, Vec<u64>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Vec<u64>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_change_pw_throttled(scope_key: &str, now: u64) -> bool {
+    let Ok(mut map) = change_pw_failures().lock() else {
+        return false;
+    };
+    let cutoff = now.saturating_sub(CHANGE_PW_FAIL_WINDOW_MS);
+    let Some(hits) = map.get_mut(scope_key) else {
+        return false;
+    };
+    hits.retain(|&ts| ts > cutoff);
+    hits.len() >= CHANGE_PW_FAIL_LIMIT
+}
+
+fn record_change_pw_failure(scope_key: &str, now: u64) {
+    let Ok(mut map) = change_pw_failures().lock() else {
+        return;
+    };
+    let cutoff = now.saturating_sub(CHANGE_PW_FAIL_WINDOW_MS);
+    map.retain(|_, v| {
+        v.retain(|&ts| ts > cutoff);
+        !v.is_empty()
+    });
+    if map.len() < 512 || map.contains_key(scope_key) {
+        map.entry(scope_key.to_string()).or_default().push(now);
+    }
+}
+
+fn clear_change_pw_failures(scope_key: &str) {
+    if let Ok(mut map) = change_pw_failures().lock() {
+        map.remove(scope_key);
+    }
+}
 
 use crate::config::{
     IngressMode, LogLevel, MAX_AUTO_ARCHIVE_IDLE_HOURS, MAX_HISTORY_RETENTION_DAYS,
@@ -138,6 +179,14 @@ pub(super) async fn handle_status_settings_route(
             Ok(m) => m,
             Err(r) => return r,
         };
+        let scope_key = deps.config_path.to_string_lossy().into_owned();
+        let now = crate::oauth::now_ms();
+        if is_change_pw_throttled(&scope_key, now) {
+            return panel_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "原密码验证失败次数过多，请一分钟后再试" }),
+            );
+        }
         let current_pw = body_map
             .get("currentPassword")
             .and_then(Value::as_str)
@@ -146,24 +195,55 @@ pub(super) async fn handle_status_settings_route(
             .get("newPassword")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Err(e) = crate::auth::validate_password(new_pw) {
-            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+        if current_pw.is_empty() || current_pw.len() > crate::auth::MAX_PASSWORD_LEN {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "请填写有效的当前密码" }),
+            );
         }
-        let new_session_token = crate::oauth::random_token_b64url("nxr_");
-        let new_hash = crate::auth::hash_password(new_pw);
-        {
-            let _lock = deps.config_write_lock.lock().await;
-            let mut cfg = deps.config.write().await;
-            let Some(ref existing_hash) = cfg.admin_password_hash else {
+        if current_pw == new_pw {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "新密码不能与当前密码相同" }),
+            );
+        }
+        let (existing_hash, active_username) = {
+            let cfg = deps.config.read().await;
+            let Some(h) = cfg.admin_password_hash.clone() else {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "当前空间未启用账号密码登录" }),
                 );
             };
-            if !crate::auth::verify_password(current_pw, existing_hash) {
+            let user = deps
+                .tenant_slug
+                .clone()
+                .or_else(|| cfg.admin_username.clone());
+            (h, user)
+        };
+        if let Err(e) =
+            crate::auth::validate_password_for_user(new_pw, active_username.as_deref())
+        {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+        }
+        if !crate::auth::verify_password_async(current_pw.to_string(), existing_hash.clone()).await
+        {
+            record_change_pw_failure(&scope_key, now);
+            return panel_json(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "当前密码不正确" }),
+            );
+        }
+        clear_change_pw_failures(&scope_key);
+        let new_session_token = crate::oauth::random_token_b64url("nxr_");
+        let new_hash = crate::auth::hash_password_async(new_pw.to_string()).await;
+        {
+            let _lock = deps.config_write_lock.lock().await;
+            let mut cfg = deps.config.write().await;
+            if cfg.admin_password_hash.as_deref() != Some(existing_hash.as_str()) {
                 return panel_json(
-                    StatusCode::UNAUTHORIZED,
-                    &json!({ "error": "当前密码不正确" }),
+                    StatusCode::CONFLICT,
+                    &json!({ "error": "密码状态已变更，请重试" }),
                 );
             }
             let mut next = cfg.clone();

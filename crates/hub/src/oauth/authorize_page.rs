@@ -16,6 +16,71 @@ use super::{
 
 const APPROVAL_FAILURE_WINDOW_MS: u64 = 60_000;
 const APPROVAL_FAILURE_LIMIT: usize = 5;
+const CONSENT_COOKIE_NAME: &str = "nexus_oauth_consent";
+
+fn extract_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                let v_trim = v.trim();
+                if !v_trim.is_empty() {
+                    return Some(v_trim);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_consent_cookie(secret: &str, base: &str, max_age_secs: u32) -> String {
+    let secure_part = if base.trim().to_ascii_lowercase().starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{CONSENT_COOKIE_NAME}={secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_part}"
+    )
+}
+
+fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let v = sfs.trim().to_ascii_lowercase();
+        if !v.is_empty() && v != "same-origin" {
+            return true;
+        }
+    }
+    let Ok(base_url) = url::Url::parse(base) else {
+        return false;
+    };
+    let expected_origin = base_url.origin();
+    if let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let raw = orig.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+            return true;
+        }
+        let Ok(parsed) = url::Url::parse(raw) else {
+            return true;
+        };
+        return parsed.origin() != expected_origin;
+    }
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        let raw = referer.trim();
+        if !raw.is_empty() {
+            let Ok(parsed) = url::Url::parse(raw) else {
+                return true;
+            };
+            return parsed.origin() != expected_origin;
+        }
+    }
+    false
+}
 
 /// Inline monochrome trefoil brand mark (matches `ingress::ICON_SVG` under strict `default-src 'none'` CSP).
 const BRAND_LOGO_SVG: &str = "<svg class=\"brand-svg\" viewBox=\"0 0 100 100\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\">\
@@ -77,11 +142,18 @@ impl OAuthProvider {
         };
         match validate_authorize_params(&state.store, &params) {
             Ok(client) => {
-                let nonce = issue_consent_nonce_locked(&mut state, &params, &client, now);
-                oauth_html_response(
+                let (nonce, cookie_secret) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let mut resp = oauth_html_response(
                     StatusCode::OK,
                     render_consent(&params, &client, base, Some(&nonce), None),
-                )
+                );
+                if let Ok(hv) =
+                    HeaderValue::from_str(&format_consent_cookie(&cookie_secret, base, 300))
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
+                resp
             }
             Err(msg) => {
                 if let Some(cid) = params.get("client_id") {
@@ -172,11 +244,32 @@ impl OAuthProvider {
             return redirect_302(redirect.as_str());
         }
 
-        // 1) 优先校验一次性 CSRF 确认票据（配对窗口开放期间点击「批准授权」即可完成 OAuth 2.1 授权，无需重复登录）
-        // 2) 向后兼容旧版脚本/单测直接 POST approval_token == approval_secret
+        // 1) 浏览器跨站 CSRF 拦截：若携带 Origin / Referer / Sec-Fetch-Site，必须严格同源
+        if is_cross_site_consent_post(headers, base) {
+            logs.warn(
+                "oauth.authorize.cross_site_reject",
+                &[("client_id", json!(client.client_id))],
+            );
+            return oauth_html_response(
+                StatusCode::FORBIDDEN,
+                render_page(
+                    "跨站请求已被拦截",
+                    "is-danger",
+                    Some("OAuth 授权确认仅允许从当前服务同源页面提交"),
+                    "",
+                ),
+            );
+        }
+
+        // 2) 优先校验一次性 CSRF 确认票据 + 浏览器 HttpOnly Cookie 绑定（免密免令牌一键授权）
+        // 3) 向后兼容旧版脚本/单测直接 POST approval_token == approval_secret
         state.consent_nonces.retain(|_, v| v.exp > now);
         let req_redirect = params.get("redirect_uri").map(String::as_str).unwrap_or("");
         let req_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+        let is_browser_submission = headers.contains_key(header::ORIGIN)
+            || headers.contains_key("sec-fetch-site")
+            || headers.contains_key(header::COOKIE);
+        let cookie_val = extract_cookie_value(headers, CONSENT_COOKIE_NAME);
         let nonce_ok = params
             .get("consent_nonce")
             .map(|s| s.trim())
@@ -185,7 +278,15 @@ impl OAuthProvider {
                 let h = sha256_hex(raw_nonce);
                 match state.consent_nonces.remove(&h) {
                     Some(entry) => {
+                        let cookie_matches = if is_browser_submission {
+                            cookie_val.is_some_and(|cv| {
+                                safe_equal(&sha256_hex(cv), &entry.cookie_hash)
+                            })
+                        } else {
+                            true
+                        };
                         entry.exp > now
+                            && cookie_matches
                             && entry.client_id == client.client_id
                             && entry.redirect_uri == req_redirect
                             && entry.code_challenge == req_challenge
@@ -195,13 +296,14 @@ impl OAuthProvider {
             });
 
         if !nonce_ok {
-            // 密码试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
+            // 试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
             state
                 .approval_failures
                 .retain(|_, (_, win_start)| now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS);
             if state.approval_failures.len() >= 1024 && !state.approval_failures.contains_key(client_ip) {
-                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
-                return oauth_html_response(
+                let (fresh, fresh_cookie) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let mut resp = oauth_html_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     render_consent(
                         &params,
@@ -211,6 +313,12 @@ impl OAuthProvider {
                         Some("尝试次数过多，请一分钟后再试"),
                     ),
                 );
+                if let Ok(hv) =
+                    HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
+                return resp;
             }
             if let Some((count, win_start)) = state.approval_failures.get(client_ip)
                 && now.saturating_sub(*win_start) < APPROVAL_FAILURE_WINDOW_MS
@@ -229,8 +337,9 @@ impl OAuthProvider {
                         ("reason", json!("rate_limited")),
                     ],
                 );
-                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
-                return oauth_html_response(
+                let (fresh, fresh_cookie) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let mut resp = oauth_html_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     render_consent(
                         &params,
@@ -240,6 +349,12 @@ impl OAuthProvider {
                         Some("尝试次数过多，请一分钟后再试"),
                     ),
                 );
+                if let Ok(hv) =
+                    HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
+                return resp;
             }
 
             let typed = params.get("approval_token").map(|s| s.trim()).unwrap_or("");
@@ -266,8 +381,9 @@ impl OAuthProvider {
                         ("reason", json!("invalid_consent_or_token")),
                     ],
                 );
-                let fresh = issue_consent_nonce_locked(&mut state, &params, &client, now);
-                return oauth_html_response(
+                let (fresh, fresh_cookie) =
+                    issue_consent_nonce_locked(&mut state, &params, &client, now);
+                let mut resp = oauth_html_response(
                     StatusCode::UNAUTHORIZED,
                     render_consent(
                         &params,
@@ -277,6 +393,12 @@ impl OAuthProvider {
                         Some("授权确认已过期，请再次点击「批准授权」"),
                     ),
                 );
+                if let Ok(hv) =
+                    HeaderValue::from_str(&format_consent_cookie(&fresh_cookie, base, 300))
+                {
+                    resp.headers_mut().append(header::SET_COOKIE, hv);
+                }
+                return resp;
             }
         }
 
@@ -296,7 +418,11 @@ impl OAuthProvider {
         }
         logs.info("oauth.authorize.approve", &[("client_id", json!(client.client_id))]);
         redirect.query_pairs_mut().append_pair("code", &code);
-        redirect_302(redirect.as_str())
+        let mut resp = redirect_302(redirect.as_str());
+        if let Ok(hv) = HeaderValue::from_str(&format_consent_cookie("", base, 0)) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+        resp
     }
 }
 
@@ -376,7 +502,7 @@ fn issue_consent_nonce_locked(
     params: &HashMap<String, String>,
     client: &OAuthClient,
     now: u64,
-) -> String {
+) -> (String, String) {
     state.consent_nonces.retain(|_, v| v.exp > now);
     if state.consent_nonces.len() >= 512 {
         // 清理最早过期项，防止恶意高频 GET 撑爆内存
@@ -390,16 +516,18 @@ fn issue_consent_nonce_locked(
         }
     }
     let raw = random_token_b64url("nxc_");
+    let cookie_secret = random_token_b64url("nxk_");
     state.consent_nonces.insert(
         sha256_hex(&raw),
         ConsentNonce {
             client_id: client.client_id.clone(),
             redirect_uri: params.get("redirect_uri").cloned().unwrap_or_default(),
             code_challenge: params.get("code_challenge").cloned().unwrap_or_default(),
+            cookie_hash: sha256_hex(&cookie_secret),
             exp: now + AUTH_CODE_TTL_MS,
         },
     );
-    raw
+    (raw, cookie_secret)
 }
 
 fn render_consent(
@@ -635,6 +763,10 @@ fn oauth_html_response(status: StatusCode, html: String) -> Response {
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
     resp
 }

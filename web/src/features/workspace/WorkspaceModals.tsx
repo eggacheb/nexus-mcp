@@ -159,6 +159,11 @@ export function WorkspaceModals({
   };
 
   const inferredModalPlaceholder = inferProjectName(projectModal.path) || "默认取目录名";
+  const hasUnknownSelectedDevice =
+    projectModal.nodeId !== "local" && !nodeMap.has(projectModal.nodeId);
+  const showDeviceSelector = localExecutorDisabled
+    ? remoteNodes.length > 1 || hasUnknownSelectedDevice
+    : remoteNodes.length > 0 || projectModal.nodeId !== "local";
 
   return (
     <>
@@ -312,9 +317,9 @@ export function WorkspaceModals({
             if (!projectModal.saving) void onSaveProject();
           }}
         >
-          {(remoteNodes.length > 0 || projectModal.nodeId !== "local" || localExecutorDisabled) && (
+          {showDeviceSelector && (
             <div className="nx-field">
-              <label className="nx-field-label">节点</label>
+              <label className="nx-field-label">设备</label>
               <Select
                 size="sm"
                 value={projectModal.nodeId}
@@ -329,17 +334,17 @@ export function WorkspaceModals({
                 }}
                 options={[
                   ...(!localExecutorDisabled
-                    ? [{ value: "local", label: "本机主控 (local)" }]
+                    ? [{ value: "local", label: "本机" }]
                     : []),
                   ...remoteNodes.map((n) => ({
                     value: n.id,
                     label:
                       desktopConn?.managedLocalNodeId === n.id
                         ? `本机 · ${n.label || n.id}`
-                        : `${n.label || n.id} (${n.id})`,
+                        : n.label || n.id,
                     hint: n.online ? "在线" : "离线",
                   })),
-                  ...(projectModal.nodeId !== "local" && !nodeMap.has(projectModal.nodeId)
+                  ...(hasUnknownSelectedDevice
                     ? [
                         {
                           value: projectModal.nodeId,

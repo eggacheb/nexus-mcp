@@ -46,13 +46,19 @@ export const SettingsStage = React.memo(function SettingsStage({
   const [activeTab, setActiveTab] = useState<SettingsSubTab>(initialSettingsTab);
   const lastNavEpochRef = useRef(settingsNavEpoch);
 
-  const showTenantsTab = !status?.tenantSlug && status?.tenantsEnabled !== false;
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
+  const showDevicesTab = !isPureRelay || (status?.nodeCount ?? 0) > 1;
+  const showTenantsTab = Boolean(
+    isPureRelay && !status?.tenantSlug && status?.tenantsEnabled
+  );
   const visibleTabs = useMemo(
     () =>
-      showTenantsTab
-        ? SETTINGS_TABS
-        : SETTINGS_TABS.filter((t) => t.value !== "tenants"),
-    [showTenantsTab]
+      SETTINGS_TABS.filter((t) => {
+        if (t.value === "nodes") return showDevicesTab;
+        if (t.value === "tenants") return showTenantsTab;
+        return true;
+      }),
+    [showDevicesTab, showTenantsTab]
   );
 
   const [visitedSettingsTabs, setVisitedSettingsTabs] = useState<Record<SettingsSubTab, boolean>>(
@@ -79,11 +85,14 @@ export const SettingsStage = React.memo(function SettingsStage({
   }, [settingsTab, settingsNavEpoch]);
 
   useEffect(() => {
-    if (!showTenantsTab && activeTab === "tenants") {
+    if (
+      (!showTenantsTab && activeTab === "tenants") ||
+      (!showDevicesTab && activeTab === "nodes")
+    ) {
       setActiveTab("access");
       onSyncSettingsTab("access");
     }
-  }, [activeTab, showTenantsTab, onSyncSettingsTab]);
+  }, [activeTab, showTenantsTab, showDevicesTab, onSyncSettingsTab]);
 
   // Keep URL hash (/settings#<tab>) and document title synced without re-rendering WorkspacePage
   useEffect(() => {
@@ -127,7 +136,7 @@ export const SettingsStage = React.memo(function SettingsStage({
       />
 
       <TabSlideViewport activeKey={activeTab} order={SETTINGS_TAB_ORDER}>
-        {(visitedSettingsTabs.nodes || activeTab === "nodes") && (
+        {showDevicesTab && (visitedSettingsTabs.nodes || activeTab === "nodes") && (
           <TabSlidePanel tabKey="nodes">
             <NodesPage
               active={activeTab === "nodes"}

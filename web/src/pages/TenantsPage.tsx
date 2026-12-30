@@ -86,20 +86,18 @@ function buildOnboardingSummaryText(
     lines.push(`3. 账号：${username}`);
     if (state.credentials.password) {
       lines.push(`4. 密码：${state.credentials.password}`);
-    } else if (state.credentials.remoteAdminToken) {
-      lines.push(`4. 访问令牌：${state.credentials.remoteAdminToken}`);
     }
     lines.push("");
     lines.push(
-      "打开客户端 → 设置 → 连接与接入 → 云端服务，使用以上信息登录即可自动接入本机并查看 Gemini MCP 地址"
+      "打开客户端登录以上账号，随后在「连接与接入」复制 Gemini MCP 地址并开启配对即可"
     );
   }
   if (state.pairCode) {
     lines.push("");
     lines.push(
       nodeDistDisabled
-        ? "无头节点手动接入（配对码 10 分钟内有效，需先从 GitHub Releases 下载客户端）："
-        : "工作节点接入（配对码 10 分钟内有效）："
+        ? "无头设备手动接入（配对码 10 分钟内有效，需先从 GitHub Releases 下载客户端）："
+        : "设备手动接入（配对码 10 分钟内有效）："
     );
     if (!nodeDistDisabled && state.pairCode.installWin) {
       lines.push(`   Windows PowerShell 一键安装：${state.pairCode.installWin}`);
@@ -186,7 +184,7 @@ export function TenantsPage({
       });
     } catch (err) {
       if (!silent) {
-        toast((err as Error).message || "加载多租户列表失败", "error");
+        toast((err as Error).message || "加载账号列表失败", "error");
       }
     } finally {
       if (!silent) setLoading(false);
@@ -381,7 +379,7 @@ export function TenantsPage({
     snapshot.tenants.length > 0 ? (
       <span className="nx-muted">
         <strong>{enabledCount}</strong>/{snapshot.tenants.length} ·{" "}
-        <strong>{totalOnlineNodes}</strong> 节点
+        <strong>{totalOnlineNodes}</strong> 在线
       </span>
     ) : null;
 
@@ -443,7 +441,7 @@ export function TenantsPage({
               <tr>
                 <th>账号</th>
                 <th>启用</th>
-                <th>节点</th>
+                <th>设备</th>
                 <th>配对</th>
                 <th>MCP 地址</th>
                 <th className="is-right" aria-label="操作" />
@@ -546,7 +544,7 @@ export function TenantsPage({
 
         {snapshot.tenants.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>暂无同伴账号</span>
+            <span>暂无其他账号</span>
           </div>
         )}
       </TableCard>
@@ -787,7 +785,7 @@ export function TenantsPage({
                 </div>
               </div>
 
-              {bundleModal.credentials.password ? (
+              {bundleModal.credentials.password && (
                 <div className="nx-row-between">
                   <span className="nx-muted" style={{ fontSize: 12 }}>密码</span>
                   <div className="nx-row" style={{ gap: 6 }}>
@@ -795,19 +793,7 @@ export function TenantsPage({
                     <CopyButton text={bundleModal.credentials.password} size="xs" variant="ghost" />
                   </div>
                 </div>
-              ) : bundleModal.credentials.remoteAdminToken ? (
-                <div className="nx-row-between">
-                  <span className="nx-muted" style={{ fontSize: 12 }}>访问令牌</span>
-                  <div className="nx-row" style={{ gap: 6 }}>
-                    <CodeTag>{bundleModal.credentials.remoteAdminToken}</CodeTag>
-                    <CopyButton
-                      text={bundleModal.credentials.remoteAdminToken}
-                      size="xs"
-                      variant="ghost"
-                    />
-                  </div>
-                </div>
-              ) : null}
+              )}
 
               <div className="nx-row-between">
                 <span className="nx-muted" style={{ fontSize: 12 }}>Gemini MCP</span>

@@ -780,7 +780,18 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
     let client = test_http_client();
     let base = format!("http://127.0.0.1:{mcp_port}");
 
-    // 1. 管理员用错误密码登录应被拒绝
+    // 1. 管理员用错误密码登录应被拒绝，跨站 Origin 登录请求应返回 403
+    let cross_origin_login = client
+        .post(format!("{base}/api/auth/login"))
+        .header("Host", "relay.example.com")
+        .header("Origin", "https://evil.example.net")
+        .header("X-Forwarded-For", "203.0.113.9")
+        .json(&json!({ "username": "boss", "password": admin_pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_login.status(), 403);
+
     let bad_login = client
         .post(format!("{base}/api/auth/login"))
         .header("Host", "relay.example.com")
@@ -826,8 +837,43 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
     assert_eq!(root_status["passwordAuthEnabled"], json!(true));
     assert_eq!(root_status["localExecutorDisabled"], json!(true));
 
-    // 3. 管理员创建带自定义密码的租户 alice，租户凭统一入口登录自动路由至 /t/alice
-    let alice_pw = "AliceInit!2026";
+    // 3. 安全校验：拒绝弱口令、含账号名密码及与管理员同名的账号
+    assert_eq!(
+        client
+            .post(format!("{base}/api/tenants"))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&json!({ "slug": "boss", "password": "K9m!P2xQ7v#2026" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/tenants"))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&json!({ "slug": "alice", "password": "12345678" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/tenants"))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&json!({ "slug": "alice", "password": "AliceInit!2026" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // 管理员创建带强密码的租户 alice，租户凭统一入口登录自动路由至 /t/alice
+    let alice_pw = "K9m!P2xQ7v#2026";
     let created: Value = client
         .post(format!("{base}/api/tenants"))
         .header("Authorization", format!("Bearer {admin_token}"))
@@ -868,8 +914,19 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
     assert_eq!(alice_login["mcpUrl"], json!("https://relay.example.com/t/alice/mcp"));
     let alice_token = alice_login["sessionToken"].as_str().unwrap().to_string();
 
-    // 4. 租户自行修改密码：旧会话令牌立即失效，返回的新令牌可用
-    let alice_new_pw = "AliceUpdated!2026";
+    // 4. 租户自行修改密码：禁止新旧相同，修改成功后旧会话令牌立即失效、新令牌可用
+    assert_eq!(
+        client
+            .post(format!("{base}/t/alice/api/auth/change-password"))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&json!({ "currentPassword": alice_pw, "newPassword": alice_pw }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let alice_new_pw = "W4r@T8zN3c$2026";
     let chpw: Value = client
         .post(format!("{base}/t/alice/api/auth/change-password"))
         .header("Authorization", format!("Bearer {alice_token}"))
@@ -960,7 +1017,7 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
 
-    let auth_html = client
+    let auth_get_resp = client
         .get(format!("{base}/t/alice/oauth/authorize"))
         .header("Host", "relay.example.com")
         .query(&[
@@ -974,16 +1031,47 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
         ])
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
+    let consent_cookie = auth_get_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let first = raw.split(';').next()?.trim();
+            first.starts_with("nexus_oauth_consent=").then(|| first.to_string())
+        })
+        .expect("OAuth 授权页应下发 HttpOnly nexus_oauth_consent Cookie");
+    let auth_html = auth_get_resp.text().await.unwrap();
     let nonce = extract_hidden_input(&auth_html, "consent_nonce")
         .expect("OAuth 授权页应包含隐藏的 consent_nonce");
     assert!(
         !auth_html.contains("name=\"approval_token\""),
         "免登录 OAuth 授权页不应再出现令牌输入框"
     );
+
+    // 跨站 Origin / Sec-Fetch-Site 提交必须被 403 拦截（且不消耗有效 nonce）
+    let cross_site_oauth = client
+        .post(format!("{base}/t/alice/oauth/authorize"))
+        .header("Host", "relay.example.com")
+        .header("Origin", "https://evil.example.net")
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encode_form_pairs(&[
+            ("action", "approve"),
+            ("response_type", "code"),
+            ("consent_nonce", &nonce),
+            ("client_id", &client_id),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "st_zero_1"),
+            ("resource", "https://relay.example.com/t/alice/mcp"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site_oauth.status(), 403);
 
     // 无 consent_nonce 且无 approval_token 时应被拒绝（返回 401，不 302 签发 code）
     let missing_nonce = client
@@ -1005,10 +1093,13 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
         .unwrap();
     assert_eq!(missing_nonce.status(), 401);
 
-    // 使用有效 consent_nonce 免密确认授权
+    // 携带有效同源浏览器头 + 匹配的 HttpOnly Cookie + consent_nonce 免密确认授权
     let approved = client
         .post(format!("{base}/t/alice/oauth/authorize"))
         .header("Host", "relay.example.com")
+        .header("Origin", "https://relay.example.com")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Cookie", &consent_cookie)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(encode_form_pairs(&[
             ("action", "approve"),

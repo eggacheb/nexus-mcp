@@ -73,6 +73,7 @@ pub(super) struct ConsentNonce {
     pub(super) client_id: String,
     pub(super) redirect_uri: String,
     pub(super) code_challenge: String,
+    pub(super) cookie_hash: String,
     pub(super) exp: u64,
 }
 

@@ -223,13 +223,19 @@ pub fn run() {
         Err(_) => return,
     };
 
-    let initial_server = if initial_profile.mode == DesktopMode::Local {
+    let headless_mode = env::var("NEXUS_TRAY_HEADLESS").ok();
+    let is_headless = matches!(headless_mode.as_deref(), Some("1") | Some("detached"));
+
+    let initial_server = if initial_profile.mode == DesktopMode::Local
+        && (initial_profile.initialized || is_headless)
+    {
         spawn_initial_local_server(&spec)
     } else {
         None
     };
 
-    let initial_local_node = if initial_profile.mode == DesktopMode::Remote
+    let initial_local_node = if initial_profile.initialized
+        && initial_profile.mode == DesktopMode::Remote
         && initial_profile.attach_local_node
         && data_dir.join("node.json").is_file()
     {
@@ -266,8 +272,7 @@ pub fn run() {
         shutdown_timeout: resolve_shutdown_timeout(),
     });
 
-    let headless_mode = env::var("NEXUS_TRAY_HEADLESS").ok();
-    if matches!(headless_mode.as_deref(), Some("1") | Some("detached")) {
+    if is_headless {
         run_headless_mode(shared, headless_mode.as_deref() == Some("1"));
         return;
     }
@@ -300,7 +305,7 @@ pub fn run() {
             commands::desktop_save_connection_config,
             commands::desktop_login_remote,
             commands::desktop_change_remote_password,
-            commands::desktop_test_remote_connection,
+            commands::desktop_logout,
             commands::desktop_set_always_on_top,
             commands::desktop_hide_window,
             commands::desktop_focus_main,
@@ -319,7 +324,8 @@ pub fn run() {
             // 远程模式启动时若已勾选本机节点接入但尚未配对 node.json（或远程地址已更换），后台自动补齐配对并拉起节点
             {
                 let boot_prof = shared_for_setup.current_profile();
-                if boot_prof.mode == DesktopMode::Remote
+                if boot_prof.initialized
+                    && boot_prof.mode == DesktopMode::Remote
                     && boot_prof.attach_local_node
                     && !boot_prof.remote_url.is_empty()
                     && !boot_prof.remote_token.is_empty()
@@ -403,6 +409,21 @@ pub fn run() {
 
                 while !poll_stop.load(Ordering::Relaxed) {
                     let active_profile = poll_state.current_profile();
+                    if !active_profile.initialized {
+                        let idle = initial_mapped_status_for_profile(&active_profile, mcp_port);
+                        let auto_on = autostart::startup_dir()
+                            .map(|d| autostart::is_enabled_in(&d))
+                            .unwrap_or(false);
+                        *poll_state.latest_status.lock() = idle.clone();
+                        tray::sync_tray_ui(&poll_handle, &idle, auto_on);
+                        for _ in 0..20 {
+                            if poll_stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        continue;
+                    }
                     let target_key = match active_profile.mode {
                         DesktopMode::Local => format!("local:{panel_port}"),
                         DesktopMode::Remote => format!("remote:{}", active_profile.remote_url),

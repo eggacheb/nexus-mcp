@@ -4,10 +4,13 @@
 //! - 每次哈希使用 16 字节 OS CSPRNG 随机盐与 100,000 次迭代，输出 32 字节派生密钥；
 //! - 校验全程恒定时间比对，并对未知账号提供虚拟校验（`dummy_verify_password`）以抵御基于时序的用户名枚举。
 
+use std::sync::OnceLock;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::oauth::safe_equal;
 
@@ -19,6 +22,35 @@ const SALT_BYTES: usize = 16;
 const DK_BYTES: usize = 32;
 pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_LEN: usize = 128;
+const MAX_CONCURRENT_PBKDF2: usize = 4;
+
+const COMMON_WEAK_PASSWORDS: &[&str] = &[
+    "12345678",
+    "123456789",
+    "1234567890",
+    "11111111",
+    "00000000",
+    "password",
+    "password1",
+    "password123",
+    "qwerty123",
+    "qwertyui",
+    "admin123",
+    "admin1234",
+    "root1234",
+    "abc12345",
+    "abcd1234",
+    "letmein1",
+    "welcome1",
+    "iloveyou",
+    "nexus123",
+    "nexusmcp",
+];
+
+fn pbkdf2_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PBKDF2))
+}
 
 /// 校验并归一化登录账号（小写 ASCII 字母/数字/下划线/连字符，长度 2..=32，首位须为字母或数字）。
 pub fn validate_username(raw: &str) -> Result<String, String> {
@@ -39,7 +71,10 @@ pub fn validate_username(raw: &str) -> Result<String, String> {
     Ok(norm)
 }
 
-/// 校验登录密码基本强度与字符安全边界。
+/// 校验登录密码强度与字符安全边界：
+/// - 长度 8..=128，禁止控制字符；
+/// - 至少包含两类字符（小写字母 / 大写字母 / 数字 / 符号）；
+/// - 拒绝常见弱口令与全相同字符。
 pub fn validate_password(raw: &str) -> Result<(), String> {
     let len = raw.chars().count();
     if len < MIN_PASSWORD_LEN {
@@ -51,27 +86,67 @@ pub fn validate_password(raw: &str) -> Result<(), String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("密码不能包含控制字符".to_string());
     }
+    let mut chars = raw.chars();
+    if let Some(first) = chars.next()
+        && chars.all(|c| c == first)
+    {
+        return Err("密码不能全部由相同字符组成".to_string());
+    }
+    let lower_trimmed = raw.trim().to_ascii_lowercase();
+    if COMMON_WEAK_PASSWORDS.contains(&lower_trimmed.as_str()) {
+        return Err("密码过于常见，请使用更复杂的组合".to_string());
+    }
+    let has_lower = raw.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = raw.chars().any(|c| c.is_ascii_uppercase());
+    let has_digit = raw.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = raw
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric());
+    let classes = usize::from(has_lower)
+        + usize::from(has_upper)
+        + usize::from(has_digit)
+        + usize::from(has_symbol);
+    if classes < 2 {
+        return Err("密码至少需包含字母、数字、符号中的两类字符".to_string());
+    }
     Ok(())
 }
 
-/// 生成 16 位高熵易读随机密码（剔除易混淆字符 `0/O/1/l/I`）。
+/// 针对特定账号校验密码（额外禁止密码与账号相同或直接包含账号名）。
+pub fn validate_password_for_user(raw: &str, username: Option<&str>) -> Result<(), String> {
+    validate_password(raw)?;
+    if let Some(u) = username.map(str::trim).filter(|s| s.len() >= 3) {
+        let lower_pw = raw.to_ascii_lowercase();
+        let lower_u = u.to_ascii_lowercase();
+        if lower_pw == lower_u || lower_pw.contains(&lower_u) {
+            return Err("密码不能与账号相同或直接包含账号名".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 生成 16 位高熵易读随机密码（剔除易混淆字符 `0/O/1/l/I`，确保至少包含大小写与数字）。
 pub fn generate_random_password() -> String {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut out = String::with_capacity(16);
-    let mut buf = [0u8; 32];
     let limit = (256usize / ALPHABET.len()) * ALPHABET.len();
-    while out.len() < 16 {
-        rand::rngs::OsRng.fill_bytes(&mut buf);
-        for &b in &buf {
-            if (b as usize) < limit {
-                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
-                if out.len() == 16 {
-                    break;
+    loop {
+        let mut out = String::with_capacity(16);
+        let mut buf = [0u8; 32];
+        while out.len() < 16 {
+            rand::rngs::OsRng.fill_bytes(&mut buf);
+            for &b in &buf {
+                if (b as usize) < limit {
+                    out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                    if out.len() == 16 {
+                        break;
+                    }
                 }
             }
         }
+        if validate_password(&out).is_ok() {
+            return out;
+        }
     }
-    out
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -197,6 +272,32 @@ pub fn dummy_verify_password(password: &str) {
     );
 }
 
+/// 将 CPU 密集型 PBKDF2 校验隔离到阻塞线程池并受并发信号量限流，避免高并发暴力登录饿死异步主循环。
+pub async fn verify_password_async(password: String, stored_hash: String) -> bool {
+    let Ok(_permit) = pbkdf2_semaphore().acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored_hash))
+        .await
+        .unwrap_or(false)
+}
+
+/// 异步隔离版虚拟密码校验（与 `verify_password_async` 同等并发限流与耗时特征）。
+pub async fn dummy_verify_password_async(password: String) {
+    let Ok(_permit) = pbkdf2_semaphore().acquire().await else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || dummy_verify_password(&password)).await;
+}
+
+/// 异步隔离版 PBKDF2 密码哈希生成。
+pub async fn hash_password_async(password: String) -> String {
+    let _permit = pbkdf2_semaphore().acquire().await;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .unwrap_or_else(|_| String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +342,16 @@ mod tests {
         assert!(validate_username("-bad").is_err());
         assert!(validate_username("alice/bob").is_err());
         assert!(validate_password("1234567").is_err());
-        assert!(validate_password("12345678").is_ok());
+        assert!(validate_password("12345678").is_err(), "常见纯数字弱口令必须拒绝");
+        assert!(validate_password("aaaaaaaa").is_err(), "单一字符密码必须拒绝");
+        assert!(validate_password("password123").is_err(), "常见弱口令必须拒绝");
+        assert!(validate_password("abcdefgh").is_err(), "仅单一字符类密码必须拒绝");
+        assert!(validate_password("NexusPass2026").is_ok());
+        assert!(
+            validate_password_for_user("alice2026", Some("alice")).is_err(),
+            "包含账号名的密码必须拒绝"
+        );
+        assert!(validate_password_for_user("Strong!2026", Some("alice")).is_ok());
         let rand_pw = generate_random_password();
         assert_eq!(rand_pw.len(), 16);
         assert!(validate_password(&rand_pw).is_ok());

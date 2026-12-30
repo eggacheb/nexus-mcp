@@ -359,7 +359,7 @@ export const SidebarRail = React.memo(function SidebarRail({
             title={isRemoteMode ? "点击前往系统设置调整远程连接" : "点击查看面板概览"}
             onClick={() => {
               if (isRemoteMode) {
-                setSettingsTab("advanced");
+                setSettingsTab("access");
                 setMainView("settings");
               } else {
                 setMainView("dashboard");
@@ -379,14 +379,14 @@ export const SidebarRail = React.memo(function SidebarRail({
                   </strong>
                   <small>
                     {remoteOnline
-                      ? `v${status?.version ?? "0.7.0"}`
+                      ? `v${status?.version ?? desktopConn?.version ?? "2.1.0"}`
                       : remoteHost || "点击配置远程服务端"}
                   </small>
                 </>
               ) : (
                 <>
                   <strong>{svcRunning ? "服务在线" : "服务已停"}</strong>
-                  <small>v{status?.version ?? "0.7.0"}</small>
+                  <small>v{status?.version ?? desktopConn?.version ?? "2.1.0"}</small>
                 </>
               )}
             </span>

@@ -27,6 +27,7 @@ export interface DesktopInfo {
   version: string;
   maximized: boolean;
   alwaysOnTop: boolean;
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
   remoteTokenConfigured: boolean;
@@ -40,9 +41,9 @@ export interface DesktopInfo {
 export type DesktopInfoPayload = DesktopInfo;
 
 export interface DesktopConnectionConfig {
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
-  remoteToken: string;
   remoteTokenConfigured?: boolean;
   remoteUsername?: string;
   remoteRole?: string;
@@ -51,29 +52,10 @@ export interface DesktopConnectionConfig {
   localEngineAvailable: boolean;
 }
 
-export interface SaveDesktopConnectionInput {
-  mode: DesktopMode;
-  remoteUrl: string;
-  remoteToken: string;
-  remoteUsername?: string;
-  remoteRole?: string;
-  attachLocalNode: boolean;
-}
-
 export interface RemoteLoginInput {
   serverUrl: string;
   username: string;
   password: string;
-  attachLocalNode: boolean;
-}
-
-export interface RemoteConnectionTestResult {
-  ok: boolean;
-  version?: string;
-  mcpPort?: number;
-  nodeCount?: number;
-  latencyMs: number;
-  error?: string;
 }
 
 export interface PanelApiProxyResponse {
@@ -90,12 +72,18 @@ export interface TauriWindowChromeController {
   platform: TauriPlatform;
   panelPort: number;
   mcpPort: number;
+  version: string;
   maximized: boolean;
   alwaysOnTop: boolean;
+  infoLoaded: boolean;
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
   remoteTokenConfigured: boolean;
+  remoteUsername: string;
+  remoteRole: string;
   attachLocalNode: boolean;
+  managedLocalNodeId: string | null;
   localEngineAvailable: boolean;
   startDragging: () => void;
   startResize: (direction: TauriResizeDirection) => void;
@@ -268,26 +256,14 @@ export async function getDesktopConnectionConfig(): Promise<DesktopConnectionCon
   return invoke<DesktopConnectionConfig>("desktop_get_connection_config");
 }
 
-export async function saveDesktopConnectionConfig(
-  input: SaveDesktopConnectionInput
-): Promise<DesktopInfo> {
+export async function enterLocalMode(preservedRemoteUrl = ""): Promise<DesktopInfo> {
   return invoke<DesktopInfo>("desktop_save_connection_config", {
     config: {
-      mode: input.mode,
-      remoteUrl: input.remoteUrl,
-      remoteToken: input.remoteToken,
-      attachLocalNode: input.attachLocalNode,
+      mode: "local",
+      remoteUrl: preservedRemoteUrl,
+      remoteToken: "",
+      attachLocalNode: false,
     },
-  });
-}
-
-export async function testRemoteConnection(
-  remoteUrl: string,
-  remoteToken: string
-): Promise<RemoteConnectionTestResult> {
-  return invoke<RemoteConnectionTestResult>("desktop_test_remote_connection", {
-    remoteUrl,
-    remoteToken,
   });
 }
 
@@ -299,7 +275,7 @@ export async function loginRemoteAccount(
       serverUrl: input.serverUrl,
       username: input.username,
       password: input.password,
-      attachLocalNode: input.attachLocalNode,
+      attachLocalNode: true,
     },
   });
 }
@@ -312,6 +288,10 @@ export async function changeRemotePassword(
     currentPassword,
     newPassword,
   });
+}
+
+export async function logoutDesktopAccount(): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_logout");
 }
 
 export async function listenDesktopConnectionChanged(
@@ -394,12 +374,18 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
   const [platform, setPlatform] = useState<TauriPlatform>(detectInitialPlatform);
   const [panelPort, setPanelPort] = useState(8788);
   const [mcpPort, setMcpPort] = useState(8787);
+  const [version, setVersion] = useState("2.1.0");
   const [maximized, setMaximized] = useState(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState(role === "approval");
+  const [infoLoaded, setInfoLoaded] = useState(false);
+  const [initialized, setInitialized] = useState(true);
   const [mode, setMode] = useState<DesktopMode>("local");
   const [remoteUrl, setRemoteUrl] = useState("");
   const [remoteTokenConfigured, setRemoteTokenConfigured] = useState(false);
+  const [remoteUsername, setRemoteUsername] = useState("");
+  const [remoteRole, setRemoteRole] = useState("");
   const [attachLocalNode, setAttachLocalNode] = useState(false);
+  const [managedLocalNodeId, setManagedLocalNodeId] = useState<string | null>(null);
   const [localEngineAvailable, setLocalEngineAvailable] = useState(true);
 
   useEffect(() => {
@@ -419,17 +405,25 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
           setPlatform(info.platform);
           setPanelPort(info.panelPort);
           setMcpPort(info.mcpPort);
+          if (info.version) setVersion(info.version);
+          setInitialized(Boolean(info.initialized));
           setMode(info.mode ?? "local");
           setRemoteUrl(info.remoteUrl ?? "");
           setRemoteTokenConfigured(Boolean(info.remoteTokenConfigured));
+          setRemoteUsername(info.remoteUsername ?? "");
+          setRemoteRole(info.remoteRole ?? "");
           setAttachLocalNode(Boolean(info.attachLocalNode));
+          setManagedLocalNodeId(info.managedLocalNodeId ?? null);
           setLocalEngineAvailable(info.localEngineAvailable !== false);
           if (role === "main") {
             setMaximized(info.maximized);
             setAlwaysOnTop(info.alwaysOnTop);
           }
+          setInfoLoaded(true);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) setInfoLoaded(true);
+        });
     };
 
     syncInfo();
@@ -551,12 +545,18 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     platform,
     panelPort,
     mcpPort,
+    version,
     maximized,
     alwaysOnTop,
+    infoLoaded,
+    initialized,
     mode,
     remoteUrl,
     remoteTokenConfigured,
+    remoteUsername,
+    remoteRole,
     attachLocalNode,
+    managedLocalNodeId,
     localEngineAvailable,
     startDragging,
     startResize,

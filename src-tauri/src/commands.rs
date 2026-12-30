@@ -15,9 +15,9 @@ use tauri_plugin_dialog::DialogExt;
 use crate::approval_window::APPROVAL_LABEL;
 use crate::profile::{
     DesktopConnectionConfig, DesktopConnectionConfigInput, DesktopMode, PersistedDesktopProfile,
-    RemoteConnectionTestResult, RemoteLoginInput, ensure_managed_local_node_paired,
-    login_remote_account, normalize_api_path, normalize_remote_url, remote_api_request,
-    save_profile, test_remote_connection, validate_connection_input, validate_http_method,
+    RemoteLoginInput, ensure_managed_local_node_paired, login_remote_account, normalize_api_path,
+    normalize_remote_url, remote_api_request, save_profile, validate_connection_input,
+    validate_http_method,
 };
 use crate::state::{DesktopInfoPayload, DesktopSharedState, PanelApiResponse};
 use crate::window_state::MAIN_LABEL;
@@ -363,6 +363,7 @@ pub async fn desktop_login_remote(
     };
 
     let next = PersistedDesktopProfile {
+        initialized: true,
         mode: DesktopMode::Remote,
         remote_url: outcome.space_url,
         remote_token: outcome.session_token,
@@ -439,27 +440,20 @@ pub async fn desktop_change_remote_password(
 }
 
 #[tauri::command]
-pub async fn desktop_test_remote_connection(
+pub async fn desktop_logout(
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
-    remote_url: String,
-    remote_token: String,
-) -> Result<RemoteConnectionTestResult, String> {
+) -> Result<DesktopInfoPayload, String> {
     ensure_main_window(&window)?;
-    let effective_token = if remote_token.trim().is_empty() {
-        let current = state.current_profile();
-        if !current.remote_token.trim().is_empty()
-            && normalize_remote_url(&remote_url).ok().as_deref()
-                == Some(current.remote_url.as_str())
-        {
-            current.remote_token
-        } else {
-            remote_token
-        }
-    } else {
-        remote_token
-    };
-    test_remote_connection(&remote_url, &effective_token).await
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || shared.logout_connection())
+        .await
+        .map_err(|err| err.to_string())??;
+    let (maximized, always_on_top) = read_main_window_flags(&app);
+    let payload = state.info_payload(maximized, always_on_top);
+    let _ = app.emit("desktop://connection-changed", &payload);
+    Ok(payload)
 }
 
 #[tauri::command]

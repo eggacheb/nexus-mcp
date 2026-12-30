@@ -94,11 +94,18 @@ export function DashboardPage({
     }
   };
 
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
   const authorizedClients = status?.security?.authorizedClients ?? 0;
   const locked = status?.security?.locked ?? true;
   const execLatency = status?.executor?.ms;
-  const totalOnlineDevices = onlineNodeCount + (execOk ? 1 : 0);
-  const totalDevices = nodeCount + 1;
+  const totalOnlineDevices = isPureRelay ? onlineNodeCount : onlineNodeCount + (execOk ? 1 : 0);
+  const totalDevices = isPureRelay ? nodeCount : nodeCount + 1;
+  const showDevicesTab = !isPureRelay || nodeCount > 1;
+  const mcpPublicUrl =
+    publicUrl ||
+    (status?.publicUrl
+      ? `${status.publicUrl.replace(/\/+$/, "")}${status.tenantSlug ? `/t/${status.tenantSlug}` : ""}/mcp`
+      : "");
 
   return (
     <div className="st-page-container">
@@ -110,59 +117,67 @@ export function DashboardPage({
               tone={healthy ? "success" : svcRunning ? "warning" : "error"}
               label={
                 healthy
-                  ? "Nexus 服务运行中"
+                  ? isPureRelay
+                    ? "云端服务在线"
+                    : "Nexus 服务运行中"
                   : svcRunning
-                    ? "执行器连接异常"
+                    ? "本机连接异常"
                     : "Nexus 服务已停止"
               }
             />
             <span className="nx-muted">
               {svcRunning ? `已运行 ${formatUptime(status?.startedAt)}` : "服务未启动"}
+              {!isPureRelay && (
+                <>
+                  {" · "}
+                  {execOk
+                    ? `执行器 ${execLatency !== undefined ? `${execLatency}ms` : "在线"}`
+                    : "执行器离线"}
+                </>
+              )}
               {" · "}
-              {execOk
-                ? `执行器 ${execLatency !== undefined ? `${execLatency}ms` : "在线"}`
-                : "执行器离线"}
-              {" · "}
-              v{status?.version ?? "0.7.0"}
+              v{status?.version ?? "2.1.0"}
             </span>
           </>
         }
         actions={
-          <>
-            <Button
-              variant="ghost"
-              disabled={svcBusy}
-              onClick={() => onServiceAction("reload")}
-            >
-              <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
-              重载
-            </Button>
-            <Button
-              disabled={svcBusy}
-              onClick={() => onServiceAction("restart")}
-            >
-              重启
-            </Button>
-            {svcRunning ? (
+          !isPureRelay ? (
+            <>
               <Button
-                variant="danger"
+                variant="ghost"
                 disabled={svcBusy}
-                onClick={() => onServiceAction("stop")}
+                onClick={() => onServiceAction("reload")}
               >
-                <IconPower size={15} />
-                停止
+                <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
+                重载
               </Button>
-            ) : (
               <Button
-                variant="primary"
                 disabled={svcBusy}
-                onClick={() => onServiceAction("start")}
+                onClick={() => onServiceAction("restart")}
               >
-                <IconPower size={15} />
-                启动
+                重启
               </Button>
-            )}
-          </>
+              {svcRunning ? (
+                <Button
+                  variant="danger"
+                  disabled={svcBusy}
+                  onClick={() => onServiceAction("stop")}
+                >
+                  <IconPower size={15} />
+                  停止
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  disabled={svcBusy}
+                  onClick={() => onServiceAction("start")}
+                >
+                  <IconPower size={15} />
+                  启动
+                </Button>
+              )}
+            </>
+          ) : undefined
         }
       />
 
@@ -183,13 +198,13 @@ export function DashboardPage({
             onClick={() => onNavigate("workspace")}
           />
           <StatItem
-            label="在线节点"
+            label="在线设备"
             value={totalOnlineDevices}
             unit={totalDevices > 1 ? `/ ${totalDevices}` : undefined}
-            onClick={() => onNavigate("nodes")}
+            onClick={() => onNavigate(showDevicesTab ? "nodes" : "access")}
           />
           <StatItem
-            label="OAuth 客户端"
+            label="AI 客户端"
             value={authorizedClients}
             tone={!locked ? "warning" : "default"}
             note={!locked ? "配对开放中" : undefined}
@@ -200,7 +215,7 @@ export function DashboardPage({
         {/* 3. 单卡收敛连接端点、隧道与沙箱根（零重复状态） */}
         <Card>
           <CardHead
-            title="连接与目录"
+            title={isPureRelay ? "接入概览" : "连接与目录"}
             trailing={
               <div className="nx-row" style={{ gap: 14 }}>
                 <button
@@ -208,7 +223,7 @@ export function DashboardPage({
                   className="st-cell-link"
                   onClick={() => onNavigate("access")}
                 >
-                  入口与安全
+                  连接与接入
                 </button>
                 <button
                   type="button"
@@ -222,10 +237,10 @@ export function DashboardPage({
           />
           <KvList>
             <KvRow
-              label="公网 MCP 入口"
+              label="MCP 接入地址"
               actions={
                 <div className="nx-row" style={{ gap: 6 }}>
-                  {tunnelView.canToggle ? (
+                  {!isPureRelay && tunnelView.canToggle ? (
                     <Button
                       size="xs"
                       variant={tunnelView.running ? "danger" : "primary"}
@@ -235,47 +250,53 @@ export function DashboardPage({
                       {tunnelBusy ? "处理中…" : tunnelView.running ? "停止隧道" : "启动隧道"}
                     </Button>
                   ) : null}
-                  {publicUrl ? (
-                    <CopyButton size="xs" text={publicUrl} label="复制" />
-                  ) : (
+                  {mcpPublicUrl ? (
+                    <CopyButton size="xs" text={mcpPublicUrl} label="复制" />
+                  ) : !isPureRelay ? (
                     <Button size="xs" onClick={() => onNavigate("access")}>
                       配置隧道
                     </Button>
-                  )}
+                  ) : null}
                 </div>
               }
             >
-              {publicUrl ? (
+              {mcpPublicUrl ? (
                 <>
-                  <CodeTag title={publicUrl}>{publicUrl}</CodeTag>
-                  <StatusIndicator tone={tunnelView.tone} label={tunnelView.shortLabel} />
+                  <CodeTag title={mcpPublicUrl}>{mcpPublicUrl}</CodeTag>
+                  {!isPureRelay && (
+                    <StatusIndicator tone={tunnelView.tone} label={tunnelView.shortLabel} />
+                  )}
                 </>
               ) : (
                 <StatusIndicator tone={tunnelView.tone} label={tunnelView.label} />
               )}
             </KvRow>
 
-            <KvRow
-              label="本机直连"
-              actions={<CopyButton size="xs" text={localUrl} label="复制" />}
-            >
-              <CodeTag title={localUrl}>{localUrl}</CodeTag>
-            </KvRow>
+            {!isPureRelay && (
+              <>
+                <KvRow
+                  label="本机直连"
+                  actions={<CopyButton size="xs" text={localUrl} label="复制" />}
+                >
+                  <CodeTag title={localUrl}>{localUrl}</CodeTag>
+                </KvRow>
 
-            <KvRow
-              label="沙箱根"
-              actions={
-                effectiveRoot ? (
-                  <CopyButton size="xs" text={effectiveRoot} label="复制" />
-                ) : undefined
-              }
-            >
-              {effectiveRoot ? (
-                <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
-              ) : (
-                <span className="nx-muted">-</span>
-              )}
-            </KvRow>
+                <KvRow
+                  label="沙箱根"
+                  actions={
+                    effectiveRoot ? (
+                      <CopyButton size="xs" text={effectiveRoot} label="复制" />
+                    ) : undefined
+                  }
+                >
+                  {effectiveRoot ? (
+                    <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
+                  ) : (
+                    <span className="nx-muted">-</span>
+                  )}
+                </KvRow>
+              </>
+            )}
           </KvList>
         </Card>
       </div>

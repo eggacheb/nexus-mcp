@@ -84,10 +84,43 @@ fn json_simple(status: StatusCode, val: &Value) -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::PRAGMA,
+        HeaderValue::from_static("no-cache"),
+    );
+    h.insert(
         HeaderName::from_static("x-robots-tag"),
         HeaderValue::from_static("noindex, nofollow"),
     );
     resp
+}
+
+fn is_cross_site_login_request(headers: &HeaderMap, expected_origin: &str) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let v = sfs.trim().to_ascii_lowercase();
+        if !v.is_empty() && v != "same-origin" && v != "none" {
+            return true;
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let raw = origin.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let Ok(parsed_orig) = url::Url::parse(raw) else {
+            return true;
+        };
+        let Ok(parsed_exp) = url::Url::parse(expected_origin) else {
+            return true;
+        };
+        if parsed_orig.origin() != parsed_exp.origin() {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_request_public_base_url(
@@ -427,9 +460,40 @@ async fn handle_scoped_request(
                 &json!({ "error": "请输入账号和密码" }),
             );
         }
+        if raw_user.len() > 64 || raw_pass.len() > crate::auth::MAX_PASSWORD_LEN {
+            return json_simple(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "账号或密码长度超出限制" }),
+            );
+        }
 
         let cfg_snap = state.config.read().await.clone();
         let (clean_origin, _) = resolve_scoped_base_urls(&state, &parts.headers, &cfg_snap).await;
+
+        // 拦截跨站浏览器发起的登录请求（桌面原生客户端无 Origin / Sec-Fetch-Site 头，不受影响）
+        if is_cross_site_login_request(&parts.headers, &clean_origin) {
+            state.logs.warn(
+                "auth.login.cross_origin_reject",
+                &[("ip", json!(client_ip))],
+            );
+            return json_simple(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "拒绝跨站登录请求" }),
+            );
+        }
+
+        // IP + 账号双维度防爆破锁（抵御多 IP 分布式撞库）
+        let acct_lock_key = format!("login_acct:{}", raw_user.to_ascii_lowercase());
+        if state.ingress.is_ip_locked(&acct_lock_key, now) {
+            state.logs.warn(
+                "auth.login.acct_lock",
+                &[("ip", json!(client_ip))],
+            );
+            return json_simple(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "登录失败次数过多，请稍后再试" }),
+            );
+        }
 
         let mut verified_pbkdf2 = false;
         let login_result: Option<Value> = if let Some(ref slug) = state.tenant_slug {
@@ -437,7 +501,7 @@ async fn handle_scoped_request(
                 && let Some(ref hash) = cfg_snap.admin_password_hash
             {
                 verified_pbkdf2 = true;
-                if crate::auth::verify_password(raw_pass, hash)
+                if crate::auth::verify_password_async(raw_pass.to_string(), hash.clone()).await
                     && let Ok(Some(tok)) = cfg_snap.validated_remote_admin_token()
                 {
                     let space_url = format!("{clean_origin}/t/{slug}");
@@ -466,7 +530,7 @@ async fn handle_scoped_request(
                 && let Some(ref hash) = cfg_snap.admin_password_hash
             {
                 verified_pbkdf2 = true;
-                if crate::auth::verify_password(raw_pass, hash)
+                if crate::auth::verify_password_async(raw_pass.to_string(), hash.clone()).await
                     && let Ok(Some(tok)) = cfg_snap.validated_remote_admin_token()
                 {
                     let mcp_url = format!("{clean_origin}/mcp");
@@ -483,12 +547,10 @@ async fn handle_scoped_request(
                     None
                 }
             } else if let Some(ref mgr) = state.tenants {
-                let tenant_res = mgr
+                let (ran_pbkdf2, tenant_res) = mgr
                     .authenticate_tenant_login(raw_user, raw_pass, &clean_origin)
                     .await;
-                if tenant_res.is_some() {
-                    verified_pbkdf2 = true;
-                }
+                verified_pbkdf2 = ran_pbkdf2;
                 tenant_res
             } else {
                 None
@@ -508,9 +570,11 @@ async fn handle_scoped_request(
         }
 
         if !verified_pbkdf2 {
-            crate::auth::dummy_verify_password(raw_pass);
+            crate::auth::dummy_verify_password_async(raw_pass.to_string()).await;
         }
-        let locked = state.ingress.record_invalid_token(&client_ip, now);
+        let ip_locked = state.ingress.record_invalid_token(&client_ip, now);
+        let acct_locked = state.ingress.record_invalid_token(&acct_lock_key, now);
+        let locked = ip_locked || acct_locked;
         state.logs.warn(
             if locked { "auth.login.brute_lock" } else { "auth.login.deny" },
             &[("ip", json!(client_ip))],

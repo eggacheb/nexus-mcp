@@ -18,7 +18,17 @@ import {
   isApprovalPreviewMode,
   type ApprovalPreviewMode,
 } from "./features/approvals/useApprovalAttention";
+import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
 import { WorkspacePage } from "./pages/WorkspacePage";
+
+function isOnboardingPreviewQuery(): boolean {
+  if (!import.meta.env.DEV || typeof window === "undefined") return false;
+  try {
+    return new URLSearchParams(window.location.search).get("preview_onboarding") === "1";
+  } catch {
+    return false;
+  }
+}
 
 function Shell() {
   const toast = useToast();
@@ -29,6 +39,7 @@ function Shell() {
   const [statusOk, setStatusOk] = useState(false);
   const [svcBusy, setSvcBusy] = useState(false);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
+  const [previewOnboarding, setPreviewOnboarding] = useState(() => isOnboardingPreviewQuery());
 
   const syncBackgroundTheme = desktopChrome?.syncBackgroundTheme;
   useEffect(() => {
@@ -38,8 +49,18 @@ function Shell() {
   }, [syncBackgroundTheme, resolved]);
 
   const isRemoteDesktop = desktopChrome?.mode === "remote";
+  const desktopWaitingBoot = Boolean(desktopChrome && !desktopChrome.infoLoaded);
+  const needsDesktopOnboarding = Boolean(
+    desktopChrome &&
+      desktopChrome.infoLoaded &&
+      (!desktopChrome.initialized ||
+        (desktopChrome.mode === "remote" && !desktopChrome.remoteTokenConfigured))
+  );
+  const showOnboarding = !approvalMode && (needsDesktopOnboarding || previewOnboarding);
+
   const statusSeqRef = useRef(0);
   const loadStatus = useCallback(async () => {
+    if (desktopWaitingBoot || needsDesktopOnboarding) return;
     const seq = ++statusSeqRef.current;
     try {
       const data = await apiGet<StatusPayload>("/api/status");
@@ -53,7 +74,7 @@ function Shell() {
         setStatus(null);
       }
     }
-  }, [isRemoteDesktop]);
+  }, [isRemoteDesktop, desktopWaitingBoot, needsDesktopOnboarding]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,12 +112,13 @@ function Shell() {
 
   const pollIntervalMs = approvalMode ? 2000 : 5000;
   useEffect(() => {
+    if (desktopWaitingBoot || needsDesktopOnboarding) return;
     void loadStatus();
     const timer = setInterval(() => {
       void loadStatus();
     }, pollIntervalMs);
     return () => clearInterval(timer);
-  }, [loadStatus, pollIntervalMs]);
+  }, [loadStatus, pollIntervalMs, desktopWaitingBoot, needsDesktopOnboarding]);
 
   const handleServiceAction = async (action: "start" | "stop" | "restart" | "reload") => {
     setSvcBusy(true);
@@ -210,6 +232,59 @@ function Shell() {
       );
     }
     return win;
+  }
+
+  if (desktopWaitingBoot && desktopChrome) {
+    return (
+      <div className="desktop-shell-frame">
+        <DesktopTitleBar
+          chrome={desktopChrome}
+          status={null}
+          resolvedTheme={resolved}
+        />
+        <div className="ob-stage" />
+        <DesktopResizeHandles chrome={desktopChrome} />
+      </div>
+    );
+  }
+
+  if (showOnboarding) {
+    const onboardingNode = (
+      <OnboardingScreen
+        chrome={desktopChrome}
+        resolvedTheme={resolved}
+        themeMode={mode}
+        onCycleTheme={handleCycleTheme}
+        previewMode={previewOnboarding && !needsDesktopOnboarding}
+        onExitPreview={() => {
+          setPreviewOnboarding(false);
+          if (typeof window !== "undefined") {
+            const u = new URL(window.location.href);
+            u.searchParams.delete("preview_onboarding");
+            window.history.replaceState(null, "", u.toString());
+          }
+        }}
+        onCompleted={() => {
+          setPreviewOnboarding(false);
+          setConnectionEpoch((n) => n + 1);
+          void loadStatus();
+        }}
+      />
+    );
+    if (desktopChrome) {
+      return (
+        <div className="desktop-shell-frame">
+          <DesktopTitleBar
+            chrome={desktopChrome}
+            status={null}
+            resolvedTheme={resolved}
+          />
+          {onboardingNode}
+          <DesktopResizeHandles chrome={desktopChrome} />
+        </div>
+      );
+    }
+    return onboardingNode;
   }
 
   const workspaceNode = (
