@@ -5,43 +5,59 @@
 
 use std::sync::Arc;
 
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use serde_json::json;
 
 use crate::updater::UpdaterManager;
 
 use super::PanelDeps;
-use super::guards::{panel_json, reject_if_remote};
+use super::guards::{check_unsafe_write, panel_json, reject_if_remote};
 
 pub(super) async fn handle_update_route(
     deps: &Arc<PanelDeps>,
     method: Method,
     pathname: &str,
+    headers: &HeaderMap,
 ) -> Response {
-    let relay_info = deps.tunnels.relay_info().await;
-    let min_ver = relay_info.min_client_version.clone();
-    let srv_ver = relay_info.server_version.clone();
     let updater = UpdaterManager::global();
 
     if method == Method::GET && pathname == "/api/update/status" {
-        let snap = updater.snapshot_with_policy(min_ver, srv_ver);
+        let relay_info = deps.tunnels.relay_info().await;
+        let snap = updater.snapshot_with_policy(
+            relay_info.min_client_version,
+            relay_info.server_version,
+        );
         return panel_json(StatusCode::OK, &serde_json::to_value(&snap).unwrap_or_default());
     }
 
     if method == Method::POST && pathname == "/api/update/check" {
+        if let Err(r) = check_unsafe_write(headers, deps.panel_port) {
+            return r;
+        }
         let _ = updater.check_for_update(true).await;
-        let snap = updater.snapshot_with_policy(min_ver, srv_ver);
+        let relay_info = deps.tunnels.relay_info().await;
+        let snap = updater.snapshot_with_policy(
+            relay_info.min_client_version,
+            relay_info.server_version,
+        );
         return panel_json(StatusCode::OK, &serde_json::to_value(&snap).unwrap_or_default());
     }
 
     if method == Method::POST && pathname == "/api/update/install" {
+        if let Err(r) = check_unsafe_write(headers, deps.panel_port) {
+            return r;
+        }
         if let Err(r) = reject_if_remote("执行客户端内置自动更新") {
             return r;
         }
         match updater.start_install().await {
             Ok(_) => {
-                let snap = updater.snapshot_with_policy(min_ver, srv_ver);
+                let relay_info = deps.tunnels.relay_info().await;
+                let snap = updater.snapshot_with_policy(
+                    relay_info.min_client_version,
+                    relay_info.server_version,
+                );
                 panel_json(
                     StatusCode::ACCEPTED,
                     &json!({

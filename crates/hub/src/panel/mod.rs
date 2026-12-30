@@ -792,7 +792,7 @@ pub async fn dispatch_panel_api_request(
             }
 
             if pathname == "/api/update" || pathname.starts_with("/api/update/") {
-                return update_api::handle_update_route(deps, method, &pathname).await;
+                return update_api::handle_update_route(deps, method, &pathname, &headers).await;
             }
 
             if pathname == "/api/userscript" || pathname.starts_with("/api/userscript/") {

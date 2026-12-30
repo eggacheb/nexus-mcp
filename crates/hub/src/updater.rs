@@ -6,10 +6,12 @@
 
 use std::cmp::Ordering;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use rand::RngCore;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -28,6 +30,9 @@ const DEFAULT_UPDATE_API_URL: &str =
 const DEFAULT_RELEASES_BASE: &str = "https://github.com/eggacheb/nexus-mcp/releases";
 const CHECK_CACHE_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_API_BYTES: usize = 512 * 1024;
+const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSemver {
@@ -247,38 +252,163 @@ fn platform_asset_spec(version: &str) -> PlatformAssetSpec {
     }
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+fn build_http_client(timeout_secs: u64, releases_base: &str) -> Result<reqwest::Client, String> {
+    let allowed_base = releases_base.to_string();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            attempt.error("重定向次数过多")
+        } else if !is_allowed_download_url(attempt.url().as_str(), &allowed_base) {
+            attempt.error("重定向目标不在官方 GitHub 白名单内")
+        } else {
+            attempt.follow()
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(policy)
         .user_agent(format!("nexus-mcp/{VERSION}"))
         .build()
         .map_err(|e| format!("初始化更新 HTTP 客户端失败: {e}"))
+}
+
+fn has_encoded_path_traversal(path_lower: &str) -> bool {
+    path_lower.contains("%2e") || path_lower.contains("%2f") || path_lower.contains("%5c")
+}
+
+fn is_safe_asset_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.contains("..")
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn is_allowed_download_url(raw_url: &str, releases_base: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return false;
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return false;
     };
-    if parsed.scheme() == "https"
-        && (host == "github.com"
-            || host == "objects.githubusercontent.com"
-            || host == "release-assets.githubusercontent.com"
-            || host.ends_with(".githubusercontent.com"))
-    {
-        return true;
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if has_encoded_path_traversal(&path_lower) {
+        return false;
     }
+
+    if parsed.scheme() == "https" && parsed.port_or_known_default() == Some(443) {
+        if host == "github.com" && path_lower.starts_with("/eggacheb/nexus-mcp/releases/") {
+            return true;
+        }
+        if host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+            || host == "github-releases.githubusercontent.com"
+        {
+            return true;
+        }
+    }
+
     if let Ok(base) = url::Url::parse(releases_base)
         && base.scheme() == parsed.scheme()
         && base.host_str().map(str::to_ascii_lowercase).as_deref() == Some(host.as_str())
         && base.port_or_known_default() == parsed.port_or_known_default()
     {
-        return true;
+        let base_path = base.path().trim_end_matches('/').to_ascii_lowercase();
+        if host == "github.com" && base_path.is_empty() {
+            return false;
+        }
+        let required_prefix = if base_path.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{base_path}/")
+        };
+        return path_lower.starts_with(&required_prefix);
     }
     false
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(format!(
+            "{label}响应体积超出安全上限（最大 {max_bytes} 字节）"
+        ));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("读取{label}响应流失败: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label}响应体积超出安全上限（最大 {max_bytes} 字节）"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut detail = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !detail.contains(&msg) {
+            detail.push_str(": ");
+            detail.push_str(&msg);
+        }
+        cur = src.source();
+    }
+    format!("{prefix}: {detail}")
+}
+
+fn create_secure_update_temp_dir(version: &str) -> Result<std::path::PathBuf, String> {
+    use std::fmt::Write as _;
+
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut hex = String::with_capacity(16);
+    for b in nonce {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let base = std::env::temp_dir();
+    let _ = std::fs::create_dir_all(&base);
+    let temp_dir = base.join(format!(
+        "nexus-mcp-update-{version}-{}-{hex}",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&temp_dir)
+        .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+    Ok(temp_dir)
+}
+
+struct InstallInFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for InstallInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, AtomicOrdering::Release);
+    }
 }
 
 pub fn parse_sha256sums_entry(text: &str, file_name: &str) -> Option<String> {
@@ -319,6 +449,7 @@ struct FetchedReleaseMeta {
 pub struct UpdaterManager {
     cfg: UpdaterConfig,
     state: Mutex<UpdateSnapshot>,
+    install_in_flight: Arc<AtomicBool>,
 }
 
 impl UpdaterManager {
@@ -352,6 +483,7 @@ impl UpdaterManager {
         Self {
             cfg,
             state: Mutex::new(init),
+            install_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -406,6 +538,12 @@ impl UpdaterManager {
             Ok(meta) => {
                 let has_update = is_version_below(&self.cfg.current_version, &meta.version);
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    guard.state.as_str(),
+                    "downloading" | "verifying" | "installing"
+                ) {
+                    return guard.clone();
+                }
                 guard.state = if has_update {
                     "available".to_string()
                 } else {
@@ -426,6 +564,12 @@ impl UpdaterManager {
             }
             Err(err) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    guard.state.as_str(),
+                    "downloading" | "verifying" | "installing"
+                ) {
+                    return guard.clone();
+                }
                 guard.state = "error".to_string();
                 guard.checked_at = Some(now_ms());
                 guard.error = Some(err);
@@ -435,7 +579,7 @@ impl UpdaterManager {
     }
 
     async fn fetch_latest_release(&self) -> Result<FetchedReleaseMeta, String> {
-        let client = build_http_client(18)?;
+        let client = build_http_client(18, &self.cfg.releases_base)?;
         let api_res = client
             .get(&self.cfg.api_url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -446,9 +590,10 @@ impl UpdaterManager {
         if let Ok(resp) = api_res {
             let status = resp.status();
             if status.is_success() {
-                let json: Value = resp
-                    .json()
-                    .await
+                let bytes =
+                    read_bounded_bytes(resp, MAX_RELEASE_API_BYTES, "GitHub Release 元数据")
+                        .await?;
+                let json: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| format!("解析 GitHub Release 响应失败: {e}"))?;
                 return self.meta_from_api_json(&json);
             }
@@ -496,8 +641,14 @@ impl UpdaterManager {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if name == spec.file_name && !url.is_empty() {
+                    if !is_allowed_download_url(url, &self.cfg.releases_base) {
+                        return Err("GitHub Release 安装包下载地址不在官方白名单内".to_string());
+                    }
                     download_url = url.to_string();
                 } else if name == spec.checksum_file && !url.is_empty() {
+                    if !is_allowed_download_url(url, &self.cfg.releases_base) {
+                        return Err("GitHub Release 校验和下载地址不在官方白名单内".to_string());
+                    }
                     checksum_url = url.to_string();
                 }
             }
@@ -506,7 +657,8 @@ impl UpdaterManager {
         let release_url = json
             .get("html_url")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_allowed_download_url(s, &self.cfg.releases_base))
             .map(String::from)
             .unwrap_or_else(|| format!("{}/tag/{tag}", self.cfg.releases_base));
         let notes = json
@@ -541,8 +693,23 @@ impl UpdaterManager {
             .get(&latest_url)
             .send()
             .await
-            .map_err(|e| format!("回退访问 releases/latest 失败: {e}"))?;
+            .map_err(|e| format_reqwest_error("回退访问 releases/latest 失败", &e))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "回退访问 releases/latest 失败（HTTP {}）",
+                resp.status().as_u16()
+            ));
+        }
         let final_url = resp.url().as_str().to_string();
+        let is_cdn_host = url::Url::parse(&final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| {
+                h == "objects.githubusercontent.com" || h == "release-assets.githubusercontent.com"
+            });
+        if is_cdn_host || !is_allowed_download_url(&final_url, &self.cfg.releases_base) {
+            return Err(format!("重定向地址不在官方白名单内: {final_url}"));
+        }
         let tag_segment = final_url
             .rsplit("/tag/")
             .next()
@@ -580,6 +747,32 @@ impl UpdaterManager {
             }
         }
 
+        if self
+            .install_in_flight
+            .compare_exchange(
+                false,
+                true,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(self.snapshot());
+        }
+        let install_guard = InstallInFlightGuard {
+            flag: Arc::clone(&self.install_in_flight),
+        };
+
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                guard.state.as_str(),
+                "downloading" | "verifying" | "installing"
+            ) {
+                return Ok(guard.clone());
+            }
+        }
+
         let snap = {
             let cur = self.snapshot();
             if cur.download_url.is_none() || cur.latest_version.is_none() {
@@ -594,13 +787,19 @@ impl UpdaterManager {
         {
             return Err(err.to_string());
         }
-        if !snap.can_auto_install && !self.cfg.dry_run {
-            return Err("当前平台不支持自动覆盖安装，请点击 GitHub 直链手动下载更新".to_string());
-        }
         let version = snap
             .latest_version
             .clone()
             .ok_or_else(|| "尚未检测到可安装的新版本".to_string())?;
+        if !is_version_below(&self.cfg.current_version, &version) {
+            return Err(format!(
+                "当前版本 v{} 已不低于目标版本 v{}，禁止降级或同版本重复安装",
+                self.cfg.current_version, version
+            ));
+        }
+        if !snap.can_auto_install && !self.cfg.dry_run {
+            return Err("当前平台不支持自动覆盖安装，请点击 GitHub 链接手动下载更新".to_string());
+        }
         let download_url = snap
             .download_url
             .clone()
@@ -614,6 +813,9 @@ impl UpdaterManager {
             .clone()
             .ok_or_else(|| "缺少更新包文件名".to_string())?;
 
+        if !is_safe_asset_file_name(&file_name) {
+            return Err("更新包文件名非法，已中止安装".to_string());
+        }
         if !is_allowed_download_url(&download_url, &self.cfg.releases_base)
             || !is_allowed_download_url(&checksum_url, &self.cfg.releases_base)
         {
@@ -630,6 +832,7 @@ impl UpdaterManager {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let _guard = install_guard;
             if let Err(err) = this
                 .run_download_verify_install(&version, &file_name, &download_url, &checksum_url)
                 .await
@@ -650,14 +853,11 @@ impl UpdaterManager {
         download_url: &str,
         checksum_url: &str,
     ) -> Result<(), String> {
-        let client = build_http_client(300)?;
-        let temp_dir = std::env::temp_dir().join(format!(
-            "nexus-mcp-update-{version}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::create_dir_all(&temp_dir)
-            .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+        if !is_safe_asset_file_name(file_name) {
+            return Err("更新包文件名非法，已中止安装".to_string());
+        }
+        let client = build_http_client(300, &self.cfg.releases_base)?;
+        let temp_dir = create_secure_update_temp_dir(version)?;
         let dest_path = temp_dir.join(file_name);
 
         let res = async {
@@ -665,7 +865,7 @@ impl UpdaterManager {
                 .get(download_url)
                 .send()
                 .await
-                .map_err(|e| format!("下载更新包失败: {e}"))?;
+                .map_err(|e| format_reqwest_error("下载更新包失败", &e))?;
             if !resp.status().is_success() {
                 return Err(format!(
                     "下载更新包失败（HTTP {}）",
@@ -719,17 +919,20 @@ impl UpdaterManager {
                 .get(checksum_url)
                 .send()
                 .await
-                .map_err(|e| format!("拉取校验和文件失败: {e}"))?;
+                .map_err(|e| format_reqwest_error("拉取校验和文件失败", &e))?;
             if !sums_resp.status().is_success() {
                 return Err(format!(
                     "拉取校验和文件失败（HTTP {}），已中止安装",
                     sums_resp.status().as_u16()
                 ));
             }
-            let sums_text = sums_resp
-                .text()
-                .await
-                .map_err(|e| format!("读取校验和文本失败: {e}"))?;
+            if !is_allowed_download_url(sums_resp.url().as_str(), &self.cfg.releases_base) {
+                return Err("校验和文件重定向至未信任域名，已中止更新".to_string());
+            }
+            let sums_bytes =
+                read_bounded_bytes(sums_resp, MAX_CHECKSUM_BYTES, "校验和文件").await?;
+            let sums_text = String::from_utf8(sums_bytes)
+                .map_err(|_| "校验和文件不是合法 UTF-8 文本，已中止安装".to_string())?;
             let expected_sha = parse_sha256sums_entry(&sums_text, file_name).ok_or_else(|| {
                 format!("校验和文件中未找到 {file_name} 的 SHA-256 记录，已中止安装")
             })?;
@@ -745,8 +948,6 @@ impl UpdaterManager {
             }
 
             if self.cfg.dry_run {
-                let marker = temp_dir.join("verified-dry-run.ok");
-                let _ = std::fs::write(&marker, format!("{version}:{actual_sha}\n"));
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.state = "installed_dry_run".to_string();
                 return Ok(());
@@ -756,7 +957,7 @@ impl UpdaterManager {
         }
         .await;
 
-        if res.is_err() {
+        if res.is_err() || self.cfg.dry_run {
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
         res
@@ -764,61 +965,107 @@ impl UpdaterManager {
 }
 
 #[cfg(windows)]
-fn escape_ps_single(raw: &str) -> String {
-    raw.replace('\'', "''")
-}
-
-#[cfg(windows)]
 fn launch_platform_installer(setup_path: &Path, temp_dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    const SCRIPT: &str = "\
+Start-Sleep -Milliseconds 350; \
+$setup = $env:NEXUS_UPD_SETUP; \
+$dir = $env:NEXUS_UPD_DIR; \
+$tmp = $env:NEXUS_UPD_TEMP; \
+Remove-Item Env:NEXUS_UPD_SETUP,Env:NEXUS_UPD_DIR,Env:NEXUS_UPD_TEMP -ErrorAction SilentlyContinue; \
+try { \
+  $argStr = '/S /D=' + $dir; \
+  $p = Start-Process -FilePath $setup -ArgumentList $argStr -PassThru -Wait; \
+  if ($p -and $p.ExitCode -eq 0) { \
+    $app = Join-Path $dir 'nexus-mcp.exe'; \
+    if (Test-Path -LiteralPath $app) { \
+      Start-Process -FilePath $app -WorkingDirectory $dir \
+    } \
+  } \
+} finally { \
+  if ($tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } \
+}";
 
     let cur_exe = std::env::current_exe().map_err(|e| format!("定位当前程序路径失败: {e}"))?;
     let install_dir = cur_exe
         .parent()
         .ok_or_else(|| "定位安装目录失败".to_string())?;
-    let install_dir_str = install_dir.to_string_lossy();
+    let raw_install_dir = install_dir.to_string_lossy();
+    let install_dir_owned: std::borrow::Cow<'_, str> =
+        if let Some(unc_tail) = raw_install_dir.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!(r"\\{unc_tail}"))
+        } else {
+            std::borrow::Cow::Borrowed(
+                raw_install_dir
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&raw_install_dir),
+            )
+        };
+    let install_dir_str = install_dir_owned.as_ref();
     let setup_str = setup_path.to_string_lossy();
     let temp_str = temp_dir.to_string_lossy();
-    if install_dir_str.contains(['\r', '\n', '"']) || setup_str.contains(['\r', '\n', '"']) {
+    if install_dir_str.is_empty()
+        || setup_str.is_empty()
+        || temp_str.is_empty()
+        || install_dir_str.contains(['\0', '\r', '\n', '"'])
+        || setup_str.contains(['\0', '\r', '\n', '"'])
+        || temp_str.contains(['\0', '\r', '\n', '"'])
+    {
         return Err("安装路径包含非法控制字符，已中止自动升级".to_string());
     }
 
-    let ps_setup = escape_ps_single(&setup_str);
-    let ps_dir = escape_ps_single(&install_dir_str);
-    let ps_temp = escape_ps_single(&temp_str);
-    let script = format!(
-        "Start-Sleep -Milliseconds 350; \
-         $argStr = '/S /D=' + '{ps_dir}'; \
-         $p = Start-Process -FilePath '{ps_setup}' -ArgumentList $argStr -PassThru -Wait; \
-         if ($p.ExitCode -eq 0) {{ \
-           $app = Join-Path '{ps_dir}' 'nexus-mcp.exe'; \
-           if (Test-Path -LiteralPath $app) {{ \
-             Start-Process -FilePath $app -WorkingDirectory '{ps_dir}' \
-           }} \
-         }}; \
-         Remove-Item -LiteralPath '{ps_temp}' -Recurse -Force -ErrorAction SilentlyContinue"
-    );
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
 
-    Command::new("powershell.exe")
-        .args([
+    let build_cmd = |allow_breakaway: bool| -> Command {
+        let mut cmd = Command::new(&ps_exe);
+        cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &script,
+            SCRIPT,
         ])
+        .env("NEXUS_UPD_SETUP", setup_path)
+        .env("NEXUS_UPD_DIR", install_dir_str)
+        .env("NEXUS_UPD_TEMP", temp_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("拉起 Windows 安装程序失败: {e}"))?;
-    Ok(())
+        .stderr(Stdio::null());
+        let flags = if allow_breakaway {
+            CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        } else {
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        };
+        cmd.creation_flags(flags);
+        cmd
+    };
+
+    match build_cmd(true).spawn() {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => build_cmd(false)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("拉起 Windows 安装程序失败: {err}")),
+        Err(e) => Err(format!("拉起 Windows 安装程序失败: {e}")),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -837,14 +1084,56 @@ fn resolve_macos_app_bundle() -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn escape_sh_single(raw: &str) -> String {
-    raw.replace('\'', "'\\''")
-}
-
-#[cfg(target_os = "macos")]
 fn launch_platform_installer(zip_path: &Path, temp_dir: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+
+    const SCRIPT: &str = r#"set -eu
+ZIP_PATH="$1"
+TMP_DIR="$2"
+DEST_APP="$3"
+DEST_PARENT="$4"
+APP_NAME="$5"
+STAGED="${DEST_PARENT}/.${APP_NAME}.new.$$"
+PREV="${DEST_PARENT}/.${APP_NAME}.prev.$$"
+trap 'rm -rf "$TMP_DIR" "$STAGED"' EXIT
+sleep 0.35
+EXTRACT="${TMP_DIR}/extracted"
+mkdir -p "$EXTRACT" "$DEST_PARENT"
+ditto -x -k "$ZIP_PATH" "$EXTRACT"
+SRC="${EXTRACT}/Nexus MCP.app"
+[ -d "$SRC" ] || exit 1
+CTRL="${HOME:-/tmp}/Library/Application Support/nexus-mcp/.tray-control.json"
+if [ -f "$CTRL" ]; then
+  P="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
+  T="$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CTRL" | head -n 1)"
+  PID="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
+  if [ -n "$P" ] && [ -n "$T" ]; then
+    curl -fsS -m 3 -X POST -H "Content-Type: application/json" -H "X-Tray-Token: $T" -d '{"includeTunnel":false}' "http://127.0.0.1:${P}/quit" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$PID" ]; then
+    i=0
+    while [ "$i" -lt 25 ] && kill -0 "$PID" 2>/dev/null; do /bin/sleep 0.2; i=$((i+1)); done
+  fi
+fi
+rm -rf "$STAGED" "$PREV"
+ditto "$SRC" "$STAGED"
+if [ -d "$DEST_APP" ]; then
+  mv "$DEST_APP" "$PREV"
+fi
+if ! mv "$STAGED" "$DEST_APP"; then
+  rm -rf "$STAGED"
+  if [ -d "$PREV" ]; then
+    mv "$PREV" "$DEST_APP" || true
+  fi
+  exit 1
+fi
+rm -rf "$PREV"
+xattr -dr com.apple.quarantine "$DEST_APP" >/dev/null 2>&1 || true
+open "$DEST_APP"
+"#;
 
     let dest_app = resolve_macos_app_bundle();
     let dest_parent = dest_app
@@ -855,111 +1144,93 @@ fn launch_platform_installer(zip_path: &Path, temp_dir: &Path) -> Result<(), Str
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Nexus MCP.app".to_string());
-
-    let sh_zip = escape_sh_single(&zip_path.to_string_lossy());
-    let sh_tmp = escape_sh_single(&temp_dir.to_string_lossy());
-    let sh_dest = escape_sh_single(&dest_app.to_string_lossy());
-    let sh_parent = escape_sh_single(&dest_parent.to_string_lossy());
-    let sh_name = escape_sh_single(&app_name);
-
-    let script = format!(
-        r#"set -eu
-sleep 0.35
-EXTRACT="{sh_tmp}/extracted"
-mkdir -p "$EXTRACT" "{sh_parent}"
-ditto -x -k "{sh_zip}" "$EXTRACT"
-SRC="$EXTRACT/Nexus MCP.app"
-[ -d "$SRC" ] || exit 1
-CTRL="$HOME/Library/Application Support/nexus-mcp/.tray-control.json"
-if [ -f "$CTRL" ]; then
-  P="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
-  T="$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CTRL" | head -n 1)"
-  PID="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
-  if [ -n "$P" ] && [ -n "$T" ]; then
-    curl -fsS -m 3 -X POST -H "Content-Type: application/json" -H "X-Tray-Token: $T" -d '{{"includeTunnel":false}}' "http://127.0.0.1:${{P}}/quit" >/dev/null 2>&1 || true
-  fi
-  if [ -n "$PID" ]; then
-    i=0
-    while [ "$i" -lt 25 ] && kill -0 "$PID" 2>/dev/null; do /bin/sleep 0.2; i=$((i+1)); done
-  fi
-fi
-STAGED="{sh_parent}/.{sh_name}.new.$$"
-PREV="{sh_parent}/.{sh_name}.prev.$$"
-rm -rf "$STAGED" "$PREV"
-ditto "$SRC" "$STAGED"
-[ -d "{sh_dest}" ] && mv "{sh_dest}" "$PREV"
-if ! mv "$STAGED" "{sh_dest}"; then
-  [ -d "$PREV" ] && mv "$PREV" "{sh_dest}" || true
-  exit 1
-fi
-rm -rf "$PREV" "{sh_tmp}"
-xattr -dr com.apple.quarantine "{sh_dest}" >/dev/null 2>&1 || true
-open "{sh_dest}"
-"#
-    );
+    if !is_safe_asset_file_name(&app_name) {
+        return Err("应用包名称非法，已中止自动升级".to_string());
+    }
 
     Command::new("/bin/sh")
-        .args(["-c", &script])
+        .args([
+            OsStr::new("-c"),
+            OsStr::new(SCRIPT),
+            OsStr::new("nexus-updater"),
+            zip_path.as_os_str(),
+            temp_dir.as_os_str(),
+            dest_app.as_os_str(),
+            dest_parent.as_os_str(),
+            OsStr::new(&app_name),
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("拉起 macOS 更新脚本失败: {e}"))?;
     Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn escape_sh_single_linux(raw: &str) -> String {
-    raw.replace('\'', "'\\''")
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
 fn launch_platform_installer(pkg_path: &Path, temp_dir: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    if !is_linux_desktop_install() {
-        return Err("Linux 无头模式请直接使用 GitHub 直链下载解压替换".to_string());
-    }
-    let cur_exe = std::env::current_exe().map_err(|e| format!("定位当前程序路径失败: {e}"))?;
-    let install_dir = cur_exe
-        .parent()
-        .ok_or_else(|| "定位安装目录失败".to_string())?;
-    let sh_pkg = escape_sh_single_linux(&pkg_path.to_string_lossy());
-    let sh_tmp = escape_sh_single_linux(&temp_dir.to_string_lossy());
-    let sh_dir = escape_sh_single_linux(&install_dir.to_string_lossy());
-    let script = format!(
-        r#"set -eu
+    const SCRIPT: &str = r#"set -eu
+PKG_PATH="$1"
+TMP_DIR="$2"
+INSTALL_DIR="$3"
+STAGED_APP="${INSTALL_DIR}/.nexus-mcp.new.$$"
+STAGED_SRV="${INSTALL_DIR}/.nexus-server.new.$$"
+trap 'rm -rf "$TMP_DIR" "$STAGED_APP" "$STAGED_SRV"' EXIT
 sleep 0.35
-EXTRACT="{sh_tmp}/extracted"
+EXTRACT="${TMP_DIR}/extracted"
 mkdir -p "$EXTRACT"
-tar -xzf "{sh_pkg}" -C "$EXTRACT"
+tar -xzf "$PKG_PATH" -C "$EXTRACT"
 [ -f "$EXTRACT/nexus-mcp" ] && [ -f "$EXTRACT/nexus-server" ] || exit 1
-CTRL="{sh_dir}/.tray-control.json"
+CTRL="${INSTALL_DIR}/.tray-control.json"
 if [ -f "$CTRL" ]; then
   P="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
   T="$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CTRL" | head -n 1)"
   PID="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CTRL" | head -n 1)"
   if [ -n "$P" ] && [ -n "$T" ]; then
-    curl -fsS -m 3 -X POST -H "Content-Type: application/json" -H "X-Tray-Token: $T" -d '{{"includeTunnel":false}}' "http://127.0.0.1:${{P}}/quit" >/dev/null 2>&1 || true
+    curl -fsS -m 3 -X POST -H "Content-Type: application/json" -H "X-Tray-Token: $T" -d '{"includeTunnel":false}' "http://127.0.0.1:${P}/quit" >/dev/null 2>&1 || true
   fi
   if [ -n "$PID" ]; then
     i=0
     while [ "$i" -lt 25 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.2; i=$((i+1)); done
   fi
 fi
-chmod 755 "$EXTRACT/nexus-mcp" "$EXTRACT/nexus-server"
-mv -f "$EXTRACT/nexus-mcp" "{sh_dir}/nexus-mcp"
-mv -f "$EXTRACT/nexus-server" "{sh_dir}/nexus-server"
-rm -rf "{sh_tmp}"
-nohup "{sh_dir}/nexus-mcp" >/dev/null 2>&1 &
-"#
-    );
-    Command::new("/bin/sh")
-        .args(["-c", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+cp -f "$EXTRACT/nexus-mcp" "$STAGED_APP"
+cp -f "$EXTRACT/nexus-server" "$STAGED_SRV"
+chmod 755 "$STAGED_APP" "$STAGED_SRV"
+mv -f "$STAGED_APP" "${INSTALL_DIR}/nexus-mcp"
+mv -f "$STAGED_SRV" "${INSTALL_DIR}/nexus-server"
+nohup "${INSTALL_DIR}/nexus-mcp" >/dev/null 2>&1 &
+"#;
+
+    if !is_linux_desktop_install() {
+        return Err("Linux 无头模式请直接使用 GitHub 链接下载解压替换".to_string());
+    }
+    let cur_exe = std::env::current_exe().map_err(|e| format!("定位当前程序路径失败: {e}"))?;
+    let install_dir = cur_exe
+        .parent()
+        .ok_or_else(|| "定位安装目录失败".to_string())?;
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        OsStr::new("-c"),
+        OsStr::new(SCRIPT),
+        OsStr::new("nexus-updater"),
+        pkg_path.as_os_str(),
+        temp_dir.as_os_str(),
+        install_dir.as_os_str(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.spawn()
         .map_err(|e| format!("拉起 Linux 桌面更新脚本失败: {e}"))?;
     Ok(())
 }
@@ -1004,6 +1275,88 @@ mod tests {
         );
         assert_eq!(parse_sha256sums_entry(&text, "other.zip"), Some(hash));
         assert_eq!(parse_sha256sums_entry(&text, "missing.exe"), None);
+    }
+
+    #[test]
+    fn download_url_allowlist_and_asset_filename_validation() {
+        let base = DEFAULT_RELEASES_BASE;
+        // 放行官方仓库 releases 路径与精确 CDN 域名
+        assert!(is_allowed_download_url(
+            "https://github.com/eggacheb/nexus-mcp/releases/download/v2.2.0/nexus-mcp_2.2.0_x64-setup.exe",
+            base
+        ));
+        assert!(is_allowed_download_url(
+            "https://github.com/Eggacheb/Nexus-MCP/releases/tag/v2.2.0",
+            base
+        ));
+        assert!(is_allowed_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/asset.exe",
+            base
+        ));
+        assert!(is_allowed_download_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/12345/asset.exe",
+            base
+        ));
+
+        // 拦截恶意仓库、非白名单 githubusercontent 子域、路径穿越、明文 HTTP 与 userinfo
+        assert!(!is_allowed_download_url(
+            "https://github.com/evil/repo/releases/download/v1.0.0/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://raw.githubusercontent.com/evil/repo/main/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://gist.githubusercontent.com/evil/123/raw/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/eggacheb/nexus-mcp/releases-evil/download/v1.0.0/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/eggacheb/nexus-mcp/releases/../evil/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/eggacheb/nexus-mcp/releases/%2e%2e/evil/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "http://github.com/eggacheb/nexus-mcp/releases/download/v2.2.0/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://user@github.com/eggacheb/nexus-mcp/releases/download/v2.2.0/a.exe",
+            base
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/evil/repo/releases/download/v1.0.0/a.exe",
+            "https://github.com"
+        ));
+
+        // 自定义本地测试 releases_base 仅放行其路径前缀下级
+        assert!(is_allowed_download_url(
+            "http://127.0.0.1:8888/releases/download/v9.9.9/a.exe",
+            "http://127.0.0.1:8888/releases"
+        ));
+        assert!(!is_allowed_download_url(
+            "http://127.0.0.1:8888/other/a.exe",
+            "http://127.0.0.1:8888/releases"
+        ));
+
+        // 更新包文件名防路径穿越校验
+        assert!(is_safe_asset_file_name("nexus-mcp_2.2.0_x64-setup.exe"));
+        assert!(is_safe_asset_file_name("nexus-mcp-2.2.0-darwin-arm64.zip"));
+        assert!(!is_safe_asset_file_name(""));
+        assert!(!is_safe_asset_file_name("."));
+        assert!(!is_safe_asset_file_name(".."));
+        assert!(!is_safe_asset_file_name("../evil.exe"));
+        assert!(!is_safe_asset_file_name("dir/evil.exe"));
+        assert!(!is_safe_asset_file_name("dir\\evil.exe"));
+        assert!(!is_safe_asset_file_name("a..b.exe"));
+        assert!(!is_safe_asset_file_name("C:evil.exe"));
     }
 
     async fn spawn_mock_release_server(
@@ -1152,5 +1505,161 @@ mod tests {
         }
         jh.abort();
         panic!("expected SHA-256 mismatch error, got: {:?}", mgr.snapshot());
+    }
+
+    #[tokio::test]
+    async fn start_install_rejects_downgrade_and_same_version() {
+        let (base, jh) = spawn_mock_release_server(false, false).await;
+
+        for current in ["9.9.9", "10.0.0"] {
+            let mgr = Arc::new(UpdaterManager::with_config(UpdaterConfig {
+                current_version: current.to_string(),
+                api_url: format!("{base}/api/latest"),
+                releases_base: format!("{base}/releases"),
+                dry_run: true,
+            }));
+
+            let checked = mgr.check_for_update(true).await;
+            assert_eq!(checked.state, "up_to_date");
+            assert!(!checked.has_update);
+
+            let err = mgr
+                .start_install()
+                .await
+                .expect_err("最新版本不高于当前版本时必须拒绝安装");
+            assert!(
+                err.contains("禁止降级"),
+                "预期返回明确降级拒绝错误，实际: {err}"
+            );
+            assert!(
+                !mgr.install_in_flight.load(AtomicOrdering::Acquire),
+                "拒绝后必须释放 install_in_flight 并发守卫"
+            );
+            assert_ne!(mgr.snapshot().state, "downloading");
+        }
+
+        jh.abort();
+    }
+
+    #[tokio::test]
+    async fn start_install_deduplicates_concurrent_calls_and_blocks_untrusted_checksum_redirect() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spec = platform_asset_spec("9.9.9");
+        let good_payload = b"nexus-mcp-mock-concurrent-v9.9.9".to_vec();
+        let expected_sha = format!("{:x}", Sha256::digest(&good_payload));
+        let sums_body = format!("{expected_sha}  {}\n", spec.file_name);
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let dl_url = format!("{base}/releases/download/v9.9.9/{}", spec.file_name);
+        let sum_url = format!("{base}/releases/download/v9.9.9/{}", spec.checksum_file);
+        let bad_sum_url = format!("{base}/releases/download/v9.9.9/bad-redirect-sums.txt");
+        let tag_url = format!("{base}/releases/tag/v9.9.9");
+        let fname = spec.file_name.clone();
+        let sname = spec.checksum_file.clone();
+        let dl_hits_srv = Arc::clone(&dl_hits);
+
+        let app = Router::new()
+            .route(
+                "/api/latest",
+                get(move || {
+                    let dl_url = dl_url.clone();
+                    let sum_url = sum_url.clone();
+                    let tag_url = tag_url.clone();
+                    let fname = fname.clone();
+                    let sname = sname.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        axum::Json(json!({
+                            "tag_name": "v9.9.9",
+                            "html_url": tag_url,
+                            "assets": [
+                                { "name": fname, "browser_download_url": dl_url },
+                                { "name": sname, "browser_download_url": sum_url }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                &format!("/releases/download/v9.9.9/{}", spec.file_name),
+                get(move || {
+                    let body = good_payload.clone();
+                    let hits = Arc::clone(&dl_hits_srv);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        body
+                    }
+                }),
+            )
+            .route(
+                &format!("/releases/download/v9.9.9/{}", spec.checksum_file),
+                get(move || {
+                    let body = sums_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/releases/download/v9.9.9/bad-redirect-sums.txt",
+                get(|| async {
+                    Redirect::temporary("https://raw.githubusercontent.com/evil/repo/main/SHA256SUMS.txt")
+                }),
+            );
+
+        let jh = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. 并发双击 start_install（跨越 check_for_update().await）仅触发单次下载并释放守卫
+        let mgr = Arc::new(UpdaterManager::with_config(UpdaterConfig {
+            current_version: "2.1.0".to_string(),
+            api_url: format!("{base}/api/latest"),
+            releases_base: format!("{base}/releases"),
+            dry_run: true,
+        }));
+        let (r1, r2) = tokio::join!(mgr.start_install(), mgr.start_install());
+        assert!(r1.is_ok() && r2.is_ok());
+
+        let mut finished = false;
+        for _ in 0..80 {
+            let s = mgr.snapshot();
+            if s.state == "installed_dry_run"
+                && !mgr.install_in_flight.load(AtomicOrdering::Acquire)
+            {
+                finished = true;
+                break;
+            }
+            if s.state == "error" {
+                jh.abort();
+                panic!("unexpected concurrent updater error: {:?}", s.error);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(finished, "concurrent updater timed out: {:?}", mgr.snapshot());
+        assert_eq!(
+            dl_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "并发双击 start_install 严禁拉起两份下载任务"
+        );
+
+        // 2. 校验和重定向至未信任域名（raw.githubusercontent.com）时必须在客户端重定向阶段即被拦截
+        let err = mgr
+            .run_download_verify_install(
+                "9.9.9",
+                &spec.file_name,
+                &format!("{base}/releases/download/v9.9.9/{}", spec.file_name),
+                &bad_sum_url,
+            )
+            .await
+            .expect_err("校验和重定向至未信任域名必须被拦截");
+        assert!(
+            err.contains("白名单") || err.contains("未信任"),
+            "预期重定向白名单拦截错误，实际: {err}"
+        );
+
+        jh.abort();
     }
 }

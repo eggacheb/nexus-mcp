@@ -8,7 +8,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,6 +18,7 @@ jobs:
   verify-tag:
     name: Verify tag & manifests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
@@ -186,6 +187,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             musl-tools \
+            pkg-config \
+            libssl-dev \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -217,11 +220,19 @@ jobs:
           NEXUS_LINUX_TARGET: x86_64-unknown-linux-musl
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
+          set -euo pipefail
           npm run package
-          if objdump -T build/package-headless/nexus-server build/package-headless/nexus-node 2>/dev/null | grep -q 'GLIBC_'; then
-            echo "检测到动态 GLIBC 依赖，拒绝发布非静态 musl 无头产物" >&2
-            exit 1
-          fi
+          test -x build/package/nexus-mcp
+          test -x build/package/nexus-server
+          test -x build/package-headless/nexus-server
+          test -x build/package-headless/nexus-node
+          GLIBC_REFS="$(objdump -T build/package-headless/nexus-server build/package-headless/nexus-node 2>/dev/null || true)"
+          case "$GLIBC_REFS" in
+            *GLIBC_*)
+              echo "检测到动态 GLIBC 依赖，拒绝发布非静态 musl 无头产物" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Smoke test Linux headless binary
         shell: bash
@@ -245,6 +256,9 @@ jobs:
       - build-macos
       - build-linux
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -278,14 +292,16 @@ jobs:
           PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
         run: |
           set -euo pipefail
-          node scripts/release.mjs --print-notes > /tmp/release-notes.md
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          node scripts/release.mjs --print-notes > "$NOTES_FILE"
           PRE_FLAG=()
           if [ "$PRERELEASE" = "true" ]; then
             PRE_FLAG+=(--prerelease)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-release/* --clobber
-            gh release edit "$TAG" --title "nexus-mcp $TAG" --notes-file /tmp/release-notes.md --draft=false "${PRE_FLAG[@]}"
+            gh release edit "$TAG" --title "nexus-mcp $TAG" --notes-file "$NOTES_FILE" --draft=false "${PRE_FLAG[@]}"
           else
-            gh release create "$TAG" dist-release/* --title "nexus-mcp $TAG" --notes-file /tmp/release-notes.md "${PRE_FLAG[@]}"
+            gh release create "$TAG" dist-release/* --title "nexus-mcp $TAG" --notes-file "$NOTES_FILE" "${PRE_FLAG[@]}"
           fi

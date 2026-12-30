@@ -201,7 +201,7 @@ async function ensureNsis() {
   mkdirSync(nsisExtractDir, { recursive: true });
 
   step("下载 NSIS 3.11（固定校验和）");
-  const response = await fetch(NSIS_URL);
+  const response = await fetch(NSIS_URL, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) fail(`下载 NSIS 失败：HTTP ${response.status}`);
   const buffer = Buffer.from(await response.arrayBuffer());
   const digest = createHash("sha256").update(buffer).digest("hex");
@@ -351,7 +351,11 @@ function packageMacOs(opts, version) {
 }
 
 function resolveLinuxTarget() {
-  return process.env.NEXUS_LINUX_TARGET?.trim() || "x86_64-unknown-linux-musl";
+  const target = process.env.NEXUS_LINUX_TARGET?.trim() || "x86_64-unknown-linux-musl";
+  if (!/^[A-Za-z0-9._-]+$/.test(target)) {
+    fail(`NEXUS_LINUX_TARGET 格式不合法：${target}`);
+  }
+  return target;
 }
 
 function renderLinuxDesktopEntry(version) {
@@ -598,8 +602,10 @@ async function runPackageSmoke() {
   const env = { ...process.env };
   delete env.NEXUS_MCP_CONFIG;
   delete env.NEXUS_MCP_PORT;
+  delete env.NEXUS_MCP_PANEL_PORT;
   delete env.NEXUS_MCP_ROOT;
   delete env.NEXUS_MCP_TOKEN;
+  delete env.NEXUS_MCP_DATA_DIR;
 
   const child = spawn(serverBin, ["--config", cfgPath, "--no-panel"], {
     cwd: tmpDir,
