@@ -13,7 +13,7 @@ use crate::config::{
 };
 
 use super::{PanelDeps, collect_config_secrets};
-use super::guards::{panel_json, parse_write_json};
+use super::guards::{panel_json, parse_write_json, reject_if_remote};
 
 pub(super) async fn handle_upstreams_route(
     deps: &Arc<PanelDeps>,
@@ -39,6 +39,9 @@ pub(super) async fn handle_upstreams_route(
     }
 
     if method == Method::POST && (pathname == "/api/upstreams/create" || pathname == "/api/upstreams/update") {
+        if let Err(r) = reject_if_remote("新增或修改上游 MCP 配置") {
+            return r;
+        }
         let is_create = pathname.ends_with("/create");
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
@@ -280,6 +283,9 @@ pub(super) async fn handle_upstreams_route(
     }
 
     if method == Method::POST && pathname == "/api/upstreams/delete" {
+        if let Err(r) = reject_if_remote("删除上游 MCP 配置") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -320,6 +326,9 @@ pub(super) async fn handle_upstreams_route(
     }
 
     if method == Method::POST && pathname == "/api/upstreams/toggle" {
+        if let Err(r) = reject_if_remote("启停上游 MCP 配置") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -364,6 +373,9 @@ pub(super) async fn handle_upstreams_route(
     }
 
     if method == Method::POST && pathname == "/api/upstreams/refresh" {
+        if let Err(r) = reject_if_remote("刷新上游 MCP 工具清单") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -409,6 +421,9 @@ pub(super) async fn handle_upstreams_route(
     }
 
     if method == Method::POST && pathname == "/api/upstreams/media-limits" {
+        if let Err(r) = reject_if_remote("修改上游 MCP 媒体缓存上限") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,

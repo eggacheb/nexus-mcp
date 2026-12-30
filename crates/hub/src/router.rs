@@ -25,6 +25,8 @@ use crate::node_hub::NodeHub;
 
 const LOCAL_LANE_CONCURRENCY: usize = 16;
 const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
+/// 单文件跨机流式传输体积硬上限（2 GiB），防止受控或异常远端节点发超长流耗尽本机磁盘。
+pub const MAX_STREAM_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub struct FileTransferSpec {
     pub src_node_id: String,
@@ -62,6 +64,77 @@ impl Drop for TempPartCleanup {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+async fn write_bounded_stream_to_part(
+    part_path: &std::path::Path,
+    body: Body,
+    expected_bytes: u64,
+    max_bytes: u64,
+) -> Result<(u64, String), String> {
+    if expected_bytes > max_bytes {
+        return Err(format!(
+            "源文件声明体积 ({expected_bytes} B) 超过单文件流式传输上限 ({max_bytes} B)"
+        ));
+    }
+
+    let mut part_file = tokio::fs::File::create(part_path)
+        .await
+        .map_err(|e| format!("创建本机临时文件失败: {e}"))?;
+
+    let mut data_stream = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    while let Some(chunk_res) = data_stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                let next_written = written.saturating_add(chunk.len() as u64);
+                if next_written > expected_bytes || next_written > max_bytes {
+                    drop(part_file);
+                    let _ = std::fs::remove_file(part_path);
+                    let msg = if next_written > max_bytes {
+                        format!(
+                            "远端上传数据流超出单文件传输上限（上限 {max_bytes} B，实收已达 {next_written} B），已中止并清理临时文件"
+                        )
+                    } else {
+                        format!(
+                            "远端上传数据流超出源文件声明大小（期望 {expected_bytes} B，实收已达 {next_written} B），已中止并清理临时文件"
+                        )
+                    };
+                    return Err(msg);
+                }
+                if let Err(e) = part_file.write_all(&chunk).await {
+                    drop(part_file);
+                    let _ = std::fs::remove_file(part_path);
+                    return Err(format!("写入本机临时文件失败: {e}"));
+                }
+                hasher.update(&chunk);
+                written = next_written;
+            }
+            Err(e) => {
+                drop(part_file);
+                let _ = std::fs::remove_file(part_path);
+                return Err(format!("接收远端上传数据流中断: {e}"));
+            }
+        }
+    }
+
+    if let Err(e) = part_file.flush().await {
+        drop(part_file);
+        let _ = std::fs::remove_file(part_path);
+        return Err(format!("刷新本机临时文件失败: {e}"));
+    }
+    drop(part_file);
+
+    if written != expected_bytes {
+        let _ = std::fs::remove_file(part_path);
+        return Err(format!(
+            "接收字节数与源文件声明大小不一致（期望 {expected_bytes} B，实际 {written} B）"
+        ));
+    }
+
+    Ok((written, format!("{:x}", hasher.finalize())))
 }
 
 pub struct ExecutorRouter {
@@ -510,57 +583,38 @@ impl ExecutorRouter {
                     &spec.src_node_id,
                     spec.src_root.clone(),
                     spec.src_path.clone(),
-                    None,
+                    Some(MAX_STREAM_TRANSFER_BYTES),
                     frozen_fp.clone(),
                 )
                 .await?;
 
-            let mut part_file = match tokio::fs::File::create(&target.part_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = incoming.done_ack.send(Err(e.to_string()));
-                    return Err(format!("创建本机临时文件失败: {e}"));
+            if let Some(cl) = incoming.content_length
+                && (cl > expected_bytes || cl > MAX_STREAM_TRANSFER_BYTES)
+            {
+                let msg = format!(
+                    "远端上传 Content-Length ({cl} B) 超出允许上限（声明 {expected_bytes} B，上限 {MAX_STREAM_TRANSFER_BYTES} B）"
+                );
+                let _ = incoming.done_ack.send(Err(msg.clone()));
+                return Err(msg);
+            }
+
+            let (written, local_sha256) = match write_bounded_stream_to_part(
+                &target.part_path,
+                incoming.body,
+                expected_bytes,
+                MAX_STREAM_TRANSFER_BYTES,
+            )
+            .await
+            {
+                Ok(res) => {
+                    let _ = incoming.done_ack.send(Ok(()));
+                    res
+                }
+                Err(err) => {
+                    let _ = incoming.done_ack.send(Err(err.clone()));
+                    return Err(err);
                 }
             };
-
-            let mut data_stream = incoming.body.into_data_stream();
-            let mut hasher = Sha256::new();
-            let mut written: u64 = 0;
-
-            while let Some(chunk_res) = data_stream.next().await {
-                match chunk_res {
-                    Ok(chunk) => {
-                        if let Err(e) = part_file.write_all(&chunk).await {
-                            drop(part_file);
-                            let _ = incoming.done_ack.send(Err(e.to_string()));
-                            return Err(format!("写入本机临时文件失败: {e}"));
-                        }
-                        hasher.update(&chunk);
-                        written += chunk.len() as u64;
-                    }
-                    Err(e) => {
-                        drop(part_file);
-                        let _ = incoming.done_ack.send(Err(e.to_string()));
-                        return Err(format!("接收远端上传数据流中断: {e}"));
-                    }
-                }
-            }
-
-            if let Err(e) = part_file.flush().await {
-                drop(part_file);
-                let _ = incoming.done_ack.send(Err(e.to_string()));
-                return Err(format!("刷新本机临时文件失败: {e}"));
-            }
-            drop(part_file);
-            let _ = incoming.done_ack.send(Ok(()));
-
-            if written != expected_bytes {
-                return Err(format!(
-                    "接收字节数与源文件声明大小不一致（期望 {expected_bytes} B，实际 {written} B）"
-                ));
-            }
-
-            let local_sha256 = format!("{:x}", hasher.finalize());
 
             match tokio::time::timeout(Duration::from_secs(15), done_rx).await {
                 Ok(Ok(NodeToHubFrame::StreamDone {
@@ -723,5 +777,53 @@ mod tests {
             qualify_job_id("node_mbp", "node_mbp:job-1"),
             "node_mbp:job-1"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_aborts_and_removes_part_file_on_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-router-stream-cap-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 正常流写入并核对 SHA-256
+        let ok_part = dir.join("ok.part");
+        let ok_chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"hello ")),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"world")),
+        ];
+        let ok_body = Body::from_stream(futures_util::stream::iter(ok_chunks));
+        let (written, sha) = write_bounded_stream_to_part(&ok_part, ok_body, 11, 1024)
+            .await
+            .expect("正常流应成功写入");
+        assert_eq!(written, 11);
+        assert_eq!(std::fs::read(&ok_part).unwrap(), b"hello world");
+        assert_eq!(sha, format!("{:x}", Sha256::digest(b"hello world")));
+
+        // 2. 实际流超出 expected_bytes：中途立即中止并删除 .part 文件
+        let over_expected = dir.join("over_expected.part");
+        let over_chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"12345")),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"67890")),
+        ];
+        let over_body = Body::from_stream(futures_util::stream::iter(over_chunks));
+        let err = write_bounded_stream_to_part(&over_expected, over_body, 8, 1024)
+            .await
+            .expect_err("超出 expected_bytes 必须立即报错");
+        assert!(err.contains("超出源文件声明大小"));
+        assert!(!over_expected.exists(), "超限中止后 .part 文件必须已被删除");
+
+        // 3. 声明体积超过绝对上限 max_bytes：直接拒绝且不落盘 .part
+        let over_cap = dir.join("over_cap.part");
+        let cap_body = Body::from(Bytes::from_static(b"abc"));
+        let err_cap = write_bounded_stream_to_part(&over_cap, cap_body, 2048, 1024)
+            .await
+            .expect_err("超出绝对上限必须直接拒绝");
+        assert!(err_cap.contains("超过单文件流式传输上限"));
+        assert!(!over_cap.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

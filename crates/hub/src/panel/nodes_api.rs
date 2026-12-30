@@ -62,6 +62,11 @@ pub(super) async fn handle_nodes_route(
 
     // 2) POST /api/nodes/pair-code -> PairCodeView
     if method == Method::POST && pathname == "/api/nodes/pair-code" {
+        if !deps.is_pure_relay_space()
+            && let Err(r) = reject_if_remote("签发工作节点配对码")
+        {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -138,6 +143,11 @@ pub(super) async fn handle_nodes_route(
         && let Some(rest) = pathname.strip_prefix("/api/nodes/knocks/")
         && let Some(raw_id) = rest.strip_suffix("/reject")
     {
+        if !deps.is_pure_relay_space()
+            && let Err(r) = reject_if_remote("拒绝局域网敲门设备")
+        {
+            return r;
+        }
         let _body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -235,6 +245,17 @@ pub(super) async fn handle_nodes_route(
         let Some(node_id) = decode_path_segment(raw_id) else {
             return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "无效的节点 ID" }));
         };
+        if node_id.eq_ignore_ascii_case("local") {
+            if !deps.router.is_local_enabled() {
+                return panel_json(
+                    StatusCode::FORBIDDEN,
+                    &json!({ "error": "当前主控已禁用本机执行器，禁止浏览宿主机目录" }),
+                );
+            }
+            if let Err(r) = reject_if_remote("浏览主控宿主机目录") {
+                return r;
+            }
+        }
         let path_opt = body_map
             .get("path")
             .and_then(Value::as_str)
@@ -257,6 +278,11 @@ pub(super) async fn handle_nodes_route(
 
     // 7) DELETE /api/nodes/:id
     if method == Method::DELETE && let Some(rest) = pathname.strip_prefix("/api/nodes/") {
+        if !deps.is_pure_relay_space()
+            && let Err(r) = reject_if_remote("移除工作节点")
+        {
+            return r;
+        }
         if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
             return r;
         }

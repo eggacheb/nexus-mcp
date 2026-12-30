@@ -11,10 +11,64 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use crate::config::{IngressMode, RelayConfig};
+use crate::log_store::sanitize_single_line;
 use crate::tenants::{CreateTenantInput, UpdateTenantInput};
 
-use super::PanelDeps;
-use super::guards::{check_unsafe_origin, decode_path_segment, panel_json, parse_write_json};
+use super::{PanelDeps, collect_effective_secrets};
+use super::guards::{
+    check_unsafe_origin, decode_path_segment, panel_json, parse_write_json, reject_if_remote,
+};
+
+fn is_valid_relay_slug_segment(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_relay_accounts_path(
+    method: &Method,
+    pathname: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    if pathname == "/api/tenants" {
+        return match *method {
+            Method::GET | Method::POST => Ok("/relay/accounts".to_string()),
+            _ => Err((StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法")),
+        };
+    }
+
+    let Some(rest) = pathname.strip_prefix("/api/tenants/") else {
+        return Err((StatusCode::NOT_FOUND, "没有这个多租户接口"));
+    };
+
+    if let Some(raw_slug) = rest.strip_suffix("/reset-password") {
+        if !is_valid_relay_slug_segment(raw_slug) {
+            return Err((StatusCode::BAD_REQUEST, "无效的租户标识"));
+        }
+        if *method != Method::POST {
+            return Err((StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+        }
+        return Ok(format!("/relay/accounts/{raw_slug}/reset-password"));
+    }
+
+    if !rest.contains('/') {
+        if !is_valid_relay_slug_segment(rest) {
+            return Err((StatusCode::BAD_REQUEST, "无效的租户标识"));
+        }
+        return match *method {
+            Method::POST | Method::DELETE => Ok(format!("/relay/accounts/{rest}")),
+            _ => Err((StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法")),
+        };
+    }
+
+    Err((StatusCode::NOT_FOUND, "不支持的云端多用户账号路径"))
+}
 
 async fn proxy_tenants_to_relay(
     deps: &Arc<PanelDeps>,
@@ -24,6 +78,10 @@ async fn proxy_tenants_to_relay(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
+    if let Err(r) = reject_if_remote("管理云端多用户账号") {
+        return r;
+    }
+
     if !relay.role.eq_ignore_ascii_case("admin") {
         return panel_json(
             StatusCode::FORBIDDEN,
@@ -31,15 +89,14 @@ async fn proxy_tenants_to_relay(
         );
     }
 
-    let suffix = pathname.strip_prefix("/api/tenants").unwrap_or("");
-    let target_path = if suffix.is_empty() {
-        "/relay/accounts".to_string()
-    } else {
-        format!("/relay/accounts{suffix}")
+    let target_path = match resolve_relay_accounts_path(&method, pathname) {
+        Ok(p) => p,
+        Err((code, msg)) => return panel_json(code, &json!({ "error": msg })),
     };
     let target_url = format!("{}{}", relay.server_url.trim_end_matches('/'), target_path);
 
     let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .build()
@@ -76,9 +133,14 @@ async fn proxy_tenants_to_relay(
     let resp = match req_builder.bearer_auth(&relay.session_token).send().await {
         Ok(r) => r,
         Err(e) => {
+            let secrets = {
+                let cfg = deps.config.read().await;
+                collect_effective_secrets(&cfg, &deps.logs)
+            };
+            let safe = sanitize_single_line(&e.to_string(), 160, &secrets);
             return panel_json(
                 StatusCode::BAD_GATEWAY,
-                &json!({ "error": format!("连接云端账号管理接口失败: {e}") }),
+                &json!({ "error": format!("连接云端账号管理接口失败: {safe}") }),
             );
         }
     };
@@ -416,4 +478,68 @@ pub(super) async fn handle_tenants_route(
         StatusCode::NOT_FOUND,
         &json!({ "error": format!("没有这个多租户接口: {pathname}") }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_accounts_path_allowlist_blocks_traversal_and_malformed_slugs() {
+        assert_eq!(
+            resolve_relay_accounts_path(&Method::GET, "/api/tenants").as_deref(),
+            Ok("/relay/accounts")
+        );
+        assert_eq!(
+            resolve_relay_accounts_path(&Method::POST, "/api/tenants").as_deref(),
+            Ok("/relay/accounts")
+        );
+        assert_eq!(
+            resolve_relay_accounts_path(&Method::POST, "/api/tenants/alice_01").as_deref(),
+            Ok("/relay/accounts/alice_01")
+        );
+        assert_eq!(
+            resolve_relay_accounts_path(&Method::DELETE, "/api/tenants/alice-02").as_deref(),
+            Ok("/relay/accounts/alice-02")
+        );
+        assert_eq!(
+            resolve_relay_accounts_path(&Method::POST, "/api/tenants/alice/reset-password")
+                .as_deref(),
+            Ok("/relay/accounts/alice/reset-password")
+        );
+
+        // 非法路径穿越、百分号编码、空白、控制字符、查询串、未知子路径一律拒绝
+        for bad_path in [
+            "/api/tenants/",
+            "/api/tenants/.",
+            "/api/tenants/..",
+            "/api/tenants/../policy",
+            "/api/tenants/..%2fpolicy",
+            "/api/tenants/alice%2f..%2fpolicy",
+            "/api/tenants/alice\\policy",
+            "/api/tenants/alice?foo=bar",
+            "/api/tenants/alice#frag",
+            "/api/tenants/alice%00",
+            "/api/tenants/alice\n",
+            "/api/tenants/alice bob",
+            "/api/tenants/-leading-dash",
+            "/api/tenants/../policy/reset-password",
+            "/api/tenants/..%2fpolicy/reset-password",
+            "/api/tenants/alice/unknown-action",
+            "/api/tenants/alice/pairing",
+        ] {
+            assert!(
+                resolve_relay_accounts_path(&Method::POST, bad_path).is_err(),
+                "应拒绝非法中继代理路径: {bad_path}"
+            );
+        }
+
+        // 不允许的 HTTP 方法
+        assert!(resolve_relay_accounts_path(&Method::DELETE, "/api/tenants").is_err());
+        assert!(resolve_relay_accounts_path(&Method::GET, "/api/tenants/alice").is_err());
+        assert!(
+            resolve_relay_accounts_path(&Method::DELETE, "/api/tenants/alice/reset-password")
+                .is_err()
+        );
+    }
 }

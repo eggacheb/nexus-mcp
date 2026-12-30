@@ -66,6 +66,17 @@ pub(super) async fn handle_service_tunnel_route(
                 &json!({ "error": "租户空间禁止启停共享主控服务" }),
             );
         }
+        if deps.is_pure_relay_space() && matches!(action, "start" | "stop" | "restart") {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "纯中继空间禁止启停共享主控服务" }),
+            );
+        }
+        if action == "stop"
+            && let Err(r) = reject_if_remote("停止主控服务（避免远程管理自锁）")
+        {
+            return r;
+        }
         let op_res = match action {
             "stop" => {
                 let r = deps.service_ctrl.stop_mcp().await;
@@ -148,6 +159,17 @@ pub(super) async fn handle_service_tunnel_route(
                 &json!({ "error": "租户空间的公网入口由管理员统一管理" }),
             );
         }
+        if action != "probe" {
+            if deps.is_pure_relay_space() {
+                return panel_json(
+                    StatusCode::FORBIDDEN,
+                    &json!({ "error": "纯中继空间禁止通过管理接口修改或启停宿主机隧道" }),
+                );
+            }
+            if let Err(r) = reject_if_remote("修改或启停公网隧道") {
+                return r;
+            }
+        }
         let mcp_port = deps.service_ctrl.mcp_port();
 
         match action {
@@ -224,9 +246,6 @@ pub(super) async fn handle_service_tunnel_route(
                 }
             },
             "configure-named-route" => {
-                if let Err(r) = reject_if_remote("修改命名隧道配置与 DNS 路由") {
-                    return r;
-                }
                 let _lock = deps.config_write_lock.lock().await;
                 let req_url = body_map
                     .get("publicUrl")
@@ -275,8 +294,29 @@ pub(super) async fn handle_service_tunnel_route(
                 }
             }
             "probe" => {
-                let target = if deps.is_tenant() {
-                    Some(deps.effective_hub_base_url().await)
+                let target = if let Some(ref slug) = deps.tenant_slug {
+                    // 租户探测严禁回退到请求头 Host（防止 Host SSRF），仅采信静态配置或活跃内置隧道基址
+                    let strip_mcp = |u: &str| -> String {
+                        u.trim()
+                            .trim_end_matches('/')
+                            .trim_end_matches("/mcp")
+                            .trim_end_matches('/')
+                            .to_string()
+                    };
+                    let tun_pub = deps.tunnels.active_public_url().await;
+                    let trusted_root = if !tun_pub.trim().is_empty() {
+                        Some(strip_mcp(&tun_pub))
+                    } else if let Some(media_pub) = deps.tunnels.active_media_url().await {
+                        Some(strip_mcp(&media_pub))
+                    } else {
+                        let cfg = deps.config.read().await;
+                        cfg.public_url
+                            .as_deref()
+                            .or(cfg.tunnel_url.as_deref())
+                            .map(strip_mcp)
+                    }
+                    .filter(|s| !s.is_empty());
+                    trusted_root.map(|base| format!("{base}/t/{slug}"))
                 } else {
                     let tun_pub = deps.tunnels.active_public_url().await;
                     let cfg_pub = {
@@ -303,7 +343,8 @@ pub(super) async fn handle_service_tunnel_route(
                         ],
                     );
                 } else {
-                    if let Some(ref target_url) = target
+                    if !deps.is_tenant()
+                        && let Some(ref target_url) = target
                         && let Some(hint) = deps.tunnels.named_ingress_hint(target_url, mcp_port).await
                     {
                         let base = probe.error.take().unwrap_or_default();
@@ -348,6 +389,9 @@ pub(super) async fn handle_service_tunnel_route(
                 StatusCode::FORBIDDEN,
                 &json!({ "error": "租户空间禁止关停共享主控进程" }),
             );
+        }
+        if let Err(r) = reject_if_remote("关停主控进程") {
+            return r;
         }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,

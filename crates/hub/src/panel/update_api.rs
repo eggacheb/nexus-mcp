@@ -20,6 +20,13 @@ pub(super) async fn handle_update_route(
     pathname: &str,
     headers: &HeaderMap,
 ) -> Response {
+    if deps.is_tenant() {
+        return panel_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "租户空间禁止访问或触发主控更新" }),
+        );
+    }
+
     let updater = UpdaterManager::global();
 
     if method == Method::GET && pathname == "/api/update/status" {

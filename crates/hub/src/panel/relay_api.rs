@@ -14,8 +14,53 @@ use serde_json::{Value, json};
 use crate::config::{RelayConfig, TunnelMode, VERSION, normalize_public_url, save_config_to_path};
 use crate::updater::{CLIENT_VERSION_HEADER, is_version_below};
 
-use super::guards::{check_unsafe_origin, panel_json, parse_write_json, reject_if_remote};
+use super::guards::{check_unsafe_write, panel_json, parse_write_json, reject_if_remote};
 use super::{PanelDeps, collect_config_secrets};
+
+/// 校验云端中继登录响应中的 `spaceUrl`：
+/// 必须与用户输入的 `server_url` 严格同源（scheme / host / port 一致，禁止跨源与协议降级），
+/// 禁止 userinfo、查询串与片段，且路径仅允许为空、`/` 或 `/t/<valid_slug>`。
+fn validate_relay_space_url(raw_space_url: &str, server_url: &str) -> Option<String> {
+    let trimmed = raw_space_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let srv = url::Url::parse(server_url.trim()).ok()?;
+    let cand = url::Url::parse(trimmed).ok()?;
+    if !matches!(cand.scheme(), "http" | "https") || cand.scheme() != srv.scheme() {
+        return None;
+    }
+    if !cand.username().is_empty() || cand.password().is_some() {
+        return None;
+    }
+    if cand.query().is_some() || cand.fragment().is_some() {
+        return None;
+    }
+    if cand.origin() != srv.origin() {
+        return None;
+    }
+    let origin = srv.origin().ascii_serialization();
+    let path = cand.path();
+    if path.is_empty() || path == "/" {
+        return Some(origin);
+    }
+    let rest = path.strip_prefix("/t/")?;
+    let seg = rest.strip_suffix('/').unwrap_or(rest);
+    if seg.is_empty()
+        || seg.contains('/')
+        || seg.contains('%')
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let valid_slug = crate::tenants::validate_tenant_slug(seg).ok()?;
+    if valid_slug != seg {
+        return None;
+    }
+    Some(format!("{origin}/t/{valid_slug}"))
+}
 
 fn sanitize_relay_err(deps: &PanelDeps, err: &dyn std::fmt::Display) -> String {
     let secrets = deps.logs.effective_secrets();
@@ -26,6 +71,7 @@ fn build_relay_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
@@ -174,17 +220,33 @@ pub(super) async fn handle_relay_route(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .map(String::from);
-        let space_url = payload
+            .and_then(|s| crate::tenants::validate_tenant_slug(s).ok());
+        let derived_space_url = match slug.as_deref() {
+            Some(s) => format!("{}/t/{s}", server_url.trim_end_matches('/')),
+            None => server_url.clone(),
+        };
+        let space_url = match payload
             .get("spaceUrl")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| match slug.as_deref() {
-                Some(s) => format!("{}/t/{s}", server_url.trim_end_matches('/')),
-                None => server_url.clone(),
-            });
+        {
+            Some(raw_space) => match validate_relay_space_url(raw_space, &server_url) {
+                Some(valid) => valid,
+                None => {
+                    let safe_raw = sanitize_relay_err(deps, &raw_space);
+                    deps.logs.warn(
+                        "panel.relay_space_url_fallback",
+                        &[
+                            ("server", json!(server_url)),
+                            ("spaceUrl", json!(safe_raw)),
+                        ],
+                    );
+                    derived_space_url
+                }
+            },
+            None => derived_space_url,
+        };
 
         let relay_cfg = RelayConfig {
             server_url: server_url.clone(),
@@ -252,7 +314,7 @@ pub(super) async fn handle_relay_route(
     }
 
     if method == Method::POST && pathname == "/api/relay/logout" {
-        if let Err(r) = check_unsafe_origin(headers, deps.panel_port) {
+        if let Err(r) = check_unsafe_write(headers, deps.panel_port) {
             return r;
         }
         {
@@ -497,4 +559,56 @@ pub(super) async fn handle_relay_route(
         StatusCode::NOT_FOUND,
         &json!({ "error": format!("没有这个接口: {pathname}") }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_relay_space_url;
+
+    #[test]
+    fn relay_space_url_requires_same_origin_and_safe_path() {
+        let srv = "https://relay.example.com";
+        assert_eq!(
+            validate_relay_space_url("https://relay.example.com", srv).as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            validate_relay_space_url("https://relay.example.com/", srv).as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            validate_relay_space_url("https://relay.example.com:443/t/alice", srv).as_deref(),
+            Some("https://relay.example.com/t/alice")
+        );
+        assert_eq!(
+            validate_relay_space_url("https://relay.example.com/t/alice_01/", srv).as_deref(),
+            Some("https://relay.example.com/t/alice_01")
+        );
+
+        // 跨源、协议降级、端口不匹配、userinfo、查询串、非法路径一律拒绝
+        for bad in [
+            "http://relay.example.com",
+            "http://relay.example.com/t/alice",
+            "https://evil.example.com/t/alice",
+            "https://relay.example.com:8443/t/alice",
+            "https://user:pass@relay.example.com/t/alice",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "https://relay.example.com/t/alice?redirect=https://evil.example",
+            "https://relay.example.com/t/alice#frag",
+            "https://relay.example.com/admin",
+            "https://relay.example.com/t/",
+            "https://relay.example.com/t/a",
+            "https://relay.example.com/t/admin",
+            "https://relay.example.com/t/alice/extra",
+            "https://relay.example.com/t/../admin",
+            "https://relay.example.com/t/Alice",
+        ] {
+            assert_eq!(
+                validate_relay_space_url(bad, srv),
+                None,
+                "应拒绝非法 spaceUrl: {bad}"
+            );
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use std::error::Error as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -523,8 +524,76 @@ pub async fn probe_cloudflared_metrics(port: u16) -> MetricsProbe {
     }
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_unspecified()
+        || oct[0] == 0 // 0.0.0.0/8 (RFC 1122)
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        || ip.is_link_local() // 169.254.0.0/16 (含云元数据服务地址)
+        || ip.is_broadcast() // 255.255.255.255
+        || ip.is_multicast() // 224.0.0.0/4
+        || ip.is_documentation() // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
+        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // 100.64.0.0/10 (RFC 6598)
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // 192.0.0.0/24
+        || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // 198.18.0.0/15
+        || oct[0] >= 240 // 240.0.0.0/4 (保留段)
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped_v4);
+    }
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return true;
+    }
+    let seg = ip.segments();
+    // NAT64 熟知前缀 64:ff9b::/96：按内嵌 IPv4 地址校验
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return is_forbidden_ipv4(embedded);
+    }
+    // ULA (fc00::/7)、链路本地 (fe80::/10)、废弃站点本地 (fec0::/10)、文档段 (2001:db8::/32)、丢弃段 (100::/64)
+    if (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+    {
+        return true;
+    }
+    // 仅允许全球单播地址段 2000::/3，其余未分配或保留地址一律拒绝
+    (seg[0] & 0xe000) != 0x2000
+}
+
+fn is_forbidden_probe_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
 /// 一次性手动探测公网入口 `/health`（携带进程内随机 `X-Nexus-Probe` 头穿透 google 门禁）。
 pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) -> ProbeResult {
+    probe_public_tunnel_inner(target_url, probe_token, false).await
+}
+
+async fn probe_public_tunnel_inner(
+    target_url: Option<&str>,
+    probe_token: &str,
+    allow_non_public_for_test: bool,
+) -> ProbeResult {
     let Some(raw) = target_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return ProbeResult {
             ok: false,
@@ -534,21 +603,86 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
         };
     };
     let started = Instant::now();
-    let endpoint = format!("{}/health", raw.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ProbeResult {
-                ok: false,
-                status: None,
-                error: Some(e.to_string()),
-                ms: started.elapsed().as_millis() as u64,
+    let fail = |msg: String| ProbeResult {
+        ok: false,
+        status: None,
+        error: Some(msg),
+        ms: started.elapsed().as_millis() as u64,
+    };
+
+    let parsed = match url::Url::parse(raw) {
+        Ok(u) => u,
+        Err(_) => return fail("公网隧道地址格式非法".to_string()),
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return fail("公网探测仅支持 http:// 或 https:// 地址".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return fail("公网隧道地址禁止包含内嵌用户名或密码".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return fail("公网隧道地址不能包含查询参数或片段".to_string());
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return fail("公网隧道地址缺少合法端口".to_string());
+    };
+
+    let (domain_for_pin, resolved_addrs): (Option<String>, Vec<SocketAddr>) = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => (None, vec![SocketAddr::new(IpAddr::V4(v4), port)]),
+        Some(url::Host::Ipv6(v6)) => (None, vec![SocketAddr::new(IpAddr::V6(v6), port)]),
+        Some(url::Host::Domain(domain)) => {
+            let lookup_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await;
+            let iter = match lookup_res {
+                Ok(Ok(it)) => it,
+                Ok(Err(_)) => {
+                    return fail(
+                        "域名 DNS 未解析（请确认已在 DNS 添加该子域的 CNAME 记录并等待生效）"
+                            .to_string(),
+                    );
+                }
+                Err(_) => {
+                    return fail("探测超时（域名 DNS 解析超时，请检查网络或代理设置）".to_string());
+                }
             };
+            let addrs: Vec<SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                return fail(
+                    "域名 DNS 未解析（请确认已在 DNS 添加该子域的 CNAME 记录并等待生效）"
+                        .to_string(),
+                );
+            }
+            (Some(domain.to_string()), addrs)
         }
+        None => return fail("公网隧道地址缺少合法主机名".to_string()),
+    };
+
+    if !allow_non_public_for_test
+        && resolved_addrs
+            .iter()
+            .any(|addr| is_forbidden_probe_ip(addr.ip()))
+    {
+        return fail(
+            "安全策略拒绝探测回环、私网、链路本地或保留 IP 地址（防 SSRF）".to_string(),
+        );
+    }
+
+    let base = raw.trim_end_matches('/');
+    let endpoint = format!("{base}/health");
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8));
+    if allow_non_public_for_test {
+        builder = builder.no_proxy();
+    } else if let Some(ref domain) = domain_for_pin {
+        builder = builder.resolve_to_addrs(domain, &resolved_addrs);
+    }
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => return fail(e.to_string()),
     };
 
     let mut req = client.get(&endpoint);
@@ -568,10 +702,7 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
                 }
             } else if code == 404 && !probe_token.is_empty() {
                 // 兼容仅反代 /mcp 与 /.well-known/* 而未暴露 /health 的自建 Nginx / SSH 反向隧道
-                let fallback_ep = format!(
-                    "{}/.well-known/oauth-protected-resource",
-                    raw.trim_end_matches('/')
-                );
+                let fallback_ep = format!("{base}/.well-known/oauth-protected-resource");
                 if let Ok(fb_resp) = client
                     .get(&fallback_ep)
                     .header(PROBE_HEADER_NAME, probe_token)
@@ -718,5 +849,151 @@ ingress:
         // 2. 行内流式 ingress: [...] 必须拒绝
         let flow_yml = "tunnel: demo-id\ningress: [{ service: http_status:404 }]\n";
         assert!(upsert_named_ingress_rule(flow_yml, "a.example.com", 18797).is_err());
+    }
+
+    #[test]
+    fn forbidden_probe_ip_blocks_loopback_private_link_local_and_reserved() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_forbidden_probe_ip(ip), "应拒绝非公网 IP: {blocked}");
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "192.169.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_forbidden_probe_ip(ip), "应放行公网 IP: {allowed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_public_tunnel_rejects_loopback_private_and_userinfo_without_connecting() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit_flag = Arc::clone(&hit);
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let loopback_url = format!("http://127.0.0.1:{port}");
+        let res = probe_public_tunnel(Some(&loopback_url), "secret_probe_tok").await;
+        assert!(!res.ok);
+        assert_eq!(res.status, None);
+        assert!(
+            res.error.as_deref().is_some_and(|e| e.contains("SSRF")),
+            "回环地址探测应被 SSRF 策略拦截: {res:?}"
+        );
+        assert!(
+            !hit.load(Ordering::SeqCst),
+            "被拦截的回环地址绝不能实际建立 TCP 连接"
+        );
+        server_task.abort();
+
+        for bad_url in [
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "http://10.0.0.1:8787",
+            "http://172.16.0.5:8787",
+            "http://192.168.1.10:8787",
+            "http://169.254.169.254",
+            "http://0.0.0.0:8787",
+            "http://[fc00::1]:8787",
+            "http://[fe80::1]:8787",
+            "http://[::ffff:127.0.0.1]:8787",
+            "https://user:pass@1.1.1.1",
+            "ftp://1.1.1.1",
+            "https://1.1.1.1?foo=bar",
+        ] {
+            let r = probe_public_tunnel(Some(bad_url), "secret_probe_tok").await;
+            assert!(!r.ok && r.status.is_none(), "应拦截非法探测地址 {bad_url}: {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_follow_redirects_or_leak_probe_header() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 目标服务器 B（重定向目的地）：绝不能收到任何请求
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_flag = Arc::clone(&target_hit);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        // 源服务器 A：返回 302 重定向至服务器 B
+        let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_port = src_listener.local_addr().unwrap().port();
+        let src_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = src_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let src_url = format!("http://127.0.0.1:{src_port}");
+        let res = probe_public_tunnel_inner(Some(&src_url), "probe_secret_9876", true).await;
+        assert!(!res.ok);
+        assert_eq!(res.status, Some(302));
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "禁用重定向后不得跟随 302 或向跳转目标泄露 X-Nexus-Probe 头"
+        );
+
+        let _ = src_task.await;
+        target_task.abort();
     }
 }

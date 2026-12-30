@@ -56,6 +56,7 @@ use crate::log_store::{read_last_hotswap, redact_with_secrets};
 
 use super::guards::{
     get_query_param, is_remote_authenticated, panel_json, parse_query_params, parse_write_json,
+    reject_if_remote,
 };
 use super::history_queries_api::handle_tool_calls_query;
 use super::{PanelDeps, collect_config_secrets, collect_effective_secrets};
@@ -299,6 +300,7 @@ pub(super) async fn handle_status_settings_route(
                 "shell",
                 "token",
                 "remoteAdminToken",
+                "tunnelUrl",
             ];
             let locked_fields: &[&str] = if deps.is_pure_relay_space() {
                 if deps.is_tenant() {
@@ -601,6 +603,15 @@ pub(super) async fn handle_status_settings_route(
                 StatusCode::FORBIDDEN,
                 &json!({ "error": "租户空间的公网入口由管理员统一管理" }),
             );
+        }
+        if deps.is_pure_relay_space() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "纯中继空间禁止通过管理接口修改宿主机公网入口" }),
+            );
+        }
+        if let Err(r) = reject_if_remote("修改自定义公网入口（publicUrl）") {
+            return r;
         }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
