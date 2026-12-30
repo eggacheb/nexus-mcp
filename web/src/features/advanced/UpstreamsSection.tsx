@@ -6,6 +6,7 @@ import {
   Button,
   CodeTag,
   EmptyState,
+  InfoTip,
   Modal,
   StatusIndicator,
   Switch,
@@ -311,14 +312,30 @@ export function UpstreamsSection({
 
       <TableCard
         barLeft={
-          !useExternalHead ? (
-            <>
-              <strong>上游 MCP</strong>
-              {upstreams.length > 0 && (
-                <span className="nx-muted">{upstreams.length}</span>
-              )}
-            </>
-          ) : undefined
+          <>
+            <strong>上游服务</strong>
+            {upstreams.length > 0 && (
+              <span className="nx-muted">{upstreams.length}</span>
+            )}
+            <InfoTip
+              label="上游 MCP"
+              summary="把外部 Streamable HTTP MCP 服务聚合进 Nexus，网页 AI 只需连一次即可同时调用本机与外部工具"
+              items={[
+                {
+                  label: "适用场景",
+                  desc: "接入 GitHub、Context7、Notion 或自建 HTTP MCP 服务，不必在 Gemini 里逐个添加",
+                },
+                {
+                  label: "如何接入",
+                  desc: "点右上角「添加上游」填写 ID 与服务 URL（通常以 /mcp 结尾），需鉴权时可在编辑里添加请求头",
+                },
+                {
+                  label: "命名防冲突",
+                  desc: "外部工具默认自动加上「ID_」前缀区分来源，避免与本机或其他上游同名工具冲突",
+                },
+              ]}
+            />
+          </>
         }
         barRight={!useExternalHead ? headActionsContent : undefined}
       >
@@ -327,6 +344,19 @@ export function UpstreamsSection({
             <EmptyState
               icon={<IconPlug size={20} />}
               title={loaded ? "暂无上游 MCP" : "正在加载…"}
+              desc={
+                loaded
+                  ? "把其他支持 HTTP 的外部 MCP 服务聚合进来，让网页 AI 通过同一个入口统一调用"
+                  : undefined
+              }
+              action={
+                loaded ? (
+                  <Button size="sm" variant="primary" onClick={() => setUpModal(true)}>
+                    <IconPlus size={14} />
+                    添加上游
+                  </Button>
+                ) : undefined
+              }
             />
           ) : null
         ) : (
@@ -425,9 +455,15 @@ export function UpstreamsSection({
           }}
         >
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-id-input">
-              ID
-            </label>
+            <span className="nx-row" style={{ gap: 5 }}>
+              <label className="nx-field-label" htmlFor="up-id-input">
+                ID
+              </label>
+              <InfoTip
+                label="上游 ID"
+                summary="唯一英文标识（如 github、context7），默认也会作为该上游的工具名前缀"
+              />
+            </span>
             <TextInput
               id="up-id-input"
               autoFocus
@@ -439,9 +475,15 @@ export function UpstreamsSection({
             />
           </div>
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-url-input">
-              URL
-            </label>
+            <span className="nx-row" style={{ gap: 5 }}>
+              <label className="nx-field-label" htmlFor="up-url-input">
+                URL
+              </label>
+              <InfoTip
+                label="服务地址"
+                summary="外部 MCP 服务的 Streamable HTTP 接口地址（如 https://mcp.example.com/mcp），不支持本地 stdio 命令"
+              />
+            </span>
             <TextInput
               id="up-url-input"
               size="sm"
@@ -453,9 +495,15 @@ export function UpstreamsSection({
           </div>
           <div className="nx-field">
             <div className="nx-row-between">
-              <label className="nx-field-label" htmlFor="up-prefix-input">
-                工具前缀
-              </label>
+              <span className="nx-row" style={{ gap: 5 }}>
+                <label className="nx-field-label" htmlFor="up-prefix-input">
+                  工具前缀
+                </label>
+                <InfoTip
+                  label="工具前缀"
+                  summary="给该上游暴露给 AI 的工具统一加前缀（如 github_search）防止重名，开启免前缀则保留原名"
+                />
+              </span>
               <div className="nx-row" style={{ gap: 6 }}>
                 <span className="nx-muted" style={{ fontSize: 12 }}>免前缀</span>
                 <Switch checked={upNoPrefix} onChange={setUpNoPrefix} label="免前缀" />
@@ -556,9 +604,15 @@ export function UpstreamsSection({
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div className="nx-field">
-              <label className="nx-field-label" htmlFor="up-edit-allow">
-                工具白名单
-              </label>
+              <span className="nx-row" style={{ gap: 5 }}>
+                <label className="nx-field-label" htmlFor="up-edit-allow">
+                  工具白名单
+                </label>
+                <InfoTip
+                  label="工具白名单"
+                  summary="仅放行匹配的工具名，支持通配符 * 与逗号分隔（如 search_*, get_*），留空表示全部放行"
+                />
+              </span>
               <TextInput
                 id="up-edit-allow"
                 size="sm"
@@ -570,9 +624,15 @@ export function UpstreamsSection({
             </div>
 
             <div className="nx-field">
-              <label className="nx-field-label" htmlFor="up-edit-deny">
-                工具黑名单
-              </label>
+              <span className="nx-row" style={{ gap: 5 }}>
+                <label className="nx-field-label" htmlFor="up-edit-deny">
+                  工具黑名单
+                </label>
+                <InfoTip
+                  label="工具黑名单"
+                  summary="屏蔽匹配的高危或不需要的工具，优先级高于白名单（如 delete_*, force_*）"
+                />
+              </span>
               <TextInput
                 id="up-edit-deny"
                 size="sm"
@@ -585,9 +645,15 @@ export function UpstreamsSection({
           </div>
 
           <div className="nx-field">
-            <label className="nx-field-label" htmlFor="up-edit-desc">
-              描述提示
-            </label>
+            <span className="nx-row" style={{ gap: 5 }}>
+              <label className="nx-field-label" htmlFor="up-edit-desc">
+                描述提示
+              </label>
+              <InfoTip
+                label="描述提示"
+                summary="附加在该上游每个工具说明前的简短备注，帮 AI 判断什么场景优先选用这组工具"
+              />
+            </span>
             <TextInput
               id="up-edit-desc"
               size="sm"
@@ -599,7 +665,13 @@ export function UpstreamsSection({
 
           <div className="nx-field">
             <div className="nx-row-between">
-              <label className="nx-field-label">请求头</label>
+              <span className="nx-row" style={{ gap: 5 }}>
+                <label className="nx-field-label">请求头</label>
+                <InfoTip
+                  label="自定义请求头"
+                  summary="转发调用该上游时附带的 HTTP Header（如 Authorization: Bearer xxx），保存后仅回显键名"
+                />
+              </span>
               <Button
                 size="xs"
                 variant="ghost"

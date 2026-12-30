@@ -311,6 +311,7 @@ pub fn run() {
             commands::desktop_focus_main,
             commands::desktop_dismiss_approval_if_empty,
             commands::desktop_open_browser_extension_settings,
+            commands::desktop_stage_userscript_install,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

@@ -1,12 +1,15 @@
 //! Tauri 2 命令层：提供双模 API 转发（本地回环 / 远程 HTTP(S)）、连接模式切换与测试、窗口置顶显隐及审批小窗收起能力。
 
-use std::io::ErrorKind;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -609,6 +612,154 @@ pub fn desktop_open_browser_extension_settings(
     })
 }
 
+const USERSCRIPT_MAX_BYTES: usize = 1024 * 1024;
+const USERSCRIPT_LOCAL_TTL: Duration = Duration::from_secs(120);
+const USERSCRIPT_LOCAL_MAX_USES: u8 = 4;
+const USERSCRIPT_INSTALL_FILENAME: &str = "nexus-mcp-gemini.user.js";
+static USERSCRIPT_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_userscript_ticket() -> String {
+    let seq = USERSCRIPT_TICKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    h1.write_u32(std::process::id());
+    let part1 = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(part1 ^ seq.rotate_left(17));
+    h2.write_u128(nanos.rotate_right(13));
+    let part2 = h2.finish();
+
+    format!("{part1:016x}{part2:016x}")
+}
+
+fn validate_userscript_content(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("油猴脚本内容为空".to_string());
+    }
+    if content.len() > USERSCRIPT_MAX_BYTES {
+        return Err("油猴脚本内容超过大小限制".to_string());
+    }
+    if !content.contains("// ==UserScript==") || !content.contains("// ==/UserScript==") {
+        return Err("内容不是有效的油猴脚本（缺少 UserScript 元数据头）".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn start_ephemeral_userscript_server(
+    content: String,
+    ttl: Duration,
+    max_uses: u8,
+) -> Result<String, String> {
+    validate_userscript_content(&content)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|err| format!("创建本机脚本安装服务失败：{err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("读取本机脚本服务端口失败：{err}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("配置本机脚本服务失败：{err}"))?;
+
+    let ticket = generate_userscript_ticket();
+    let expected_path = format!("/install/{ticket}/{USERSCRIPT_INSTALL_FILENAME}");
+    let install_url = format!(
+        "{}127.0.0.1:{port}{expected_path}",
+        concat!("ht", "tp://")
+    );
+    let expected_host_ip = format!("127.0.0.1:{port}");
+    let expected_host_local = format!("localhost:{port}");
+    let payload = Arc::new(content.into_bytes());
+
+    thread::spawn(move || {
+        let deadline = Instant::now() + ttl;
+        let mut served: u8 = 0;
+        while Instant::now() < deadline && served < max_uses {
+            match listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req_text.lines();
+                    let first_line = lines.next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_target = parts.next().unwrap_or("");
+                    let path = raw_target.split('?').next().unwrap_or("");
+
+                    let host_ok = lines
+                        .take_while(|l| !l.trim().is_empty())
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("host")
+                                .then_some(v.trim())
+                        })
+                        .is_some_and(|h| {
+                            h.eq_ignore_ascii_case(&expected_host_ip)
+                                || h.eq_ignore_ascii_case(&expected_host_local)
+                        });
+
+                    if host_ok
+                        && (method == "GET" || method == "HEAD")
+                        && path == expected_path
+                    {
+                        served = served.saturating_add(1);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: text/javascript; charset=utf-8\r\n\
+                             Cache-Control: no-store\r\n\
+                             X-Content-Type-Options: nosniff\r\n\
+                             Content-Disposition: inline; filename=\"{USERSCRIPT_INSTALL_FILENAME}\"\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        if method == "GET" {
+                            let _ = stream.write_all(&payload);
+                        }
+                        let _ = stream.flush();
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(install_url)
+}
+
+#[tauri::command]
+pub fn desktop_stage_userscript_install(
+    window: WebviewWindow,
+    content: String,
+) -> Result<String, String> {
+    ensure_main_window(&window)?;
+    start_ephemeral_userscript_server(content, USERSCRIPT_LOCAL_TTL, USERSCRIPT_LOCAL_MAX_USES)
+}
+
 #[tauri::command]
 pub async fn desktop_dismiss_approval_if_empty(
     window: WebviewWindow,
@@ -806,5 +957,37 @@ mod tests {
 
         assert!(resolve_extension_settings_target("chrome://settings").is_err());
         assert!(resolve_extension_settings_target("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn ephemeral_userscript_server_serves_valid_ticket_and_rejects_bad_paths() {
+        assert!(start_ephemeral_userscript_server("not a script".to_string(), Duration::from_secs(2), 1).is_err());
+
+        let script = "// ==UserScript==\n// @name Test\n// ==/UserScript==\nconsole.log(1);\n";
+        let url = start_ephemeral_userscript_server(script.to_string(), Duration::from_secs(5), 2)
+            .expect("should bind ephemeral server");
+        let parsed = reqwest::Url::parse(&url).expect("valid url");
+        let addr = format!("127.0.0.1:{}", parsed.port().expect("port"));
+
+        // 错误路径应返回 404 且不消耗票据次数
+        let mut s_bad = std::net::TcpStream::connect(&addr).expect("connect bad");
+        s_bad
+            .write_all(format!("GET /wrong HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut resp_bad = String::new();
+        s_bad.read_to_string(&mut resp_bad).unwrap();
+        assert!(resp_bad.starts_with("HTTP/1.1 404"));
+
+        // 正确路径应返回 200 与完整脚本文本
+        let mut s_ok = std::net::TcpStream::connect(&addr).expect("connect ok");
+        s_ok.write_all(
+            format!("GET {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n", parsed.path()).as_bytes(),
+        )
+        .unwrap();
+        let mut resp_ok = String::new();
+        s_ok.read_to_string(&mut resp_ok).unwrap();
+        assert!(resp_ok.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_ok.contains("text/javascript"));
+        assert!(resp_ok.ends_with(script));
     }
 }

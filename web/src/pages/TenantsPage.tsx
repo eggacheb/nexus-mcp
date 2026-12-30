@@ -24,6 +24,7 @@ import {
   CodeTag,
   ConfirmDialog,
   CopyButton,
+  EmptyState,
   InfoTip,
   Modal,
   NumberStepper,
@@ -434,117 +435,162 @@ export function TenantsPage({
         />
       )}
 
-      <TableCard>
-        <div className="st-table-wrap">
-          <table className="st-table">
-            <thead>
-              <tr>
-                <th>账号</th>
-                <th>启用</th>
-                <th>设备</th>
-                <th>配对</th>
-                <th>MCP 地址</th>
-                <th className="is-right" aria-label="操作" />
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.tenants.map((t) => {
-                const isBusy = busySlug === t.slug;
-                const displayUser = t.username || t.slug;
-                return (
-                  <tr key={t.slug} className={t.enabled ? "" : "is-muted"}>
-                    <td>
-                      <div className="nx-col" style={{ gap: 2 }}>
-                        <div className="nx-row" style={{ gap: 6 }}>
-                          <span className="nx-strong">{t.label}</span>
-                          {t.label !== displayUser && <CodeTag>{displayUser}</CodeTag>}
-                          {t.ingressMode === "any" && <Badge tone="neutral">开放</Badge>}
+      <TableCard
+        barLeft={
+          <>
+            <strong>子账号</strong>
+            {snapshot.tenants.length > 0 && (
+              <span className="nx-muted">{snapshot.tenants.length}</span>
+            )}
+            <InfoTip
+              label="账号管理"
+              summary="为朋友或团队成员分配独立隔离空间，各账号的设备、目录、会话与 Gemini 授权互不可见"
+              items={[
+                {
+                  label: "1. 新建账号",
+                  desc: "点右上角新建账号，填好用户名即自动生成专属密码与 MCP 地址",
+                },
+                {
+                  label: "2. 发给对方",
+                  desc: "创建后点「复制全部」，对方下载官方桌面端并输入服务器地址与账号密码登录",
+                },
+                {
+                  label: "3. 接入 AI",
+                  desc: "对方登录后本机自动接入，在其「连接与接入」复制地址并配对 Gemini 即可",
+                },
+                {
+                  label: "关于管理员",
+                  desc: "列表仅展示子账号，你自己的管理员空间直接在「连接与接入」管理",
+                },
+              ]}
+            />
+          </>
+        }
+      >
+        {snapshot.tenants.length === 0 ? (
+          <EmptyState
+            icon={<IconKey size={20} />}
+            title={loading ? "正在加载…" : "暂无子账号"}
+            desc={
+              loading
+                ? undefined
+                : "给朋友或同事创建独立账号，共享同一台云端服务，彼此的电脑、目录与对话完全隔离"
+            }
+            action={
+              loading ? undefined : (
+                <Button size="sm" variant="primary" onClick={handleOpenCreate}>
+                  <IconPlus size={14} />
+                  新建账号
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="st-table-wrap">
+            <table className="st-table">
+              <thead>
+                <tr>
+                  <th>账号</th>
+                  <th>启用</th>
+                  <th>设备</th>
+                  <th>配对</th>
+                  <th>MCP 地址</th>
+                  <th className="is-right" aria-label="操作" />
+                </tr>
+              </thead>
+              <tbody>
+                {snapshot.tenants.map((t) => {
+                  const isBusy = busySlug === t.slug;
+                  const displayUser = t.username || t.slug;
+                  return (
+                    <tr key={t.slug} className={t.enabled ? "" : "is-muted"}>
+                      <td>
+                        <div className="nx-col" style={{ gap: 2 }}>
+                          <div className="nx-row" style={{ gap: 6 }}>
+                            <span className="nx-strong">{t.label}</span>
+                            {t.label !== displayUser && <CodeTag>{displayUser}</CodeTag>}
+                            {t.ingressMode === "any" && <Badge tone="neutral">开放</Badge>}
+                          </div>
+                          {t.note && <span className="nx-muted" style={{ fontSize: 12 }}>{t.note}</span>}
                         </div>
-                        {t.note && <span className="nx-muted" style={{ fontSize: 12 }}>{t.note}</span>}
-                      </div>
-                    </td>
-                    <td>
-                      <Switch
-                        checked={t.enabled}
-                        busy={isBusy}
-                        label={`切换账号 ${t.label} 启停状态`}
-                        onChange={(next) => void handleToggleEnabled(t, next)}
-                      />
-                    </td>
-                    <td>
-                      <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
-                        {t.onlineNodeCount}/{t.nodeCount} · {t.activeSessions} 会话
-                      </span>
-                    </td>
-                    <td>
-                      <div className="nx-row" style={{ gap: 6 }}>
-                        <Badge tone={t.pairingLocked ? "neutral" : "warning"}>
-                          {t.pairingLocked ? `${t.authorizedClients} 已授权` : "配对开放"}
-                        </Badge>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={!t.enabled || isBusy}
-                          onClick={() => void handleTogglePairing(t)}
-                        >
-                          {t.pairingLocked ? "开放" : "锁定"}
-                        </Button>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="nx-row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                        <CodeTag title={t.mcpUrl}>{t.mcpUrl}</CodeTag>
-                        <CopyButton text={t.mcpUrl} size="xs" variant="ghost" label="复制" />
-                      </div>
-                    </td>
-                    <td className="is-right">
-                      <div className="st-table-actions">
-                        {!nodeDistDisabled && (
+                      </td>
+                      <td>
+                        <Switch
+                          checked={t.enabled}
+                          busy={isBusy}
+                          label={`切换账号 ${t.label} 启停状态`}
+                          onChange={(next) => void handleToggleEnabled(t, next)}
+                        />
+                      </td>
+                      <td>
+                        <span className="nx-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                          {t.onlineNodeCount}/{t.nodeCount} · {t.activeSessions} 会话
+                        </span>
+                      </td>
+                      <td>
+                        <div className="nx-row" style={{ gap: 6 }}>
+                          <Badge tone={t.pairingLocked ? "neutral" : "warning"}>
+                            {t.pairingLocked ? `${t.authorizedClients} 已授权` : "配对开放"}
+                          </Badge>
                           <Button
                             size="xs"
-                            variant="tonal"
+                            variant="ghost"
                             disabled={!t.enabled || isBusy}
-                            onClick={() => void handleIssuePairCode(t)}
+                            onClick={() => void handleTogglePairing(t)}
                           >
-                            配对码
+                            {t.pairingLocked ? "开放" : "锁定"}
                           </Button>
-                        )}
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={isBusy}
-                          title="重置登录密码"
-                          onClick={() => {
-                            setResetPassword("");
-                            setResetRevokeOAuth(false);
-                            setResetTarget(t);
-                          }}
-                        >
-                          <IconKey size={13} />
-                          改密
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="nx-btn--hover-danger"
-                          disabled={isBusy}
-                          title="删除账号"
-                          onClick={() => setDeleteTarget(t)}
-                        >
-                          <IconTrash size={14} />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-
-        {snapshot.tenants.length === 0 && (
-          <div className="st-table-foot-hint">
-            <span>暂无其他账号</span>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="nx-row" style={{ gap: 6, flexWrap: "nowrap" }}>
+                          <CodeTag title={t.mcpUrl}>{t.mcpUrl}</CodeTag>
+                          <CopyButton text={t.mcpUrl} size="xs" variant="ghost" label="复制" />
+                        </div>
+                      </td>
+                      <td className="is-right">
+                        <div className="st-table-actions">
+                          {!nodeDistDisabled && (
+                            <Button
+                              size="xs"
+                              variant="tonal"
+                              disabled={!t.enabled || isBusy}
+                              onClick={() => void handleIssuePairCode(t)}
+                            >
+                              配对码
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={isBusy}
+                            title="重置登录密码"
+                            onClick={() => {
+                              setResetPassword("");
+                              setResetRevokeOAuth(false);
+                              setResetTarget(t);
+                            }}
+                          >
+                            <IconKey size={13} />
+                            改密
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="nx-btn--hover-danger"
+                            disabled={isBusy}
+                            title="删除账号"
+                            onClick={() => setDeleteTarget(t)}
+                          >
+                            <IconTrash size={14} />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </TableCard>
@@ -575,9 +621,15 @@ export function TenantsPage({
         >
           <div className="nx-field">
             <div className="nx-row-between">
-              <label className="nx-field-label" htmlFor="tenant-slug-input">
-                账号
-              </label>
+              <span className="nx-row" style={{ gap: 5 }}>
+                <label className="nx-field-label" htmlFor="tenant-slug-input">
+                  账号
+                </label>
+                <InfoTip
+                  label="账号标识"
+                  summary="用于登录桌面端的用户名，同时作为专属 MCP 路径 /t/<账号>/mcp，创建后不可修改"
+                />
+              </span>
               <CodeTag title={`${previewBase}/t/${previewSlug}/mcp`}>
                 {`/t/${previewSlug}/mcp`}
               </CodeTag>
@@ -647,7 +699,26 @@ export function TenantsPage({
           </div>
 
           <div className="st-setting-list st-dlg-divider-list">
-            <SettingRow title="入口门禁">
+            <SettingRow
+              title={
+                <>
+                  <span>入口门禁</span>
+                  <InfoTip
+                    label="入口门禁"
+                    items={[
+                      {
+                        label: "仅 Google",
+                        desc: "仅放行 Google 云端来源（推荐 Gemini 网页版），非授权探测返回 404 隐身",
+                      },
+                      {
+                        label: "任意客户端",
+                        desc: "放行所有持有有效 OAuth 令牌的 MCP 客户端（兼容 Claude、ChatGPT 等）",
+                      },
+                    ]}
+                  />
+                </>
+              }
+            >
               <Segmented
                 size="sm"
                 value={createIngress}

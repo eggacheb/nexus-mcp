@@ -29,9 +29,9 @@ export function CommandPolicyPage({
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
-  const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isRemoteMode = Boolean(status?.remoteAdminMode);
   const isPureRelay = Boolean(status?.localExecutorDisabled);
-  const policyReadOnly = isRemoteMode && !isPureRelay;
+  const policyReadOnly = Boolean(status) && isRemoteMode && !isPureRelay;
   const [policy, setPolicy] = useState<CommandPolicyConfig | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");

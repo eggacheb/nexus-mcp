@@ -75,7 +75,7 @@ export function AdvancedPage({
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
-  const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isRemoteMode = Boolean(status?.remoteAdminMode);
   const isPureRelay = Boolean(status?.localExecutorDisabled);
   const isTenantSpace = Boolean(status?.tenantSlug);
   const canEditRuntimePolicy = !isRemoteMode || isPureRelay;

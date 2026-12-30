@@ -8,8 +8,10 @@ import {
   saveConnectorMention,
 } from "../lib/connectorMention.mjs";
 import {
+  isTauriDesktop,
   openBrowserExtensionSettings,
   openExternalUrl,
+  stageDesktopUserscriptInstall,
   type BrowserExtensionSettingsTarget,
 } from "../lib/tauriDesktop";
 import { writeClipboardText } from "../features/workspace/workspaceUtils";
@@ -79,6 +81,8 @@ export function UserscriptPage({
 }) {
   const toast = useToast();
   const remoteAdminMode = Boolean(status?.remoteAdminMode);
+  const inDesktop = isTauriDesktop();
+  const canOneClickInstall = !remoteAdminMode || inDesktop;
   const [browser, setBrowser] = useState<UserscriptBrowserKind>("chrome");
   const [previewTab, setPreviewTab] = useState<UserscriptPreviewTab>("widget");
   const [guideOpen, setGuideOpen] = useState(false);
@@ -157,23 +161,35 @@ export function UserscriptPage({
   };
 
   const handleOneClickInstall = async () => {
-    if (remoteAdminMode) {
-      toast("远程管理模式不支持本机一键安装，请点击右上角「导出脚本」", "info");
+    if (!canOneClickInstall) {
+      toast("请点击右上角「导出脚本」手动导入", "info");
       return;
     }
     setInstalling(true);
     try {
-      const res = await apiPost<UserscriptTicketResponse>("/api/userscript/ticket", {
-        mention: effectiveMention,
-      });
-      const opened = await openExternalUrl(res.installUrl);
+      let installUrl: string;
+      let mentionLabel = effectiveMention;
+      if (remoteAdminMode && inDesktop) {
+        const src = await apiGet<UserscriptSourceResponse>(
+          `/api/userscript/source?mention=${encodeURIComponent(effectiveMention)}`
+        );
+        mentionLabel = src.mention || effectiveMention;
+        installUrl = await stageDesktopUserscriptInstall(src.content);
+      } else {
+        const res = await apiPost<UserscriptTicketResponse>("/api/userscript/ticket", {
+          mention: effectiveMention,
+        });
+        mentionLabel = res.mention || effectiveMention;
+        installUrl = res.installUrl;
+      }
+      const opened = await openExternalUrl(installUrl);
       if (opened) {
         toast(
-          `已在浏览器打开安装页（默认注入 ${res.mention}），请在油猴页面点确认`,
+          `已在浏览器打开安装页（默认注入 ${mentionLabel}），请在油猴页面点确认`,
           "success"
         );
       } else {
-        const copied = await writeClipboardText(res.installUrl);
+        const copied = await writeClipboardText(installUrl);
         toast(
           copied
             ? "未能自动拉起浏览器，已复制本机脚本安装链接（2 分钟有效）"
@@ -282,18 +298,18 @@ export function UserscriptPage({
               <button
                 type="button"
                 className="us-install-pill"
-                disabled={installing || remoteAdminMode}
+                disabled={installing || !canOneClickInstall}
                 title={
-                  remoteAdminMode
-                    ? "远程模式请点右上角「导出脚本」手动导入"
+                  !canOneClickInstall
+                    ? "请点右上角「导出脚本」手动导入"
                     : "唤起浏览器油猴确认页一键安装或覆盖更新"
                 }
                 onClick={() => void handleOneClickInstall()}
               >
                 {installing
                   ? "正在拉起…"
-                  : remoteAdminMode
-                    ? "仅本机一键安装"
+                  : !canOneClickInstall
+                    ? "请点右上角导出"
                     : "一键安装脚本"}
               </button>
             </div>
@@ -412,7 +428,7 @@ export function UserscriptPage({
                       {browser === "chrome"
                         ? "（旧版 Chrome < 138 改开扩展页「开发者模式」）"
                         : ""}
-                      ；本机一键安装无需开启「允许访问文件网址」。
+                      ，一键安装无需开启「允许访问文件网址」
                     </p>
                     <blockquote className="us-guide-quote">
                       此扩展程序将能够运行未经 Google

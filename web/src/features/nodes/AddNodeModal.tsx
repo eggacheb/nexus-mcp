@@ -225,7 +225,7 @@ export function AddNodeModal({
           <>
             {nodeDistDisabled && (
               <span className="nx-muted" style={{ fontSize: 12 }}>
-                桌面端远程模式开启「本机作为工作节点接入」会自动配对，下方命令仅用于无头节点接入
+                桌面端登录后会自动接入当前电脑，下方命令仅用于添加其他无头服务器
               </span>
             )}
 

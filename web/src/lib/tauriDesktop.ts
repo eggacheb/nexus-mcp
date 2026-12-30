@@ -246,6 +246,15 @@ export async function openBrowserExtensionSettings(
   }
 }
 
+export async function stageDesktopUserscriptInstall(
+  content: string
+): Promise<string> {
+  if (!isTauriDesktop()) {
+    throw new Error("当前非桌面端环境，无法拉起本机一键安装服务");
+  }
+  return invoke<string>("desktop_stage_userscript_install", { content });
+}
+
 export async function getDesktopInfo(): Promise<DesktopInfo | null> {
   if (!isTauriDesktop()) return null;
   return invoke<DesktopInfo>("desktop_get_info");
