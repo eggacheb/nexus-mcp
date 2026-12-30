@@ -7,6 +7,7 @@ import {
   ConfirmDialog,
   InfoTip,
   Modal,
+  Segmented,
   StatusIndicator,
   useToast,
 } from "../../components/ui";
@@ -225,7 +226,7 @@ export function DesktopModeSection({ status, onConnectionChanged }: DesktopModeS
                 desc: "登录已有云端账号，免配公网隧道，自动连接当前电脑",
               },
               {
-                label: "本地二合一",
+                label: "本机运行",
                 desc: "在当前电脑独立运行，给网页 AI 使用需在下方开启公网隧道",
               },
             ]}
@@ -234,28 +235,16 @@ export function DesktopModeSection({ status, onConnectionChanged }: DesktopModeS
         <div className="nx-row" style={{ gap: 8 }}>
           {loading ? <span className="dm-card__meta">读取中…</span> : null}
           {localEngineAvailable ? (
-            <div className="dm-mode-switch" role="radiogroup" aria-label="运行模式">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={mode === "local"}
-                disabled={saving}
-                className={`dm-mode-switch__btn ${mode === "local" ? "is-active" : ""}`.trim()}
-                onClick={() => handleSelectMode("local")}
-              >
-                本地二合一
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={mode === "remote"}
-                disabled={saving}
-                className={`dm-mode-switch__btn ${mode === "remote" ? "is-active" : ""}`.trim()}
-                onClick={() => handleSelectMode("remote")}
-              >
-                云端服务
-              </button>
-            </div>
+            <Segmented
+              size="sm"
+              disabled={saving}
+              value={mode}
+              options={[
+                { value: "local", label: "本机运行" },
+                { value: "remote", label: "云端服务" },
+              ]}
+              onChange={(next) => handleSelectMode(next)}
+            />
           ) : (
             <Badge tone="neutral">云端</Badge>
           )}
@@ -265,10 +254,19 @@ export function DesktopModeSection({ status, onConnectionChanged }: DesktopModeS
       {mode === "local" ? (
         savedMode !== "local" ? (
           <div className="dm-card__foot">
-            <span className="dm-test-msg is-hint">切回本机运行</span>
-            <Button variant="primary" disabled={saving} onClick={() => void handleSwitchToLocal()}>
-              {saving ? "切换中…" : "确认切回"}
-            </Button>
+            <span className="dm-test-msg is-hint">切回本机运行并启动本地引擎</span>
+            <div className="dm-card__actions">
+              <Button
+                variant="ghost"
+                disabled={saving}
+                onClick={() => setMode(savedMode)}
+              >
+                取消
+              </Button>
+              <Button variant="primary" disabled={saving} onClick={() => void handleSwitchToLocal()}>
+                {saving ? "切换中…" : "确认切回"}
+              </Button>
+            </div>
           </div>
         ) : (
           <div className="dm-row" style={{ borderBottom: 0 }}>

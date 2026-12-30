@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -366,15 +367,37 @@ async fn detect_tailscale_env(local_port: u16) -> TailscaleInfo {
 }
 
 pub(super) struct TailscaleManager {
-    cached: Mutex<Option<(TailscaleInfo, u64)>>,
+    cached: Arc<Mutex<Option<(TailscaleInfo, u64)>>>,
+    activating: Arc<AtomicBool>,
+    refreshing: Arc<AtomicBool>,
     logs: Arc<LogStore>,
+}
+
+struct AtomicFlagReset(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl TailscaleManager {
     pub(super) fn new(logs: Arc<LogStore>) -> Self {
         Self {
-            cached: Mutex::new(None),
+            cached: Arc::new(Mutex::new(None)),
+            activating: Arc::new(AtomicBool::new(false)),
+            refreshing: Arc::new(AtomicBool::new(false)),
             logs,
+        }
+    }
+
+    pub(super) fn mark_activating(&self, on: bool) {
+        self.activating.store(on, Ordering::Release);
+        if on
+            && let Ok(mut g) = self.cached.lock()
+            && let Some((ref mut info, _)) = *g
+        {
+            info.error = None;
         }
     }
 
@@ -403,17 +426,61 @@ impl TailscaleManager {
         info
     }
 
+    fn spawn_background_refresh(&self, local_port: u16) {
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let cached = Arc::clone(&self.cached);
+        let refreshing = Arc::clone(&self.refreshing);
+        tokio::spawn(async move {
+            let _reset = AtomicFlagReset(refreshing);
+            let mut info = detect_tailscale_env(local_port).await;
+            if let Ok(mut g) = cached.lock() {
+                if !info.funnel_active
+                    && info.approval_url.is_none()
+                    && let Some((ref prev, _)) = *g
+                    && let Some(ref prev_url) = prev.approval_url
+                {
+                    info.approval_url = Some(prev_url.clone());
+                    if info.error.is_none() {
+                        info.error = prev.error.clone();
+                    }
+                }
+                *g = Some((info, now_ms()));
+            }
+        });
+    }
+
     pub(super) async fn start(&self, local_port: u16) -> Result<TunnelStartResult, TunnelOpError> {
+        self.activating.store(true, Ordering::Release);
+        let _reset = AtomicFlagReset(Arc::clone(&self.activating));
+
         let detected = detect_tailscale_env(local_port).await;
         if !detected.installed {
-            return Err(TunnelOpError::runtime(
-                "未检测到 Tailscale，请先安装并登录 Tailscale 客户端",
-            ));
+            let msg = "未检测到 Tailscale，请先安装并登录 Tailscale 客户端".to_string();
+            let next = TailscaleInfo {
+                error: Some(msg.clone()),
+                ..detected
+            };
+            if let Ok(mut g) = self.cached.lock() {
+                *g = Some((next, now_ms()));
+            }
+            return Err(TunnelOpError::runtime(msg));
         }
         let Some(ref url) = detected.url.clone().filter(|_| detected.logged_in) else {
-            return Err(TunnelOpError::runtime(
-                "Tailscale 尚未登录，请先在 Tailscale 客户端完成登录",
-            ));
+            let msg = "Tailscale 尚未登录，请先在 Tailscale 客户端完成登录".to_string();
+            let next = TailscaleInfo {
+                error: Some(msg.clone()),
+                ..detected
+            };
+            if let Ok(mut g) = self.cached.lock() {
+                *g = Some((next, now_ms()));
+            }
+            return Err(TunnelOpError::runtime(msg));
         };
         let Some(bin) = resolve_tailscale_binary() else {
             return Err(TunnelOpError::runtime("找不到 tailscale 可执行文件"));
@@ -430,7 +497,7 @@ impl TailscaleManager {
                     funnel_active: false,
                     approval_url: Some(approval),
                     error: Some(
-                        "需先在 Tailscale 后台点一下启用 Funnel，完成后再点「重新启用」".to_string(),
+                        "需先在 Tailscale 后台点一下启用 Funnel，完成后再点「重试」".to_string(),
                     ),
                     ..detected
                 };
@@ -446,9 +513,16 @@ impl TailscaleManager {
             FunnelEnableOutcome::Failed(detail) => {
                 let secrets = self.logs.effective_secrets();
                 let safe = sanitize_single_line(&detail, 240, &secrets);
-                return Err(TunnelOpError::runtime(format!(
-                    "开启 Tailscale Funnel 失败：{safe}"
-                )));
+                let msg = format!("开启 Tailscale Funnel 失败：{safe}");
+                let next = TailscaleInfo {
+                    funnel_active: false,
+                    error: Some(msg.clone()),
+                    ..detected
+                };
+                if let Ok(mut g) = self.cached.lock() {
+                    *g = Some((next, now_ms()));
+                }
+                return Err(TunnelOpError::runtime(msg));
             }
             FunnelEnableOutcome::Enabled => {}
         }
@@ -473,17 +547,46 @@ impl TailscaleManager {
     }
 
     pub(super) async fn stop(&self) {
+        self.activating.store(false, Ordering::Release);
+        if let Ok(mut g) = self.cached.lock() {
+            *g = None;
+        }
         if let Some(bin) = resolve_tailscale_binary() {
             let _ = run_tailscale_cmd(&bin, &["funnel", "--https=443", "off"], Duration::from_secs(10)).await;
             let _ = run_tailscale_cmd(&bin, &["funnel", "reset"], Duration::from_secs(10)).await;
         }
-        if let Ok(mut g) = self.cached.lock() {
-            *g = None;
-        }
     }
 
     pub(super) async fn status(&self, local_port: u16, config: &AppConfig) -> TunnelStatus {
-        let should_refresh = {
+        if self.activating.load(Ordering::Acquire) {
+            let ts = self.cached_info();
+            let ts_url = ts
+                .as_ref()
+                .and_then(|t| t.url.clone())
+                .or_else(|| {
+                    config
+                        .tailscale_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+            return TunnelStatus {
+                mode: "tailscale".to_string(),
+                state: "connecting".to_string(),
+                label: "连接中".to_string(),
+                detail: Some("正在检测并启用 Tailscale Funnel…".to_string()),
+                ephemeral: None,
+                url: ts_url.clone(),
+                public_url: ts_url,
+                process: None,
+                quick: None,
+                tailscale: ts,
+                ingress_hint: None,
+            };
+        }
+
+        let (cached_opt, should_refresh) = {
             let Ok(g) = self.cached.lock() else {
                 return TunnelStatus {
                     mode: "tailscale".to_string(),
@@ -500,22 +603,42 @@ impl TailscaleManager {
                 };
             };
             match *g {
-                None => true,
+                None => (None, true),
                 Some((ref info, ts)) => {
                     let ttl = if info.approval_url.is_some() {
                         TAILSCALE_APPROVAL_REFRESH_TTL_MS
                     } else {
                         TAILSCALE_CACHE_TTL_MS
                     };
-                    now_ms().saturating_sub(ts) > ttl
+                    (Some(info.clone()), now_ms().saturating_sub(ts) > ttl)
                 }
             }
         };
         if should_refresh {
-            let _ = self.detect(local_port).await;
+            self.spawn_background_refresh(local_port);
         }
 
-        let ts = self.cached_info().unwrap_or_default();
+        let Some(ts) = cached_opt else {
+            let ts_url = config
+                .tailscale_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return TunnelStatus {
+                mode: "tailscale".to_string(),
+                state: "connecting".to_string(),
+                label: "检测中".to_string(),
+                detail: Some("正在检测本机 Tailscale 状态…".to_string()),
+                ephemeral: None,
+                url: ts_url.clone(),
+                public_url: ts_url,
+                process: None,
+                quick: None,
+                tailscale: None,
+                ingress_hint: None,
+            };
+        };
         let ts_url = ts
             .url
             .clone()

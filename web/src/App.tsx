@@ -59,7 +59,13 @@ function Shell() {
   const showOnboarding = !approvalMode && (needsDesktopOnboarding || previewOnboarding);
 
   const statusSeqRef = useRef(0);
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (patched?: StatusPayload) => {
+    if (patched) {
+      statusSeqRef.current += 1;
+      setStatus(patched);
+      setStatusOk(true);
+      return;
+    }
     if (desktopWaitingBoot || needsDesktopOnboarding) return;
     const seq = ++statusSeqRef.current;
     try {

@@ -65,7 +65,7 @@ export function AccessPage({
 }: {
   active?: boolean;
   status: StatusPayload | null;
-  onRefresh: () => void | Promise<unknown>;
+  onRefresh: (patched?: StatusPayload) => void | Promise<unknown>;
   tabSwitcher?: React.ReactNode;
   headMetaSlot?: HTMLElement | null;
   headActionsSlot?: HTMLElement | null;
@@ -78,6 +78,8 @@ export function AccessPage({
   const [publicUrlInput, setPublicUrlInput] = useState("");
   const [savingUrl, setSavingUrl] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [optimisticMode, setOptimisticMode] = useState<TunnelMode | null>(null);
+  const modeReqSeqRef = useRef(0);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
   const [confirmNamedRoute, setConfirmNamedRoute] = useState(false);
@@ -268,21 +270,62 @@ export function AccessPage({
     }
   };
 
+  const handleSwitchTunnelMode = async (mode: TunnelMode) => {
+    const seq = ++modeReqSeqRef.current;
+    setOptimisticMode(mode);
+    const labels: Record<TunnelMode, string> = {
+      none: "已关闭公网隧道",
+      external: "已切换至外部中转",
+      quick: "已切换至临时隧道",
+      tailscale: "已切换至 Tailscale",
+      named: "已切换至命名隧道",
+    };
+    try {
+      const res = await apiPost<StatusPayload>("/api/tunnel", { action: "mode", mode });
+      if (seq !== modeReqSeqRef.current) return;
+      if (res && typeof res === "object" && "tunnel" in res) {
+        await onRefresh(res);
+      } else {
+        await onRefresh();
+      }
+      if (seq !== modeReqSeqRef.current) return;
+      setOptimisticMode(null);
+      toast(labels[mode], "success");
+      void load(true);
+    } catch (err) {
+      if (seq !== modeReqSeqRef.current) return;
+      setOptimisticMode(null);
+      toast((err as Error).message, "error");
+    }
+  };
+
   const handleTunnelAction = async (body: Record<string, unknown>, msg: string) => {
     setTunnelBusy(true);
     try {
-      const res = await apiPost<{
-        probe?: { ok?: boolean; ms?: number; error?: string };
-        route?: { hostname?: string; dnsRouted?: boolean; dnsNote?: string };
-        tailscale?: {
-          installed?: boolean;
-          loggedIn?: boolean;
-          funnelActive?: boolean;
-          dnsName?: string;
-          url?: string;
-          error?: string;
-        };
-      }>("/api/tunnel", body);
+      const res = await apiPost<
+        Partial<StatusPayload> & {
+          status?: StatusPayload;
+          probe?: { ok?: boolean; ms?: number; error?: string };
+          route?: { hostname?: string; dnsRouted?: boolean; dnsNote?: string };
+          tailscale?: {
+            installed?: boolean;
+            loggedIn?: boolean;
+            funnelActive?: boolean;
+            dnsName?: string;
+            url?: string;
+            error?: string;
+          };
+        }
+      >("/api/tunnel", body);
+      const patchedStatus: StatusPayload | undefined =
+        res?.status && typeof res.status === "object" && "tunnel" in res.status
+          ? res.status
+          : res && typeof res === "object" && "tunnel" in res && "service" in res
+            ? (res as StatusPayload)
+            : undefined;
+      if (patchedStatus) {
+        await onRefresh(patchedStatus);
+      }
       if (body.action === "probe" && res?.probe) {
         if (res.probe.ok) {
           toast(`隧道可达（${res.probe.ms ?? 0}ms）`, "success");
@@ -303,7 +346,7 @@ export function AccessPage({
             "success"
           );
         } else {
-          toast(`Tailscale 已登录，Funnel 尚未启用`, "info");
+          toast("Tailscale 已登录，Funnel 尚未启用", "info");
         }
       } else if (body.action === "configure-named-route" && res?.route) {
         toast(
@@ -313,17 +356,14 @@ export function AccessPage({
       } else {
         toast(msg, "success");
       }
+      if (!patchedStatus) {
+        await onRefresh();
+      }
+      void load(true);
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
-      try {
-        await load(true);
-        await onRefresh();
-      } catch {
-        // ignore
-      } finally {
-        setTunnelBusy(false);
-      }
+      setTunnelBusy(false);
     }
   };
 
@@ -336,6 +376,9 @@ export function AccessPage({
 
   const tunnelView = deriveTunnelView(status);
   const currentTunnelMode: TunnelMode = tunnelView.mode;
+  const displayTunnelMode: TunnelMode = optimisticMode ?? currentTunnelMode;
+  const isModeTransitioning =
+    optimisticMode !== null && optimisticMode !== currentTunnelMode;
   const tunnelAssignedUrl = status?.tunnel?.publicUrl || status?.tunnel?.url || "";
   const tailscaleApprovalUrl = tunnelView.tailscaleApprovalUrl;
   const tunnelTone = tunnelView.tone;
@@ -345,9 +388,21 @@ export function AccessPage({
     (!activeMcpUrl ||
       /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(activeMcpUrl));
 
+  useEffect(() => {
+    if (!active || hideHostTunnel || isModeTransitioning || tunnelView.state !== "connecting") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefresh();
+      void load(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [active, hideHostTunnel, isModeTransitioning, tunnelView.state, onRefresh, load]);
+
   const selectedModeLabel =
     TUNNEL_OPTIONS.find((o) => o.value === currentTunnelMode)?.label ?? "";
   const showTunnelStatus =
+    !isModeTransitioning &&
     currentTunnelMode !== "none" &&
     (tunnelTone !== "success" ||
       (Boolean(tunnelShortLabel) && tunnelShortLabel !== selectedModeLabel));
@@ -484,124 +539,122 @@ export function AccessPage({
                 </>
               }
               actions={
-                <div className="nx-row" style={{ gap: 6 }}>
-                  {currentTunnelMode === "tailscale" && (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={tunnelBusy}
-                      onClick={() =>
-                        void handleTunnelAction({ action: "detect-tailscale" }, "探测完成")
-                      }
-                    >
-                      探测 Tailscale
-                    </Button>
-                  )}
-                  {currentTunnelMode !== "none" && (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={tunnelBusy}
-                      onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
-                    >
-                      <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
-                      探测
-                    </Button>
-                  )}
-                  {tunnelView.canToggle && !tailscaleApprovalUrl && (
-                    <Button
-                      size="xs"
-                      variant={tunnelView.running ? "danger" : "primary"}
-                      disabled={tunnelBusy}
-                      onClick={() =>
-                        void handleTunnelAction(
-                          { action: tunnelView.nextAction },
-                          tunnelView.running ? "已停止隧道" : "已启动隧道"
-                        )
-                      }
-                    >
-                      {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
-                    </Button>
-                  )}
-                </div>
+                !isModeTransitioning ? (
+                  <div className="nx-row" style={{ gap: 6 }}>
+                    {currentTunnelMode === "tailscale" && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={tunnelBusy}
+                        onClick={() =>
+                          void handleTunnelAction({ action: "detect-tailscale" }, "探测完成")
+                        }
+                      >
+                        探测 Tailscale
+                      </Button>
+                    )}
+                    {currentTunnelMode !== "none" && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={tunnelBusy}
+                        onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
+                      >
+                        <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
+                        探测
+                      </Button>
+                    )}
+                    {tunnelView.canToggle && !tailscaleApprovalUrl && (
+                      <Button
+                        size="xs"
+                        variant={tunnelView.running ? "danger" : "primary"}
+                        disabled={tunnelBusy}
+                        onClick={() =>
+                          void handleTunnelAction(
+                            { action: tunnelView.nextAction },
+                            tunnelView.running ? "已停止隧道" : "已启动隧道"
+                          )
+                        }
+                      >
+                        {tunnelBusy ? "处理中…" : tunnelView.toggleLabel}
+                      </Button>
+                    )}
+                  </div>
+                ) : undefined
               }
             >
               <Segmented
                 size="sm"
-                disabled={tunnelBusy}
-                value={currentTunnelMode}
+                value={displayTunnelMode}
                 options={TUNNEL_OPTIONS}
-                onChange={(mode) => {
-                  const labels: Record<TunnelMode, string> = {
-                    none: "已关闭公网隧道",
-                    external: "已切换外部中转",
-                    quick: "已切换临时隧道",
-                    tailscale: "已切换 Tailscale",
-                    named: "已切换命名隧道",
-                  };
-                  void handleTunnelAction({ action: "mode", mode }, labels[mode]);
-                }}
+                onChange={(mode) => void handleSwitchTunnelMode(mode)}
               />
-              {showTunnelStatus && (
-                <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
-              )}
-              {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
+              {isModeTransitioning ? (
+                <StatusIndicator tone="neutral" label="切换中" />
+              ) : (
                 <>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    onClick={() => {
-                      void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
-                        if (!ok) toast("无法打开浏览器", "error");
-                      });
-                    }}
-                  >
-                    启用 Funnel
-                  </Button>
-                  <Button
-                    size="xs"
-                    disabled={tunnelBusy}
-                    onClick={() => void handleTunnelAction({ action: "start" }, "已重新启用")}
-                  >
-                    重试
-                  </Button>
-                </>
-              )}
-              {currentTunnelMode !== "none" &&
-                tunnelAssignedUrl &&
-                !tailscaleApprovalUrl &&
-                !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
-                tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
-                  <CodeTag
-                    title={`${tunnelAssignedUrl}（点击复制）`}
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(tunnelAssignedUrl);
-                      toast("已复制隧道地址", "success");
-                    }}
-                  >
-                    {tunnelAssignedUrl}
-                  </CodeTag>
-                )}
-              {tunnelTone !== "success" && status?.tunnel?.detail && (
-                <span className="nx-muted">{status.tunnel.detail}</span>
-              )}
-              {currentTunnelMode === "named" &&
-                status?.tunnel?.ingressHint &&
-                savedPublicUrl && (
-                  <>
-                    <span className="nx-muted">{status.tunnel.ingressHint}</span>
-                    {Boolean(status && !status.remoteAdminMode) && (
+                  {showTunnelStatus && (
+                    <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
+                  )}
+                  {currentTunnelMode === "tailscale" && tailscaleApprovalUrl && (
+                    <>
                       <Button
                         size="xs"
                         variant="primary"
-                        disabled={tunnelBusy}
-                        onClick={() => setConfirmNamedRoute(true)}
+                        onClick={() => {
+                          void openExternalUrl(tailscaleApprovalUrl).then((ok) => {
+                            if (!ok) toast("无法打开浏览器", "error");
+                          });
+                        }}
                       >
-                        写入配置并配 DNS
+                        启用 Funnel
                       </Button>
+                      <Button
+                        size="xs"
+                        disabled={tunnelBusy}
+                        onClick={() => void handleTunnelAction({ action: "start" }, "已重新启用")}
+                      >
+                        重试
+                      </Button>
+                    </>
+                  )}
+                  {currentTunnelMode !== "none" &&
+                    tunnelAssignedUrl &&
+                    !tailscaleApprovalUrl &&
+                    !activeMcpUrl.startsWith(tunnelAssignedUrl.replace(/\/+$/, "")) &&
+                    tunnelAssignedUrl.replace(/\/+$/, "") !== savedPublicUrl.replace(/\/+$/, "") && (
+                      <CodeTag
+                        title={`${tunnelAssignedUrl}（点击复制）`}
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(tunnelAssignedUrl);
+                          toast("已复制隧道地址", "success");
+                        }}
+                      >
+                        {tunnelAssignedUrl}
+                      </CodeTag>
                     )}
-                  </>
-                )}
+                  {tunnelTone !== "success" && status?.tunnel?.detail && (
+                    <span className="nx-muted">{status.tunnel.detail}</span>
+                  )}
+                  {currentTunnelMode === "named" &&
+                    status?.tunnel?.ingressHint &&
+                    savedPublicUrl && (
+                      <>
+                        <span className="nx-muted">{status.tunnel.ingressHint}</span>
+                        {Boolean(status && !status.remoteAdminMode) && (
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={tunnelBusy}
+                            onClick={() => setConfirmNamedRoute(true)}
+                          >
+                            写入配置并配 DNS
+                          </Button>
+                        )}
+                      </>
+                    )}
+                </>
+              )}
             </KvRow>
 
             <KvRow

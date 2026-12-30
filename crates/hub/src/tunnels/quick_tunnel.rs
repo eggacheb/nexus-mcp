@@ -17,6 +17,7 @@ use super::cloudflared_bin::{
 
 struct QuickInner {
     child: Option<Child>,
+    starting: bool,
     downloading: bool,
     pid: Option<u32>,
     url: Option<String>,
@@ -35,6 +36,7 @@ impl QuickManager {
         Self {
             inner: Arc::new(Mutex::new(QuickInner {
                 child: None,
+                starting: false,
                 downloading: false,
                 pid: None,
                 url: None,
@@ -89,11 +91,35 @@ impl QuickManager {
         self.inner.lock().map(|g| g.child.is_some()).unwrap_or(false)
     }
 
+    pub(super) fn mark_starting(&self) {
+        if let Ok(mut g) = self.inner.lock()
+            && g.child.is_none()
+        {
+            g.starting = true;
+            g.error = None;
+        }
+    }
+
+    pub(super) fn clear_starting(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.starting = false;
+        }
+    }
+
+    pub(super) fn is_starting(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.starting || g.downloading)
+            .unwrap_or(false)
+    }
+
     pub(super) async fn stop(&self) {
         let child_opt = self.inner.lock().ok().and_then(|mut g| {
             g.url = None;
             g.pid = None;
+            g.starting = false;
             g.downloading = false;
+            g.error = None;
             g.child.take()
         });
         if let Some(mut child) = child_opt {
@@ -106,7 +132,9 @@ impl QuickManager {
         let child_opt = self.inner.lock().ok().and_then(|mut g| {
             g.url = None;
             g.pid = None;
+            g.starting = false;
             g.downloading = false;
+            g.error = None;
             g.child.take()
         });
         if let Some(mut child) = child_opt {
@@ -117,8 +145,10 @@ impl QuickManager {
 
     pub(super) async fn start(&self, local_port: u16, config: &AppConfig) -> Result<QuickTunnelInfo, TunnelOpError> {
         if self.is_running() {
+            self.clear_starting();
             return Ok(self.info());
         }
+        self.mark_starting();
 
         let bin_path = match resolve_cloudflared_binary(config) {
             Some(p) => p,
@@ -135,6 +165,7 @@ impl QuickManager {
                     Ok(p) => p,
                     Err(e) => {
                         if let Ok(mut g) = self.inner.lock() {
+                            g.starting = false;
                             g.error = Some(e.clone());
                         }
                         return Err(TunnelOpError::runtime(e));
@@ -156,15 +187,24 @@ impl QuickManager {
         .kill_on_drop(true);
         configure_hidden_command(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| TunnelOpError::runtime(format!("启动 cloudflared 临时隧道失败: {e}")))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("启动 cloudflared 临时隧道失败: {e}");
+                if let Ok(mut g) = self.inner.lock() {
+                    g.starting = false;
+                    g.error = Some(msg.clone());
+                }
+                return Err(TunnelOpError::runtime(msg));
+            }
+        };
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
         if let Ok(mut g) = self.inner.lock() {
             g.child = Some(child);
+            g.starting = false;
             g.pid = pid;
             g.url = None;
             g.error = None;

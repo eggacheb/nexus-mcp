@@ -27,7 +27,7 @@ export interface SettingsStageProps {
   settingsNavEpoch: number;
   onSyncSettingsTab: (tab: SettingsSubTab) => void;
   status: StatusPayload | null;
-  onRefreshStatus: () => void;
+  onRefreshStatus: (patched?: StatusPayload) => void | Promise<unknown>;
   onOpenHistory?: () => void;
 }
 

@@ -11,6 +11,7 @@ mod tailscale;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use serde_json::json;
@@ -168,6 +169,7 @@ pub struct TunnelCoordinator {
     config: Arc<RwLock<AppConfig>>,
     config_path: PathBuf,
     op_lock: tokio::sync::Mutex<()>,
+    mode_gen: Arc<AtomicU64>,
     quick: QuickManager,
     named: NamedManager,
     tailscale: TailscaleManager,
@@ -191,6 +193,7 @@ impl TunnelCoordinator {
             config: Arc::clone(&config),
             config_path,
             op_lock: tokio::sync::Mutex::new(()),
+            mode_gen: Arc::new(AtomicU64::new(0)),
             quick: QuickManager::new(Arc::clone(&logs)),
             named: NamedManager::new(data_dir, log_dir, config, Arc::clone(&logs)),
             tailscale: TailscaleManager::new(Arc::clone(&logs)),
@@ -449,97 +452,151 @@ impl TunnelCoordinator {
         (self.on_public_urls_change)(urls);
     }
 
+    /// 切换公网隧道渠道：
+    /// 1. 立即递增代际序号并落盘 `tunnel_mode`（永不阻塞于下载/连网/进程扫描，也不因环境未就绪强行打回 `none`）；
+    /// 2. 实际关停旧隧道与拉起新隧道在后台串行任务中执行，并受代际序号保护，快速连点切换时自动跳过过期任务并清理孤儿进程。
     pub async fn switch_mode(
-        &self,
+        self: &Arc<Self>,
         next_mode: TunnelMode,
         local_port: u16,
     ) -> Result<(TunnelMode, TunnelMode), TunnelOpError> {
-        let _guard = self.op_lock.lock().await;
-        let mut cfg_snapshot = self.config.read().await.clone();
-        let active_mode = cfg_snapshot.effective_tunnel_mode();
-        let mut auto_created_tunnel: Option<crate::config::TunnelConfig> = None;
+        let target_gen = self.mode_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
-        if next_mode == TunnelMode::Named {
-            if cfg_snapshot.tunnel.is_none() {
+        let (active_mode, cfg_snapshot) = {
+            let mut cfg = self.config.write().await;
+            let prev = cfg.effective_tunnel_mode();
+            if next_mode == TunnelMode::Named && cfg.tunnel.is_none() {
                 let default_cfg = cloudflared_bin::home_dir()
                     .join(".cloudflared")
                     .join("config.yml");
                 if default_cfg.is_file() {
-                    let tun = crate::config::TunnelConfig {
+                    cfg.tunnel = Some(crate::config::TunnelConfig {
                         cloudflared_path: None,
                         config_path: None,
                         auto_start: Some(true),
                         auto_restart: Some(true),
                         metrics_port: None,
-                    };
-                    cfg_snapshot.tunnel = Some(tun.clone());
-                    auto_created_tunnel = Some(tun);
-                } else {
-                    return Err(TunnelOpError::bad_request(format!(
-                        "未检测到命名隧道配置（{}），请先完成 cloudflared 命名隧道配置，或直接使用「自定义公网 URL」",
-                        default_cfg.display()
-                    )));
+                    });
                 }
             }
-            if cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot).is_none() {
-                return Err(TunnelOpError::bad_request(
-                    "未检测到 cloudflared 可执行文件，无法启用命名隧道",
-                ));
-            }
-        }
-
-        if active_mode != next_mode {
-            match active_mode {
-                TunnelMode::None | TunnelMode::External => {}
-                TunnelMode::Quick => self.quick.stop().await,
-                TunnelMode::Tailscale => self.tailscale.stop().await,
-                TunnelMode::Named => self.named.stop_managed().await,
-            }
-            if active_mode != TunnelMode::Quick && self.quick.is_running() {
-                self.quick.stop().await;
-            }
-            self.sync_dynamic_urls();
-        }
-
-        let mut new_ts_url: Option<String> = None;
-        let start_res: Result<(), TunnelOpError> = match next_mode {
-            TunnelMode::None | TunnelMode::External => Ok(()),
-            TunnelMode::Quick => self.quick.start(local_port, &cfg_snapshot).await.map(|_| ()),
-            TunnelMode::Tailscale => self.tailscale.start(local_port).await.map(|res| {
-                new_ts_url = res.tailscale_url;
-            }),
-            TunnelMode::Named => self.named.start(&cfg_snapshot).await.map(|_| ()),
-        };
-        if let Err(err) = start_res {
-            if active_mode != next_mode && active_mode != TunnelMode::None {
-                let mut cfg = self.config.write().await;
-                cfg.tunnel_mode = Some(TunnelMode::None);
-                if let Err(save_err) = save_config_to_path(&self.config_path, &cfg) {
-                    self.logs.warn(
-                        "tunnel.config_save_failed",
-                        &[("err", json!(save_err))],
-                    );
-                }
-            }
-            self.sync_dynamic_urls();
-            return Err(err);
-        }
-
-        {
-            let mut cfg = self.config.write().await;
             cfg.tunnel_mode = Some(next_mode);
-            if let Some(tun) = auto_created_tunnel
-                && cfg.tunnel.is_none()
-            {
-                cfg.tunnel = Some(tun);
-            }
-            if let Some(ts_u) = new_ts_url {
-                cfg.tailscale_url = Some(ts_u);
-            }
             save_config_to_path(&self.config_path, &cfg)
                 .map_err(|e| TunnelOpError::runtime(format!("保存隧道配置失败：{e}")))?;
+            (prev, cfg.clone())
+        };
+
+        // 立刻置好乐观连接态，使本次 HTTP 200 返回的 status 立即呈现平滑状态而非旧错误
+        match next_mode {
+            TunnelMode::None | TunnelMode::External => {
+                self.quick.clear_starting();
+                self.tailscale.mark_activating(false);
+                self.named.mark_starting(false);
+            }
+            TunnelMode::Quick => {
+                self.tailscale.mark_activating(false);
+                self.named.mark_starting(false);
+                self.quick.mark_starting();
+            }
+            TunnelMode::Tailscale => {
+                self.quick.clear_starting();
+                self.named.mark_starting(false);
+                self.tailscale.mark_activating(true);
+            }
+            TunnelMode::Named => {
+                self.quick.clear_starting();
+                self.tailscale.mark_activating(false);
+                let named_ready = cfg_snapshot.tunnel.is_some()
+                    && cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot).is_some();
+                self.named.mark_starting(named_ready);
+            }
         }
         self.sync_dynamic_urls();
+
+        let coord = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = coord.op_lock.lock().await;
+
+            // 先清理与目标模式不同的旧通道
+            if next_mode != TunnelMode::Quick && coord.quick.is_running() {
+                coord.quick.stop().await;
+            }
+            if active_mode == TunnelMode::Tailscale && next_mode != TunnelMode::Tailscale {
+                coord.tailscale.stop().await;
+            }
+            if next_mode != TunnelMode::Named {
+                coord.named.stop_managed().await;
+            }
+            coord.sync_dynamic_urls();
+
+            // 若等待期间用户又切了新模式，直接放弃旧激活任务
+            if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                return;
+            }
+
+            match next_mode {
+                TunnelMode::None | TunnelMode::External => {}
+                TunnelMode::Quick => {
+                    if let Err(err) = coord.quick.start(local_port, &cfg_snapshot).await {
+                        coord.logs.warn(
+                            "panel.tunnel_async_start_failed",
+                            &[("mode", json!("quick")), ("err", json!(err.message))],
+                        );
+                    }
+                    if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                        coord.quick.stop().await;
+                    }
+                }
+                TunnelMode::Tailscale => match coord.tailscale.start(local_port).await {
+                    Ok(res) => {
+                        if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                            coord.tailscale.stop().await;
+                        } else if let Some(ts_u) = res.tailscale_url {
+                            let mut cfg = coord.config.write().await;
+                            if cfg.effective_tunnel_mode() == TunnelMode::Tailscale
+                                && cfg.tailscale_url.as_deref() != Some(ts_u.as_str())
+                            {
+                                cfg.tailscale_url = Some(ts_u);
+                                if let Err(save_err) =
+                                    save_config_to_path(&coord.config_path, &cfg)
+                                {
+                                    coord.logs.warn(
+                                        "tunnel.config_save_failed",
+                                        &[("err", json!(save_err))],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        coord.logs.warn(
+                            "panel.tunnel_async_start_failed",
+                            &[("mode", json!("tailscale")), ("err", json!(err.message))],
+                        );
+                    }
+                },
+                TunnelMode::Named => {
+                    if cfg_snapshot.tunnel.is_some()
+                        && cloudflared_bin::resolve_cloudflared_binary(&cfg_snapshot).is_some()
+                    {
+                        if let Err(err) = coord.named.start(&cfg_snapshot).await {
+                            coord.named.set_start_error(err.message.clone());
+                            coord.logs.warn(
+                                "panel.tunnel_async_start_failed",
+                                &[("mode", json!("named")), ("err", json!(err.message))],
+                            );
+                        }
+                        if coord.mode_gen.load(Ordering::SeqCst) != target_gen {
+                            coord.named.stop_managed().await;
+                        }
+                    } else {
+                        coord.named.mark_starting(false);
+                    }
+                }
+            }
+
+            coord.sync_dynamic_urls();
+        });
+
         Ok((active_mode, next_mode))
     }
 
@@ -733,11 +790,11 @@ impl TunnelCoordinator {
                         tailscale: None,
                     ingress_hint: None,
                     }
-                } else if q.running {
+                } else if q.running || self.quick.is_starting() {
                     TunnelStatus {
                         mode: "quick".to_string(),
                         state: "connecting".to_string(),
-                        label: "连接中".to_string(),
+                        label: if q.running { "连接中" } else { "启动中" }.to_string(),
                         detail: Some("正在向 Cloudflare 申请临时域名…".to_string()),
                         ephemeral: Some(true),
                         url: None,
@@ -833,6 +890,7 @@ impl TunnelCoordinator {
     /// - 命名隧道（`named`）仅在 `include_tunnel == true` 时停止受管子进程（热切换 `include_tunnel == false` 时保留隧道不断线！）；
     /// - Tailscale Funnel 由系统守护进程维护，退出时不主动关闭。
     pub async fn shutdown(&self, include_tunnel: bool) {
+        self.mode_gen.fetch_add(1, Ordering::SeqCst);
         let _guard = self.op_lock.lock().await;
         self.quick.stop().await;
         if include_tunnel {
@@ -844,11 +902,71 @@ impl TunnelCoordinator {
 
     /// 供热切换 / 快速退出使用的非阻塞关停：不等待 `op_lock` 且最多等待 200ms，确保 `/api/shutdown` 在 `<300ms` 内完成。
     pub async fn shutdown_fast(&self, include_tunnel: bool) {
+        self.mode_gen.fetch_add(1, Ordering::SeqCst);
         self.quick.stop_fast().await;
         if include_tunnel {
             self.named.stop_managed_fast().await;
         } else {
             self.named.detach_for_hotswap();
         }
+    }
+}
+
+#[cfg(test)]
+mod coordinator_tests {
+    use super::*;
+    use crate::config::{LogLevel, load_config_from_path};
+
+    #[tokio::test]
+    async fn switch_mode_is_nonblocking_and_never_reverts_when_env_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-tunnel-switch-test-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let cfg_path = dir.join("config.json");
+        let raw = serde_json::json!({
+            "root": dir.to_string_lossy(),
+            "token": "0123456789abcdef0123456789abcdef"
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap())
+            .expect("write config");
+        let cfg = Arc::new(RwLock::new(
+            load_config_from_path(&cfg_path).expect("load config"),
+        ));
+        let logs = Arc::new(LogStore::new(LogLevel::Info, None, vec![]));
+        let coord = TunnelCoordinator::new(
+            Arc::clone(&cfg),
+            cfg_path.clone(),
+            dir.join("logs"),
+            logs,
+            Arc::new(|_| {}),
+        );
+
+        let started = std::time::Instant::now();
+        for target in [
+            TunnelMode::External,
+            TunnelMode::Tailscale,
+            TunnelMode::Named,
+            TunnelMode::None,
+        ] {
+            let (_from, to) = coord
+                .switch_mode(target, 18798)
+                .await
+                .expect("switch_mode 不应因未安装工具而报错阻断切换");
+            assert_eq!(to, target);
+            assert_eq!(coord.active_mode().await, target);
+            let st = coord.status(18798).await;
+            assert_eq!(st.mode, target.as_str());
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "连续切换 4 次模式应几乎瞬间完成，实际耗时 {:?}",
+            started.elapsed()
+        );
+
+        coord.shutdown_fast(true).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

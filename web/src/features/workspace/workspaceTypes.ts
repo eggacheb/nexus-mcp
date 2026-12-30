@@ -176,7 +176,7 @@ export interface WorkspacePageProps {
   status: StatusPayload | null;
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
-  onRefreshStatus: () => void;
+  onRefreshStatus: (patched?: StatusPayload) => void | Promise<unknown>;
   themeMode: ThemeMode;
   resolvedTheme: "light" | "dark";
   onCycleTheme: (e?: React.MouseEvent<HTMLButtonElement>) => void;
