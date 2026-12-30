@@ -73,7 +73,6 @@ test("release.mjs syncVersion updates all 5 manifest categories and hasBuiltArti
     writeFileSync(path.join(tmp, "src-tauri", "target", "release", "nexus-mcp.exe"), "bin");
     writeFileSync(path.join(tmp, "crates", "target", "release", "nexus-server.exe"), "bin");
     writeFileSync(path.join(tmp, "crates", "target", "release", "nexus-node.exe"), "bin");
-    writeFileSync(path.join(tmp, "crates", "target", "release", "nexus-executor.exe"), "bin");
     assert.equal(mod.hasBuiltArtifacts(tmp), true);
     // 传入期望版本号时，非真实匹配版本（或旧版本）的二进制必须返回 false，防止 --skip-build 误打旧包
     assert.equal(mod.hasBuiltArtifacts(tmp, "0.8.1"), false);

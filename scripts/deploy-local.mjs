@@ -560,7 +560,7 @@ async function runMain(opts) {
     });
     const stageTrayHash = binaries[0].stageSha256;
     const targetTrayHash = binaries[0].targetSha256;
-    const stageReady = [binaries[0], binaries[1], binaries[3]].every((b) => b.stageExists);
+    const stageReady = [binaries[0], binaries[1]].every((b) => b.stageExists);
     const ctrl = readControlInfo(opts.dataDir);
     const anyChanged = binaries.some((b) => b.changed);
     const plannedMode = !stageReady
@@ -607,7 +607,7 @@ async function runMain(opts) {
     execSync("npm run package:smoke", { cwd: rootDir, stdio: "inherit" });
   }
 
-  for (const name of [TRAY_EXE, SERVER_EXE, EXECUTOR_EXE]) {
+  for (const name of [TRAY_EXE, SERVER_EXE]) {
     const full = path.join(opts.stageDir, name);
     if (!existsSync(full)) {
       throw new Error(`缺少构建产物: ${full}`);

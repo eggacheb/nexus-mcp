@@ -3,10 +3,10 @@
  * 三平台发布打包与隔离成品冒烟脚本（纯 Rust + Tauri 2 + React 19）：
  *   node scripts/package.mjs [--stage-only] [--smoke] [--headless-only] [--skip-build]
  *
- * - Windows: 组装 4 二进制（nexus-mcp.exe / nexus-server.exe / nexus-node.exe / nexus-executor.exe），
+ * - Windows: 组装桌面 2 二进制（nexus-mcp.exe / nexus-server.exe，内置执行器与 --mode node），
  *   产出 NSIS 安装包 nexus-mcp_<ver>_x64-setup.exe、桌面绿色包 nexus-mcp-<ver>-win64.zip
- *   与无头精简包 nexus-mcp-headless-<ver>-win64.zip（含 nexus-server.exe + nexus-node.exe）。
- * - macOS (darwin-arm64): 组装 Nexus MCP.app（4 二进制 + icon.icns + Info.plist + ad-hoc 签名），
+ *   与无头精简包 nexus-mcp-headless-<ver>-win64.zip（含 nexus-server.exe + 独立轻量 nexus-node.exe）。
+ * - macOS (darwin-arm64): 组装 Nexus MCP.app（2 二进制 + icon.icns + Info.plist + ad-hoc 签名），
  *   产出 nexus-mcp-<ver>-darwin-arm64.zip、nexus-mcp-headless-<ver>-darwin-arm64.zip
  *   与 SHA256SUMS-darwin-arm64.txt。
  * - Linux (x64): 产出无头精简包 nexus-mcp-headless-<ver>-linux-x64.tar.gz 与 SHA256SUMS-linux-x64.txt。
@@ -172,7 +172,7 @@ function writeGuideTxt(targetDir, version) {
     "快速开始：",
     "1. 双击 nexus-mcp.exe 启动桌面工作台（关闭窗口最小化到托盘）。",
     "2. 首次启动会在同目录生成 config.json 与默认工作区，并在桌面工作台内配置沙箱根目录与隧道。",
-    "3. 如需无界面部署或作为远程工作节点运行，请使用同目录下的 nexus-server.exe / nexus-node.exe。",
+    "3. 如需无界面部署或作为远程工作节点运行，请使用同目录下的 nexus-server.exe（或加 --mode node）。",
     "",
   ].join("\r\n");
   writeFileSync(path.join(targetDir, "使用说明.txt"), guide, "utf8");
@@ -257,17 +257,13 @@ async function packageWindows(opts, version) {
   }
 
   const desktopSrc = path.join(rootDir, "src-tauri", "target", "release", "nexus-mcp.exe");
-  const execSrc = path.join(rootDir, "crates", "target", "release", "nexus-executor.exe");
   requireFile(desktopSrc, "请先运行 npm run build:desktop。");
-  requireFile(execSrc, "请先运行 npm run build:server。");
 
-  step("组装 Windows 4 二进制暂存目录（build/package）");
+  step("组装 Windows 桌面 2 二进制暂存目录（build/package）");
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
   copyFileSync(desktopSrc, path.join(stageDir, "nexus-mcp.exe"));
   copyFileSync(serverSrc, path.join(stageDir, "nexus-server.exe"));
-  copyFileSync(nodeSrc, path.join(stageDir, "nexus-node.exe"));
-  copyFileSync(execSrc, path.join(stageDir, "nexus-executor.exe"));
   writeGuideTxt(stageDir, version);
 
   if (opts.stageOnly) {
@@ -350,13 +346,11 @@ function packageMacOs(opts, version) {
   }
 
   const desktopSrc = path.join(rootDir, "src-tauri", "target", "release", "nexus-mcp");
-  const execSrc = path.join(rootDir, "crates", "target", "release", "nexus-executor");
   const iconSrc = path.join(rootDir, "src-tauri", "icons", "icon.icns");
   requireFile(desktopSrc, "请先运行 npm run build:desktop。");
-  requireFile(execSrc, "请先运行 npm run build:server。");
   requireFile(iconSrc, "缺少 src-tauri/icons/icon.icns。");
 
-  step("组装 Nexus MCP.app（4 二进制 + icon.icns + Info.plist + ad-hoc 签名）");
+  step("组装 Nexus MCP.app（2 二进制 + icon.icns + Info.plist + ad-hoc 签名）");
   rmSync(stageDir, { recursive: true, force: true });
   const appBundle = path.join(stageDir, MACOS_APP_BUNDLE_NAME);
   const macOsDir = path.join(appBundle, "Contents", "MacOS");
@@ -367,8 +361,6 @@ function packageMacOs(opts, version) {
   for (const [src, bin] of [
     [desktopSrc, "nexus-mcp"],
     [serverSrc, "nexus-server"],
-    [nodeSrc, "nexus-node"],
-    [execSrc, "nexus-executor"],
   ]) {
     const dst = path.join(macOsDir, bin);
     copyFileSync(src, dst);

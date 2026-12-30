@@ -1001,7 +1001,7 @@ mod tests {
         let script = "// ==UserScript==\n// @name Test\n// ==/UserScript==\nconsole.log(1);\n";
         let url = start_ephemeral_userscript_server(script.to_string(), Duration::from_secs(5), 2)
             .expect("should bind ephemeral server");
-        let parsed = reqwest::Url::parse(&url).expect("valid url");
+        let parsed = url::Url::parse(&url).expect("valid url");
         let addr = format!("127.0.0.1:{}", parsed.port().expect("port"));
 
         // 错误路径应返回 404 且不消耗票据次数

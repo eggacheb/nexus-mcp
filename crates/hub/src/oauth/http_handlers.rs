@@ -54,7 +54,7 @@ impl OAuthProvider {
                     "authorization_servers": [base],
                     "bearer_methods_supported": ["header"],
                     "scopes_supported": ["mcp"],
-                    "resource_name": "nexus-mcp",
+                    "resource_name": "Nexus MCP",
                 }),
                 &[],
             );

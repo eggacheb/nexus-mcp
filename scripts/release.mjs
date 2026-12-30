@@ -152,7 +152,6 @@ export function hasBuiltArtifacts(root, expectedVersion = "", probeServerVersion
     path.join(root, "src-tauri", "target", "release", "nexus-mcp.exe"),
     serverExe,
     path.join(root, "crates", "target", "release", "nexus-node.exe"),
-    path.join(root, "crates", "target", "release", "nexus-executor.exe"),
   ];
   if (!bins.every((b) => existsSync(b))) return false;
   const want = String(expectedVersion ?? "").trim();

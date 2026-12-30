@@ -13,6 +13,17 @@ use nexus_tray::status_mapper::{LightColor, MappedStatus, map_status_json};
 
 pub const PROFILE_FILE_NAME: &str = "desktop-profile.json";
 
+#[cfg(feature = "remote-client")]
+pub type RemoteHttpClient = reqwest::Client;
+
+#[cfg(not(feature = "remote-client"))]
+#[derive(Debug, Clone, Default)]
+pub struct RemoteHttpClient;
+
+#[cfg(not(feature = "remote-client"))]
+const REMOTE_CLIENT_DISABLED_ERR: &str =
+    "当前桌面版为本机引擎模式，请在「连接与接入」中登录云端服务";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DesktopMode {
@@ -186,7 +197,7 @@ pub fn normalize_api_path(raw: &str) -> Result<String, String> {
     }
 
     let http_prefix = concat!("ht", "tp://");
-    let parsed = reqwest::Url::parse(&format!("{http_prefix}127.0.0.1{trimmed}"))
+    let parsed = url::Url::parse(&format!("{http_prefix}127.0.0.1{trimmed}"))
         .map_err(|_| "请求路径格式无效".to_string())?;
     if parsed.host_str() != Some("127.0.0.1")
         || parsed.port().is_some()
@@ -212,7 +223,7 @@ pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("远程服务端地址不能为空".to_string());
     }
-    let parsed = reqwest::Url::parse(trimmed)
+    let parsed = url::Url::parse(trimmed)
         .map_err(|err| format!("远程服务端地址格式无效: {err}"))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -461,7 +472,7 @@ pub fn migrate_legacy_remote_profile_to_local_relay(
 
     if !raw_url.is_empty()
         && !raw_token.is_empty()
-        && let Ok(parsed) = reqwest::Url::parse(&raw_url)
+        && let Ok(parsed) = url::Url::parse(&raw_url)
     {
         let origin = parsed.origin().ascii_serialization();
         let path_trimmed = parsed.path().trim_matches('/');
@@ -529,6 +540,7 @@ pub fn migrate_legacy_remote_profile_to_local_relay(
     true
 }
 
+#[cfg(any(test, feature = "remote-client"))]
 fn decode_base64url_no_pad(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim().trim_end_matches('=');
     let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
@@ -553,6 +565,7 @@ fn decode_base64url_no_pad(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(any(test, feature = "remote-client"))]
 pub(crate) fn decode_pair_code_secret(code: &str) -> Result<String, String> {
     let body = code
         .trim()
@@ -570,6 +583,7 @@ pub(crate) fn decode_pair_code_secret(code: &str) -> Result<String, String> {
         .ok_or_else(|| "配对码缺少兑换密钥".to_string())
 }
 
+#[cfg(feature = "remote-client")]
 fn local_hostname() -> String {
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(val) = env::var(key) {
@@ -582,6 +596,7 @@ fn local_hostname() -> String {
     "nexus-desktop".to_string()
 }
 
+#[cfg(feature = "remote-client")]
 fn local_os_label() -> &'static str {
     if cfg!(windows) {
         "Windows"
@@ -594,6 +609,7 @@ fn local_os_label() -> &'static str {
     }
 }
 
+#[cfg(feature = "remote-client")]
 fn local_default_shell_label() -> &'static str {
     if cfg!(windows) {
         "git-bash"
@@ -607,8 +623,9 @@ fn local_default_shell_label() -> &'static str {
 /// 远程模式启用「本机作为工作节点接入」时，确保 `{data_dir}/node.json` 已配对到当前 `remote_url`：
 /// - 若现有 `node.json` 的 `hubUrl` 与当前远程主控一致且节点仍在服务端注册，则直接复用（返回 `Ok(false)`）；
 /// - 否则自动用当前 `remote_token` 调 `/api/nodes/pair-code` + `/node/pair` 零手工兑换长效凭证落盘（返回 `Ok(true)`）。
+#[cfg(feature = "remote-client")]
 pub async fn ensure_managed_local_node_paired(
-    client: &reqwest::Client,
+    client: &RemoteHttpClient,
     remote_url: &str,
     remote_token: &str,
     data_dir: &Path,
@@ -773,6 +790,16 @@ pub async fn ensure_managed_local_node_paired(
     Ok(true)
 }
 
+#[cfg(not(feature = "remote-client"))]
+pub async fn ensure_managed_local_node_paired(
+    _client: &RemoteHttpClient,
+    _remote_url: &str,
+    _remote_token: &str,
+    _data_dir: &Path,
+) -> Result<bool, String> {
+    Err(REMOTE_CLIENT_DISABLED_ERR.to_string())
+}
+
 /// 读取受管本机工作节点（`{data_dir}/node.json`）在当前 `expected_hub_url` 下的 `nodeId`。
 pub fn read_managed_local_node_id(data_dir: &Path, expected_hub_url: &str) -> Option<String> {
     let clean_expected = expected_hub_url.trim().trim_end_matches('/');
@@ -797,8 +824,9 @@ pub fn read_managed_local_node_id(data_dir: &Path, expected_hub_url: &str) -> Op
 }
 
 /// 通过账号密码登录远端服务端（`POST /api/auth/login`），返回隔离空间地址与可吊销会话令牌。
+#[cfg(feature = "remote-client")]
 pub async fn login_remote_account(
-    client: &reqwest::Client,
+    client: &RemoteHttpClient,
     server_url: &str,
     username: &str,
     password: &str,
@@ -879,7 +907,18 @@ pub async fn login_remote_account(
     })
 }
 
-pub fn build_remote_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+#[cfg(not(feature = "remote-client"))]
+pub async fn login_remote_account(
+    _client: &RemoteHttpClient,
+    _server_url: &str,
+    _username: &str,
+    _password: &str,
+) -> Result<RemoteLoginOutcome, String> {
+    Err(REMOTE_CLIENT_DISABLED_ERR.to_string())
+}
+
+#[cfg(feature = "remote-client")]
+pub fn build_remote_http_client(timeout: Duration) -> Result<RemoteHttpClient, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
@@ -887,8 +926,14 @@ pub fn build_remote_http_client(timeout: Duration) -> Result<reqwest::Client, St
         .map_err(|err| format!("初始化远程 HTTP 客户端失败: {err}"))
 }
 
+#[cfg(not(feature = "remote-client"))]
+pub fn build_remote_http_client(_timeout: Duration) -> Result<RemoteHttpClient, String> {
+    Ok(RemoteHttpClient)
+}
+
+#[cfg(feature = "remote-client")]
 pub async fn remote_api_request(
-    client: &reqwest::Client,
+    client: &RemoteHttpClient,
     remote_url: &str,
     remote_token: &str,
     method: &str,
@@ -928,6 +973,18 @@ pub async fn remote_api_request(
     Ok((status, text))
 }
 
+#[cfg(not(feature = "remote-client"))]
+pub async fn remote_api_request(
+    _client: &RemoteHttpClient,
+    _remote_url: &str,
+    _remote_token: &str,
+    _method: &str,
+    _path: &str,
+    _body: Option<&str>,
+) -> Result<(u16, String), String> {
+    Err(REMOTE_CLIENT_DISABLED_ERR.to_string())
+}
+
 pub fn unreachable_remote_status(remote_url: &str) -> MappedStatus {
     let target = remote_url.trim();
     let tooltip = if target.is_empty() {
@@ -949,7 +1006,7 @@ pub fn unreachable_remote_status(remote_url: &str) -> MappedStatus {
 }
 
 pub async fn poll_remote_status(
-    client: &reqwest::Client,
+    client: &RemoteHttpClient,
     remote_url: &str,
     remote_token: &str,
     fallback_mcp_port: u16,

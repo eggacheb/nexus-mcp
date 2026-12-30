@@ -9,7 +9,7 @@ default-run = "nexus-mcp"
 [lib]
 name = "nexus_desktop_lib"
 path = "src/lib.rs"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "nexus-mcp"
@@ -22,6 +22,13 @@ tauri-build = { version = "2", features = ["codegen"] }
 members = ["."]
 resolver = "2"
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
 [dependencies]
 nexus-tray = { path = "../crates/tray" }
 tauri = { version = "2", features = ["tray-icon"] }
@@ -30,7 +37,8 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 parking_lot = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -38,6 +46,7 @@ serde_json = "1"
 default = ["custom-protocol", "local-engine"]
 custom-protocol = ["tauri/custom-protocol"]
 local-engine = []
+remote-client = ["dep:reqwest"]
 
 [lints.rust]
 warnings = "deny"

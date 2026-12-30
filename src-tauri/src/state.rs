@@ -61,7 +61,7 @@ pub struct DesktopSharedState {
     pub server: Arc<StdMutex<Option<ManagedServer>>>,
     pub local_node: StdMutex<Option<ManagedLocalNode>>,
     pub profile: Mutex<PersistedDesktopProfile>,
-    pub remote_http: reqwest::Client,
+    pub remote_http: crate::profile::RemoteHttpClient,
     pub latest_status: Mutex<MappedStatus>,
     pub full_exit_requested: AtomicBool,
     pub shutdown_timeout: Duration,

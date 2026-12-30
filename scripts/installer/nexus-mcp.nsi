@@ -132,6 +132,12 @@ extract_files:
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"
 
+  ; 清理旧版 4 二进制遗留的冗余文件（已内置于 nexus-server.exe）
+  Delete "$INSTDIR\${APP_NODE}"
+  Delete "$INSTDIR\${APP_EXECUTOR}"
+  Delete "$INSTDIR\${APP_NODE}.prev"
+  Delete "$INSTDIR\${APP_EXECUTOR}.prev"
+
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe"
@@ -147,7 +153,7 @@ extract_files:
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 22000
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 15000
 SectionEnd
 
 Section "Uninstall"
