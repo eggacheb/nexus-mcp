@@ -668,33 +668,6 @@ export function AccessPage({
                   />
                 </>
               }
-              actions={
-                !isModeTransitioning && displayRunMode === "cloud" && relayConfigured ? (
-                  <div className="nx-row" style={{ gap: 6 }}>
-                    {tunnelView.state === "down" && !relayInfo?.authFailed && (
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        disabled={tunnelBusy}
-                        onClick={() =>
-                          void handleTunnelAction({ action: "start" }, "正在重新连接云端服务")
-                        }
-                      >
-                        重连
-                      </Button>
-                    )}
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={tunnelBusy}
-                      onClick={() => void handleTunnelAction({ action: "probe" }, "探测完成")}
-                    >
-                      <IconRefresh size={13} className={tunnelBusy ? "is-spinning" : ""} />
-                      探测
-                    </Button>
-                  </div>
-                ) : undefined
-              }
             >
               <Segmented
                 size="sm"
@@ -702,11 +675,9 @@ export function AccessPage({
                 options={RUN_MODE_OPTIONS}
                 onChange={handleSwitchRunMode}
               />
-              {isModeTransitioning ? (
+              {isModeTransitioning && (
                 <StatusIndicator tone="neutral" label="切换中" />
-              ) : displayRunMode === "cloud" && relayConfigured ? (
-                <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
-              ) : null}
+              )}
             </KvRow>
 
             {displayRunMode === "cloud" && (
@@ -723,6 +694,39 @@ export function AccessPage({
                 actions={
                   relayConfigured && !showRelayLoginForm ? (
                     <div className="nx-row" style={{ gap: 6 }}>
+                      {!isModeTransitioning &&
+                        tunnelView.state === "down" &&
+                        !relayInfo?.authFailed && (
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={tunnelBusy || relayBusy}
+                            onClick={() =>
+                              void handleTunnelAction(
+                                { action: "start" },
+                                "正在重新连接云端服务"
+                              )
+                            }
+                          >
+                            重连
+                          </Button>
+                        )}
+                      {!isModeTransitioning && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={tunnelBusy || relayBusy}
+                          onClick={() =>
+                            void handleTunnelAction({ action: "probe" }, "探测完成")
+                          }
+                        >
+                          <IconRefresh
+                            size={13}
+                            className={tunnelBusy ? "is-spinning" : ""}
+                          />
+                          探测
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         variant="ghost"
@@ -833,6 +837,9 @@ export function AccessPage({
                     <span className="nx-muted">·</span>
                     <span className="nx-strong">{relayInfo?.username || "—"}</span>
                     {relayInfo?.role === "admin" && <Badge tone="brand">管理员</Badge>}
+                    {!isModeTransitioning && (
+                      <StatusIndicator tone={tunnelTone} label={tunnelShortLabel} />
+                    )}
                   </div>
                 )}
               </KvRow>

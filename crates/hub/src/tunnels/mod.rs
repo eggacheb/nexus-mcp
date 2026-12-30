@@ -686,7 +686,7 @@ impl TunnelCoordinator {
             }
             TunnelMode::Relay => {
                 if cfg_snapshot.relay.is_none() {
-                    return Err(TunnelOpError::bad_request("请先登录云端中继账号"));
+                    return Err(TunnelOpError::bad_request("请先登录云端账号"));
                 }
                 let coord_cb = Arc::clone(self);
                 self.relay
@@ -702,7 +702,7 @@ impl TunnelCoordinator {
             }
             TunnelMode::External => {
                 return Err(TunnelOpError::bad_request(
-                    "外部中转隧道由本机 SSH 隧道或外部反代托管，无需在面板内启动；可点击「探测」验证连通性",
+                    "外部反代由本机 SSH 隧道或外部反代托管，无需在面板内启动，可点击「探测」验证连通性",
                 ));
             }
             TunnelMode::Quick => {
@@ -748,7 +748,7 @@ impl TunnelCoordinator {
             }
             TunnelMode::External => {
                 return Err(TunnelOpError::bad_request(
-                    "外部中转隧道由本机 SSH 隧道或外部反代托管，无需在面板内停止",
+                    "外部反代由本机 SSH 隧道或外部反代托管，无需在面板内停止",
                 ));
             }
             TunnelMode::Relay => self.relay.stop().await,
@@ -907,9 +907,9 @@ impl TunnelCoordinator {
                     TunnelStatus {
                         mode: "external".to_string(),
                         state: "up".to_string(),
-                        label: "外部中转".to_string(),
+                        label: "外部反代".to_string(),
                         detail: Some(
-                            "使用外部 SSH 隧道 / 自建反代入口，支持临时媒体链；请确认反代已转发 /mcp、/.well-known/、/oauth/ 与 /media/，可点「探测」验活"
+                            "使用外部 SSH 隧道或自建反代入口，支持临时媒体链，可点「探测」验活"
                                 .to_string(),
                         ),
                         ephemeral: Some(false),

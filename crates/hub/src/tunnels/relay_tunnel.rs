@@ -292,7 +292,7 @@ fn default_space_url_for_relay(relay: &RelayConfig) -> String {
 
 fn build_relay_ws_url(server_url: &str) -> Result<String, String> {
     let mut parsed =
-        url::Url::parse(server_url.trim()).map_err(|_| "云端中继服务器地址格式非法".to_string())?;
+        url::Url::parse(server_url.trim()).map_err(|_| "云端服务地址格式非法".to_string())?;
     let ws_scheme = match parsed.scheme() {
         "https" => "wss",
         "http" => "ws",
@@ -368,7 +368,7 @@ async fn run_relay_reconnect_loop(
                 if let Ok(mut rt) = runtime.lock() {
                     rt.connected = false;
                     rt.connecting = false;
-                    rt.error = Some(format!("构造中继握手请求失败: {e}"));
+                    rt.error = Some(format!("构造云端连接握手失败: {e}"));
                 }
                 return;
             }
@@ -426,9 +426,9 @@ async fn run_relay_reconnect_loop(
             {
                 let code = resp.status().as_u16();
                 let msg = if code == 404 {
-                    "云端中继接口未开启或地址不正确（HTTP 404）".to_string()
+                    "云端服务接口未开启或地址不正确（HTTP 404）".to_string()
                 } else {
-                    "登录已失效或账号已停用，请重新登录云端中继".to_string()
+                    "登录已失效或账号已停用，请重新登录云端服务".to_string()
                 };
                 logs.warn(
                     "relay.auth_rejected",
@@ -449,7 +449,7 @@ async fn run_relay_reconnect_loop(
                 if let Ok(mut rt) = runtime.lock() {
                     rt.connected = false;
                     rt.connecting = true;
-                    rt.error = Some(format!("连接云端中继失败：{safe}"));
+                    rt.error = Some(format!("连接云端服务失败：{safe}"));
                 }
             }
             Err(_) => {
@@ -457,7 +457,7 @@ async fn run_relay_reconnect_loop(
                 if let Ok(mut rt) = runtime.lock() {
                     rt.connected = false;
                     rt.connecting = true;
-                    rt.error = Some("连接云端中继超时，正在重试".to_string());
+                    rt.error = Some("连接云端服务超时，正在重试".to_string());
                 }
             }
         }

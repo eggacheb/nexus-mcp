@@ -31,7 +31,7 @@ pub(super) async fn handle_relay_route(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(r) = reject_if_remote("管理本机云端中继登录配置") {
+    if let Err(r) = reject_if_remote("管理本机云端服务登录配置") {
         return r;
     }
 
@@ -68,7 +68,7 @@ pub(super) async fn handle_relay_route(
             Ok(None) => {
                 return panel_json(
                     StatusCode::BAD_REQUEST,
-                    &json!({ "error": "请填写合法的云端中继服务器地址" }),
+                    &json!({ "error": "请填写合法的云端服务地址" }),
                 );
             }
             Err(e) => return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e })),
@@ -89,9 +89,9 @@ pub(super) async fn handle_relay_route(
             Ok(r) => r,
             Err(e) => {
                 let msg = if e.is_timeout() {
-                    "连接云端中继服务器超时，请检查网络或服务器地址".to_string()
+                    "连接云端服务超时，请检查网络或服务器地址".to_string()
                 } else {
-                    format!("无法连接云端中继服务器: {e}")
+                    format!("无法连接云端服务: {e}")
                 };
                 return panel_json(StatusCode::BAD_GATEWAY, &json!({ "error": msg }));
             }
@@ -123,7 +123,7 @@ pub(super) async fn handle_relay_route(
         else {
             return panel_json(
                 StatusCode::BAD_GATEWAY,
-                &json!({ "error": "云端服务器返回缺少 sessionToken，请确认目标为 Nexus MCP 纯中继服务" }),
+                &json!({ "error": "云端服务返回缺少 sessionToken，请确认目标为 Nexus MCP 云端服务" }),
             );
         };
 
@@ -180,7 +180,7 @@ pub(super) async fn handle_relay_route(
             if let Err(e) = save_res {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": format!("保存中继配置失败: {e}") }),
+                    &json!({ "error": format!("保存云端配置失败: {e}") }),
                 );
             }
             let secrets = collect_config_secrets(&candidate);
@@ -239,7 +239,7 @@ pub(super) async fn handle_relay_route(
             if let Err(e) = save_res {
                 return panel_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": format!("清除中继配置失败: {e}") }),
+                    &json!({ "error": format!("清除云端配置失败: {e}") }),
                 );
             }
             let secrets = collect_config_secrets(&candidate);
@@ -289,7 +289,7 @@ pub(super) async fn handle_relay_route(
         let Some(mut relay_cfg) = relay_cfg else {
             return panel_json(
                 StatusCode::BAD_REQUEST,
-                &json!({ "error": "当前未登录云端中继账号" }),
+                &json!({ "error": "当前未登录云端账号" }),
             );
         };
 
@@ -315,7 +315,7 @@ pub(super) async fn handle_relay_route(
             Err(e) => {
                 return panel_json(
                     StatusCode::BAD_GATEWAY,
-                    &json!({ "error": format!("请求云端中继改密失败: {e}") }),
+                    &json!({ "error": format!("请求云端服务改密失败: {e}") }),
                 );
             }
         };
@@ -371,6 +371,6 @@ pub(super) async fn handle_relay_route(
 
     panel_json(
         StatusCode::NOT_FOUND,
-        &json!({ "error": format!("没有这个中继接口: {pathname}") }),
+        &json!({ "error": format!("没有这个接口: {pathname}") }),
     )
 }

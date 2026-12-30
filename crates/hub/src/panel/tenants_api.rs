@@ -27,7 +27,7 @@ async fn proxy_tenants_to_relay(
     if !relay.role.eq_ignore_ascii_case("admin") {
         return panel_json(
             StatusCode::FORBIDDEN,
-            &json!({ "error": "仅云端中继管理员账号可管理多用户账号" }),
+            &json!({ "error": "仅云端管理员账号可管理多用户账号" }),
         );
     }
 
@@ -46,7 +46,7 @@ async fn proxy_tenants_to_relay(
     else {
         return panel_json(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": "初始化中继管理请求客户端失败" }),
+            &json!({ "error": "初始化云端账号管理请求客户端失败" }),
         );
     };
 
@@ -78,7 +78,7 @@ async fn proxy_tenants_to_relay(
         Err(e) => {
             return panel_json(
                 StatusCode::BAD_GATEWAY,
-                &json!({ "error": format!("连接云端中继账号管理接口失败: {e}") }),
+                &json!({ "error": format!("连接云端账号管理接口失败: {e}") }),
             );
         }
     };
@@ -88,7 +88,7 @@ async fn proxy_tenants_to_relay(
     let payload: Value = resp
         .json()
         .await
-        .unwrap_or_else(|_| json!({ "error": "云端中继返回了非 JSON 响应" }));
+        .unwrap_or_else(|_| json!({ "error": "云端服务返回了非 JSON 响应" }));
     panel_json(status_code, &payload)
 }
 
