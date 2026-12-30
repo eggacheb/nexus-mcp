@@ -50,11 +50,15 @@ fn format_consent_cookie(secret: &str, base: &str, max_age_secs: u32) -> String 
 }
 
 fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        let v = sfs.trim().to_ascii_lowercase();
-        if !v.is_empty() && v != "same-origin" {
-            return true;
-        }
+    let sfs = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref v) = sfs
+        && v != "same-origin"
+    {
+        return true;
     }
     let Ok(base_url) = url::Url::parse(base) else {
         return false;
@@ -62,8 +66,13 @@ fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
     let expected_origin = base_url.origin();
     if let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let raw = orig.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        if raw.is_empty() {
             return true;
+        }
+        if raw.eq_ignore_ascii_case("null") {
+            // 部分浏览器隐私扩展或旧版策略会在同源表单 POST 上发 Origin: null，
+            // 仅在浏览器不可伪造头 Sec-Fetch-Site: same-origin 明确到场时放行
+            return sfs.as_deref() != Some("same-origin");
         }
         let Ok(parsed) = url::Url::parse(raw) else {
             return true;
@@ -80,6 +89,10 @@ fn is_cross_site_consent_post(headers: &HeaderMap, base: &str) -> bool {
         }
     }
     false
+}
+
+fn normalize_pairing_pin_input(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
 /// Inline monochrome trefoil brand mark (matches `ingress::ICON_SVG` under strict `default-src 'none'` CSP).
@@ -142,11 +155,13 @@ impl OAuthProvider {
         };
         match validate_authorize_params(&state.store, &params) {
             Ok(client) => {
+                Self::expire_window_locked(&mut state, now);
+                let require_pin = state.pairing_code.is_some();
                 let (nonce, cookie_secret) =
                     issue_consent_nonce_locked(&mut state, &params, &client, now);
                 let mut resp = oauth_html_response(
                     StatusCode::OK,
-                    render_consent(&params, &client, base, Some(&nonce), None),
+                    render_consent(&params, &client, base, Some(&nonce), require_pin, None),
                 );
                 if let Ok(hv) =
                     HeaderValue::from_str(&format_consent_cookie(&cookie_secret, base, 300))
@@ -261,9 +276,12 @@ impl OAuthProvider {
             );
         }
 
-        // 2) 优先校验一次性 CSRF 确认票据 + 浏览器 HttpOnly Cookie 绑定（免密免令牌一键授权）
+        // 2) 校验一次性 CSRF 确认票据 + 浏览器 HttpOnly Cookie 绑定 + 一次性 6 位配对验证码
         // 3) 向后兼容旧版脚本/单测直接 POST approval_token == approval_secret
+        Self::expire_window_locked(&mut state, now);
         state.consent_nonces.retain(|_, v| v.exp > now);
+        let expected_pin = state.pairing_code.clone();
+        let require_pin = expected_pin.is_some();
         let req_redirect = params.get("redirect_uri").map(String::as_str).unwrap_or("");
         let req_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
         let is_browser_submission = headers.contains_key(header::ORIGIN)
@@ -295,7 +313,19 @@ impl OAuthProvider {
                 }
             });
 
-        if !nonce_ok {
+        let pin_ok = match expected_pin.as_deref() {
+            Some(expected) => {
+                let typed_pin = normalize_pairing_pin_input(
+                    params.get("pairing_code").map(String::as_str).unwrap_or(""),
+                );
+                !typed_pin.is_empty() && safe_equal(&typed_pin, expected)
+            }
+            None => true,
+        };
+
+        let consent_passed = nonce_ok && pin_ok;
+
+        if !consent_passed {
             // 试错频率限制（上限 1024 个活跃 IP，防伪造 IP 撑爆内存）
             state
                 .approval_failures
@@ -310,6 +340,7 @@ impl OAuthProvider {
                         &client,
                         base,
                         Some(&fresh),
+                        require_pin,
                         Some("尝试次数过多，请一分钟后再试"),
                     ),
                 );
@@ -346,6 +377,7 @@ impl OAuthProvider {
                         &client,
                         base,
                         Some(&fresh),
+                        require_pin,
                         Some("尝试次数过多，请一分钟后再试"),
                     ),
                 );
@@ -368,17 +400,25 @@ impl OAuthProvider {
                 } else {
                     entry.0 += 1;
                 }
-                self.record_client_error_locked(
-                    &mut state,
-                    &client.client_id,
-                    "授权确认票据已过期或校验未通过",
-                    now,
-                );
+                let (reason_tag, client_err, ui_err) = if nonce_ok && !pin_ok {
+                    (
+                        "invalid_pairing_code",
+                        "配对验证码错误",
+                        "配对验证码不正确，请核对桌面端显示的 6 位数字",
+                    )
+                } else {
+                    (
+                        "invalid_consent_or_token",
+                        "授权确认票据已过期或校验未通过",
+                        "授权确认已过期，请核对验证码后再次点击「批准授权」",
+                    )
+                };
+                self.record_client_error_locked(&mut state, &client.client_id, client_err, now);
                 logs.warn(
                     "oauth.authorize.reject",
                     &[
                         ("client_id", json!(client.client_id)),
-                        ("reason", json!("invalid_consent_or_token")),
+                        ("reason", json!(reason_tag)),
                     ],
                 );
                 let (fresh, fresh_cookie) =
@@ -390,7 +430,8 @@ impl OAuthProvider {
                         &client,
                         base,
                         Some(&fresh),
-                        Some("授权确认已过期，请再次点击「批准授权」"),
+                        require_pin,
+                        Some(ui_err),
                     ),
                 );
                 if let Ok(hv) =
@@ -416,6 +457,13 @@ impl OAuthProvider {
             c.last_error = None;
             c.last_error_at = None;
         }
+        // 配对批准后立即自动锁定配对窗口并销毁一次性 6 位验证码，防止同窗口被二次蹭连
+        state.pairing_open_until = None;
+        state.pairing_code = None;
+        state.forced_pairing_lock = true;
+        state.store.pairing_locked = true;
+        self.persist_locked(&mut state, now);
+
         logs.info("oauth.authorize.approve", &[("client_id", json!(client.client_id))]);
         redirect.query_pairs_mut().append_pair("code", &code);
         let mut resp = redirect_302(redirect.as_str());
@@ -535,6 +583,7 @@ fn render_consent(
     client: &OAuthClient,
     base: &str,
     consent_nonce: Option<&str>,
+    require_pin: bool,
     error: Option<&str>,
 ) -> String {
     let keys = [
@@ -583,11 +632,25 @@ fn render_consent(
         .unwrap_or_default();
 
     let form_action = authorize_form_action(base);
+    let pin_field_html = if require_pin {
+        "<div class=\"field\">\
+<label class=\"field-label\" for=\"pairing-code\">配对验证码</label>\
+<input id=\"pairing-code\" name=\"pairing_code\" type=\"text\" inputmode=\"numeric\" pattern=\"[0-9\\s-]{6,10}\" maxlength=\"10\" autocomplete=\"one-time-code\" placeholder=\"请输入桌面端显示的 6 位验证码\" class=\"input input--pin\" required autofocus>\
+</div>"
+    } else {
+        ""
+    };
+    let subtitle = if require_pin {
+        "请输入桌面端显示的 6 位一次性验证码，批准后配对窗口将自动锁定"
+    } else {
+        "配对窗口已开放，点击确认即可完成 OAuth 2.1 连接，可随时在客户端撤销"
+    };
+    let allow_autofocus = if require_pin { "" } else { " autofocus" };
 
     render_page(
         "授权连接工作台",
         "is-cyan",
-        Some("配对窗口已开放，点击确认即可完成 OAuth 2.1 连接，可随时在客户端撤销"),
+        Some(subtitle),
         &format!(
             "<div class=\"island\">\
 <div class=\"meta-grid\">\
@@ -602,11 +665,12 @@ fn render_consent(
 {err_html}\
 <form method=\"POST\" action=\"{}\" autocomplete=\"off\" class=\"form\">\
 {hidden}\
+{pin_field_html}\
 <div class=\"foot\">\
 <span class=\"stamp\">PKCE S256</span>\
 <div class=\"actions\">\
-<button type=\"submit\" name=\"action\" value=\"approve\" class=\"btn btn--allow\" autofocus>批准授权</button>\
-<button type=\"submit\" name=\"action\" value=\"deny\" class=\"btn btn--deny\">拒绝</button>\
+<button type=\"submit\" name=\"action\" value=\"approve\" class=\"btn btn--allow\"{allow_autofocus}>批准授权</button>\
+<button type=\"submit\" name=\"action\" value=\"deny\" class=\"btn btn--deny\" formnovalidate>拒绝</button>\
 </div>\
 </div>\
 </form>",
@@ -706,6 +770,8 @@ transition:border-color 150ms ease,background 150ms ease\
 .input:hover:not(:focus){{background:var(--surface2)}}\n\
 .input::placeholder{{font-family:var(--font-sans);color:var(--text3);font-size:13px}}\n\
 .input:focus{{border-color:var(--border-hover);background:var(--card)}}\n\
+.input--pin{{letter-spacing:.26em;font-size:16px;font-weight:600;text-align:center}}\n\
+.input--pin::placeholder{{letter-spacing:0;font-weight:400;font-size:13px}}\n\
 .foot{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:2px}}\n\
 .stamp{{font-family:var(--font-mono);font-size:11.5px;color:var(--text3)}}\n\
 .actions{{display:inline-flex;flex-direction:row-reverse;align-items:center;gap:10px}}\n\
@@ -766,7 +832,7 @@ fn oauth_html_response(status: StatusCode, html: String) -> Response {
     );
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     resp
 }

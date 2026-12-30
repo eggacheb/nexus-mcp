@@ -479,6 +479,7 @@ impl PanelDeps {
                 "ingressBlockedCount": self.ingress.blocked_count(),
                 "locked": pairing.locked,
                 "openUntil": pairing.open_until,
+                "pairingCode": pairing.pairing_code,
                 "authorizedClients": pairing.authorized_clients,
             },
             "publicUrl": public_url_out,

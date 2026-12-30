@@ -171,24 +171,32 @@ fn lock_pairing_locks_gate_even_with_zero_authorized_clients() {
     fs::create_dir_all(&dir).unwrap();
     let provider = OAuthProvider::new(dir.join("oauth-store.json"));
 
-    // 初始 0 客户端时为首次引导开放态
-    assert!(!provider.pairing_status().locked);
-    assert!(provider.is_pairing_open());
+    // 初始 0 客户端时默认也应锁定，防止未开启配对前被陌生人访问授权页
+    assert!(provider.pairing_status().locked);
+    assert!(provider.pairing_status().pairing_code.is_none());
+    assert!(!provider.is_pairing_open());
 
-    // 用户显式点击锁定后，即便当前为 0 客户端也必须立即锁定
+    // 显式调用 lock_pairing 后保持锁定态
     let locked = provider.lock_pairing();
     assert!(locked.locked, "显式调用 lock_pairing 后应立即进入 locked=true");
     assert!(!provider.is_pairing_open(), "锁定后 is_pairing_open 应返回 false");
 
-    // 再次开启临时窗口后可重新开放，手动锁定再次生效
+    // 开启临时窗口后应生成 6 位一次性配对验证码，手动锁定后立即清除
     let opened = provider.open_pairing_window(Some(60_000));
     assert!(!opened.locked);
     assert!(opened.open_until.is_some());
+    let pin = opened
+        .pairing_code
+        .as_deref()
+        .expect("开启配对窗口应生成 6 位数字验证码");
+    assert_eq!(pin.len(), 6);
+    assert!(pin.chars().all(|c| c.is_ascii_digit()));
     assert!(provider.is_pairing_open());
 
     let relocked = provider.lock_pairing();
     assert!(relocked.locked);
     assert!(relocked.open_until.is_none());
+    assert!(relocked.pairing_code.is_none());
     assert!(!provider.is_pairing_open());
 
     // 重启重载后锁定态必须持久化保留，不静默回退为开放

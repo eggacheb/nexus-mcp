@@ -223,6 +223,7 @@ export interface StatusPayload {
     ingressBlockedCount: number;
     locked: boolean;
     openUntil: number | string | null;
+    pairingCode?: string | null;
     authorizedClients: number;
   };
   publicUrl: string;

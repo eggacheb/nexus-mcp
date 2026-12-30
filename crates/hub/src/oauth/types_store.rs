@@ -89,6 +89,8 @@ pub(super) struct RefreshGraceEntry {
 pub struct PairingStatus {
     pub locked: bool,
     pub open_until: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
     pub authorized_clients: usize,
 }
 
@@ -133,6 +135,7 @@ pub(super) struct OAuthInner {
     pub(super) register_hits: HashMap<String, Vec<u64>>,
     pub(super) last_used_persisted_at: HashMap<String, u64>,
     pub(super) pairing_open_until: Option<u64>,
+    pub(super) pairing_code: Option<String>,
     pub(super) forced_pairing_lock: bool,
     pub(super) persist_blocked: bool,
     pub(super) recovery_warning: Option<String>,
@@ -146,7 +149,7 @@ pub struct OAuthProvider {
 
 impl OAuthProvider {
     pub fn new(store_path: PathBuf) -> Self {
-        let mut forced_pairing_lock = false;
+        let mut forced_pairing_lock = true;
         let mut persist_blocked = false;
         let mut recovery_warning = None;
         let store = if store_path.exists() {
@@ -209,6 +212,7 @@ impl OAuthProvider {
                 register_hits: HashMap::new(),
                 last_used_persisted_at: HashMap::new(),
                 pairing_open_until: None,
+                pairing_code: None,
                 forced_pairing_lock,
                 persist_blocked,
                 recovery_warning,
@@ -273,6 +277,7 @@ impl OAuthProvider {
             && now >= until
         {
             state.pairing_open_until = None;
+            state.pairing_code = None;
         }
     }
 

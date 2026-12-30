@@ -1,10 +1,26 @@
 use std::collections::{HashMap, HashSet};
 
+use rand::RngCore;
+
 use super::types_store::{
     AUTH_CODE_TTL_MS, AuthorizedClientSummary, OAuthClient, OAuthProvider, OAuthStore,
     PairingStatus, RevokeAllResult,
 };
 use super::{now_ms, sha256_hex};
+
+fn generate_pairing_pin() -> String {
+    // 拒绝采样生成无偏 6 位数字验证码（000000..=999999）
+    const LIMIT: u32 = 1_000_000;
+    const THRESHOLD: u32 = (u32::MAX / LIMIT) * LIMIT;
+    let mut buf = [0u8; 4];
+    loop {
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let n = u32::from_be_bytes(buf);
+        if n < THRESHOLD {
+            return format!("{:06}", n % LIMIT);
+        }
+    }
+}
 
 const DEFAULT_PAIRING_WINDOW_MS: u64 = 5 * 60 * 1000;
 const ACTIVE_CLIENT_USE_WINDOW_MS: u64 = 10 * 60 * 1000;
@@ -81,15 +97,18 @@ impl OAuthProvider {
             return PairingStatus {
                 locked: true,
                 open_until: None,
+                pairing_code: None,
                 authorized_clients: 0,
             };
         };
         Self::expire_window_locked(&mut state, now);
         let authorized_clients = Self::active_client_ids_locked(&state, now).len();
         let open_until = state.pairing_open_until;
+        let pairing_code = open_until.and_then(|_| state.pairing_code.clone());
         PairingStatus {
             locked: (authorized_clients > 0 || state.forced_pairing_lock) && open_until.is_none(),
             open_until,
+            pairing_code,
             authorized_clients,
         }
     }
@@ -105,6 +124,7 @@ impl OAuthProvider {
         });
         if let Ok(mut state) = self.inner.lock() {
             state.pairing_open_until = Some(now + dur);
+            state.pairing_code = Some(generate_pairing_pin());
         }
         self.pairing_status()
     }
@@ -113,6 +133,7 @@ impl OAuthProvider {
         let now = now_ms();
         if let Ok(mut state) = self.inner.lock() {
             state.pairing_open_until = None;
+            state.pairing_code = None;
             state.forced_pairing_lock = true;
             if !state.store.pairing_locked {
                 state.store.pairing_locked = true;
@@ -315,6 +336,7 @@ impl OAuthProvider {
         state.refresh_grace.clear();
         state.last_used_persisted_at.clear();
         state.pairing_open_until = None;
+        state.pairing_code = None;
         state.forced_pairing_lock = true;
         self.persist_locked(&mut state, now);
         RevokeAllResult {

@@ -446,6 +446,55 @@
   flex-shrink: 0;
 }
 
+.ac-pin-bar {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--nx-accent) 7%, var(--nx-bg));
+  border: 1px solid color-mix(in srgb, var(--nx-accent) 22%, transparent);
+}
+
+.ac-pin-bar__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ac-pin-bar__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--nx-text-2);
+}
+
+.ac-pin-code {
+  border: 0;
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  padding: 3px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.ac-pin-code:hover {
+  background: var(--nx-surface-2, var(--nx-bg));
+}
+
+.ac-pin-bar__hint {
+  font-size: 12px;
+  color: var(--nx-text-3);
+}
+
 .ac-local-kv {
   border-top: 1px solid var(--nx-border);
 }

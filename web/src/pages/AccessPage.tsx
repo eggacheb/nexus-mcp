@@ -91,6 +91,7 @@ export function AccessPage({
   const modeReqSeqRef = useRef(0);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
+  const [copiedPinJustNow, setCopiedPinJustNow] = useState(false);
   const [confirmNamedRoute, setConfirmNamedRoute] = useState(false);
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
   const [confirmActiveRevoke, setConfirmActiveRevoke] = useState<ClassifiedOAuthClient | null>(
@@ -146,6 +147,7 @@ export function AccessPage({
   }, [active, load]);
 
   const pairingOpenUntil = status?.security?.openUntil ?? null;
+  const pairingCode = status?.security?.pairingCode ?? null;
   const locked = status?.security?.locked ?? true;
 
   useEffect(() => {
@@ -248,13 +250,34 @@ export function AccessPage({
   const handlePairing = async (open: boolean) => {
     setPairingBusy(true);
     try {
-      await apiPost(open ? "/api/pairing/open" : "/api/pairing/lock");
-      toast(open ? "配对窗口已开启（5 分钟）" : "配对已锁定", "success");
-      await onRefresh();
+      const patched = await apiPost<StatusPayload>(
+        open ? "/api/pairing/open" : "/api/pairing/lock"
+      );
+      toast(
+        open ? "配对已开启，请在授权页输入 6 位验证码" : "配对已锁定",
+        "success"
+      );
+      if (patched && typeof patched === "object" && "security" in patched) {
+        await onRefresh(patched);
+      } else {
+        await onRefresh();
+      }
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
       setPairingBusy(false);
+    }
+  };
+
+  const handleCopyPairingPin = async () => {
+    if (!pairingCode) return;
+    try {
+      await navigator.clipboard.writeText(pairingCode);
+      setCopiedPinJustNow(true);
+      window.setTimeout(() => setCopiedPinJustNow(false), 1800);
+      toast("已复制配对验证码", "success");
+    } catch {
+      toast("复制失败", "error");
     }
   };
 
@@ -571,10 +594,17 @@ export function AccessPage({
               <span>AI 接入</span>
               <InfoTip
                 label="接入步骤"
+                summary="支持 OAuth 2.1 自动注册，无需手动填写客户端 ID 或密钥"
                 items={[
-                  { label: "1. 复制地址", desc: "复制下方 MCP 地址" },
-                  { label: "2. 开启配对", desc: "点击开启配对临时开放 5 分钟授权窗口" },
-                  { label: "3. 粘贴授权", desc: "在 Gemini 添加自定义 MCP 并在授权页点击批准" },
+                  {
+                    label: "1. 复制地址",
+                    desc: "根目录 /mcp 对应当前登录账号，子账号则为专属 /t/<账号>/mcp",
+                  },
+                  { label: "2. 开启配对", desc: "点击开启配对获取一次性 6 位验证码，5 分钟有效" },
+                  {
+                    label: "3. 留空直连",
+                    desc: "在 Gemini 只填 MCP 网址，客户端 ID 与密钥留空，授权页输入 6 位验证码批准后自动上锁",
+                  },
                 ]}
               />
             </span>
@@ -645,6 +675,36 @@ export function AccessPage({
               )}
             </div>
           </div>
+
+          {!locked && pairingCode && (
+            <div className="ac-pin-bar" role="status" aria-live="polite">
+              <div className="ac-pin-bar__left">
+                <span className="ac-pin-bar__label">配对验证码</span>
+                <button
+                  type="button"
+                  className="ac-pin-code"
+                  title="点击复制 6 位配对验证码"
+                  onClick={() => void handleCopyPairingPin()}
+                >
+                  {pairingCode.length === 6
+                    ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}`
+                    : pairingCode}
+                </button>
+                <span className="ac-pin-bar__hint">
+                  单次有效 · 授权后自动锁定
+                  {remainingText ? ` · ${remainingText}` : ""}
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleCopyPairingPin()}
+              >
+                {copiedPinJustNow ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                {copiedPinJustNow ? "已复制" : "复制"}
+              </Button>
+            </div>
+          )}
         </div>
 
         {!hideHostTunnel && (

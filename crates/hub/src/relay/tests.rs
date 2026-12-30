@@ -155,7 +155,7 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
     let prm_json: Value = prm.json().await.unwrap();
     assert_eq!(prm_json["resource"], json!(format!("{relay_base}/mcp")));
 
-    // 开放本机配对窗口
+    // 开放本机配对窗口并获取一次性 6 位验证码
     let open_pair = http
         .post(format!("{admin_panel_url}/api/pairing/open"))
         .header("X-Nexus-Panel-Token", &admin_panel_tok)
@@ -164,6 +164,12 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
         .await
         .unwrap();
     assert_eq!(open_pair.status().as_u16(), 200);
+    let open_pair_json: Value = open_pair.json().await.unwrap();
+    let pairing_pin = open_pair_json["pairingCode"]
+        .as_str()
+        .expect("开启配对后应返回 6 位验证码")
+        .to_string();
+    assert_eq!(pairing_pin.len(), 6);
 
     // 动态注册客户端
     let reg = http
@@ -193,6 +199,14 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
         .await
         .unwrap();
     assert_eq!(auth_get.status().as_u16(), 200);
+    assert_eq!(
+        auth_get
+            .headers()
+            .get(reqwest::header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin"),
+        "授权页应返回 Referrer-Policy: same-origin 避免 Chromium 表单 POST 发 Origin: null"
+    );
     let cookie_hdr = auth_get
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -205,15 +219,22 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
         .unwrap()
         .to_string();
     let html = auth_get.text().await.unwrap();
+    assert!(
+        html.contains("name=\"pairing_code\""),
+        "授权页应包含 6 位配对验证码输入框"
+    );
     let nonce_marker = "name=\"consent_nonce\" value=\"";
     let start = html.find(nonce_marker).expect("consent_nonce input") + nonce_marker.len();
     let end = html[start..].find('"').unwrap() + start;
-    let consent_nonce = &html[start..end];
+    let consent_nonce = html[start..end].to_string();
 
-    let auth_post = http
+    // 错误 6 位验证码必须被拒（401），并刷新新 nonce 供重试
+    let bad_pin = if pairing_pin == "000000" { "111111" } else { "000000" };
+    let bad_post = http
         .post(format!("{relay_base}/oauth/authorize"))
         .header(reqwest::header::COOKIE, &cookie_hdr)
-        .header(reqwest::header::ORIGIN, &relay_base)
+        .header(reqwest::header::ORIGIN, "null")
+        .header("Sec-Fetch-Site", "same-origin")
         .form(&[
             ("response_type", "code"),
             ("client_id", client_id.as_str()),
@@ -221,13 +242,65 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
             ("state", "st1"),
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
-            ("consent_nonce", consent_nonce),
+            ("consent_nonce", consent_nonce.as_str()),
+            ("pairing_code", bad_pin),
+            ("action", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_post.status().as_u16(), 401);
+    let cookie_hdr2 = bad_post
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("nexus_oauth_consent="))
+        .expect("fresh consent cookie set")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html2 = bad_post.text().await.unwrap();
+    let start2 = html2.find(nonce_marker).expect("fresh nonce") + nonce_marker.len();
+    let end2 = html2[start2..].find('"').unwrap() + start2;
+    let consent_nonce2 = html2[start2..end2].to_string();
+
+    // 正确 6 位验证码（兼容空格分隔与 Chromium Origin: null + Sec-Fetch-Site: same-origin）应放行并自动上锁
+    let spaced_pin = format!("{} {}", &pairing_pin[..3], &pairing_pin[3..]);
+    let auth_post = http
+        .post(format!("{relay_base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, &cookie_hdr2)
+        .header(reqwest::header::ORIGIN, "null")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "https://gemini.google.com/callback"),
+            ("state", "st1"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("consent_nonce", consent_nonce2.as_str()),
+            ("pairing_code", spaced_pin.as_str()),
             ("action", "approve"),
         ])
         .send()
         .await
         .unwrap();
     assert_eq!(auth_post.status().as_u16(), 302);
+
+    // 验证授权成功后配对窗口已立即自动上锁且验证码已清空
+    let after_approve_status: Value = http
+        .get(format!("{admin_panel_url}/api/status"))
+        .header("X-Nexus-Panel-Token", &admin_panel_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_approve_status["security"]["locked"], json!(true));
+    assert!(after_approve_status["security"]["pairingCode"].is_null());
     let location = auth_post
         .headers()
         .get(reqwest::header::LOCATION)
@@ -257,9 +330,10 @@ async fn pure_relay_e2e_zero_disk_history_oauth_mcp_and_multi_account() {
     let tok_json: Value = tok_resp.json().await.unwrap();
     let access_token = tok_json["access_token"].as_str().unwrap().to_string();
 
-    // 通过中继向本机 MCP 发 initialize
+    // 通过中继向本机 MCP 发公网形态 initialize（含 X-Forwarded-For，验证透传公网 Host 通过校验不报 403 invalid_host）
     let mcp_resp = http
         .post(format!("{relay_base}/mcp"))
+        .header("X-Forwarded-For", "66.249.64.1")
         .bearer_auth(&access_token)
         .header("Accept", "application/json, text/event-stream")
         .json(&json!({

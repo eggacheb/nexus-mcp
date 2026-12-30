@@ -350,6 +350,16 @@ async fn run_relay_reconnect_loop(
     } else {
         "http"
     };
+    let forwarded_host = url::Url::parse(&relay_cfg.server_url)
+        .ok()
+        .and_then(|u| {
+            let h = u.host_str()?.to_string();
+            Some(match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h,
+            })
+        })
+        .unwrap_or_default();
 
     let mut attempt: usize = 0;
 
@@ -403,6 +413,7 @@ async fn run_relay_reconnect_loop(
                     ws_stream,
                     local_port,
                     forwarded_proto,
+                    &forwarded_host,
                     probe_token.clone(),
                     &local_http,
                     &config,
@@ -490,6 +501,7 @@ async fn run_connected_session<S>(
     ws_stream: tokio_tungstenite::WebSocketStream<S>,
     local_port: u16,
     forwarded_proto: &'static str,
+    forwarded_host: &str,
     probe_token: Option<String>,
     local_http: &reqwest::Client,
     config: &Arc<RwLock<AppConfig>>,
@@ -592,11 +604,13 @@ async fn run_connected_session<S>(
                                 let out_tx_task = out_tx.clone();
                                 let active_cleanup = Arc::clone(&active_reqs);
                                 let logs_task = Arc::clone(logs);
+                                let host_owned = forwarded_host.to_string();
                                 let jh = tokio::spawn(async move {
                                     execute_local_forward(
                                         client,
                                         local_port,
                                         forwarded_proto,
+                                        host_owned,
                                         stream_id,
                                         method,
                                         path,
@@ -679,6 +693,7 @@ async fn execute_local_forward(
     client: reqwest::Client,
     local_port: u16,
     forwarded_proto: &'static str,
+    forwarded_host: String,
     stream_id: u64,
     method: String,
     path: String,
@@ -720,6 +735,9 @@ async fn execute_local_forward(
         }
     }
     if is_public {
+        if !forwarded_host.trim().is_empty() {
+            req_builder = req_builder.header(reqwest::header::HOST, forwarded_host.trim());
+        }
         if let Some(ref ip) = client_ip
             && !ip.trim().is_empty()
         {

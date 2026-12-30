@@ -90,7 +90,7 @@ function buildOnboardingSummaryText(
     }
     lines.push("");
     lines.push(
-      "打开客户端登录以上账号，随后在「连接与接入」复制 Gemini MCP 地址并开启配对即可"
+      "打开客户端登录以上账号，随后在「连接与接入」开启配对并复制 MCP 地址填入 Gemini（客户端 ID 与密钥留空即可）"
     );
   }
   if (state.pairCode) {
@@ -468,7 +468,7 @@ export function TenantsPage({
                 },
                 {
                   label: "3. 接入 AI",
-                  desc: "对方登录云端服务后，在其「连接与接入」复制地址并开启配对即可",
+                  desc: "对方登录云端服务后开启配对，在 Gemini 只填专属 MCP 地址（客户端 ID 与密钥留空）并点批准即可",
                 },
                 {
                   label: "关于管理员",

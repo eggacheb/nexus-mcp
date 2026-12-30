@@ -996,8 +996,26 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
         .await
         .unwrap();
     assert_eq!(alice_relogin.status(), 200);
+    let alice_relogin_json: Value = alice_relogin.json().await.unwrap();
+    let alice_token_3 = alice_relogin_json["sessionToken"].as_str().unwrap().to_string();
 
-    // 6. 免登录 OAuth 2.1 授权页：无需填写任何令牌，通过单次 consent_nonce 完成授权并防止重放
+    // 6. OAuth 2.1 授权页：需输入配对窗口下发的一次性 6 位验证码 + 同源 Cookie/consent_nonce，批准后自动上锁
+    let alice_open_status: Value = client
+        .post(format!("{base}/t/alice/api/pairing/open"))
+        .header("Authorization", format!("Bearer {alice_token_3}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_pairing_pin = alice_open_status["security"]["pairingCode"]
+        .as_str()
+        .expect("开启配对窗口后应生成 6 位配对验证码")
+        .to_string();
+    assert_eq!(alice_pairing_pin.len(), 6);
+
     let reg: Value = client
         .post(format!("{base}/t/alice/oauth/register"))
         .header("Host", "relay.example.com")
@@ -1093,7 +1111,7 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
         .unwrap();
     assert_eq!(missing_nonce.status(), 401);
 
-    // 携带有效同源浏览器头 + 匹配的 HttpOnly Cookie + consent_nonce 免密确认授权
+    // 携带有效同源浏览器头 + 匹配的 HttpOnly Cookie + consent_nonce + 6 位配对验证码确认授权
     let approved = client
         .post(format!("{base}/t/alice/oauth/authorize"))
         .header("Host", "relay.example.com")
@@ -1105,6 +1123,7 @@ async fn unified_password_auth_zero_login_oauth_and_auto_grant() {
             ("action", "approve"),
             ("response_type", "code"),
             ("consent_nonce", &nonce),
+            ("pairing_code", &alice_pairing_pin),
             ("client_id", &client_id),
             ("redirect_uri", "https://gemini.google.com/callback"),
             ("code_challenge", &challenge),
