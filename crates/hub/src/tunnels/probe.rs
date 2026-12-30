@@ -582,7 +582,9 @@ pub async fn probe_public_tunnel(target_url: Option<&str>, probe_token: &str) ->
                         .text()
                         .await
                         .ok()
-                        .is_some_and(|body| body.contains("\"nexus-mcp\""))
+                        .is_some_and(|body| {
+                            body.contains("\"Nexus MCP\"") || body.contains("\"nexus-mcp\"")
+                        })
                 {
                     return ProbeResult {
                         ok: true,
