@@ -1,6 +1,6 @@
 import type { StatusPayload } from "../../lib/api";
 
-export type TunnelMode = "none" | "quick" | "tailscale" | "named";
+export type TunnelMode = "none" | "relay" | "external" | "quick" | "tailscale" | "named";
 export type TunnelTone = "success" | "warning" | "error" | "neutral";
 export type TunnelToggleAction = "start" | "stop";
 

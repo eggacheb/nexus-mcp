@@ -12,7 +12,7 @@ interface AnsiStyleState {
   bgColor: string | null;
 }
 
-interface AnsiSegment {
+export interface AnsiSegment {
   text: string;
   className: string;
   style?: React.CSSProperties;
@@ -229,7 +229,7 @@ function buildSegmentMeta(state: AnsiStyleState): { className: string; style?: R
 
 // 匹配 OSC、非 SGR 的 CSI 控制序列（如光标移动 [1A / 擦行 [2K / 隐藏光标 [?25l）与单字节 ESC 序列
 // eslint-disable-next-line no-control-regex
-const NON_SGR_CONTROL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-LN-Za-z]|\x1b[@-Z\\-_]|[\x07\x08]/g;
+const NON_SGR_CONTROL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[@-Z\\-_]|[\x07\x08]/g;
 // eslint-disable-next-line no-control-regex
 const SGR_RE = /\x1b\[([0-9;]*)m/g;
 // eslint-disable-next-line no-control-regex
@@ -245,6 +245,10 @@ function normalizeTerminalControl(input: string): string {
   });
   // 3. 折叠因擦行序列残留的连续多余空行（最多保留 1 个空行）
   return lines.join("\n").replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n");
+}
+
+export function hasAnsi(input: string): boolean {
+  return Boolean(input) && input.includes("\x1b");
 }
 
 export function stripAnsi(input: string): string {
@@ -281,6 +285,47 @@ function parseAnsiSegments(input: string): AnsiSegment[] {
   }
 
   return segments;
+}
+
+export function parseAnsiLines(input: string): AnsiSegment[][] {
+  if (!input) return [];
+  const cleaned = normalizeTerminalControl(input);
+  if (!cleaned) return [];
+  const rawLines = cleaned.split("\n");
+  if (!cleaned.includes("\x1b")) {
+    return rawLines.map((line) => [{ text: line, className: "" }]);
+  }
+
+  let state: AnsiStyleState = { ...EMPTY_STYLE };
+  const result: AnsiSegment[][] = [];
+
+  for (const line of rawLines) {
+    if (!line) {
+      result.push([{ text: "", className: "" }]);
+      continue;
+    }
+    const segments: AnsiSegment[] = [];
+    let lastIndex = 0;
+    SGR_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SGR_RE.exec(line)) !== null) {
+      if (match.index > lastIndex) {
+        const chunk = line.slice(lastIndex, match.index);
+        const meta = buildSegmentMeta(state);
+        segments.push({ text: chunk, className: meta.className, style: meta.style });
+      }
+      state = applySgrCodes(state, match[1] ?? "");
+      lastIndex = SGR_RE.lastIndex;
+    }
+    if (lastIndex < line.length) {
+      const chunk = line.slice(lastIndex);
+      const meta = buildSegmentMeta(state);
+      segments.push({ text: chunk, className: meta.className, style: meta.style });
+    }
+    result.push(segments.length > 0 ? segments : [{ text: "", className: "" }]);
+  }
+
+  return result;
 }
 
 export const AnsiText: React.FC<{ text: string }> = React.memo(({ text }) => {

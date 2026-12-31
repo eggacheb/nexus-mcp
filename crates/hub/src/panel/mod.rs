@@ -12,11 +12,15 @@ mod history_queries_api;
 mod jobs_api;
 mod nodes_api;
 mod oauth_api;
+mod relay_api;
 mod service_tunnel_api;
 mod sessions_api;
 mod status_settings;
 mod targets_api;
+mod tenants_api;
+mod update_api;
 mod upstreams_api;
+mod userscript_api;
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -47,6 +51,7 @@ use crate::node_hub::{NodeHub, detect_lan_ipv4_urls};
 use crate::oauth::OAuthProvider;
 use crate::router::ExecutorRouter;
 use crate::sessions::SessionRegistry;
+use crate::tenants::TenantManager;
 use crate::tool_calls::ToolCallStore;
 use crate::tunnels::TunnelCoordinator;
 use crate::upstreams::UpstreamManager;
@@ -134,6 +139,10 @@ pub struct PanelDeps {
     pub router: Arc<ExecutorRouter>,
     pub tunnels: Arc<TunnelCoordinator>,
     pub service_ctrl: Arc<dyn PanelServiceControl>,
+    pub disable_node_dist: bool,
+    pub tenant_slug: Option<String>,
+    pub tenants: Option<Arc<TenantManager>>,
+    pub root_public_base: Option<String>,
 }
 
 pub struct PanelHandle {
@@ -208,6 +217,9 @@ pub fn collect_config_secrets(cfg: &AppConfig) -> Vec<String> {
     if let Some(ref rat) = cfg.remote_admin_token {
         push_secret_variants(&mut out, rat, 1);
     }
+    if let Some(ref relay) = cfg.relay {
+        push_secret_variants(&mut out, &relay.session_token, 1);
+    }
     for up in cfg.upstreams.values() {
         if let Ok(parsed) = url::Url::parse(up.url.trim()) {
             if let Some(pw) = parsed.password() {
@@ -260,6 +272,17 @@ pub fn collect_effective_secrets(cfg: &AppConfig, logs: &LogStore) -> Vec<String
 }
 
 impl PanelDeps {
+    pub(super) fn is_tenant(&self) -> bool {
+        self.tenant_slug.is_some()
+    }
+
+    /// 纯中继无头空间（无宿主机本机执行器，包含单人根空间与多租户隔离空间）：
+    /// 客户端经账号登录或独立令牌接入后，享有完整的客户端配置能力（工作区、节点授权、命令闸门、MCP 接入），
+    /// 同时严格锁定宿主机底层基础设施字段。
+    pub(super) fn is_pure_relay_space(&self) -> bool {
+        !self.router.is_local_enabled()
+    }
+
     pub(super) async fn effective_hub_base_url(&self) -> String {
         let strip_mcp = |u: &str| -> String {
             u.trim()
@@ -268,16 +291,45 @@ impl PanelDeps {
                 .trim_end_matches('/')
                 .to_string()
         };
+        if let Some(ref slug) = self.tenant_slug {
+            if let Some(ref root_base) = self.root_public_base {
+                let cleaned = strip_mcp(root_base);
+                if !cleaned.is_empty() {
+                    return format!("{cleaned}/t/{slug}");
+                }
+            }
+            if self.tunnels.active_mode().await != crate::config::TunnelMode::None {
+                let tun_url = self.tunnels.active_public_url().await;
+                if !tun_url.trim().is_empty() {
+                    let cleaned = strip_mcp(&tun_url);
+                    if !cleaned.is_empty() {
+                        return format!("{cleaned}/t/{slug}");
+                    }
+                }
+            }
+            let mcp_port = self.service_ctrl.mcp_port();
+            return format!("{HTTP_PREFIX}{PANEL_LISTEN_HOST}:{mcp_port}/t/{slug}");
+        }
+
         let cfg = self.config.read().await;
-        if let Some(ref pub_u) = cfg.public_url
-            && !pub_u.trim().is_empty()
-        {
+        if cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay {
+            drop(cfg);
+            let tun_url = self.tunnels.active_public_url().await;
+            if !tun_url.trim().is_empty() {
+                let cleaned = strip_mcp(&tun_url);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        } else if let Some(pub_u) = cfg.external_public_url() {
             let cleaned = strip_mcp(pub_u);
             if !cleaned.is_empty() {
                 return cleaned;
             }
+            drop(cfg);
+        } else {
+            drop(cfg);
         }
-        drop(cfg);
         if self.tunnels.active_mode().await != crate::config::TunnelMode::None {
             let tun_url = self.tunnels.active_public_url().await;
             if !tun_url.trim().is_empty() {
@@ -285,6 +337,12 @@ impl PanelDeps {
                 if !cleaned.is_empty() {
                     return cleaned;
                 }
+            }
+        }
+        if let Some(ref fallback_origin) = self.root_public_base {
+            let cleaned = strip_mcp(fallback_origin);
+            if !cleaned.is_empty() {
+                return cleaned;
             }
         }
         let mcp_port = self.service_ctrl.mcp_port();
@@ -301,35 +359,103 @@ impl PanelDeps {
         let identity = get_runtime_identity();
         let pairing = self.oauth.pairing_status();
         let approval_digest = self.approvals.status_digest();
+        let local_disabled = !self.router.is_local_enabled();
 
-        let executor = match self.router.ping_local().await {
-            Ok(ms) => json!({
-                "state": "up",
+        let executor = if local_disabled {
+            json!({
+                "state": "disabled",
                 "ok": true,
-                "label": "在线",
-                "detail": "进程内 0ms 直调正常",
-                "ms": ms,
-            }),
-            Err(err) => json!({
-                "state": "down",
-                "ok": false,
-                "label": "异常",
-                "detail": err,
-            }),
+                "label": "仅远端中继",
+                "detail": "本机执行器已禁用（禁止访问宿主机）",
+            })
+        } else {
+            match self.router.ping_local().await {
+                Ok(ms) => json!({
+                    "state": "up",
+                    "ok": true,
+                    "label": "在线",
+                    "detail": "进程内 0ms 直调正常",
+                    "ms": ms,
+                }),
+                Err(err) => json!({
+                    "state": "down",
+                    "ok": false,
+                    "label": "异常",
+                    "detail": err,
+                }),
+            }
         };
-        let tunnel = self.tunnels.status(mcp_port).await;
+
+        let effective_base = self.effective_hub_base_url().await;
+        let tunnel = if self.is_tenant() {
+            let tenant_mcp_url = format!("{}/mcp", effective_base.trim_end_matches('/'));
+            json!({
+                "mode": "external",
+                "state": "up",
+                "label": "共享主控托管",
+                "detail": "当前为独立租户空间，公网入口由共享主控统一转发",
+                "url": tenant_mcp_url,
+                "publicUrl": effective_base,
+            })
+        } else {
+            serde_json::to_value(self.tunnels.status(mcp_port).await).unwrap_or_else(|_| json!({}))
+        };
 
         let cfg = self.config.read().await;
         let secrets = collect_effective_secrets(&cfg, &self.logs);
-        let mut last_hotswap = read_last_hotswap(&self.log_dir, &cfg.token);
+        let mut last_hotswap = if self.is_tenant() {
+            None
+        } else {
+            read_last_hotswap(&self.log_dir, &cfg.token)
+        };
         if let Some(ref mut hs) = last_hotswap
             && let Some(ref d) = hs.detail
         {
             hs.detail = Some(crate::log_store::redact_with_secrets(d, &secrets));
         }
-        let node_count = 1 + cfg.nodes.len();
-        let online_node_count = 1 + self.node_hub.online_count();
+        let local_slot = usize::from(!local_disabled);
+        let node_count = local_slot + cfg.nodes.len();
+        let online_node_count = local_slot + self.node_hub.online_count();
         let pending_knock_count = self.node_hub.pending_knock_count();
+        let target_count = cfg
+            .targets
+            .values()
+            .filter(|t| !local_disabled || t.node_id != "local")
+            .count();
+
+        let public_url_out = if self.is_tenant() {
+            effective_base
+        } else if cfg.effective_tunnel_mode() == crate::config::TunnelMode::External {
+            cfg.external_public_url().unwrap_or("").to_string()
+        } else {
+            cfg.public_url.clone().unwrap_or_default()
+        };
+
+        let relay_info = self.tunnels.relay_info().await;
+        let relay_active = cfg.effective_tunnel_mode() == crate::config::TunnelMode::Relay;
+        let relay_admin = relay_active
+            && relay_info.configured
+            && relay_info
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("admin"));
+        let effective_tenants_enabled =
+            relay_admin || (local_disabled && !self.is_tenant() && self.tenants.is_some());
+        let account_username = relay_info
+            .username
+            .clone()
+            .or_else(|| cfg.admin_username.clone())
+            .or_else(|| self.tenant_slug.clone());
+        let account_role = if relay_info.configured {
+            relay_info
+                .role
+                .clone()
+                .unwrap_or_else(|| "user".to_string())
+        } else if !self.is_tenant() && self.tenants.is_some() && local_disabled {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        };
 
         json!({
             "service": {
@@ -341,7 +467,8 @@ impl PanelDeps {
             },
             "executor": executor,
             "tunnel": tunnel,
-            "root": cfg.root,
+            "relay": relay_info,
+            "root": if local_disabled { "" } else { cfg.root.as_str() },
             "panelPort": self.panel_port,
             "version": identity.version,
             "buildId": identity.build_id,
@@ -353,10 +480,11 @@ impl PanelDeps {
                 "ingressBlockedCount": self.ingress.blocked_count(),
                 "locked": pairing.locked,
                 "openUntil": pairing.open_until,
+                "pairingCode": pairing.pairing_code,
                 "authorizedClients": pairing.authorized_clients,
             },
-            "publicUrl": cfg.public_url.clone().unwrap_or_default(),
-            "targetCount": cfg.targets.len(),
+            "publicUrl": public_url_out,
+            "targetCount": target_count,
             "nodeCount": node_count,
             "onlineNodeCount": online_node_count,
             "pendingKnockCount": pending_knock_count,
@@ -368,25 +496,44 @@ impl PanelDeps {
                 .map(|s| crate::log_store::redact_with_secrets(s, &secrets)),
             "pendingApprovalRule": approval_digest.latest_rule,
             "remoteAdminMode": guards::is_remote_authenticated(),
+            "localExecutorDisabled": local_disabled,
+            "localAutoAllowNonSensitive": cfg.local_auto_allow_non_sensitive,
+            "nodeDistDisabled": self.disable_node_dist,
+            "tenantSlug": self.tenant_slug,
+            "tenantsEnabled": effective_tenants_enabled,
+            "accountUsername": account_username,
+            "accountRole": account_role,
+            "passwordAuthEnabled": relay_info.configured || cfg.admin_password_hash.is_some(),
             "oauthRecoveryWarning": self.oauth.recovery_warning(),
         })
     }
 
     pub(super) async fn credentials_payload(&self) -> Value {
-        let mode = self.tunnels.active_mode().await;
-        let ephemeral = self.tunnels.is_ephemeral().await;
+        let mode = if self.is_tenant() {
+            crate::config::TunnelMode::External
+        } else {
+            self.tunnels.active_mode().await
+        };
+        let ephemeral = if self.is_tenant() {
+            false
+        } else {
+            self.tunnels.is_ephemeral().await
+        };
         let tun_pub = self.tunnels.active_public_url().await;
         let mcp_port = self.service_ctrl.mcp_port();
         let local_mcp_url = self.service_ctrl.mcp_local_url();
 
+        let active_base = if self.is_tenant() {
+            self.effective_hub_base_url().await
+        } else if mode == crate::config::TunnelMode::Relay {
+            tun_pub
+        } else {
+            let cfg = self.config.read().await;
+            cfg.external_public_url()
+                .map(String::from)
+                .unwrap_or(tun_pub)
+        };
         let cfg = self.config.read().await;
-        let active_base = cfg
-            .public_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or(tun_pub);
 
         let public_mcp_url = if active_base.is_empty() {
             String::new()
@@ -405,12 +552,12 @@ impl PanelDeps {
                 .to_string()
         };
 
-        let is_remote = guards::is_remote_authenticated();
+        let hide_token = guards::is_remote_authenticated() && !self.is_pure_relay_space();
         json!({
             "url": local_mcp_url,
             "publicUrl": public_mcp_url,
-            "token": if is_remote { "" } else { cfg.token.as_str() },
-            "tokenHidden": is_remote,
+            "token": if hide_token { "" } else { cfg.token.as_str() },
+            "tokenHidden": hide_token,
             "tunnelMode": mode.as_str(),
             "ephemeral": ephemeral,
             "oauth": {
@@ -436,6 +583,7 @@ impl PanelDeps {
             "historyRetentionDays": cfg.effective_history_retention_days(),
             "logRetentionDays": cfg.effective_log_retention_days(),
             "autoArchiveIdleHours": cfg.effective_auto_archive_idle_hours(),
+            "localAutoAllowNonSensitive": cfg.local_auto_allow_non_sensitive,
         })
     }
 }
@@ -516,6 +664,13 @@ pub async fn dispatch_panel_api_request(
         );
     }
 
+    // 仅本机回环放行携带有效短时票据的油猴脚本 `.user.js` 安装下载（供浏览器油猴扩展直接接管安装）
+    if !remote_authenticated
+        && let Some(resp) = userscript_api::handle_userscript_install_download(&method, &pathname)
+    {
+        return resp;
+    }
+
     if !remote_authenticated
         && let Err(resp) = check_local_panel_token(&headers, &deps.local_panel_token)
     {
@@ -533,6 +688,7 @@ pub async fn dispatch_panel_api_request(
                     | "/api/tool-calls"
                     | "/api/settings"
                     | "/api/public-url"
+                    | "/api/auth/change-password"
             ) {
                 return status_settings::handle_status_settings_route(
                     deps,
@@ -610,6 +766,51 @@ pub async fn dispatch_panel_api_request(
                 .await;
             }
 
+            if pathname == "/api/tenants" || pathname.starts_with("/api/tenants/") {
+                return tenants_api::handle_tenants_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
+
+            if pathname == "/api/relay" || pathname.starts_with("/api/relay/") {
+                return relay_api::handle_relay_route(deps, method, &pathname, &headers, body)
+                    .await;
+            }
+
+            if method == axum::http::Method::GET && pathname == "/api/dist/manifest" {
+                let data_dir = deps.config_path.parent().unwrap_or_else(|| Path::new("."));
+                let signed_ticket = if deps.disable_node_dist {
+                    None
+                } else {
+                    let secret = crate::node_dist::load_or_init_dist_secret(data_dir);
+                    Some(crate::node_dist::sign_dist_ticket_bucketed(&secret, "*"))
+                };
+                let prefix = deps.tenant_slug.as_deref().map(|slug| format!("/t/{slug}"));
+                let lan_base = if deps.is_tenant() || !deps.router.is_local_enabled() {
+                    None
+                } else {
+                    crate::node_hub::detect_lan_ipv4_urls(deps.service_ctrl.mcp_port()).into_iter().next()
+                };
+                let is_relay_mode = !deps.is_tenant()
+                    && deps.config.read().await.effective_tunnel_mode() == crate::config::TunnelMode::Relay;
+                let public_base = if is_relay_mode {
+                    None
+                } else {
+                    Some(deps.effective_hub_base_url().await)
+                };
+                let manifest = crate::node_dist::build_dist_manifest_json_with_urls(
+                    data_dir,
+                    deps.disable_node_dist,
+                    signed_ticket.as_deref(),
+                    prefix.as_deref(),
+                    None,
+                    None,
+                    lan_base.as_deref(),
+                    public_base.as_deref(),
+                )
+                .await;
+                return panel_json(StatusCode::OK, &manifest);
+            }
+
             if pathname == "/api/nodes" || pathname.starts_with("/api/nodes/") {
                 return nodes_api::handle_nodes_route(deps, method, &pathname, &headers, body)
                     .await;
@@ -617,6 +818,22 @@ pub async fn dispatch_panel_api_request(
 
             if pathname == "/api/jobs" || pathname.starts_with("/api/jobs/") {
                 return jobs_api::handle_jobs_route(
+                    deps,
+                    method,
+                    &pathname,
+                    query.as_deref(),
+                    &headers,
+                    body,
+                )
+                .await;
+            }
+
+            if pathname == "/api/update" || pathname.starts_with("/api/update/") {
+                return update_api::handle_update_route(deps, method, &pathname, &headers).await;
+            }
+
+            if pathname == "/api/userscript" || pathname.starts_with("/api/userscript/") {
+                return userscript_api::handle_userscript_route(
                     deps,
                     method,
                     &pathname,

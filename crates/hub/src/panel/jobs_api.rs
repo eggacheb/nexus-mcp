@@ -61,8 +61,11 @@ pub(super) async fn handle_jobs_route(
             (cfg.targets.clone(), collect_effective_secrets(&cfg, &deps.logs))
         };
         let (remote_nodes, _) = deps.node_hub.list_nodes_and_knocks().await;
-        let mut nodes_to_query: Vec<(String, String)> =
-            vec![("local".to_string(), "本机主控".to_string())];
+        let mut nodes_to_query: Vec<(String, String)> = if deps.router.is_local_enabled() {
+            vec![("local".to_string(), "本机主控".to_string())]
+        } else {
+            Vec::new()
+        };
         for n in remote_nodes {
             if n.online {
                 let label = if n.label.trim().is_empty() {

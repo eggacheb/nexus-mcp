@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, RwLock};
 
 use crate::config::{AppConfig, TunnelMode};
-use crate::log_store::LogStore;
+use crate::log_store::{LogStore, sanitize_single_line};
 
 #[cfg(windows)]
 use super::cloudflared_bin::{CREATE_NO_WINDOW, configure_hidden_command};
@@ -74,12 +75,25 @@ struct NamedInner {
     started_at: Option<Instant>,
     last_exit_code: Option<i32>,
     last_exit_at: Option<String>,
+    starting: bool,
+    last_start_error: Option<String>,
     auto_restarting: bool,
     generation: u64,
 }
 
+const EXT_SCAN_CACHE_TTL: Duration = Duration::from_secs(15);
+
+struct ExtScanCacheEntry {
+    cfg_path: PathBuf,
+    pid: Option<u32>,
+    checked_at: Instant,
+}
+
 pub(super) struct NamedManager {
     inner: Arc<Mutex<NamedInner>>,
+    ext_scan_cache: Arc<Mutex<Option<ExtScanCacheEntry>>>,
+    ext_scan_gen: Arc<AtomicU64>,
+    ext_scan_in_flight: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     data_dir: PathBuf,
     log_dir: PathBuf,
@@ -601,9 +615,14 @@ impl NamedManager {
                 started_at: None,
                 last_exit_code: None,
                 last_exit_at: None,
+                starting: false,
+                last_start_error: None,
                 auto_restarting: false,
                 generation: 0,
             })),
+            ext_scan_cache: Arc::new(Mutex::new(None)),
+            ext_scan_gen: Arc::new(AtomicU64::new(0)),
+            ext_scan_in_flight: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             data_dir,
             log_dir,
@@ -1013,7 +1032,107 @@ impl NamedManager {
         });
     }
 
+    pub(super) fn mark_starting(&self, on: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.starting = on;
+            if on {
+                g.last_start_error = None;
+            }
+        }
+    }
+
+    pub(super) fn set_start_error(&self, msg: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.starting = false;
+            g.last_start_error = Some(msg);
+        }
+    }
+
+    fn invalidate_ext_scan_cache(&self) {
+        // 持锁递增扫描代际号并清空缓存，确保与后台回写互斥，杜绝旧扫描结果覆盖已停机状态
+        if let Ok(mut g) = self.ext_scan_cache.lock() {
+            self.ext_scan_gen.fetch_add(1, Ordering::AcqRel);
+            *g = None;
+        } else {
+            self.ext_scan_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn write_ext_scan_cache_if_current(
+        cache: &Mutex<Option<ExtScanCacheEntry>>,
+        scan_gen_counter: &AtomicU64,
+        expected_gen: u64,
+        cfg_path: PathBuf,
+        found: Option<u32>,
+    ) -> bool {
+        if let Ok(mut g) = cache.lock()
+            && scan_gen_counter.load(Ordering::Acquire) == expected_gen
+        {
+            *g = Some(ExtScanCacheEntry {
+                cfg_path,
+                pid: found,
+                checked_at: Instant::now(),
+            });
+            return true;
+        }
+        false
+    }
+
+    fn cached_external_pid_nonblocking(&self, cfg_path: &Path) -> Option<u32> {
+        let mut need_refresh = true;
+        let mut cached_pid = None;
+        if let Ok(g) = self.ext_scan_cache.lock()
+            && let Some(ref entry) = *g
+            && entry.cfg_path == cfg_path
+        {
+            cached_pid = entry.pid;
+            if entry.checked_at.elapsed() < EXT_SCAN_CACHE_TTL {
+                need_refresh = false;
+            }
+        }
+        if need_refresh
+            && self
+                .ext_scan_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let scan_gen = self.ext_scan_gen.load(Ordering::Acquire);
+            let cache = Arc::clone(&self.ext_scan_cache);
+            let scan_gen_counter = Arc::clone(&self.ext_scan_gen);
+            let flag = Arc::clone(&self.ext_scan_in_flight);
+            let cfg_clone = cfg_path.to_path_buf();
+            tokio::spawn(async move {
+                let found = find_matching_cloudflared_pids(&cfg_clone)
+                    .await
+                    .first()
+                    .copied();
+                let _ = Self::write_ext_scan_cache_if_current(
+                    &cache,
+                    &scan_gen_counter,
+                    scan_gen,
+                    cfg_clone,
+                    found,
+                );
+                flag.store(false, Ordering::Release);
+            });
+        }
+        cached_pid
+    }
+
     pub(super) async fn start(&self, config: &AppConfig) -> Result<TunnelStartResult, TunnelOpError> {
+        self.invalidate_ext_scan_cache();
+        let res = self.start_inner(config).await;
+        if let Ok(mut g) = self.inner.lock() {
+            g.starting = false;
+            match &res {
+                Ok(_) => g.last_start_error = None,
+                Err(e) => g.last_start_error = Some(e.message.clone()),
+            }
+        }
+        res
+    }
+
+    async fn start_inner(&self, config: &AppConfig) -> Result<TunnelStartResult, TunnelOpError> {
         let Some((cf_path, cfg_path, logfile)) = self.resolve_paths(config) else {
             return Err(TunnelOpError::bad_request(
                 "未启用隧道管理（config.json 里没有 tunnel 段）",
@@ -1210,13 +1329,18 @@ impl NamedManager {
         }
 
         self.remove_state_file();
+        self.invalidate_ext_scan_cache();
     }
 
     pub(super) async fn stop_managed(&self) {
+        self.mark_starting(false);
+        self.invalidate_ext_scan_cache();
         self.stop_precise_inner(Duration::from_secs(5)).await;
     }
 
     pub(super) async fn stop_managed_fast(&self) {
+        self.mark_starting(false);
+        self.invalidate_ext_scan_cache();
         self.stop_precise_inner(Duration::from_millis(200)).await;
     }
 
@@ -1229,20 +1353,32 @@ impl NamedManager {
             .map(String::from);
 
         let Some((cf_path, cfg_path, logfile)) = self.resolve_paths(config) else {
+            let default_cfg = home_dir().join(".cloudflared").join("config.yml");
             return TunnelStatus {
                 mode: "named".to_string(),
                 state: "unconfigured".to_string(),
-                label: "未启用管理".to_string(),
-                detail: Some("config.json 加 tunnel 段，面板才能在这里验证隧道连通性".to_string()),
+                label: "未配置".to_string(),
+                detail: Some(format!(
+                    "未检测到命名隧道配置（{}），请先完成 cloudflared tunnel create 初始化",
+                    default_cfg.display()
+                )),
                 ephemeral: None,
                 url: named_url.clone(),
                 public_url: named_url,
                 process: None,
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         };
+
+        let (starting, last_start_error) = self
+            .inner
+            .lock()
+            .ok()
+            .map(|g| (g.starting, g.last_start_error.clone()))
+            .unwrap_or((false, None));
 
         let (child_alive, mut pid, exit_code, last_exit_at, auto_restarting) =
             self.refresh_child_liveness();
@@ -1271,7 +1407,8 @@ impl NamedManager {
             }
             if !running
                 && !auto_restarting
-                && let Some(&ext_pid) = find_matching_cloudflared_pids(&cfg_path).await.first()
+                && !starting
+                && let Some(ext_pid) = self.cached_external_pid_nonblocking(&cfg_path)
             {
                 running = true;
                 pid = Some(ext_pid);
@@ -1280,6 +1417,11 @@ impl NamedManager {
 
         let exe_missing = !cf_path.is_file();
         let config_missing = !cfg_path.is_file();
+        let tail_secrets = self.logs.effective_secrets();
+        let sanitized_tail: Vec<String> = read_logfile_tail(&logfile)
+            .into_iter()
+            .map(|line| sanitize_single_line(&line, 240, &tail_secrets))
+            .collect();
         let proc_info = TunnelProcessInfo {
             running,
             managed,
@@ -1287,7 +1429,7 @@ impl NamedManager {
             exit_code,
             last_exit_at,
             auto_restarting: Some(auto_restarting),
-            tail: read_logfile_tail(&logfile),
+            tail: sanitized_tail,
             cloudflared_path: cf_path.to_string_lossy().into_owned(),
             config_path: cfg_path.to_string_lossy().into_owned(),
             exe_missing,
@@ -1306,6 +1448,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1321,13 +1464,32 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
 
         if !running {
+            if starting {
+                return TunnelStatus {
+                    mode: "named".to_string(),
+                    state: "connecting".to_string(),
+                    label: "启动中".to_string(),
+                    detail: Some("正在启动命名隧道…".to_string()),
+                    ephemeral: None,
+                    url: named_url.clone(),
+                    public_url: named_url,
+                    process: Some(proc_info),
+                    quick: None,
+                    tailscale: None,
+                    relay: None,
+                ingress_hint: None,
+                };
+            }
             let detail = if auto_restarting {
                 "异常退出，隧道守护退避重启中".to_string()
+            } else if let Some(err) = last_start_error {
+                err
             } else {
                 match proc_info.exit_code {
                     Some(c) => format!("未运行，退出码 {c}"),
@@ -1353,6 +1515,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1424,6 +1587,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         };
@@ -1442,7 +1606,8 @@ impl NamedManager {
                     process: Some(proc_info),
                     quick: None,
                     tailscale: None,
-                    ingress_hint: None,
+                    relay: None,
+                ingress_hint: None,
                 };
             }
             return TunnelStatus {
@@ -1458,6 +1623,7 @@ impl NamedManager {
                 process: Some(proc_info),
                 quick: None,
                 tailscale: None,
+                relay: None,
                 ingress_hint: None,
             };
         }
@@ -1484,6 +1650,7 @@ impl NamedManager {
             process: Some(proc_info),
             quick: None,
             tailscale: None,
+            relay: None,
             ingress_hint: None,
         }
     }
@@ -1997,6 +2164,80 @@ fn main() {
         kill_pid_precise(ext_pid).await;
         let _ = ext_child.wait().await;
         let _ = stop_foreign.send(());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn logfile_tail_is_sanitized_and_ext_scan_generation_rejects_stale_writes() {
+        let tmp = make_temp_dir("tail-redact-and-scan-gen");
+        let stub = create_stub_script(&tmp, "cf-dummy", 0);
+        let cfg_yml = tmp.join("config.yml");
+        fs::write(&cfg_yml, "tunnel: test-redact\n").unwrap();
+        let log_dir = tmp.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let secret_tok = "nxr_super_secret_named_tail_token_999";
+        let long_tail = format!("ERR token={secret_tok} extra={}\n", "X".repeat(300));
+        fs::write(log_dir.join("cloudflared.log"), long_tail).unwrap();
+
+        let app_cfg = make_test_app_config(&tmp, &stub, &cfg_yml);
+        let cfg_lock = Arc::new(RwLock::new(app_cfg.clone()));
+        let logs = Arc::new(LogStore::new(
+            LogLevel::Info,
+            None,
+            vec![secret_tok.to_string()],
+        ));
+
+        let mgr = NamedManager::new_with_timing(
+            tmp.clone(),
+            log_dir,
+            cfg_lock,
+            logs,
+            SupervisorTiming::default(),
+        );
+
+        // 1. status() 返回的 proc_info.tail 必须对所有敏感密钥脱敏并按 240 字符截断
+        let st = mgr.status(&app_cfg).await;
+        let tail = &st.process.expect("process 信息应存在").tail;
+        assert_eq!(tail.len(), 1);
+        assert!(
+            !tail[0].contains(secret_tok),
+            "cloudflared.log 尾部必须脱敏密钥: {}",
+            tail[0]
+        );
+        assert!(
+            tail[0].chars().count() <= 243,
+            "单行日志长度应在 240 字符 + '...' 上限内: {}",
+            tail[0].chars().count()
+        );
+
+        // 2. 扫描代际递增后，旧代际回写必须被丢弃，防止已停机隧道被误标运行中
+        let old_gen = mgr.ext_scan_gen.load(Ordering::Acquire);
+        mgr.invalidate_ext_scan_cache();
+        let wrote_stale = NamedManager::write_ext_scan_cache_if_current(
+            &mgr.ext_scan_cache,
+            &mgr.ext_scan_gen,
+            old_gen,
+            cfg_yml.clone(),
+            Some(42424),
+        );
+        assert!(!wrote_stale, "过期代际的扫描结果不得回写缓存");
+        assert!(mgr.ext_scan_cache.lock().unwrap().is_none());
+
+        let cur_gen = mgr.ext_scan_gen.load(Ordering::Acquire);
+        let wrote_cur = NamedManager::write_ext_scan_cache_if_current(
+            &mgr.ext_scan_cache,
+            &mgr.ext_scan_gen,
+            cur_gen,
+            cfg_yml,
+            Some(51515),
+        );
+        assert!(wrote_cur, "当前代际的扫描结果应允许写入缓存");
+        assert_eq!(
+            mgr.ext_scan_cache.lock().unwrap().as_ref().and_then(|e| e.pid),
+            Some(51515)
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

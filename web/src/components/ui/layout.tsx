@@ -139,13 +139,16 @@ export function StatItem({
   const toneCls = tone === "default" ? "" : `is-${tone}`;
   const content = (
     <>
-      <span className="st-stat__label">{label}</span>
+      <span className="st-stat__label">
+        {liveDot && <span className="st-stat__live-dot" aria-hidden="true" />}
+        {label}
+      </span>
       <strong className="st-stat__value">
         {value}
         {unit && <small>{unit}</small>}
       </strong>
       {note !== undefined && (
-        <span className={`st-stat__note ${liveDot ? "is-live" : ""}`.trim()}>{note}</span>
+        <span className="st-stat__note">{note}</span>
       )}
     </>
   );
@@ -269,36 +272,34 @@ export function StatusIndicator({
   tone,
   label,
 }: {
-  tone: "success" | "warning" | "error" | "neutral";
+  tone: "success" | "info" | "warning" | "error" | "neutral";
   label: string;
 }) {
   const dotColor =
     tone === "success"
       ? "var(--nx-status-success)"
-      : tone === "warning"
-        ? "var(--nx-status-warning)"
-        : tone === "error"
-          ? "var(--nx-status-error)"
-          : "var(--nx-status-neutral)";
+      : tone === "info"
+        ? "var(--nx-status-info)"
+        : tone === "warning"
+          ? "var(--nx-status-warning)"
+          : tone === "error"
+            ? "var(--nx-status-error)"
+            : "var(--nx-status-neutral)";
   const textColor =
-    tone === "warning"
-      ? "var(--nx-warning)"
-      : tone === "error"
-        ? "var(--nx-danger)"
-        : tone === "neutral"
-          ? "var(--nx-text3)"
-          : "var(--nx-text2)";
+    tone === "info"
+      ? "var(--nx-cyan)"
+      : tone === "warning"
+        ? "var(--nx-warning)"
+        : tone === "error"
+          ? "var(--nx-danger)"
+          : tone === "neutral"
+            ? "var(--nx-text3)"
+            : "var(--nx-text2)";
   return (
     <span className="nx-status" style={{ color: textColor }}>
       <span
         className="nx-status__dot"
-        style={{
-          background: dotColor,
-          boxShadow:
-            tone === "neutral"
-              ? "none"
-              : `0 0 0 3px color-mix(in srgb, ${dotColor} 18%, transparent)`,
-        }}
+        style={{ background: dotColor }}
       />
       {label}
     </span>

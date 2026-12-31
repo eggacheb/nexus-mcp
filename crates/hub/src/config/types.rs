@@ -55,6 +55,8 @@ impl LogLevel {
 pub enum TunnelMode {
     #[default]
     None,
+    Relay,
+    External,
     Quick,
     Tailscale,
     Named,
@@ -64,6 +66,8 @@ impl TunnelMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Relay => "relay",
+            Self::External => "external",
             Self::Quick => "quick",
             Self::Tailscale => "tailscale",
             Self::Named => "named",
@@ -73,14 +77,35 @@ impl TunnelMode {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "none" => Ok(Self::None),
+            "relay" => Ok(Self::Relay),
+            "external" => Ok(Self::External),
             "quick" => Ok(Self::Quick),
             "tailscale" => Ok(Self::Tailscale),
             "named" => Ok(Self::Named),
             other => Err(format!(
-                "config.json 的 tunnelMode 只支持 \"none\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
+                "config.json 的 tunnelMode 只支持 \"none\" / \"relay\" / \"external\" / \"quick\" / \"tailscale\" / \"named\"，收到 {other:?}"
             )),
         }
     }
+}
+
+/// 桌面端连接极简云端纯中继服务的持久化凭据（反向出站 WSS 隧道配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayConfig {
+    pub server_url: String,
+    pub username: String,
+    #[serde(default = "default_relay_role")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_url: Option<String>,
+    pub session_token: String,
+}
+
+fn default_relay_role() -> String {
+    "user".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -291,6 +316,10 @@ pub struct AppConfig {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_admin_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_password_hash: Option<String>,
     pub shell: String,
     pub max_output_bytes: u64,
     pub default_timeout_ms: u64,
@@ -313,6 +342,8 @@ pub struct AppConfig {
     pub tunnel_mode: Option<TunnelMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayConfig>,
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +354,14 @@ pub struct AppConfig {
     pub allowed_paths: Vec<PathGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_target_binding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_local_executor: Option<bool>,
+    #[serde(default = "default_true", rename = "localAutoAllowNonSensitive")]
+    pub local_auto_allow_non_sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_node_dist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_discovery: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,11 +385,26 @@ impl AppConfig {
         self.auto_archive_idle_hours.unwrap_or(24).min(8760)
     }
 
+    pub fn external_public_url(&self) -> Option<&str> {
+        self.public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.tunnel_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
     pub fn effective_tunnel_mode(&self) -> TunnelMode {
         if let Some(m) = self.tunnel_mode {
             m
         } else if self.tunnel.is_some() {
             TunnelMode::Named
+        } else if self.external_public_url().is_some() {
+            TunnelMode::External
         } else {
             TunnelMode::None
         }
@@ -362,6 +416,18 @@ impl AppConfig {
 
     pub fn effective_lan_discovery(&self) -> bool {
         self.lan_discovery.unwrap_or(true)
+    }
+
+    pub fn effective_disable_local_executor(&self) -> bool {
+        self.disable_local_executor == Some(true)
+    }
+
+    pub fn effective_disable_node_dist(&self) -> bool {
+        self.disable_node_dist == Some(true)
+    }
+
+    pub fn effective_require_target_binding(&self) -> bool {
+        self.require_target_binding == Some(true) || self.effective_disable_local_executor()
     }
 
     /// 校验独立的远程管理令牌（ADR-0020）：

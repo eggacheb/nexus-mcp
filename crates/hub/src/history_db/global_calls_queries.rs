@@ -39,11 +39,26 @@ pub struct GlobalToolCallsQuery {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GlobalToolCallCounts {
+    pub all: u64,
+    pub shell: u64,
+    pub write: u64,
+    pub read: u64,
+    pub upstream: u64,
+    pub status_all: u64,
+    pub error: u64,
+    pub ok: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GlobalToolCallsPage {
     pub calls: Vec<ToolCallRecord>,
     pub has_more: bool,
     pub next_before_seq: Option<i64>,
     pub scanned_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<GlobalToolCallCounts>,
 }
 
 pub fn category_matches_tool(cat: &str, tool: &str, source: ToolCallSource) -> bool {
@@ -264,7 +279,141 @@ pub fn query_global_tool_calls(db_path: &Path, params: &GlobalToolCallsQuery) ->
         resolve_attributions_on_conn(&conn, &mut calls, &params.secrets, &params.live_active_sids);
     }
 
-    GlobalToolCallsPage { calls, has_more, next_before_seq, scanned_count }
+    let counts = if params.before_seq.is_none() && params.sids.is_empty() && needle.is_none() {
+        query_tool_call_counts(&conn, params)
+    } else {
+        None
+    };
+
+    GlobalToolCallsPage { calls, has_more, next_before_seq, scanned_count, counts }
+}
+
+fn query_tool_call_counts(
+    conn: &Connection,
+    params: &GlobalToolCallsQuery,
+) -> Option<GlobalToolCallCounts> {
+    let mut base_clauses: Vec<String> = Vec::new();
+    let mut base_vals: Vec<SqlValue> = Vec::new();
+
+    let clean_tools: Vec<String> = params
+        .tools
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !clean_tools.is_empty() {
+        let ph = std::iter::repeat_n("?", clean_tools.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        base_clauses.push(format!("tool IN ({ph})"));
+        for t in clean_tools {
+            base_vals.push(SqlValue::Text(t));
+        }
+    }
+
+    if let Some(src) = params
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        base_clauses.push("source = ?".to_string());
+        base_vals.push(SqlValue::Text(src.to_ascii_lowercase()));
+    }
+
+    if let Some(tid) = params
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        if tid == "__default__" {
+            base_clauses.push("(target_id IS NULL OR target_id = '')".to_string());
+        } else {
+            base_clauses.push("target_id = ?".to_string());
+            base_vals.push(SqlValue::Text(tid.to_string()));
+        }
+    }
+
+    // 1. 分类计数（受当前状态与工作区筛选约束）
+    let mut cat_clauses = base_clauses.clone();
+    let mut cat_vals = base_vals.clone();
+    if let Some(st) = params
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        cat_clauses.push("status = ?".to_string());
+        cat_vals.push(SqlValue::Text(st.to_ascii_lowercase()));
+    }
+    let cat_where = if cat_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", cat_clauses.join(" AND "))
+    };
+    let cat_sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN tool IN ('bash', 'job_start', 'job_output', 'job_kill') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tool IN ('write', 'edit', 'file_transfer') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tool IN ('read', 'glob', 'grep', 'target_bind') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN (tool LIKE '%__%' OR source = 'upstream') THEN 1 ELSE 0 END), 0)
+         FROM tool_calls {cat_where}"
+    );
+    let (all, shell, write, read, upstream) = conn
+        .query_row(&cat_sql, params_from_iter(cat_vals), |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+            ))
+        })
+        .ok()?;
+
+    // 2. 状态计数（受当前分类与工作区筛选约束）
+    let mut st_clauses = base_clauses;
+    if let Some(ref cat) = params.category {
+        match cat.trim().to_ascii_lowercase().as_str() {
+            "shell" => st_clauses.push("tool IN ('bash', 'job_start', 'job_output', 'job_kill')".into()),
+            "write" => st_clauses.push("tool IN ('write', 'edit', 'file_transfer')".into()),
+            "read" => st_clauses.push("tool IN ('read', 'glob', 'grep', 'target_bind')".into()),
+            "upstream" => st_clauses.push("(tool LIKE '%__%' OR source = 'upstream')".into()),
+            _ => {}
+        }
+    }
+    let st_where = if st_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", st_clauses.join(" AND "))
+    };
+    let st_sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'error' OR is_error != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'ok' AND is_error = 0 THEN 1 ELSE 0 END), 0)
+         FROM tool_calls {st_where}"
+    );
+    let (status_all, error, ok) = conn
+        .query_row(&st_sql, params_from_iter(base_vals), |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })
+        .ok()?;
+
+    Some(GlobalToolCallCounts {
+        all,
+        shell,
+        write,
+        read,
+        upstream,
+        status_all,
+        error,
+        ok,
+    })
 }
 
 pub fn attach_attributions_for_records(

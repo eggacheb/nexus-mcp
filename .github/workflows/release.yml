@@ -1,0 +1,369 @@
+# 仅在推送 v* 版本 tag 时触发三平台并行构建与 GitHub Release 发版；
+# 严禁添加 branch push / pull_request / schedule 触发器，日常开发检查一律本地执行 npm run check。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    name: Verify tag & manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tag matches all 9 version manifests
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          node -e '
+            import("./scripts/release.mjs").then(({ checkManifestVersionSync }) => {
+              const ver = process.argv[1];
+              const res = checkManifestVersionSync(process.cwd(), ver);
+              if (!res.ok) {
+                console.error("清单版本号与 tag 不一致:", res.mismatched);
+                process.exit(1);
+              }
+              console.log("版本一致性校验通过:", ver);
+            });
+          ' "$VERSION"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    name: Windows (x64 Desktop)
+    needs: verify-tag
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g pnpm@10
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show
+          rustc -V
+          cargo -V
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> target
+            src-tauri -> target
+
+      - name: Install web dependencies
+        shell: bash
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build & package Windows setup + portable zip
+        shell: bash
+        run: npm run package
+
+      - name: Smoke test Windows staged binaries
+        shell: bash
+        run: npm run package:smoke
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win64
+          if-no-files-found: error
+          path: |
+            release/nexus-mcp_*_x64-setup.exe
+            release/nexus-mcp-*-win64.zip
+            release/SHA256SUMS.txt
+
+  build-macos:
+    name: macOS (Apple Silicon / darwin-arm64)
+    needs: verify-tag
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g pnpm@10
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show
+          rustc -V
+          cargo -V
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> target
+            src-tauri -> target
+
+      - name: Install web dependencies
+        shell: bash
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build & package macOS darwin-arm64 app zip
+        shell: bash
+        run: npm run package
+
+      - name: Smoke test macOS staged binaries
+        shell: bash
+        run: npm run package:smoke
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin-arm64
+          if-no-files-found: error
+          path: |
+            release/nexus-mcp-*-darwin-arm64.zip
+            release/SHA256SUMS-darwin-arm64.txt
+
+  build-linux:
+    name: Linux (x64 Desktop + musl Headless)
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g pnpm@10
+
+      - name: Install musl-tools & Tauri Linux desktop deps
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            musl-tools \
+            pkg-config \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+
+      - name: Setup Rust toolchain & musl target
+        shell: bash
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+          rustc -V
+          cargo -V
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> target
+            src-tauri -> target
+
+      - name: Install web dependencies
+        shell: bash
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build & package Linux x64 desktop + musl headless tar.gz
+        shell: bash
+        env:
+          NEXUS_LINUX_TARGET: x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          npm run package
+          test -x build/package/nexus-mcp
+          test -x build/package/nexus-server
+          test -x build/package-headless/nexus-server
+          test -x build/package-headless/nexus-node
+          GLIBC_REFS="$(objdump -T build/package-headless/nexus-server build/package-headless/nexus-node 2>/dev/null || true)"
+          case "$GLIBC_REFS" in
+            *GLIBC_*)
+              echo "检测到动态 GLIBC 依赖，拒绝发布非静态 musl 无头产物" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Smoke test Linux headless binary
+        shell: bash
+        run: npm run package:smoke
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          if-no-files-found: error
+          path: |
+            release/nexus-mcp-[0-9]*-linux-x64.tar.gz
+            release/nexus-mcp-headless-*-linux-x64.tar.gz
+            release/SHA256SUMS-linux-x64.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - verify-tag
+      - build-windows
+      - build-macos
+      - build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Verify SHA-256 checksums across all platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          ls -lh
+          sha256sum -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS-darwin-arm64.txt
+          sha256sum -c SHA256SUMS-linux-x64.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          node scripts/release.mjs --print-notes > "$NOTES_FILE"
+          PRE_FLAG=()
+          if [ "$PRERELEASE" = "true" ]; then
+            PRE_FLAG+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+            gh release edit "$TAG" --title "nexus-mcp $TAG" --notes-file "$NOTES_FILE" --draft=false "${PRE_FLAG[@]}"
+          else
+            gh release create "$TAG" dist-release/* --title "nexus-mcp $TAG" --notes-file "$NOTES_FILE" "${PRE_FLAG[@]}"
+          fi
+
+  publish-docker:
+    name: Build & Push Docker image (GHCR)
+    needs:
+      - verify-tag
+      - publish-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags and OCI labels
+        id: meta
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${VERSION}"
+            echo "${IMAGE}:${TAG}"
+            if [[ "$TAG" != *-* && "$PRERELEASE" != "true" ]]; then
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.source=${SERVER_URL}/${REPO}"
+            echo "org.opencontainers.image.version=${VERSION}"
+            echo "org.opencontainers.image.revision=${SHA}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

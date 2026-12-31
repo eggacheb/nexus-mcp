@@ -54,13 +54,18 @@ impl OAuthProvider {
                     "authorization_servers": [base],
                     "bearer_methods_supported": ["header"],
                     "scopes_supported": ["mcp"],
-                    "resource_name": "nexus-mcp",
+                    "resource_name": "Nexus MCP",
                 }),
                 &[],
             );
         }
 
-        if *method == Method::GET && pathname == "/.well-known/oauth-authorization-server" {
+        if *method == Method::GET
+            && (pathname == "/.well-known/oauth-authorization-server"
+                || pathname.starts_with("/.well-known/oauth-authorization-server/")
+                || pathname == "/.well-known/openid-configuration"
+                || pathname.starts_with("/.well-known/openid-configuration/"))
+        {
             return oauth_json_response(
                 StatusCode::OK,
                 &json!({
@@ -84,7 +89,7 @@ impl OAuthProvider {
         }
 
         if pathname == "/oauth/authorize" && *method == Method::GET {
-            return self.handle_authorize_get(query, base);
+            return self.handle_authorize_get_for_ip(query, client_ip, base);
         }
 
         if pathname == "/oauth/authorize" && *method == Method::POST {

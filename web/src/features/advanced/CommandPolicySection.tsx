@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   clearApprovalGrants,
   fetchApprovals,
@@ -6,10 +6,10 @@ import {
 } from "../../lib/api";
 import { IconPlus, IconShieldAlert, IconX } from "../../components/Icons";
 import {
-  Badge,
   Button,
   Card,
   CardHead,
+  InfoTip,
   NumberStepper,
   Segmented,
   SettingRow,
@@ -20,13 +20,11 @@ import {
 
 function RulePatternListEditor({
   title,
-  desc,
   placeholder,
   patterns,
   onChange,
 }: {
-  title: string;
-  desc: string;
+  title: ReactNode;
   placeholder: string;
   patterns: string[];
   onChange: (next: string[]) => void;
@@ -58,16 +56,30 @@ function RulePatternListEditor({
       >
         <div className="st-setting-row__info">
           <div className="st-setting-row__title">{title}</div>
-          {desc && <div className="st-setting-row__desc">{desc}</div>}
         </div>
 
-        <div className="st-setting-row__ctrl">
+        <div className="st-setting-row__ctrl" style={{ width: 220 }}>
           <TextInput
             size="sm"
             mono
+            className="nx-flex-1"
             value={draft}
             onChange={setDraft}
             placeholder={placeholder}
+            suffix={
+              draft.trim() ? (
+                <button
+                  type="button"
+                  className="nx-input-action-btn"
+                  title="添加规则"
+                  aria-label="添加规则"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleAdd}
+                >
+                  <IconPlus size={12} />
+                </button>
+              ) : undefined
+            }
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -78,10 +90,6 @@ function RulePatternListEditor({
               if (draft.trim()) handleAdd();
             }}
           />
-          <Button size="sm" disabled={!draft.trim()} onClick={handleAdd}>
-            <IconPlus size={14} />
-            添加
-          </Button>
         </div>
       </div>
 
@@ -109,15 +117,18 @@ function RulePatternListEditor({
 export function CommandPolicySection({
   policy,
   onChange,
+  showHeader = true,
 }: {
   policy: CommandPolicyConfig;
   onChange: (next: CommandPolicyConfig) => void;
+  showHeader?: boolean;
 }) {
   const toast = useToast();
   const [activeGrants, setActiveGrants] = useState(0);
   const [clearingGrants, setClearingGrants] = useState(false);
 
   useEffect(() => {
+    if (!showHeader) return;
     let alive = true;
     fetchApprovals()
       .then((res) => {
@@ -127,7 +138,7 @@ export function CommandPolicySection({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [showHeader]);
 
   const handleClearGrants = async () => {
     setClearingGrants(true);
@@ -144,35 +155,46 @@ export function CommandPolicySection({
 
   return (
     <Card>
-      <CardHead
-        title="高危命令审批小窗授权与策略闸门"
-        meta={
-          policy.builtinAskEnabled
-            ? "内置高危破坏性命令审批小窗保护已开启"
-            : "内置审批小窗拦截已关闭"
-        }
-        trailing={
-          <div className="nx-row" style={{ gap: 8 }}>
-            {activeGrants > 0 && (
-              <Badge tone="brand">{activeGrants} 项 30 分钟同类放行生效中</Badge>
-            )}
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={clearingGrants || activeGrants === 0}
-              onClick={() => void handleClearGrants()}
-            >
-              <IconShieldAlert size={13} />
-              清空临时放行缓存
-            </Button>
-          </div>
-        }
-      />
+      {showHeader && (
+        <CardHead
+          title="命令闸门"
+          trailing={
+            activeGrants > 0 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={clearingGrants}
+                onClick={() => void handleClearGrants()}
+              >
+                <IconShieldAlert size={13} />
+                清空临时放行 ({activeGrants})
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
 
       <div className="st-setting-list">
         <SettingRow
-          title="内置高危破坏性命令审批小窗授权（递归/批量/越界删除、破坏性 Git、终止进程等）"
-          desc="执行递归删除（rm -rf / rmdir /s / del /s / Remove-Item -Recurse）、批量或越界/动态路径删除、shred、find -delete、git reset --hard、git clean -f、git push --force、taskkill 等高危命令前弹出审批小窗（工作区内普通单/多文件字面删除直接放行，自动穿透 bash -c / pwsh / cmd / xargs / find -exec）"
+          title={
+            <>
+              <span>内置审批表</span>
+              <InfoTip
+                label="内置审批表"
+                summary="默认拦截常见高危命令，执行前弹出审批卡片，经人工允许后才放行"
+                items={[
+                  {
+                    label: "典型拦截项",
+                    desc: "递归或越界删除（rm -rf、find -delete、shred）、破坏性 Git（reset --hard、clean -f、push --force）及嵌套 Shell",
+                  },
+                  {
+                    label: "内置硬禁止",
+                    desc: "磁盘格式化、分区、引导与裸设备写入始终无条件拦截，关闭此项也不会放行",
+                  },
+                ]}
+              />
+            </>
+          }
         >
           <Switch
             checked={policy.builtinAskEnabled}
@@ -183,8 +205,15 @@ export function CommandPolicySection({
         </SettingRow>
 
         <SettingRow
-          title="客户端授权等待超时"
-          desc="高危命令挂起等待点击「允许 / 拒绝」的最长秒数，超时未响应将按安全默认原则自动拒绝"
+          title={
+            <>
+              <span>审批超时自动拒绝</span>
+              <InfoTip
+                label="审批超时自动拒绝"
+                summary="审批小窗超过该时长仍未响应时自动拒绝并通知 AI，防止任务无限挂起"
+              />
+            </>
+          }
         >
           <NumberStepper
             value={policy.approvalTimeoutSec}
@@ -199,40 +228,78 @@ export function CommandPolicySection({
         </SettingRow>
 
         <RulePatternListEditor
-          title="自定义审批小窗询问规则 (ask)"
-          desc="支持 * 与 ? 通配符，命中后弹出审批小窗确认（例如 docker rm *、kubectl delete *、npm publish *）"
-          placeholder="例如 docker rm *"
+          title={
+            <>
+              <span>始终询问</span>
+              <InfoTip
+                label="始终询问"
+                summary="命中通配模式的子命令在执行前一律弹出审批卡片，输入后按回车添加，支持 * 通配符"
+                items={[
+                  {
+                    label: "判定优先级",
+                    desc: "黑名单 ＞ 白名单拒绝 ＞ 始终询问 ＞ 内置审批表 ＞ 其余放行，复合命令会扫描全部子段",
+                  },
+                ]}
+              />
+            </>
+          }
+          placeholder="docker rm *"
           patterns={policy.ask}
           onChange={(ask) => onChange({ ...policy, ask })}
         />
 
         <RulePatternListEditor
-          title="硬性禁止黑名单 (deny)"
-          desc="优先级最高（Deny > Ask > Allow），任一子命令段命中即直接拦截拒绝，不可通过审批小窗放行（内置已永久禁止 format / diskpart / mkfs / bcdedit / dd / reg delete）"
-          placeholder="例如 shutdown *"
+          title={
+            <>
+              <span>黑名单</span>
+              <InfoTip
+                label="黑名单"
+                summary="最高优先级硬拦截，任意命令段命中后直接拒绝且不弹窗，优先于白名单与始终询问"
+              />
+            </>
+          }
+          placeholder="shutdown *"
           patterns={policy.deny}
           onChange={(deny) => onChange({ ...policy, deny })}
         />
 
         <RulePatternListEditor
-          title="命令白名单限制 (allow，留空表示不启用白名单)"
-          desc="仅当列表非空时生效；可配合下方未命中策略限制只读环境仅允许特定命令前缀"
-          placeholder="例如 git status *"
+          title={
+            <>
+              <span>白名单</span>
+              <InfoTip
+                label="白名单"
+                summary="留空时不启用，添加规则后仅命中白名单且未命中黑名单的命令才继续判定或放行"
+              />
+            </>
+          }
+          placeholder="git status *"
           patterns={policy.allow}
           onChange={(allow) => onChange({ ...policy, allow })}
         />
 
         {policy.allow.length > 0 && (
           <SettingRow
-            title="未命中白名单时的处理策略"
-            desc="当白名单非空且命令未匹配任何 allow 模式时的处置方式"
+            title={
+              <>
+                <span>未命中白名单</span>
+                <InfoTip
+                  label="未命中白名单"
+                  summary="白名单非空且命令未命中任何规则时的兜底动作"
+                  items={[
+                    { label: "拒绝", desc: "严格白名单模式，未命中的命令一律直接拒绝" },
+                    { label: "放行", desc: "宽松模式，未命中时继续走「始终询问」与「内置审批表」判定" },
+                  ]}
+                />
+              </>
+            }
           >
             <Segmented
               size="sm"
               value={policy.onUnmatched}
               options={[
-                { value: "deny", label: "直接拒绝 (deny)" },
-                { value: "allow", label: "默认放行 (allow)" },
+                { value: "deny", label: "拒绝" },
+                { value: "allow", label: "放行" },
               ]}
               onChange={(onUnmatched) => onChange({ ...policy, onUnmatched })}
             />

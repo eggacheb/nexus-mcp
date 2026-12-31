@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -6,15 +7,56 @@ use axum::response::Response;
 use nexus_executor::CommandPolicySpec;
 use serde_json::{Value, json};
 
+const CHANGE_PW_FAIL_WINDOW_MS: u64 = 60_000;
+const CHANGE_PW_FAIL_LIMIT: usize = 5;
+
+fn change_pw_failures() -> &'static Mutex<HashMap<String, Vec<u64>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Vec<u64>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_change_pw_throttled(scope_key: &str, now: u64) -> bool {
+    let Ok(mut map) = change_pw_failures().lock() else {
+        return false;
+    };
+    let cutoff = now.saturating_sub(CHANGE_PW_FAIL_WINDOW_MS);
+    let Some(hits) = map.get_mut(scope_key) else {
+        return false;
+    };
+    hits.retain(|&ts| ts > cutoff);
+    hits.len() >= CHANGE_PW_FAIL_LIMIT
+}
+
+fn record_change_pw_failure(scope_key: &str, now: u64) {
+    let Ok(mut map) = change_pw_failures().lock() else {
+        return;
+    };
+    let cutoff = now.saturating_sub(CHANGE_PW_FAIL_WINDOW_MS);
+    map.retain(|_, v| {
+        v.retain(|&ts| ts > cutoff);
+        !v.is_empty()
+    });
+    if map.len() < 512 || map.contains_key(scope_key) {
+        map.entry(scope_key.to_string()).or_default().push(now);
+    }
+}
+
+fn clear_change_pw_failures(scope_key: &str) {
+    if let Ok(mut map) = change_pw_failures().lock() {
+        map.remove(scope_key);
+    }
+}
+
 use crate::config::{
     IngressMode, LogLevel, MAX_AUTO_ARCHIVE_IDLE_HOURS, MAX_HISTORY_RETENTION_DAYS,
-    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, ToolAnnotationMode,
+    MAX_LOG_RETENTION_DAYS, MIN_LOG_RETENTION_DAYS, ToolAnnotationMode, TunnelMode,
     normalize_log_retention_days, normalize_public_url, save_config_to_path, validate_shell,
 };
 use crate::log_store::{read_last_hotswap, redact_with_secrets};
 
 use super::guards::{
     get_query_param, is_remote_authenticated, panel_json, parse_query_params, parse_write_json,
+    reject_if_remote,
 };
 use super::history_queries_api::handle_tool_calls_query;
 use super::{PanelDeps, collect_config_secrets, collect_effective_secrets};
@@ -133,6 +175,102 @@ pub(super) async fn handle_status_settings_route(
         return handle_tool_calls_query(deps, query).await;
     }
 
+    if method == Method::POST && pathname == "/api/auth/change-password" {
+        let body_map = match parse_write_json(headers, body, deps.panel_port).await {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let scope_key = deps.config_path.to_string_lossy().into_owned();
+        let now = crate::oauth::now_ms();
+        if is_change_pw_throttled(&scope_key, now) {
+            return panel_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "error": "原密码验证失败次数过多，请一分钟后再试" }),
+            );
+        }
+        let current_pw = body_map
+            .get("currentPassword")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let new_pw = body_map
+            .get("newPassword")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current_pw.is_empty() || current_pw.len() > crate::auth::MAX_PASSWORD_LEN {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "请填写有效的当前密码" }),
+            );
+        }
+        if current_pw == new_pw {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "新密码不能与当前密码相同" }),
+            );
+        }
+        let (existing_hash, active_username) = {
+            let cfg = deps.config.read().await;
+            let Some(h) = cfg.admin_password_hash.clone() else {
+                return panel_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "当前空间未启用账号密码登录" }),
+                );
+            };
+            let user = deps
+                .tenant_slug
+                .clone()
+                .or_else(|| cfg.admin_username.clone());
+            (h, user)
+        };
+        if let Err(e) =
+            crate::auth::validate_password_for_user(new_pw, active_username.as_deref())
+        {
+            return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": e }));
+        }
+        if !crate::auth::verify_password_async(current_pw.to_string(), existing_hash.clone()).await
+        {
+            record_change_pw_failure(&scope_key, now);
+            return panel_json(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "当前密码不正确" }),
+            );
+        }
+        clear_change_pw_failures(&scope_key);
+        let new_session_token = crate::oauth::random_token_b64url("nxr_");
+        let new_hash = crate::auth::hash_password_async(new_pw.to_string()).await;
+        {
+            let _lock = deps.config_write_lock.lock().await;
+            let mut cfg = deps.config.write().await;
+            if cfg.admin_password_hash.as_deref() != Some(existing_hash.as_str()) {
+                return panel_json(
+                    StatusCode::CONFLICT,
+                    &json!({ "error": "密码状态已变更，请重试" }),
+                );
+            }
+            let mut next = cfg.clone();
+            next.admin_password_hash = Some(new_hash);
+            next.remote_admin_token = Some(new_session_token.clone());
+            if let Err(e) = save_config_to_path(&deps.config_path, &next) {
+                return panel_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("保存密码配置失败: {e}") }),
+                );
+            }
+            let secrets = collect_config_secrets(&next);
+            deps.logs.update_config(next.log_level, secrets);
+            deps.logs.add_pinned_secret(new_session_token.clone());
+            *cfg = next;
+        }
+        deps.logs.warn("auth.password_changed", &[]);
+        return panel_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "sessionToken": new_session_token,
+            }),
+        );
+    }
+
     if method == Method::GET && pathname == "/api/settings" {
         return panel_json(StatusCode::OK, &deps.settings_payload().await);
     }
@@ -143,19 +281,38 @@ pub(super) async fn handle_status_settings_route(
             Err(r) => return r,
         };
 
+        if deps.is_tenant() && body_map.contains_key("tunnelUrl") {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间的公网入口由管理员统一管理，禁止修改 tunnelUrl" }),
+            );
+        }
+
         if is_remote_authenticated() {
-            const LOCKED_REMOTE_FIELDS: &[&str] = &[
+            const LOCKED_PURE_ROOT_FIELDS: &[&str] =
+                &["token", "remoteAdminToken", "tunnelUrl"];
+            const LOCKED_PURE_TENANT_FIELDS: &[&str] =
+                &["ingressMode", "token", "remoteAdminToken", "tunnelUrl"];
+            const LOCKED_HOST_REMOTE_FIELDS: &[&str] = &[
                 "commandPolicy",
                 "ingressMode",
                 "toolAnnotationMode",
                 "shell",
+                "localAutoAllowNonSensitive",
                 "token",
                 "remoteAdminToken",
+                "tunnelUrl",
             ];
-            if let Some(field) = LOCKED_REMOTE_FIELDS
-                .iter()
-                .find(|&&k| body_map.contains_key(k))
-            {
+            let locked_fields: &[&str] = if deps.is_pure_relay_space() {
+                if deps.is_tenant() {
+                    LOCKED_PURE_TENANT_FIELDS
+                } else {
+                    LOCKED_PURE_ROOT_FIELDS
+                }
+            } else {
+                LOCKED_HOST_REMOTE_FIELDS
+            };
+            if let Some(field) = locked_fields.iter().find(|&&k| body_map.contains_key(k)) {
                 return panel_json(
                     StatusCode::FORBIDDEN,
                     &json!({
@@ -176,6 +333,7 @@ pub(super) async fn handle_status_settings_route(
         let mut next_history_retention_days: Option<u32> = None;
         let mut next_log_retention_days: Option<u32> = None;
         let mut next_auto_archive_idle_hours: Option<u32> = None;
+        let mut next_local_auto_allow: Option<bool> = None;
 
         if let Some(v) = body_map.get("shell") {
             let Some(s) = v.as_str() else {
@@ -318,6 +476,13 @@ pub(super) async fn handle_status_settings_route(
             next_auto_archive_idle_hours = Some(hours);
         }
 
+        if let Some(v) = body_map.get("localAutoAllowNonSensitive") {
+            let Some(b) = v.as_bool() else {
+                return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "localAutoAllowNonSensitive 必须是布尔值" }));
+            };
+            next_local_auto_allow = Some(b);
+        }
+
         let trigger_sweep = next_history_retention_days.is_some()
             || next_log_retention_days.is_some()
             || next_auto_archive_idle_hours.is_some();
@@ -359,6 +524,9 @@ pub(super) async fn handle_status_settings_route(
             if let Some(idle_hours) = next_auto_archive_idle_hours {
                 candidate.auto_archive_idle_hours = Some(idle_hours);
             }
+            if let Some(b) = next_local_auto_allow {
+                candidate.local_auto_allow_non_sensitive = b;
+            }
             let cfg_path = deps.config_path.clone();
             let to_save = candidate.clone();
             let save_res =
@@ -386,6 +554,7 @@ pub(super) async fn handle_status_settings_route(
                 ("historyRetentionDays", json!(candidate.effective_history_retention_days())),
                 ("logRetentionDays", json!(candidate.effective_log_retention_days())),
                 ("autoArchiveIdleHours", json!(candidate.effective_auto_archive_idle_hours())),
+                ("localAutoAllowNonSensitive", json!(candidate.local_auto_allow_non_sensitive)),
             ];
             let changed = prev_annotation_mode != candidate.tool_annotation_mode;
             {
@@ -402,6 +571,10 @@ pub(super) async fn handle_status_settings_route(
             deps.logs.info("panel.settings", &log_fields);
             changed
         };
+
+        if let Some(im) = next_ingress {
+            deps.tunnels.sync_relay_ingress(im);
+        }
 
         if notify_tools_changed {
             deps.sessions.notify_tools_list_changed();
@@ -422,14 +595,37 @@ pub(super) async fn handle_status_settings_route(
     }
 
     if method == Method::GET && pathname == "/api/public-url" {
+        if deps.is_tenant() {
+            return panel_json(
+                StatusCode::OK,
+                &json!({ "publicUrl": deps.effective_hub_base_url().await }),
+            );
+        }
         let cfg = deps.config.read().await;
-        return panel_json(
-            StatusCode::OK,
-            &json!({ "publicUrl": cfg.public_url.clone().unwrap_or_default() }),
-        );
+        let current = if cfg.effective_tunnel_mode() == TunnelMode::External {
+            cfg.external_public_url().unwrap_or("").to_string()
+        } else {
+            cfg.public_url.clone().unwrap_or_default()
+        };
+        return panel_json(StatusCode::OK, &json!({ "publicUrl": current }));
     }
 
     if method == Method::POST && pathname == "/api/public-url" {
+        if deps.is_tenant() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "租户空间的公网入口由管理员统一管理" }),
+            );
+        }
+        if deps.is_pure_relay_space() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "纯中继空间禁止通过管理接口修改宿主机公网入口" }),
+            );
+        }
+        if let Err(r) = reject_if_remote("修改自定义公网入口（publicUrl）") {
+            return r;
+        }
         let body_map = match parse_write_json(headers, body, deps.panel_port).await {
             Ok(m) => m,
             Err(r) => return r,
@@ -452,7 +648,18 @@ pub(super) async fn handle_status_settings_route(
         {
             let _lock = deps.config_write_lock.lock().await;
             let mut candidate = deps.config.read().await.clone();
+            let prev_mode = candidate.effective_tunnel_mode();
             candidate.public_url = normalized.clone();
+            if normalized.is_some() && prev_mode == TunnelMode::None {
+                // 未启用内置隧道时保存自定义公网 URL，自动启用外部中转模式以打通状态灯与临时媒体链
+                candidate.tunnel_mode = Some(TunnelMode::External);
+            } else if normalized.is_none()
+                && prev_mode == TunnelMode::External
+                && candidate.tunnel.is_none()
+            {
+                // 清空外部中转入口时同步清理遗留的独立 tunnelUrl，避免旧地址继续生效
+                candidate.tunnel_url = None;
+            }
             let cfg_path = deps.config_path.clone();
             let to_save = candidate.clone();
             let save_res =

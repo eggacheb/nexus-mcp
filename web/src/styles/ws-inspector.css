@@ -1,6 +1,10 @@
 /* ---------------- Decoupled Session Header Floating Card + Capsule ---------------- */
 .ws-workbench {
   flex: 1;
+  width: 100%;
+  max-width: var(--nx-stage-wide-max-w, 1180px);
+  max-height: var(--nx-stage-max-h, 920px);
+  margin-inline: auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -11,32 +15,32 @@
 /* Web Session ID + Copy Link + Open Browser Capsule (unified 32px height & 8px radius) */
 .ws-web-capsule {
   height: 32px;
-  padding: 0 3px 0 3px;
-  border-radius: 8px;
-  background: var(--nx-surface2);
-  border: 1px solid var(--nx-border-control);
+  padding: 0 4px;
+  border-radius: var(--nx-radius-pill);
+  background: var(--nx-surface);
+  border: 0;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  transition: border-color var(--nx-fast) var(--nx-ease);
+  transition: background var(--nx-fast) var(--nx-ease);
 }
 
 .ws-web-capsule:hover {
-  border-color: var(--nx-border-hover);
+  background: var(--nx-surface3);
 }
 
 .ws-web-capsule__main {
   border: none;
-  border-radius: 6px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
-  padding: 0 8px;
+  padding: 0 9px;
   height: 26px;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   cursor: pointer;
   color: var(--nx-text);
-  font-size: 13.5px;
+  font-size: 13px;
   transition:
     background var(--nx-fast) var(--nx-ease),
     color var(--nx-fast) var(--nx-ease);
@@ -55,20 +59,20 @@
 }
 
 .ws-web-capsule__dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   background: var(--nx-status-neutral);
   flex-shrink: 0;
 }
 
 .ws-web-capsule__dot.is-bound {
-  background: var(--nx-status-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nx-status-success) 16%, transparent);
+  background: var(--nx-cyan-bright);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--nx-cyan-bright) 18%, transparent);
 }
 
 .ws-web-capsule__provider {
-  font-weight: 600;
+  font-weight: 500;
   font-size: 13px;
 }
 
@@ -100,7 +104,7 @@
   height: 26px;
   padding: 0;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
   color: var(--nx-text2);
   display: inline-flex;
@@ -122,11 +126,11 @@
 }
 
 .ws-web-capsule__btn.is-copied {
-  background: var(--nx-success-soft);
-  color: var(--nx-success);
+  background: transparent;
+  color: var(--nx-cyan);
 }
 
-/* ---------------- Theme-Adaptive Session Inspector Floating Card ---------------- */
+/* ---------------- Auri Matte Borderless Session Inspector Island ---------------- */
 .ws-terminal-wrap {
   flex: 1;
   min-height: 0;
@@ -141,17 +145,17 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border-radius: 16px;
+  border-radius: var(--nx-radius-lg);
   overflow: hidden;
   background: var(--nx-surface);
-  border: 1px solid var(--nx-glass-border);
-  box-shadow: var(--nx-shadow);
+  border: 0;
+  box-shadow: none;
 }
 
 .ws-terminal__bar {
-  min-height: 56px;
-  padding: 8px 20px;
-  background: var(--nx-surface);
+  min-height: 52px;
+  padding: 10px 20px;
+  background: transparent;
   border-bottom: 1px solid var(--nx-border);
   color: var(--nx-text2);
   display: flex;
@@ -170,9 +174,9 @@
 
 .ws-lvl-pill {
   height: 26px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
   color: var(--nx-text3);
   font-family: var(--font-mono);
@@ -194,8 +198,8 @@
 }
 
 .ws-lvl-pill.is-active {
-  background: var(--nx-accent-soft);
-  color: var(--nx-accent);
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
   border-color: transparent;
 }
 
@@ -204,8 +208,9 @@
 }
 
 .ws-terminal__filter .nx-input-wrap {
-  background: var(--nx-surface);
-  border-color: var(--nx-border-control);
+  background: var(--nx-surface-elevated);
+  border-color: transparent;
+  border-radius: var(--nx-radius-pill);
   height: 32px;
 }
 
@@ -247,11 +252,9 @@
   height: 32px;
   padding: 0 14px;
   border-radius: 999px;
-  border: 1px solid var(--nx-border-strong);
-  background: var(--nx-glass-strong);
-  backdrop-filter: var(--nx-blur);
-  -webkit-backdrop-filter: var(--nx-blur);
-  color: var(--nx-accent);
+  border: 1px solid transparent;
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
   font-size: 12.5px;
   font-weight: 600;
   display: inline-flex;
@@ -261,76 +264,74 @@
   box-shadow: var(--nx-shadow-lg);
   transition:
     background var(--nx-fast) var(--nx-ease),
-    border-color var(--nx-fast) var(--nx-ease),
     transform var(--nx-fast) var(--nx-ease);
 }
 
 .ws-jump-latest:hover {
-  background: var(--nx-surface);
-  border-color: var(--nx-accent-line);
+  background: var(--nx-primary-fill-hover);
   transform: translateY(-1px);
 }
 
 .ws-jump-latest:active {
-  background: var(--nx-accent-soft);
+  background: var(--nx-primary-fill-active);
   transform: none;
 }
 
 
-/* 3. Topbar Live Running Jobs Capsule (single canonical definition: 32px height / 8px radius matching .ws-web-capsule) */
+/* 3. Topbar Live Running Jobs Pill (single clean Auri pill, no nested pill) */
 .ws-live-jobs-pill {
   height: 32px;
-  padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--nx-status-success) 28%, transparent);
-  background: var(--nx-success-soft);
-  color: var(--nx-success);
+  padding: 0 13px;
+  border-radius: var(--nx-radius-pill);
+  border: 0;
+  background: var(--nx-surface);
+  color: var(--nx-text);
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 400;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   cursor: pointer;
   transition:
     background var(--nx-fast) var(--nx-ease),
-    border-color var(--nx-fast) var(--nx-ease);
+    transform 100ms var(--nx-ease);
 }
 
 .ws-live-jobs-pill:hover {
-  background: color-mix(in srgb, var(--nx-status-success) 18%, transparent);
-  border-color: color-mix(in srgb, var(--nx-status-success) 44%, transparent);
+  background: var(--nx-surface3);
 }
 
 .ws-live-jobs-pill:active {
-  background: color-mix(in srgb, var(--nx-status-success) 24%, transparent);
+  transform: scale(0.97);
 }
 
 .ws-live-jobs-pill__dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
-  background: var(--nx-status-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nx-status-success) 20%, transparent);
-  animation: ws-live-breathe 1.25s ease-in-out infinite;
+  background: var(--nx-cyan-bright);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--nx-cyan-bright) 20%, transparent);
+  animation: ws-live-breathe 1.6s ease-in-out infinite;
 }
 
 .ws-live-jobs-pill__timer {
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--nx-status-success) 14%, transparent);
+  font-weight: 500;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--nx-cyan);
   font-variant-numeric: tabular-nums;
 }
 
 .ws-term-tab__live-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: 999px;
-  background: var(--nx-status-success);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--nx-status-success) 22%, transparent);
-  animation: ws-live-breathe 1.25s ease-in-out infinite;
+  background: var(--nx-cyan-bright);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--nx-cyan-bright) 22%, transparent);
+  animation: ws-live-breathe 1.6s ease-in-out infinite;
 }
 
 .ws-inline-switch-link {
@@ -338,41 +339,40 @@
   border-radius: 4px;
   background: transparent;
   padding: 0 2px;
-  color: var(--nx-accent);
+  color: var(--nx-cyan);
   font-size: inherit;
-  font-weight: 560;
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
-  transition: color var(--nx-fast) var(--nx-ease);
+  transition: opacity var(--nx-fast) var(--nx-ease);
 }
 
 .ws-inline-switch-link:hover {
-  color: var(--nx-accent-strong);
+  opacity: 0.78;
 }
 
-/* 4. Theme-Adaptive Inspector Subagent Swimlane Filter Bar & Agent Tags */
+/* 4. Airy Bare Subagent Swimlane Filter Bar (Only Active Lane Gets Obsidian Capsule) */
 .ws-agent-lanes {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 14px;
-  background: var(--nx-surface2);
+  gap: 4px;
+  padding: 7px 16px;
+  background: transparent;
   border-bottom: 1px solid var(--nx-border);
   overflow-x: auto;
   flex-shrink: 0;
 }
 
 .ws-lane-pill {
-  --lane-hue: #64748b;
+  --lane-hue: var(--nx-text3);
   height: 28px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--nx-border);
-  background: var(--nx-surface);
+  padding: 0 11px;
+  border-radius: var(--nx-radius-pill);
+  border: 0;
+  background: transparent;
   color: var(--nx-text2);
   font-size: 12.5px;
-  font-weight: 520;
+  font-weight: 400;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -381,20 +381,22 @@
   transition:
     background var(--nx-fast) var(--nx-ease),
     color var(--nx-fast) var(--nx-ease),
-    border-color var(--nx-fast) var(--nx-ease);
+    transform 100ms var(--nx-ease);
 }
 
 .ws-lane-pill:hover {
   background: var(--nx-hover);
   color: var(--nx-text);
-  border-color: var(--nx-border-hover);
+}
+
+.ws-lane-pill:active {
+  transform: scale(0.965);
 }
 
 .ws-lane-pill.is-active {
-  background: var(--nx-accent-soft);
-  border-color: color-mix(in srgb, var(--nx-accent) 30%, transparent);
-  color: var(--nx-accent);
-  font-weight: 580;
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
+  font-weight: 500;
 }
 
 .ws-lane-pill--sub {
@@ -402,38 +404,33 @@
   gap: 0;
 }
 
-.ws-lane-pill--sub.hue-0 { --lane-hue: #2563eb; }
-.ws-lane-pill--sub.hue-1 { --lane-hue: #0284c7; }
-.ws-lane-pill--sub.hue-2 { --lane-hue: #059669; }
-.ws-lane-pill--sub.hue-3 { --lane-hue: #d97706; }
-.ws-lane-pill--sub.hue-4 { --lane-hue: #e11d48; }
-.ws-lane-pill--sub.hue-5 { --lane-hue: #0d9488; }
-
-[data-theme="dark"] .ws-lane-pill--sub.hue-0 { --lane-hue: #60a5fa; }
-[data-theme="dark"] .ws-lane-pill--sub.hue-1 { --lane-hue: #38bdf8; }
-[data-theme="dark"] .ws-lane-pill--sub.hue-2 { --lane-hue: #34d399; }
-[data-theme="dark"] .ws-lane-pill--sub.hue-3 { --lane-hue: #fbbf24; }
-[data-theme="dark"] .ws-lane-pill--sub.hue-4 { --lane-hue: #fb7185; }
-[data-theme="dark"] .ws-lane-pill--sub.hue-5 { --lane-hue: #2dd4bf; }
+.ws-lane-pill--sub.hue-0,
+.ws-lane-pill--sub.hue-1,
+.ws-lane-pill--sub.hue-2,
+.ws-lane-pill--sub.hue-3,
+.ws-lane-pill--sub.hue-4,
+.ws-lane-pill--sub.hue-5 {
+  --lane-hue: var(--nx-text3);
+}
 
 .ws-lane-pill--sub.is-active {
-  background: color-mix(in srgb, var(--lane-hue) 12%, var(--nx-surface));
-  border-color: color-mix(in srgb, var(--lane-hue) 38%, transparent);
-  color: var(--nx-text);
+  background: var(--nx-primary-fill);
+  color: var(--nx-inverse);
 }
 
 .ws-lane-pill__dot.is-main {
-  width: 6.5px;
-  height: 6.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
-  background: var(--nx-text3);
+  background: currentColor;
+  opacity: 0.55;
 }
 
 .ws-lane-pill__btn {
   height: 100%;
-  padding: 0 8px 0 10px;
+  padding: 0 8px 0 11px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -458,7 +455,7 @@
 }
 
 .ws-lane-pill.is-active .ws-lane-pill__time {
-  color: var(--nx-text2);
+  color: color-mix(in srgb, var(--nx-inverse) 68%, transparent);
 }
 
 .ws-lane-pill__kill {
@@ -466,7 +463,7 @@
   height: 20px;
   padding: 0;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--nx-radius-pill);
   background: transparent;
   color: var(--nx-text3);
   display: inline-flex;
@@ -476,6 +473,10 @@
   transition:
     background var(--nx-fast) var(--nx-ease),
     color var(--nx-fast) var(--nx-ease);
+}
+
+.ws-lane-pill.is-active .ws-lane-pill__kill {
+  color: color-mix(in srgb, var(--nx-inverse) 72%, transparent);
 }
 
 .ws-lane-pill__kill:hover:not(:disabled) {
@@ -489,15 +490,17 @@
 }
 
 .ws-agent-tag {
-  --tag-hue: var(--nx-text2);
-  padding: 1px 7px;
-  border-radius: 6px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
   font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--tag-hue);
-  background: color-mix(in srgb, var(--tag-hue) 12%, transparent);
-  max-width: 190px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nx-text3);
+  background: var(--nx-surface2);
+  display: inline-flex;
+  align-items: center;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -505,22 +508,23 @@
 }
 
 .ws-agent-tag.is-main {
-  --tag-hue: var(--nx-text2);
+  color: var(--nx-text3);
+  background: var(--nx-surface2);
 }
 
-.ws-agent-tag.hue-0 { --tag-hue: #2563eb; }
-.ws-agent-tag.hue-1 { --tag-hue: #0284c7; }
-.ws-agent-tag.hue-2 { --tag-hue: #059669; }
-.ws-agent-tag.hue-3 { --tag-hue: #b45309; }
-.ws-agent-tag.hue-4 { --tag-hue: #e11d48; }
-.ws-agent-tag.hue-5 { --tag-hue: #0f766e; }
+.ws-agent-tag.hue-0 { color: #0284c7; background: rgba(2, 132, 199, 0.1); }
+.ws-agent-tag.hue-1 { color: #7c3aed; background: rgba(124, 58, 237, 0.1); }
+.ws-agent-tag.hue-2 { color: #0d9488; background: rgba(13, 148, 136, 0.1); }
+.ws-agent-tag.hue-3 { color: #c2410c; background: rgba(234, 88, 12, 0.1); }
+.ws-agent-tag.hue-4 { color: #be185d; background: rgba(190, 24, 93, 0.1); }
+.ws-agent-tag.hue-5 { color: #4f46e5; background: rgba(79, 70, 229, 0.1); }
 
-[data-theme="dark"] .ws-agent-tag.hue-0 { --tag-hue: #60a5fa; }
-[data-theme="dark"] .ws-agent-tag.hue-1 { --tag-hue: #38bdf8; }
-[data-theme="dark"] .ws-agent-tag.hue-2 { --tag-hue: #6ee7b7; }
-[data-theme="dark"] .ws-agent-tag.hue-3 { --tag-hue: #fcd34d; }
-[data-theme="dark"] .ws-agent-tag.hue-4 { --tag-hue: #fda4af; }
-[data-theme="dark"] .ws-agent-tag.hue-5 { --tag-hue: #5eead4; }
+[data-theme="dark"] .ws-agent-tag.hue-0 { color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+[data-theme="dark"] .ws-agent-tag.hue-1 { color: #c084fc; background: rgba(192, 132, 252, 0.15); }
+[data-theme="dark"] .ws-agent-tag.hue-2 { color: #2dd4bf; background: rgba(45, 212, 191, 0.14); }
+[data-theme="dark"] .ws-agent-tag.hue-3 { color: #fb923c; background: rgba(251, 146, 60, 0.15); }
+[data-theme="dark"] .ws-agent-tag.hue-4 { color: #f472b6; background: rgba(244, 114, 182, 0.15); }
+[data-theme="dark"] .ws-agent-tag.hue-5 { color: #818cf8; background: rgba(129, 140, 248, 0.15); }
 
 
 .ws-term-stage {

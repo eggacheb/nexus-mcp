@@ -1,8 +1,8 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { formatLiveElapsed } from "../../lib/api";
 import type { BackgroundJobItem, ToolCallRecord } from "../../lib/api";
 import { IconSubagent, IconX } from "../../components/Icons";
-import { resolveSubagentDisplayInfo } from "../workspace/sessionClustering";
+import { buildSubagentDisplayInfoMap } from "../workspace/sessionClustering";
 import type {
   AgentLaneFilter,
   LogicalSession,
@@ -26,7 +26,7 @@ export interface AgentSwimlaneBarProps {
   onTerminateSubagent?: (sa: SubagentMember, e?: React.MouseEvent) => Promise<void>;
 }
 
-export function AgentSwimlaneBar({
+export const AgentSwimlaneBar = React.memo(function AgentSwimlaneBar({
   selectedSession,
   effectiveAgentFilter,
   onSelectLane,
@@ -37,6 +37,30 @@ export function AgentSwimlaneBar({
   replayMode = false,
   onTerminateSubagent,
 }: AgentSwimlaneBarProps) {
+  const displayInfoMap = useMemo(
+    () => buildSubagentDisplayInfoMap(selectedSession.subagents, bgJobs, toolCalls),
+    [selectedSession.subagents, bgJobs, toolCalls]
+  );
+
+  const orderedSubagents = useMemo(() => {
+    return selectedSession.subagents
+      .map((sa) => {
+        const info = displayInfoMap.get(sa.sessionId);
+        const roleLabel = info?.roleLabel ?? sa.agentRole?.trim() ?? `子代理 #${sa.index}`;
+        const actionHint = info?.actionHint ?? "";
+        const hasRunningJob = info?.hasRunningJob ?? false;
+        const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
+        return { sa, roleLabel, actionHint, hasRunningJob, isLive };
+      })
+      .sort((a, b) => {
+        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+        if (a.sa.active !== b.sa.active) return a.sa.active ? -1 : 1;
+        if (b.sa.lastSeen !== a.sa.lastSeen) return b.sa.lastSeen - a.sa.lastSeen;
+        if (b.sa.startedAt !== a.sa.startedAt) return b.sa.startedAt - a.sa.startedAt;
+        return b.sa.index - a.sa.index;
+      });
+  }, [selectedSession.subagents, displayInfoMap, nowTick]);
+
   if (selectedSession.subagents.length === 0) return null;
 
   return (
@@ -63,19 +87,13 @@ export function AgentSwimlaneBar({
         </button>
       )}
 
-      {selectedSession.subagents.map((sa) => {
+      {orderedSubagents.map(({ sa, roleLabel, actionHint, isLive }) => {
         const isLaneActive =
           effectiveAgentFilter === sa.sessionId ||
           sa.sids.includes(effectiveAgentFilter) ||
           (effectiveAgentFilter !== "ALL" &&
             effectiveAgentFilter !== "MAIN" &&
             sa.sids.some((sid) => shortSid(sid) === shortSid(effectiveAgentFilter)));
-        const { roleLabel, actionHint, hasRunningJob } = resolveSubagentDisplayInfo(
-          sa,
-          bgJobs,
-          toolCalls
-        );
-        const isLive = isSubagentLiveRunning(sa, nowTick, hasRunningJob);
         const elapsed = formatLiveElapsed(computeSubagentElapsed(sa, nowTick, isLive), true);
         const isSubBusy =
           busySid === sa.sessionId || (busySid !== null && sa.sids.includes(busySid));
@@ -128,4 +146,4 @@ export function AgentSwimlaneBar({
       })}
     </div>
   );
-}
+});

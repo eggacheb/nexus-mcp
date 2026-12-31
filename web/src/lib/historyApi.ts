@@ -105,11 +105,23 @@ export interface PagedToolCallsParams {
   sids?: string[];
 }
 
+export interface GlobalToolCallCounts {
+  all: number;
+  shell: number;
+  write: number;
+  read: number;
+  upstream: number;
+  statusAll: number;
+  error: number;
+  ok: number;
+}
+
 export interface PagedToolCallsResponse {
   calls: ToolCallRecord[];
   hasMore: boolean;
   nextBeforeSeq: number | null;
   scannedCount: number;
+  counts?: GlobalToolCallCounts | null;
 }
 
 export interface SessionArchiveResponse {

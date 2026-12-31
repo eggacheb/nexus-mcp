@@ -4,12 +4,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use nexus_executor::wire::{
     KnockPollRequest, KnockPollResponse, KnockStartRequest, KnockStartResponse,
-    PairRedeemRequest, PairRedeemResponse, decode_pair_code, encode_pair_code, hub_http_to_ws_url,
+    PairRedeemRequest, PairRedeemResponse, SHORT_PAIR_CODE_ALPHABET, decode_pair_code,
+    hub_http_to_ws_url, normalize_short_pair_code,
 };
 use serde_json::json;
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{extract_client_ip, is_lan_direct_request, is_public_request};
+use crate::ingress::{IngressGuard, extract_client_ip, is_lan_direct_request, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
@@ -19,6 +20,20 @@ use super::ws_handler::{MAX_META_FIELD_CHARS, sanitize_meta_field};
 const PAIR_CODE_TTL_MS: u64 = 10 * 60 * 1000;
 const KNOCK_TTL_MS: u64 = 5 * 60 * 1000;
 const MAX_PENDING_KNOCKS_PER_IP: usize = 3;
+const GLOBAL_PAIR_FAIL_TRIP_THRESHOLD: usize = 20;
+
+fn generate_short_pair_code() -> (String, String) {
+    use rand::RngCore;
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut norm = String::with_capacity(8);
+    for b in bytes {
+        // 32 是 2 的幂，按位与无取模偏差
+        norm.push(SHORT_PAIR_CODE_ALPHABET[(b & 0x1F) as usize] as char);
+    }
+    let display = format!("{}-{}", &norm[..4], &norm[4..]);
+    (display, norm)
+}
 
 fn sanitize_node_slug(raw: &str) -> String {
     let mut slug = String::new();
@@ -59,12 +74,20 @@ fn allocate_unique_node_id(existing: &std::collections::BTreeMap<String, NodeCon
 
 impl NodeHub {
     pub fn issue_pair_code(&self, hub_url: &str, preset_label: Option<String>) -> PairCodeView {
+        self.issue_pair_code_with_dist(hub_url, preset_label, true)
+    }
+
+    pub fn issue_pair_code_with_dist(
+        &self,
+        hub_url: &str,
+        preset_label: Option<String>,
+        include_dist_urls: bool,
+    ) -> PairCodeView {
         let now = now_ms();
         let expires_at = now + PAIR_CODE_TTL_MS;
         let clean_hub = hub_url.trim().trim_end_matches('/').to_string();
-        let secret = random_token_b64url("ps_");
+        let (code, secret) = generate_short_pair_code();
         let secret_hash = sha256_hex(&secret);
-        let code = encode_pair_code(&clean_hub, &secret);
 
         if let Ok(mut list) = self.pair_codes.lock() {
             list.retain(|c| c.expires_at > now);
@@ -82,11 +105,13 @@ impl NodeHub {
         self.logs.info("node.pair_code.issued", &[("expires_at", json!(expires_at))]);
 
         PairCodeView {
-            install_win: format!("irm \"{clean_hub}/node/install.ps1?code={code}\" | iex"),
-            install_unix: format!("curl -fsSL \"{clean_hub}/node/install.sh?code={code}\" | sh"),
-            download_url: format!("{clean_hub}/node/bin?code={code}"),
-            command_win: format!("nexus-node.exe --install --pair {code}"),
-            command_unix: format!("nexus-node --install --pair {code}"),
+            install_win: include_dist_urls
+                .then(|| format!("irm \"{clean_hub}/node/install.ps1?code={code}\" | iex")),
+            install_unix: include_dist_urls
+                .then(|| format!("curl -fsSL \"{clean_hub}/node/install.sh?code={code}\" | sh")),
+            download_url: include_dist_urls.then(|| format!("{clean_hub}/node/bin?code={code}")),
+            command_win: format!("nexus-node.exe --install --server \"{clean_hub}\" --pair {code}"),
+            command_unix: format!("nexus-node --install --server \"{clean_hub}\" --pair {code}"),
             code,
             hub_url: clean_hub,
             expires_at,
@@ -96,11 +121,19 @@ impl NodeHub {
     /// 只读校验给定 `nxp1_...` 配对码是否处于有效期内（不消耗配对码），
     /// 供一行安装脚本 `/node/install.ps1`、`/node/install.sh` 与二进制分发 `/node/bin` 做公网授权校验。
     pub fn has_valid_pair_code(&self, raw_code: &str) -> bool {
-        let Ok(decoded) = decode_pair_code(raw_code.trim()) else {
+        let trimmed = raw_code.trim();
+        let secret_str = if trimmed.starts_with("nxp1_") {
+            let Ok(decoded) = decode_pair_code(trimmed) else {
+                return false;
+            };
+            decoded.c.trim().to_string()
+        } else if let Some(norm) = normalize_short_pair_code(trimmed) {
+            norm
+        } else {
             return false;
         };
         let now = now_ms();
-        let input_hash = sha256_hex(decoded.c.trim());
+        let input_hash = sha256_hex(&secret_str);
         let Ok(mut list) = self.pair_codes.lock() else {
             return false;
         };
@@ -114,15 +147,43 @@ impl NodeHub {
         headers: &HeaderMap,
         req: PairRedeemRequest,
     ) -> Response {
+        self.handle_pair_redeem_inner(remote_addr, headers, req, None)
+            .await
+    }
+
+    pub async fn handle_pair_redeem_with_ingress(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+        req: PairRedeemRequest,
+        ingress: &IngressGuard,
+    ) -> Response {
+        self.handle_pair_redeem_inner(remote_addr, headers, req, Some(ingress))
+            .await
+    }
+
+    async fn handle_pair_redeem_inner(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        headers: &HeaderMap,
+        req: PairRedeemRequest,
+        ingress: Option<&IngressGuard>,
+    ) -> Response {
         let is_pub = is_public_request(remote_addr, headers);
-        let client_ip = extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .map_or_else(
+                || extract_client_ip(remote_addr, headers),
+                |guard| guard.extract_client_ip(remote_addr, headers),
+            )
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
 
-        // 防爆破：单 IP 每分钟错误尝试不超过 10 次（上限 1024 个活跃 IP）
+        // 防爆破：单 IP 每分钟不超过 10 次（上限 1024 个活跃 IP），同时按配对码 TTL 窗口统计全局累计失败
         if let Ok(mut fails) = self.pair_failures.lock() {
-            let cutoff = now.saturating_sub(60_000);
+            let global_cutoff = now.saturating_sub(PAIR_CODE_TTL_MS);
+            let ip_cutoff = now.saturating_sub(60_000);
             fails.retain(|_, v| {
-                v.retain(|&ts| ts > cutoff);
+                v.retain(|&ts| ts > global_cutoff);
                 !v.is_empty()
             });
             if fails.len() >= 1024 && !fails.contains_key(&client_ip) {
@@ -136,7 +197,7 @@ impl NodeHub {
                 );
             }
             if let Some(list) = fails.get(&client_ip)
-                && list.len() >= 10
+                && list.iter().filter(|&&ts| ts > ip_cutoff).count() >= 10
             {
                 self.logs.warn("node.pair.rate_limit", &[("ip", json!(client_ip))]);
                 if is_pub {
@@ -149,7 +210,10 @@ impl NodeHub {
             }
         }
 
-        let input_hash = sha256_hex(req.secret.trim());
+        let raw_secret = req.secret.trim();
+        let canonical_secret = normalize_short_pair_code(raw_secret)
+            .unwrap_or_else(|| raw_secret.to_string());
+        let input_hash = sha256_hex(&canonical_secret);
         let matched = {
             let Ok(mut list) = self.pair_codes.lock() else {
                 if is_pub {
@@ -166,10 +230,29 @@ impl NodeHub {
         };
 
         let Some(pair_entry) = matched else {
-            if let Ok(mut fails) = self.pair_failures.lock()
-                && (fails.len() < 1024 || fails.contains_key(&client_ip))
-            {
-                fails.entry(client_ip.clone()).or_default().push(now);
+            let global_fail_count = if let Ok(mut fails) = self.pair_failures.lock() {
+                if fails.len() < 1024 || fails.contains_key(&client_ip) {
+                    fails.entry(client_ip.clone()).or_default().push(now);
+                }
+                fails.values().map(Vec::len).sum::<usize>()
+            } else {
+                0
+            };
+            if global_fail_count >= GLOBAL_PAIR_FAIL_TRIP_THRESHOLD {
+                if let Ok(mut list) = self.pair_codes.lock() {
+                    let burned = list.len();
+                    list.clear();
+                    if burned > 0 {
+                        self.logs.warn(
+                            "node.pair.global_circuit_break",
+                            &[
+                                ("ip", json!(client_ip)),
+                                ("global_fails", json!(global_fail_count)),
+                                ("burned_codes", json!(burned)),
+                            ],
+                        );
+                    }
+                }
             }
             self.logs.warn("node.pair.invalid", &[("ip", json!(client_ip))]);
             if is_pub {

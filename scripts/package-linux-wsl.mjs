@@ -31,46 +31,74 @@ function readVersion() {
   return version;
 }
 
-export function buildWslHeadlessScript({ version, wslRepo, targetDir, skipBuild = false }) {
+export function buildWslHeadlessScript({
+  version,
+  wslRepo,
+  targetDir,
+  skipBuild = false,
+  target = "x86_64-unknown-linux-musl",
+}) {
   const cleanVersion = String(version ?? "").trim();
   if (!SEMVER_RE.test(cleanVersion)) {
     throw new Error(`版本号不合法，拒绝拼接 WSL 打包脚本：${version}`);
   }
+  const cleanTarget = String(target || "x86_64-unknown-linux-musl").trim();
+  if (!/^[a-z0-9_-]+$/i.test(cleanTarget)) {
+    throw new Error(`Rust target 不合法：${target}`);
+  }
   const archiveName = `nexus-mcp-headless-${cleanVersion}-linux-x64.tar.gz`;
   const sumsName = "SHA256SUMS-linux-x64.txt";
   const safeRepo = String(wslRepo).replace(/'/g, "'\\''");
-  const safeTargetDir = String(targetDir || "/tmp/nexus-mcp-linux-target").replace(/'/g, "'\\''");
+  const cleanTargetDir = String(targetDir ?? "").trim();
+  const targetDirAssign = cleanTargetDir
+    ? `TARGET_DIR='${cleanTargetDir.replace(/'/g, "'\\''")}'`
+    : 'TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/nexus-mcp-linux-target"';
 
   return [
     "set -euo pipefail",
     'export PATH="$HOME/.cargo/bin:$PATH"',
     `cd '${safeRepo}'`,
-    `TARGET_DIR='${safeTargetDir}'`,
-    'STAGE_DIR="/tmp/nexus-mcp-linux-stage"',
+    targetDirAssign,
+    `RUST_TARGET='${cleanTarget}'`,
+    'STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nexus-mcp-linux-stage.XXXXXX")"',
+    "trap 'rm -rf \"$STAGE_DIR\"' EXIT",
     ...(skipBuild
       ? []
       : [
-          'CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --manifest-path crates/Cargo.toml -p nexus-server -p nexus-node',
+          'if [ "$RUST_TARGET" = "x86_64-unknown-linux-musl" ]; then',
+          '  if ! command -v musl-gcc >/dev/null 2>&1; then',
+          '    echo "缺少 musl-gcc，请先在 WSL 内执行：sudo apt-get update && sudo apt-get install -y musl-tools" >&2',
+          '    exit 1',
+          '  fi',
+          '  rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true',
+          '  export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}"',
+          'fi',
+          'mkdir -p "$TARGET_DIR"',
+          `CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --manifest-path crates/Cargo.toml --target "${cleanTarget}" -p nexus-server -p nexus-node`,
         ]),
-    'rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR" release',
-    'cp "$TARGET_DIR/release/nexus-server" "$TARGET_DIR/release/nexus-node" "$STAGE_DIR/"',
+    'mkdir -p release',
+    'cp "$TARGET_DIR/$RUST_TARGET/release/nexus-server" "$TARGET_DIR/$RUST_TARGET/release/nexus-node" "$STAGE_DIR/"',
     'chmod 0755 "$STAGE_DIR/nexus-server" "$STAGE_DIR/nexus-node"',
-    'if command -v objdump >/dev/null 2>&1; then',
-    '  MAX_GLIBC=$(objdump -T "$STAGE_DIR/nexus-server" "$STAGE_DIR/nexus-node" | grep -o "GLIBC_[0-9.]*" | sort -V | tail -n 1 || true)',
-    '  if [ -n "$MAX_GLIBC" ]; then',
-    '    echo "Linux 无头产物最高依赖符号: $MAX_GLIBC"',
-    '    HIGHEST=$(printf "GLIBC_2.39\\n%s\\n" "$MAX_GLIBC" | sort -V | tail -n 1)',
-    '    if [ "$HIGHEST" != "GLIBC_2.39" ]; then',
-    '      echo "警告: 当前 WSL 构建环境产出的 $MAX_GLIBC 高于文档声明基线 GLIBC_2.39，请同步核对 README.md 与 scripts/release.mjs" >&2',
-    '      exit 1',
-    '    fi',
+    'if [ "$RUST_TARGET" = "x86_64-unknown-linux-musl" ] && command -v objdump >/dev/null 2>&1; then',
+    '  GLIBC_REFS=$(objdump -T "$STAGE_DIR/nexus-server" "$STAGE_DIR/nexus-node" 2>/dev/null | grep -o "GLIBC_[0-9.]*" | head -n 1 || true)',
+    '  if [ -n "$GLIBC_REFS" ]; then',
+    '    echo "警告: musl 静态产物意外检测到动态 GLIBC 符号 ($GLIBC_REFS)，请检查链接配置" >&2',
+    '    exit 1',
     '  fi',
-    'else',
-    '  echo "提示: WSL 环境未安装 binutils (objdump)，已跳过 GLIBC 符号上限校验" >&2',
     'fi',
     `tar -czf "release/${archiveName}" -C "$STAGE_DIR" nexus-server nexus-node`,
-    `(cd release && sha256sum "${archiveName}" > "${sumsName}")`,
-    `echo "Linux 无头精简包完成: release/${archiveName}"`,
+    "(",
+    "  cd release",
+    `  NEW_SUM="$(sha256sum "${archiveName}")"`,
+    `  TMP_SUMS="$(mktemp ".${sumsName}.tmp.XXXXXX")"`,
+    "  trap 'rm -f \"$TMP_SUMS\"' EXIT",
+    `  if [ -f "${sumsName}" ]; then`,
+    `    awk -v target="${archiveName}" '{ name=$2; sub(/^\\*/, "", name); if (name != target) print $0 }' "${sumsName}" > "$TMP_SUMS"`,
+    "  fi",
+    '  printf \'%s\\n\' "$NEW_SUM" >> "$TMP_SUMS"',
+    `  mv -f "$TMP_SUMS" "${sumsName}"`,
+    ")",
+    `echo "Linux 无头精简包完成 (${cleanTarget}): release/${archiveName}"`,
   ].join("\n");
 }
 
@@ -92,7 +120,7 @@ function main() {
   const version = readVersion();
   const wslRepo = toWslPath(rootDir);
   const skipBuild = extraArgs.includes("--skip-build");
-  const targetDir = process.env.NEXUS_LINUX_TARGET_DIR || "/tmp/nexus-mcp-linux-target";
+  const targetDir = process.env.NEXUS_LINUX_TARGET_DIR?.trim() || "";
   const script = buildWslHeadlessScript({ version, wslRepo, targetDir, skipBuild });
 
   console.log(`== 通过 WSL2 编译并打包 Linux x64 无头精简包 (${wslRepo})`);

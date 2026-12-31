@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo, useState } from "react";
 import type { TargetItem } from "../lib/api";
+import { useDesktopConnectionInfo } from "../lib/tauriDesktop";
 import { useToast } from "../components/ui";
 import { CommandApprovalModal } from "../features/approvals/CommandApprovalModal";
 import { useApprovalAttention } from "../features/approvals/useApprovalAttention";
@@ -40,10 +41,13 @@ export function WorkspacePage({
   onCycleTheme,
 }: WorkspacePageProps) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const {
-    initialRoute, mainView, setMainView, historyTab, setHistoryTab,
+    initialRoute, mainView, setMainView, historyTab, historyTabRef,
+    historyNavEpoch, setHistoryTab, syncHistoryTabSilent,
     historyReplaySid, historyLane, setHistoryLane, openHistoryTab,
-    openHistoryReplay, backFromHistoryReplay, settingsTab, setSettingsTab,
+    openHistoryReplay, backFromHistoryReplay, settingsTab, settingsTabRef,
+    settingsNavEpoch, setSettingsTab, syncSettingsTabSilent,
     inspectorTab, setInspectorTab, selection, setSelection, skipNextHistoryPushRef,
   } = usePathnameRouter();
 
@@ -67,6 +71,9 @@ export function WorkspacePage({
 
   const actions = useWorkspaceActions({
     isRemoteMode: !status || Boolean(status.remoteAdminMode),
+    localExecutorDisabled: Boolean(status?.localExecutorDisabled),
+    managedLocalNodeId: desktopConn?.managedLocalNodeId ?? null,
+    remoteNodes,
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate: bumpHistoryRefresh, toast,
   });
@@ -124,6 +131,7 @@ export function WorkspacePage({
 
   useWorkspaceAutoSync({
     selectedSidsKey,
+    pollInspector: mainView === "workspace",
     runningJobCount: globalRunningJobs.length,
     hasActiveSubagents,
     setNowTick,
@@ -147,9 +155,11 @@ export function WorkspacePage({
   usePathnameDocumentSync({
     mainView,
     historyTab,
+    historyTabRef,
     historyReplaySid,
     historyLane,
     settingsTab,
+    settingsTabRef,
     inspectorTab,
     selection,
     selectedSession: derived.selectedSession,
@@ -193,7 +203,16 @@ export function WorkspacePage({
     [ctxMenu?.menuKey]
   );
 
+  const handleExpandTopRunningJob = useCallback(() => {
+    if (globalRunningJobs[0]) jobController.expandJobAndPull(globalRunningJobs[0].jobId);
+  }, [globalRunningJobs, jobController]);
+
+  const handleOpenHistorySessions = useCallback(() => {
+    openHistoryTab("sessions");
+  }, [openHistoryTab]);
+
   const isFixedViewportStage =
+    mainView === "jobs" ||
     (mainView === "workspace" && Boolean(derived.selectedSession) && selection?.kind !== "compose") ||
     (mainView === "history" && Boolean(historyReplaySid));
 
@@ -215,19 +234,25 @@ export function WorkspacePage({
         resolveSessionTitle={actions.resolveSessionTitle} isSessionPinned={actions.isSessionPinned}
         openNewChatView={openNewChatView} openCreateProject={actions.openCreateProject}
         openContextMenu={openContextMenu} openAnchorMenu={openAnchorMenu}
-        onExpandTopRunningJob={() => {
-          if (globalRunningJobs[0]) jobController.expandJobAndPull(globalRunningJobs[0].jobId);
-        }}
+        onExpandTopRunningJob={handleExpandTopRunningJob}
         onReloadAll={loadAll} archivedSessionsCount={derived.archivedSessionsCount}
-        busySid={actions.busySid} onOpenHistory={() => openHistoryTab("sessions")}
+        busySid={actions.busySid} onOpenHistory={handleOpenHistorySessions}
         onArchiveSession={actions.handleArchiveSession}
         onAfterSessionLifecycleMutate={bumpHistoryRefresh}
       />
 
       <WorkspaceStageSwitch
         isFixedViewportStage={isFixedViewportStage} mainView={mainView} setMainView={setMainView}
-        initialSettingsTab={initialRoute.settingsTab} settingsTab={settingsTab}
-        setSettingsTab={setSettingsTab} historyTab={historyTab} setHistoryTab={setHistoryTab}
+        initialSettingsTab={settingsTabRef.current || initialRoute.settingsTab}
+        settingsTab={settingsTab}
+        settingsNavEpoch={settingsNavEpoch}
+        setSettingsTab={setSettingsTab}
+        syncSettingsTabSilent={syncSettingsTabSilent}
+        initialHistoryTab={historyTabRef.current || initialRoute.historyTab}
+        historyTab={historyTab}
+        historyNavEpoch={historyNavEpoch}
+        setHistoryTab={setHistoryTab}
+        syncHistoryTabSilent={syncHistoryTabSilent}
         historyReplaySid={historyReplaySid} historyLane={historyLane} setHistoryLane={setHistoryLane}
         openHistoryReplay={openHistoryReplay} backFromHistoryReplay={backFromHistoryReplay}
         inspectorTab={inspectorTab} setInspectorTab={setInspectorTab} jobsScope={jobsScope}
@@ -259,6 +284,7 @@ export function WorkspacePage({
         onTerminateSubagent={actions.handleTerminateSubagent} loadAll={loadAll}
         loadInspectorData={loadInspectorData} onMouseEngagedChange={handleMouseEngagedChange}
         onArchivedCountChange={derived.setArchivedSessionsCount}
+        onOpenHistory={handleOpenHistorySessions}
         historyRefreshEpoch={historyRefreshEpoch}
         loading={loading}
       />
@@ -266,7 +292,7 @@ export function WorkspacePage({
       <WorkspaceContextMenu
         ctxMenu={ctxMenu} onClose={() => setCtxMenu(null)} defaultRoot={defaultRoot}
         targetMap={derived.targetMap} focusActive={focusActive} setFocusActive={setFocusActive}
-        remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
+        remoteAdminMode={(!status || Boolean(status.remoteAdminMode)) && !status?.localExecutorDisabled}
         isSessionPinned={actions.isSessionPinned}
         resolveSessionWorkspacePath={derived.resolveSessionWorkspacePath}
         onCopyText={(txt, msg) => void actions.copyText(txt, msg)} openNewChatView={openNewChatView}
@@ -284,6 +310,7 @@ export function WorkspacePage({
         projectModal={actions.projectModal} setProjectModal={actions.setProjectModal}
         onSaveProject={actions.handleSaveProject} remoteNodes={remoteNodes} nodeMap={nodeMap}
         remoteAdminMode={!status || Boolean(status.remoteAdminMode)}
+        localExecutorDisabled={Boolean(status?.localExecutorDisabled)}
         deleteConfirm={actions.deleteConfirm} setDeleteConfirm={actions.setDeleteConfirm}
         onConfirmDeleteProject={actions.handleDeleteProject}
         permanentDeleteSession={actions.permanentDeleteSession}

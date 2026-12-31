@@ -5,8 +5,15 @@ import type {
   LogicalSession,
   StructuredLogRow,
 } from "./workspaceTypes";
-import { matchesAgentLane, resolveLaneSids } from "./sessionClustering";
-import { formatHHMMSS, formatPath, shortSid, summarizeToolArgs } from "./workspaceUtils";
+import { resolveLaneSids } from "./sessionClustering";
+import { formatPath, shortSid, summarizeToolArgs } from "./workspaceUtils";
+
+function formatLocalShortDateTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return "--:--:--";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 const LOG_LINE_RE =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(DEBUG|INFO|WARN|ERROR)\]\s+\[([^\]]+)\](?:\s+(.*))?$/;
@@ -42,7 +49,7 @@ export function parseRawLogLine(line: string, idx: number): StructuredLogRow {
     key: `log-${idx}-${iso}`,
     tsMs,
     fullTimestamp: `${fullLocal} (${iso})`,
-    shortTime: d ? d.toTimeString().slice(0, 8) : iso.slice(11, 19),
+    shortTime: tsMs ? formatLocalShortDateTime(tsMs) : iso.slice(11, 19),
     level: lvl as StructuredLogRow["level"],
     event: evt,
     rest: tail,
@@ -154,9 +161,17 @@ export function buildVisibleToolCalls(opts: {
     list = fallback;
   }
 
-  const laneFiltered = list.filter((c) =>
-    matchesAgentLane(selectedSession, effectiveAgentFilter, c.sessionId || c.sid)
-  );
+  let laneFiltered = list;
+  if (effectiveAgentFilter !== "ALL") {
+    const laneSids = resolveLaneSids(selectedSession, effectiveAgentFilter);
+    const laneFull = new Set(laneSids);
+    const laneShort = new Set(laneSids.map(shortSid));
+    laneFiltered = list.filter((c) => {
+      const raw = c.sessionId || c.sid;
+      if (!raw) return effectiveAgentFilter === "MAIN";
+      return laneFull.has(raw) || laneShort.has(shortSid(raw));
+    });
+  }
 
   const filtered = kw
     ? laneFiltered.filter(
@@ -210,6 +225,8 @@ export function buildStructuredTerminalRows(opts: {
   if (!hasNativeToolStart && toolCalls.length > 0) {
     const ownedFull = new Set(selectedSession.sids);
     const ownedShort = new Set(selectedSession.sids.map((sid) => shortSid(sid)));
+    const laneFull = effectiveAgentFilter === "ALL" ? null : new Set(activeLaneSids);
+    const laneShort = effectiveAgentFilter === "ALL" ? null : new Set(prefixes);
     for (const tc of toolCalls) {
       if (
         !ownedFull.has(tc.sessionId) &&
@@ -219,8 +236,13 @@ export function buildStructuredTerminalRows(opts: {
       ) {
         continue;
       }
-      if (!matchesAgentLane(selectedSession, effectiveAgentFilter, tc.sessionId || tc.sid)) {
-        continue;
+      if (laneFull && laneShort) {
+        const raw = tc.sessionId || tc.sid;
+        if (!raw) {
+          if (effectiveAgentFilter !== "MAIN") continue;
+        } else if (!laneFull.has(raw) && !laneShort.has(shortSid(raw))) {
+          continue;
+        }
       }
       const d = new Date(tc.startedAt);
       const iso = Number.isNaN(d.getTime()) ? "" : d.toISOString();
@@ -231,7 +253,7 @@ export function buildStructuredTerminalRows(opts: {
         fullTimestamp: iso
           ? `${d.toLocaleDateString()} ${d.toTimeString().slice(0, 8)} (${iso})`
           : "",
-        shortTime: formatHHMMSS(tc.startedAt),
+        shortTime: formatLocalShortDateTime(tc.startedAt),
         level: "INFO",
         event: "tool.start",
         rest: `sid=${tc.sid} tool=${tc.tool}${shortSummary ? ` target="${shortSummary.replace(/"/g, "'")}"` : ""}`,

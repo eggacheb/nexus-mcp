@@ -161,6 +161,7 @@ export function useWorkspacePolling(opts: {
 
 export function useWorkspaceAutoSync(opts: {
   selectedSidsKey: string;
+  pollInspector?: boolean;
   runningJobCount: number;
   hasActiveSubagents: boolean;
   setNowTick: (ms: number) => void;
@@ -170,6 +171,7 @@ export function useWorkspaceAutoSync(opts: {
 }) {
   const {
     selectedSidsKey,
+    pollInspector = true,
     runningJobCount,
     hasActiveSubagents,
     setNowTick,
@@ -187,14 +189,16 @@ export function useWorkspaceAutoSync(opts: {
   useEffect(() => {
     const sids = selectedSidsKey ? selectedSidsKey.split(",") : [];
     void loadAll();
-    void loadInspectorData(sids, true);
+    if (pollInspector) {
+      void loadInspectorData(sids, true);
+    }
     const pollMs = runningJobCount > 0 ? 2200 : 3500;
     const timer = window.setInterval(() => {
       void loadAll(true);
-      if (!mouseEngagedRef.current) {
+      if (pollInspector && !mouseEngagedRef.current) {
         void loadInspectorData(sids, true);
       }
     }, pollMs);
     return () => window.clearInterval(timer);
-  }, [loadAll, loadInspectorData, selectedSidsKey, runningJobCount, mouseEngagedRef]);
+  }, [loadAll, loadInspectorData, selectedSidsKey, pollInspector, runningJobCount, mouseEngagedRef]);
 }

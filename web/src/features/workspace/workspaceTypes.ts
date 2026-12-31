@@ -18,7 +18,15 @@ export const TITLES_STORAGE_KEY = "nexus.sessionTitles.v1";
 
 export type MainView = "workspace" | "jobs" | "history" | "dashboard" | "settings";
 export type HistorySubTab = "sessions" | "agents" | "tools" | "jobs";
-export type SettingsSubTab = "nodes" | "access" | "advanced";
+export type SettingsSubTab =
+  | "nodes"
+  | "access"
+  | "tenants"
+  | "advanced"
+  | "policy"
+  | "upstreams"
+  | "logs"
+  | "userscript";
 export type InspectorTab = "tools" | "jobs" | "logs";
 export type JobsScopeMode = "session" | "global";
 export type AgentLaneFilter = "ALL" | "MAIN" | string;
@@ -33,9 +41,14 @@ export const HISTORY_TAB_ORDER: readonly HistorySubTab[] = [
 ];
 
 export const SETTINGS_TAB_ORDER: readonly SettingsSubTab[] = [
-  "nodes",
   "access",
+  "nodes",
+  "policy",
   "advanced",
+  "upstreams",
+  "userscript",
+  "tenants",
+  "logs",
 ];
 
 export const INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
@@ -45,9 +58,14 @@ export const INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
 ];
 
 export const SETTINGS_TABS: { value: SettingsSubTab; label: string }[] = [
-  { value: "nodes", label: "设备节点" },
-  { value: "access", label: "入口与安全" },
+  { value: "access", label: "连接与接入" },
+  { value: "nodes", label: "我的设备" },
+  { value: "policy", label: "命令闸门" },
   { value: "advanced", label: "运行参数" },
+  { value: "upstreams", label: "上游 MCP" },
+  { value: "userscript", label: "油猴脚本" },
+  { value: "tenants", label: "账号管理" },
+  { value: "logs", label: "服务日志" },
 ];
 
 export interface SubagentMember {
@@ -158,7 +176,7 @@ export interface WorkspacePageProps {
   status: StatusPayload | null;
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
-  onRefreshStatus: () => void;
+  onRefreshStatus: (patched?: StatusPayload) => void | Promise<unknown>;
   themeMode: ThemeMode;
   resolvedTheme: "light" | "dark";
   onCycleTheme: (e?: React.MouseEvent<HTMLButtonElement>) => void;

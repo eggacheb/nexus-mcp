@@ -32,7 +32,43 @@ function safeDecodeSegment(seg: string): string {
   }
 }
 
-export function parseRouteFromPathname(pathname: string, search = ""): ParsedRouteState {
+function parseHistoryTabToken(raw?: string | null): HistorySubTab | null {
+  if (!raw) return null;
+  const normalized = safeDecodeSegment(raw).replace(/^#\/?/, "").trim().toLowerCase();
+  if (
+    normalized === "sessions" ||
+    normalized === "agents" ||
+    normalized === "tools" ||
+    normalized === "jobs"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+function parseSettingsTabToken(raw?: string | null): SettingsSubTab | null {
+  if (!raw) return null;
+  const normalized = safeDecodeSegment(raw).replace(/^#\/?/, "").trim().toLowerCase();
+  if (
+    normalized === "access" ||
+    normalized === "tenants" ||
+    normalized === "advanced" ||
+    normalized === "policy" ||
+    normalized === "upstreams" ||
+    normalized === "logs" ||
+    normalized === "nodes" ||
+    normalized === "userscript"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+export function parseRouteFromPathname(
+  pathname: string,
+  search = "",
+  hash = ""
+): ParsedRouteState {
   const segs = pathname
     .split("/")
     .map((s) => s.trim())
@@ -47,7 +83,7 @@ export function parseRouteFromPathname(pathname: string, search = ""): ParsedRou
     historyTab: "sessions",
     historyReplaySid: null,
     historyLane: "ALL",
-    settingsTab: "nodes",
+    settingsTab: "access",
     inspectorTab: "tools",
     selection: null,
     ...extra,
@@ -74,14 +110,13 @@ export function parseRouteFromPathname(pathname: string, search = ""): ParsedRou
       });
     }
     const historyTab: HistorySubTab =
-      sub === "agents" || sub === "tools" || sub === "jobs" ? sub : "sessions";
+      parseHistoryTabToken(hash) ?? parseHistoryTabToken(sub) ?? "sessions";
     return baseState("history", { historyTab });
   }
 
   if (segs[0] === "settings") {
-    const sub = segs[1];
     const settingsTab: SettingsSubTab =
-      sub === "access" || sub === "advanced" || sub === "nodes" ? sub : "nodes";
+      parseSettingsTabToken(hash) ?? parseSettingsTabToken(segs[1]) ?? "access";
     return baseState("settings", { settingsTab });
   }
 
@@ -116,7 +151,7 @@ export function parseRouteFromPathname(pathname: string, search = ""): ParsedRou
     });
   }
 
-  return baseState("workspace");
+  return baseState("dashboard");
 }
 
 export function buildPathnameFromState(opts: {
@@ -142,7 +177,7 @@ export function buildPathnameFromState(opts: {
 
   if (mainView === "jobs") return "/jobs";
   if (mainView === "dashboard") return "/dashboard";
-  if (mainView === "settings") return `/settings/${settingsTab}`;
+  if (mainView === "settings") return `/settings#${settingsTab}`;
 
   if (mainView === "history") {
     if (historyReplaySid) {
@@ -155,10 +190,7 @@ export function buildPathnameFromState(opts: {
           : "";
       return `${base}${sub}${laneQs}`;
     }
-    if (historyTab === "agents") return "/history/agents";
-    if (historyTab === "tools") return "/history/tools";
-    if (historyTab === "jobs") return "/history/jobs";
-    return "/history";
+    return `/history#${historyTab}`;
   }
 
   if (!selection) return null;
@@ -188,27 +220,56 @@ export function usePathnameRouter() {
     () =>
       parseRouteFromPathname(
         typeof window !== "undefined" ? window.location.pathname : "/",
-        typeof window !== "undefined" ? window.location.search : ""
+        typeof window !== "undefined" ? window.location.search : "",
+        typeof window !== "undefined" ? window.location.hash : ""
       ),
     []
   );
 
   const [mainView, setMainView] = useState<MainView>(initialRoute.mainView);
-  const [historyTab, setHistoryTab] = useState<HistorySubTab>(initialRoute.historyTab);
+  const [historyTab, setHistoryTabState] = useState<HistorySubTab>(initialRoute.historyTab);
+  const historyTabRef = useRef<HistorySubTab>(initialRoute.historyTab);
+  const [historyNavEpoch, setHistoryNavEpoch] = useState(0);
   const [historyReplaySid, setHistoryReplaySid] = useState<string | null>(
     initialRoute.historyReplaySid
   );
   const [historyLane, setHistoryLane] = useState<AgentLaneFilter>(initialRoute.historyLane);
-  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(initialRoute.settingsTab);
+  const [settingsTab, setSettingsTabState] = useState<SettingsSubTab>(initialRoute.settingsTab);
+  const settingsTabRef = useRef<SettingsSubTab>(initialRoute.settingsTab);
+  const [settingsNavEpoch, setSettingsNavEpoch] = useState(0);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>(initialRoute.inspectorTab);
   const [selection, setSelection] = useState<Selection>(initialRoute.selection);
   const historyReturnTabRef = useRef<HistorySubTab>(initialRoute.historyTab);
   const skipNextHistoryPushRef = useRef(false);
 
+  const setHistoryTab = useCallback((next: HistorySubTab) => {
+    historyTabRef.current = next;
+    historyReturnTabRef.current = next;
+    setHistoryTabState(next);
+    setHistoryNavEpoch((n) => n + 1);
+  }, []);
+
+  const syncHistoryTabSilent = useCallback((next: HistorySubTab) => {
+    historyTabRef.current = next;
+    historyReturnTabRef.current = next;
+  }, []);
+
+  const setSettingsTab = useCallback((next: SettingsSubTab) => {
+    settingsTabRef.current = next;
+    setSettingsTabState(next);
+    setSettingsNavEpoch((n) => n + 1);
+  }, []);
+
+  const syncSettingsTabSilent = useCallback((next: SettingsSubTab) => {
+    settingsTabRef.current = next;
+  }, []);
+
   const openHistoryTab = useCallback((tab: HistorySubTab = "sessions") => {
     historyReturnTabRef.current = tab;
+    historyTabRef.current = tab;
     setMainView("history");
-    setHistoryTab(tab);
+    setHistoryTabState(tab);
+    setHistoryNavEpoch((n) => n + 1);
     setHistoryReplaySid(null);
     setHistoryLane("ALL");
   }, []);
@@ -228,28 +289,78 @@ export function usePathnameRouter() {
   );
 
   const backFromHistoryReplay = useCallback(() => {
+    const backTab = historyReturnTabRef.current || historyTabRef.current || "sessions";
+    historyTabRef.current = backTab;
     setMainView("history");
     setHistoryReplaySid(null);
     setHistoryLane("ALL");
-    setHistoryTab(historyReturnTabRef.current || "sessions");
+    setHistoryTabState(backTab);
+    setHistoryNavEpoch((n) => n + 1);
   }, []);
 
   useEffect(() => {
-    const onPopState = () => {
-      const parsed = parseRouteFromPathname(window.location.pathname, window.location.search);
+    const syncFromLocation = (hashOnly: boolean) => {
+      const parsed = parseRouteFromPathname(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      if (hashOnly) {
+        if (parsed.mainView === "settings") {
+          if (parsed.settingsTab === settingsTabRef.current) return;
+          skipNextHistoryPushRef.current = true;
+          settingsTabRef.current = parsed.settingsTab;
+          setSettingsTabState(parsed.settingsTab);
+          setSettingsNavEpoch((n) => n + 1);
+          setMainView("settings");
+          return;
+        }
+        if (parsed.mainView === "history" && !parsed.historyReplaySid) {
+          if (parsed.historyTab === historyTabRef.current) return;
+          skipNextHistoryPushRef.current = true;
+          historyTabRef.current = parsed.historyTab;
+          historyReturnTabRef.current = parsed.historyTab;
+          setHistoryTabState(parsed.historyTab);
+          setHistoryNavEpoch((n) => n + 1);
+          setMainView("history");
+          return;
+        }
+        return;
+      }
+
       skipNextHistoryPushRef.current = true;
       setMainView(parsed.mainView);
-      setHistoryTab(parsed.historyTab);
+      if (parsed.mainView === "history" && !parsed.historyReplaySid) {
+        const changed = parsed.historyTab !== historyTabRef.current;
+        historyTabRef.current = parsed.historyTab;
+        historyReturnTabRef.current = parsed.historyTab;
+        setHistoryTabState(parsed.historyTab);
+        if (changed) setHistoryNavEpoch((n) => n + 1);
+      } else if (parsed.mainView !== "history") {
+        historyTabRef.current = parsed.historyTab;
+        setHistoryTabState(parsed.historyTab);
+      }
       setHistoryReplaySid(parsed.historyReplaySid);
       setHistoryLane(parsed.historyLane);
-      setSettingsTab(parsed.settingsTab);
+      if (parsed.mainView === "settings") {
+        const changed = parsed.settingsTab !== settingsTabRef.current;
+        settingsTabRef.current = parsed.settingsTab;
+        setSettingsTabState(parsed.settingsTab);
+        if (changed) setSettingsNavEpoch((n) => n + 1);
+      }
       setInspectorTab(parsed.inspectorTab);
       if (parsed.mainView === "workspace" || parsed.selection !== null) {
         setSelection(parsed.selection);
       }
     };
+    const onPopState = () => syncFromLocation(false);
+    const onHashChange = () => syncFromLocation(true);
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("hashchange", onHashChange);
+    };
   }, []);
 
   return {
@@ -257,7 +368,10 @@ export function usePathnameRouter() {
     mainView,
     setMainView,
     historyTab,
+    historyTabRef,
+    historyNavEpoch,
     setHistoryTab,
+    syncHistoryTabSilent,
     historyReplaySid,
     setHistoryReplaySid,
     historyLane,
@@ -266,7 +380,10 @@ export function usePathnameRouter() {
     openHistoryReplay,
     backFromHistoryReplay,
     settingsTab,
+    settingsTabRef,
+    settingsNavEpoch,
     setSettingsTab,
+    syncSettingsTabSilent,
     inspectorTab,
     setInspectorTab,
     selection,
@@ -285,9 +402,11 @@ const HISTORY_TAB_LABELS: Record<HistorySubTab, string> = {
 export function usePathnameDocumentSync(opts: {
   mainView: MainView;
   historyTab: HistorySubTab;
+  historyTabRef?: React.MutableRefObject<HistorySubTab>;
   historyReplaySid: string | null;
   historyLane: AgentLaneFilter;
   settingsTab: SettingsSubTab;
+  settingsTabRef?: React.MutableRefObject<SettingsSubTab>;
   inspectorTab: InspectorTab;
   selection: Selection;
   selectedSession: LogicalSession | null;
@@ -299,9 +418,11 @@ export function usePathnameDocumentSync(opts: {
   const {
     mainView,
     historyTab,
+    historyTabRef,
     historyReplaySid,
     historyLane,
     settingsTab,
+    settingsTabRef,
     inspectorTab,
     selection,
     selectedSession,
@@ -332,19 +453,22 @@ export function usePathnameDocumentSync(opts: {
       return;
     }
 
+    const effectiveSettingsTab = settingsTabRef?.current ?? settingsTab;
+    const effectiveHistoryTab = historyTabRef?.current ?? historyTab;
     const nextUrl = buildPathnameFromState({
       mainView,
-      historyTab,
+      historyTab: effectiveHistoryTab,
       historyReplaySid,
       historyLane,
-      settingsTab,
+      settingsTab: effectiveSettingsTab,
       inspectorTab,
       selection,
       resolvedSessionId: selectedSession?.id ?? null,
     });
     if (!nextUrl) return;
 
-    const curFull = `${window.location.pathname}${window.location.search}`;
+    const curPath = window.location.pathname;
+    const curFull = `${curPath}${window.location.search}${window.location.hash}`;
     const shouldReplaceForPopOrRedirect =
       skipNextHistoryPushRef.current || pendingAutoRedirectRef.current;
     skipNextHistoryPushRef.current = false;
@@ -355,11 +479,26 @@ export function usePathnameDocumentSync(opts: {
       return;
     }
 
-    const curPath = window.location.pathname;
+    const isLegacyHistorySubpath =
+      curPath === "/history/agents" ||
+      curPath === "/history/tools" ||
+      curPath === "/history/jobs" ||
+      curPath === "/history/sessions";
+
+    // 回放页内切换 tools/jobs/logs、泳道或归一化会话 ID 时用 replaceState，确保按一次浏览器后退即可直返原历史列表页
+    const sameReplaySession =
+      mainView === "history" &&
+      Boolean(historyReplaySid) &&
+      curPath.startsWith("/history/sessions/");
+
     const isBareEntryPath =
       curPath === "/" ||
       curPath === "/index.html" ||
-      curPath === "/settings" ||
+      (curPath === "/settings" && !window.location.hash) ||
+      (curPath.startsWith("/settings/") && mainView === "settings") ||
+      (curPath === "/history" && !window.location.hash) ||
+      (isLegacyHistorySubpath && !historyReplaySid && mainView === "history") ||
+      sameReplaySession ||
       curPath === "/workspaces" ||
       curPath === "/workspace" ||
       curPath === "/sessions" ||
@@ -374,9 +513,11 @@ export function usePathnameDocumentSync(opts: {
   }, [
     mainView,
     historyTab,
+    historyTabRef,
     historyReplaySid,
     historyLane,
     settingsTab,
+    settingsTabRef,
     inspectorTab,
     selection,
     selectedSession,
@@ -389,13 +530,16 @@ export function usePathnameDocumentSync(opts: {
       document.title =
         runningJobCount > 0 ? `(${runningJobCount}) 后台进程 · Nexus` : "后台进程 · Nexus";
     } else if (mainView === "history") {
+      const effectiveHistoryTab = historyTabRef?.current ?? historyTab;
       document.title = historyReplaySid
         ? `历史回放 · #${shortSid(historyReplaySid)} · Nexus`
-        : `${HISTORY_TAB_LABELS[historyTab]} · 历史归档 · Nexus`;
+        : `${HISTORY_TAB_LABELS[effectiveHistoryTab]} · 历史归档 · Nexus`;
     } else if (mainView === "dashboard") {
       document.title = "面板概览 · Nexus";
     } else if (mainView === "settings") {
-      const tabLabel = SETTINGS_TABS.find((t) => t.value === settingsTab)?.label ?? "系统设置";
+      const effectiveSettingsTab = settingsTabRef?.current ?? settingsTab;
+      const tabLabel =
+        SETTINGS_TABS.find((t) => t.value === effectiveSettingsTab)?.label ?? "系统设置";
       document.title = `${tabLabel} · Nexus`;
     } else if (selection?.kind === "compose") {
       if (selectedWorkspaceProject) {
@@ -415,8 +559,10 @@ export function usePathnameDocumentSync(opts: {
   }, [
     mainView,
     historyTab,
+    historyTabRef,
     historyReplaySid,
     settingsTab,
+    settingsTabRef,
     selection,
     selectedSession,
     selectedWorkspaceProject,

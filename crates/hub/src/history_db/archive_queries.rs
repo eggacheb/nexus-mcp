@@ -433,12 +433,24 @@ pub fn query_history_sessions(db_path: &Path, params: &HistorySessionQuery) -> H
             .push(idx);
     }
 
+    let sort_by_archived_at = params.state == HistorySessionStateFilter::Archived;
     cluster_order.sort_by(|ra, rb| {
         let (ca, cb) = (&cluster_map[ra], &cluster_map[rb]);
         let key_of = |c: &[usize]| {
+            let primary_ts = if sort_by_archived_at {
+                c.iter()
+                    .filter(|&&i| buckets[i] == HistorySessionStateFilter::Archived)
+                    .map(|&i| all[i].archived_at.unwrap_or(all[i].last_seen))
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                c.iter().map(|&i| all[i].last_seen).max().unwrap_or(0)
+            };
             (
                 c.iter().any(|&i| all[i].pinned),
-                c.iter().any(|&i| buckets[i] == HistorySessionStateFilter::Active),
+                !sort_by_archived_at
+                    && c.iter().any(|&i| buckets[i] == HistorySessionStateFilter::Active),
+                primary_ts,
                 c.iter().map(|&i| all[i].last_seen).max().unwrap_or(0),
             )
         };
@@ -523,9 +535,26 @@ pub fn query_history_sessions(db_path: &Path, params: &HistorySessionQuery) -> H
         .collect();
 
     out_items.sort_by(|a, b| {
-        let a_live = params.live_active_sids.contains(&a.row.session_id) || a.row.status == "active";
-        let b_live = params.live_active_sids.contains(&b.row.session_id) || b.row.status == "active";
-        b.row.pinned.cmp(&a.row.pinned).then_with(|| b_live.cmp(&a_live)).then_with(|| b.row.last_seen.cmp(&a.row.last_seen))
+        if sort_by_archived_at {
+            b.row
+                .pinned
+                .cmp(&a.row.pinned)
+                .then_with(|| {
+                    b.row
+                        .archived_at
+                        .unwrap_or(b.row.last_seen)
+                        .cmp(&a.row.archived_at.unwrap_or(a.row.last_seen))
+                })
+                .then_with(|| b.row.last_seen.cmp(&a.row.last_seen))
+        } else {
+            let a_live = params.live_active_sids.contains(&a.row.session_id) || a.row.status == "active";
+            let b_live = params.live_active_sids.contains(&b.row.session_id) || b.row.status == "active";
+            b.row
+                .pinned
+                .cmp(&a.row.pinned)
+                .then_with(|| b_live.cmp(&a_live))
+                .then_with(|| b.row.last_seen.cmp(&a.row.last_seen))
+        }
     });
 
     HistorySessionsResult { sessions: out_items, counts }

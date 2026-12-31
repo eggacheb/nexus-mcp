@@ -16,6 +16,7 @@ use crate::install::{
 use crate::pairing::validate_hub_base_url;
 use crate::{
     NodeAgentOptions, NodeCredentials, knock_and_wait, load_node_credentials, redeem_pair_code,
+    pairing::redeem_pair_code_with_server,
     run_node_agent, save_node_credentials,
 };
 
@@ -128,6 +129,7 @@ async fn pair_or_knock_from_token_or_url(
 pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
     let (mut config_path, mut explicit_config, mut save_config_path) = default_node_config_path();
     let mut pair_code: Option<String> = None;
+    let mut server_url: Option<String> = None;
     let mut knock_url: Option<String> = None;
     let mut label: Option<String> = None;
     let mut allow_dirs: Vec<PathGrant> = Vec::new();
@@ -154,6 +156,11 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
             }
             "--pair" if i + 1 < args.len() => {
                 pair_code = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--server" | "--hub" if i + 1 < args.len() => {
+                server_url = Some(args[i + 1].clone());
                 i += 2;
                 continue;
             }
@@ -225,7 +232,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
 
 用法:
   nexus-node                                      # 双击零配置启动：自动读剪贴板配对码 / UDP 自动发现局域网主控并经确认后安装后台常驻
-  nexus-node --install --pair <nxp1_配对码>       # 配对并安装为无黑框后台常驻 + 开机自启服务
+  nexus-node --install --server <主控URL> --pair <XXXX-XXXX> # 凭 8 位短配对码配对并安装为后台常驻服务
   nexus-node --install --knock <http://主控:8787> # 局域网免码敲门并安装为无黑框后台常驻服务
   nexus-node --uninstall                          # 停止后台常驻节点并移除开机自启
   nexus-node [--config <node.json>] [--yes] [--allow-dir <读写目录>] [--allow-ro-dir <只读目录>]",
@@ -265,7 +272,7 @@ pub async fn run_node_cli(args: &[String]) -> Result<(), String> {
 
     let mut creds = if let Some(ref code) = pair_code {
         eprintln!("[nexus-node] 正在向主控兑换一次性配对码…");
-        let mut redeemed = redeem_pair_code(code, label.as_deref()).await?;
+        let mut redeemed = redeem_pair_code_with_server(code, server_url.as_deref(), label.as_deref()).await?;
         if !allow_dirs.is_empty() {
             redeemed.local_grants = Some(allow_dirs.clone());
         }

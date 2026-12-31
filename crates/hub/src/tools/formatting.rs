@@ -1,3 +1,6 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 use nexus_executor::{PathGrant, truncate_middle_utf8};
 use serde_json::{Map, Value, json};
 
@@ -72,6 +75,98 @@ pub(super) fn strip_win_verbatim_prefix(raw: &str) -> String {
     t.to_string()
 }
 
+/// 检测路径是否携带 Windows 设备或 verbatim 命名空间前缀（`\\.\`、`\\?\` 及其正斜杠变体 `//./`、`//?/`）。
+pub(super) fn has_win_device_or_verbatim_prefix(raw: &str) -> bool {
+    let b = raw.trim().as_bytes();
+    b.len() >= 4
+        && matches!(b[0], b'\\' | b'/')
+        && matches!(b[1], b'\\' | b'/')
+        && matches!(b[2], b'.' | b'?')
+        && matches!(b[3], b'\\' | b'/')
+}
+
+fn normalize_slash_path(raw: &str) -> String {
+    let stripped = strip_win_verbatim_prefix(raw).replace('\\', "/");
+    if stripped.len() > 1 {
+        let no_trail = stripped.trim_end_matches('/');
+        if no_trail.is_empty() && stripped.starts_with('/') {
+            return "/".to_string();
+        }
+        if no_trail.len() == 2
+            && no_trail.as_bytes()[0].is_ascii_alphabetic()
+            && no_trail.as_bytes()[1] == b':'
+        {
+            return format!("{no_trail}/");
+        }
+        if !no_trail.is_empty() {
+            return no_trail.to_string();
+        }
+    }
+    stripped
+}
+
+fn canonicalize_nearest_ancestor_inner(raw: &str, depth: usize) -> String {
+    let norm_in = normalize_slash_path(raw);
+    if norm_in.is_empty() || depth >= 16 {
+        return norm_in;
+    }
+    let p = Path::new(&norm_in);
+    if !p.is_absolute() {
+        return norm_in;
+    }
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return normalize_slash_path(&canon.to_string_lossy());
+    }
+
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cursor = p;
+    loop {
+        if std::fs::symlink_metadata(cursor).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(link_target) = std::fs::read_link(cursor)
+        {
+            let mut resolved: PathBuf = if link_target.is_absolute() {
+                link_target
+            } else if let Some(parent) = cursor.parent() {
+                parent.join(link_target)
+            } else {
+                link_target
+            };
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return canonicalize_nearest_ancestor_inner(&resolved.to_string_lossy(), depth + 1);
+        }
+
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return normalize_slash_path(&resolved.to_string_lossy());
+        }
+        cursor = parent;
+    }
+
+    norm_in
+}
+
+/// 从目标路径向上寻找最近的已存在祖先并调用 `std::fs::canonicalize`，
+/// 剥离 Windows `\\?\`（将 `\\?\UNC\server\share` 转为 `\\server\share`）后拼回尚未创建的相对尾部，
+/// 并统一分隔符（仅用于本机路径规范化，防止符号链接或 Windows 8.3 短名绕过沙箱与只读子目录规则）。
+pub(super) fn canonicalize_nearest_ancestor(path: &str) -> String {
+    canonicalize_nearest_ancestor_inner(path, 0)
+}
+
 /// 校验工具入参路径：拒绝空路径与易引发歧义的 Windows 盘符相对路径（如 `C:foo`）。
 pub(super) fn validate_tool_path_input(raw: &str) -> Result<String, String> {
     let cleaned = strip_win_verbatim_prefix(raw);
@@ -116,7 +211,19 @@ pub(super) fn is_windows_style_root(root: &str) -> bool {
 /// 跨操作系统词法路径归一化（兼容 Windows 主控调度 Linux/macOS 节点，或 Linux 主控调度 Windows 节点）。
 pub(super) fn lexical_resolve_cross_os(base_root: &str, input: &str) -> String {
     let clean_base = strip_win_verbatim_prefix(base_root);
-    let clean_input = strip_win_verbatim_prefix(input);
+    let trimmed_input = input.trim();
+    // 原始路径若携带 Windows 设备或 verbatim 命名空间前缀（\\.\、\\?\、//./、//?/），
+    // 禁止静默剥离或吞掉 `.` 段而掩盖非法前缀，原样保留交由安全校验准确拦截。
+    if has_win_device_or_verbatim_prefix(trimmed_input) {
+        let slash_out = trimmed_input.replace('\\', "/");
+        return if is_windows_style_root(&clean_base) && base_root.contains('\\') {
+            slash_out.replace('/', "\\")
+        } else {
+            slash_out
+        };
+    }
+
+    let clean_input = strip_win_verbatim_prefix(trimmed_input);
     let win_style = is_windows_style_root(&clean_base) || is_windows_style_root(&clean_input);
     let combined = if is_cross_os_absolute(&clean_input) {
         clean_input.replace('\\', "/")
@@ -158,8 +265,10 @@ pub(super) fn lexical_resolve_cross_os(base_root: &str, input: &str) -> String {
             continue;
         }
         if seg == ".." {
-            if stack.pop().is_none() {
-                // 越过根的 `..` 保留在尾部交由节点侧 Rust 沙箱权威报错
+            if stack.last().is_some_and(|s| *s != "..") {
+                stack.pop();
+            } else {
+                // 越过根的 `..` 必须全部保留，禁止偶次 `..` 互相抵消而掩盖越根逃逸
                 stack.push("..");
             }
         } else {
@@ -251,6 +360,31 @@ pub(super) fn display_rel_path(root: &str, target: &str) -> String {
     }
 }
 
+/// 按真实规范化路径在本机 `allowed_paths` 中匹配最长命中的外部目录授权（同长度冲突时只读优先）。
+pub(super) fn find_best_local_allowed_grant<'a>(
+    allowed_paths: &'a [PathGrant],
+    canon_target: &str,
+    fold: bool,
+) -> Option<&'a PathGrant> {
+    let mut best: Option<(&'a PathGrant, usize)> = None;
+    for grant in allowed_paths {
+        let canon_grant = canonicalize_nearest_ancestor(&grant.path);
+        if is_lexically_within(&canon_grant, canon_target, fold) {
+            let len = canon_grant.len();
+            let replace = match best {
+                None => true,
+                Some((prev_grant, prev_len)) => {
+                    len > prev_len || (len == prev_len && grant.readonly && !prev_grant.readonly)
+                }
+            };
+            if replace {
+                best = Some((grant, len));
+            }
+        }
+    }
+    best.map(|(g, _)| g)
+}
+
 pub(super) fn resolve_access_root(
     base_root: &str,
     abs_path: &str,
@@ -258,21 +392,17 @@ pub(super) fn resolve_access_root(
     allowed_paths: &[PathGrant],
     write_required: bool,
 ) -> Result<String, String> {
-    let fold = is_windows_style_root(base_root) || cfg!(target_os = "macos");
-    if is_lexically_within(base_root, abs_path, fold) {
-        return Ok(base_root.to_string());
-    }
-    // config.allowedPaths 是本机主控外部授权目录白名单
+    // config.allowedPaths 仅作用于本机主控外部授权目录白名单
     if node_id == "local" {
-        let mut best: Option<&PathGrant> = None;
-        for grant in allowed_paths {
-            if is_lexically_within(&grant.path, abs_path, fold)
-                && best.is_none_or(|b| grant.path.len() > b.path.len())
-            {
-                best = Some(grant);
-            }
+        let canon_base = canonicalize_nearest_ancestor(base_root);
+        let canon_target = canonicalize_nearest_ancestor(abs_path);
+        let fold = is_windows_style_root(&canon_base)
+            || is_windows_style_root(&canon_target)
+            || cfg!(target_os = "macos");
+        if is_lexically_within(&canon_base, &canon_target, fold) {
+            return Ok(base_root.to_string());
         }
-        if let Some(matched) = best {
+        if let Some(matched) = find_best_local_allowed_grant(allowed_paths, &canon_target, fold) {
             if write_required && matched.readonly {
                 return Err(format!(
                     "外部授权目录 \"{}\" 为只读模式，禁止写入或执行命令；如需修改请在面板取消只读勾选。",
@@ -286,15 +416,20 @@ pub(super) fn resolve_access_root(
 }
 
 pub(super) fn format_available_targets(config: &AppConfig) -> String {
-    let allow_default = config.require_target_binding != Some(true);
-    if !allow_default && config.targets.is_empty() {
-        return "当前尚未配置任何工作目标，请先在面板中添加工作目标".to_string();
+    let allow_default = !config.effective_require_target_binding();
+    let disable_local = config.effective_disable_local_executor();
+    let mut items: Vec<(&String, &crate::config::TargetConfig)> = config
+        .targets
+        .iter()
+        .filter(|(_, t)| !disable_local || t.node_id != "local")
+        .collect();
+    if !allow_default && items.is_empty() {
+        return "当前尚未配置任何可用工作目标，请先在面板中添加远端设备节点工作目标".to_string();
     }
-    let mut formatted: Vec<String> = Vec::with_capacity(config.targets.len() + usize::from(allow_default));
+    let mut formatted: Vec<String> = Vec::with_capacity(items.len() + usize::from(allow_default));
     if allow_default {
         formatted.push(format!("default（默认工作区）: {}", config.root));
     }
-    let mut items: Vec<(&String, &crate::config::TargetConfig)> = config.targets.iter().collect();
     items.sort_by(|a, b| a.0.cmp(b.0));
     for (id, t) in items {
         let entry = match t.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -482,10 +617,15 @@ fn resolve_execution_target_inner(
 
     if let Some(tid) = chosen {
         if crate::config::is_reserved_default_target_id(tid) {
-            if config.require_target_binding == Some(true) {
+            if config.effective_require_target_binding() {
                 let avail_text = format_available_targets(config);
+                let reason = if config.effective_disable_local_executor() {
+                    "当前主控已禁用本机执行器，禁止使用保留工作目标 \"default\""
+                } else {
+                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止使用保留工作目标 \"default\""
+                };
                 return Err(format!(
-                    "当前服务已开启强制目标绑定（requireTargetBinding），禁止使用保留工作目标 \"default\"。{avail_text}；请在 `{param_name}` 中传入已配置的命名工作目标。"
+                    "{reason}。{avail_text}；请在 `{param_name}` 中传入已配置的命名工作目标。"
                 ));
             }
             return Ok(ResolvedTarget {
@@ -501,6 +641,12 @@ fn resolve_execution_target_inner(
                 "工作目标 \"{tid}\" 不存在。{avail_text}；请使用 target_bind 切换或清除绑定，或检查 {param_name} 参数。"
             ));
         };
+        if config.effective_disable_local_executor() && target.node_id == "local" {
+            let avail_text = format_available_targets(config);
+            return Err(format!(
+                "当前主控已禁用本机执行器，禁止访问绑定在本机的工作目标 \"{tid}\"。{avail_text}。"
+            ));
+        }
         return Ok(ResolvedTarget {
             root: target.path.clone(),
             target_id: Some(target.id.clone()),
@@ -510,10 +656,15 @@ fn resolve_execution_target_inner(
     }
 
     if session.is_default_target_bound() {
-        if config.require_target_binding == Some(true) {
+        if config.effective_require_target_binding() {
             let avail_text = format_available_targets(config);
+            let reason = if config.effective_disable_local_executor() {
+                "当前主控已禁用本机执行器，本会话的保留工作目标 \"default\" 绑定已失效"
+            } else {
+                "当前服务已开启强制目标绑定（requireTargetBinding），本会话的保留工作目标 \"default\" 绑定已失效"
+            };
             return Err(format!(
-                "当前服务已开启强制目标绑定（requireTargetBinding），本会话的保留工作目标 \"default\" 绑定已失效。{avail_text}；请重新调用 target_bind 绑定命名工作目标或在 `{param_name}` 中显式传入。"
+                "{reason}。{avail_text}；请重新调用 target_bind 绑定命名工作目标或在 `{param_name}` 中显式传入。"
             ));
         }
         return Ok(ResolvedTarget {
@@ -531,10 +682,15 @@ fn resolve_execution_target_inner(
         ));
     }
 
-    if config.require_target_binding == Some(true) {
+    if config.effective_require_target_binding() {
         let avail_text = format_available_targets(config);
+        let reason = if config.effective_disable_local_executor() {
+            "当前主控已禁用本机执行器，请先调用 target_bind 绑定远端设备节点工作目标"
+        } else {
+            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标"
+        };
         return Err(format!(
-            "当前服务已开启强制目标绑定（requireTargetBinding），请先调用 target_bind 绑定工作目标，或在工具参数中显式传入 `{param_name}`。{avail_text}。"
+            "{reason}，或在工具参数中显式传入 `{param_name}`。{avail_text}。"
         ));
     }
 
@@ -671,5 +827,119 @@ pub(super) fn unwrap_exec_response(tool_name: &str, res: Result<Value, String>) 
             .and_then(Value::as_str)
             .unwrap_or("执行器返回未知错误");
         Err(append_recoverable_hint(tool_name, raw_err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_resolve_cross_os_preserves_even_root_escape_dotdot_segments() {
+        assert_eq!(lexical_resolve_cross_os("/", "../../etc/passwd"), "/../../etc/passwd");
+        assert_eq!(
+            lexical_resolve_cross_os("/", "../../../../etc/shadow"),
+            "/../../../../etc/shadow"
+        );
+        assert_eq!(
+            lexical_resolve_cross_os("D:/repo", "../../../Windows/System32"),
+            "D:/../../Windows/System32"
+        );
+        assert_eq!(
+            lexical_resolve_cross_os("D:/repo", "../../../../Windows/System32"),
+            "D:/../../../Windows/System32"
+        );
+        // 正常范围内的相对回退仍正确折叠
+        assert_eq!(lexical_resolve_cross_os("D:/repo", "a/b/../c"), "D:/repo/a/c");
+        assert_eq!(lexical_resolve_cross_os("/srv/repo", "a/b/../c"), "/srv/repo/a/c");
+    }
+
+    #[test]
+    fn lexical_resolve_cross_os_preserves_windows_device_and_verbatim_prefixes() {
+        for (base, raw, expected) in [
+            ("D:/repo", r"\\.\PhysicalDrive0", "//./PhysicalDrive0"),
+            (r"D:\repo", r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
+            ("D:/repo", "//./COM1", "//./COM1"),
+            ("D:/repo", r"\\?\C:\Windows\System32", "//?/C:/Windows/System32"),
+            ("D:/repo", "//?/C:/Windows/System32", "//?/C:/Windows/System32"),
+            ("/workspace", r"\\.\PhysicalDrive0", "//./PhysicalDrive0"),
+            ("/workspace", "//?/etc/passwd", "//?/etc/passwd"),
+        ] {
+            let resolved = lexical_resolve_cross_os(base, raw);
+            assert_eq!(resolved, expected, "base={base}, raw={raw}");
+            assert!(
+                has_win_device_or_verbatim_prefix(&resolved),
+                "设备/verbatim 前缀不得被静默吞掉: {resolved}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalize_nearest_ancestor_enforces_local_readonly_subdir_through_missing_leaf_and_symlink() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nexus-formatting-canon-test-{}-{}",
+            std::process::id(),
+            crate::oauth::now_ms()
+        ));
+        let ws = tmp.join("ws");
+        let allowed_rw = tmp.join("allowed_rw");
+        let ro_sub = allowed_rw.join("readonly_sub");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ro_sub).unwrap();
+
+        let grants = vec![
+            PathGrant {
+                path: allowed_rw.to_string_lossy().into_owned(),
+                readonly: false,
+                label: None,
+            },
+            PathGrant {
+                path: ro_sub.to_string_lossy().into_owned(),
+                readonly: true,
+                label: None,
+            },
+        ];
+
+        // 尚未创建的深层相对路径仍正确归并到只读子目录并拒绝写入
+        let deep_missing = ro_sub.join("nested").join("new_file.txt");
+        let canon_missing = canonicalize_nearest_ancestor(&deep_missing.to_string_lossy());
+        assert!(canon_missing.ends_with("/readonly_sub/nested/new_file.txt"));
+        assert!(resolve_access_root(
+            &ws.to_string_lossy(),
+            &deep_missing.to_string_lossy(),
+            "local",
+            &grants,
+            true,
+        )
+        .is_err());
+        assert!(resolve_access_root(
+            &ws.to_string_lossy(),
+            &deep_missing.to_string_lossy(),
+            "local",
+            &grants,
+            false,
+        )
+        .is_ok());
+
+        // 若当前环境支持创建目录符号链接，验证 RW 父目录内指向 RO 子目录的符号链接无法绕过只读规则
+        let link_to_ro = allowed_rw.join("alias_to_ro");
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_dir(&ro_sub, &link_to_ro).is_ok();
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&ro_sub, &link_to_ro).is_ok();
+        if sym_ok {
+            let via_link = link_to_ro.join("bypass.txt");
+            let err = resolve_access_root(
+                &ws.to_string_lossy(),
+                &via_link.to_string_lossy(),
+                "local",
+                &grants,
+                true,
+            )
+            .expect_err("经由 RW 目录内符号链接访问 RO 子目录必须拒绝写入");
+            assert!(err.contains("只读模式"), "报错应明确指出只读模式: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

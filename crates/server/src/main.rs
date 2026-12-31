@@ -21,10 +21,11 @@ fn is_invoked_as_node_binary() -> bool {
 }
 
 fn has_node_only_cli_flags(args: &[String]) -> bool {
-    let explicit_hub = args
-        .windows(2)
-        .any(|w| w[0] == "--mode" && w[1].eq_ignore_ascii_case("hub"));
-    if explicit_hub {
+    let explicit_server_mode = args.windows(2).any(|w| {
+        w[0] == "--mode"
+            && (w[1].eq_ignore_ascii_case("hub") || w[1].eq_ignore_ascii_case("relay"))
+    });
+    if explicit_server_mode {
         return false;
     }
     args.iter().any(|a| {
@@ -45,12 +46,13 @@ fn has_node_only_cli_flags(args: &[String]) -> bool {
 
 fn print_help() {
     println!(
-        "nexus-server (v{}) — 100% 纯 Rust 多节点 MCP 主控与执行引擎（纯服务端不含浏览器网页，请使用 Nexus MCP 桌面客户端连接管理）
+        "nexus-server (v{}) — 100% 纯 Rust 多节点 MCP 主控、纯中继与执行引擎
 
 用法:
-  nexus-server [--config <config.json>] [--no-panel]
-  nexus-server --mode hub [--config <config.json>] [--no-panel]
-  nexus-server --mode node [--install] [--pair <nxp1_配对码> | --knock <主控地址>]
+  nexus-server [--config <config.json>] [--no-panel] [--disable-local-executor] [--disable-node-dist]
+  nexus-server --mode relay [--config <config.json>]
+  nexus-server --mode hub [--config <config.json>] [--disable-local-executor] [--disable-node-dist]
+  nexus-server --mode node [--install] [--server <主控URL> --pair <XXXX-XXXX> | --knock <主控地址>]
   nexus-server --stdio [--config <config.json>]",
         env!("CARGO_PKG_VERSION")
     );

@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use super::io::resolve_data_dir_from_config;
 use super::shell::validate_shell;
 use super::types::{
-    AppConfig, IngressMode, LogLevel, NodeConfig, TargetConfig, ToolAnnotationMode, TunnelConfig,
-    TunnelMode, UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
+    AppConfig, IngressMode, LogLevel, NodeConfig, RelayConfig, TargetConfig, ToolAnnotationMode,
+    TunnelConfig, TunnelMode, UpstreamConfig, UpstreamMediaConfig, UpstreamTransport,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 7;
@@ -240,11 +240,19 @@ pub fn normalize_public_url(raw: Option<&str>) -> Result<Option<String>, String>
     Ok(Some(parsed.origin().ascii_serialization()))
 }
 
-pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<AppConfig, String> {
-    let env_root = std::env::var("NEXUS_MCP_ROOT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+pub(super) fn parse_config_map(
+    raw: &Map<String, Value>,
+    file: &Path,
+    apply_env_overrides: bool,
+) -> Result<AppConfig, String> {
+    let env_root = if apply_env_overrides {
+        std::env::var("NEXUS_MCP_ROOT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let file_root = match raw.get("root") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(_) => return Err("config.json 的 root 必须是非空字符串".to_string()),
@@ -285,17 +293,21 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         }
         Some(_) => return Err("config.json 的 token 必须是字符串".to_string()),
     };
-    let token = match std::env::var("NEXUS_MCP_TOKEN") {
-        Ok(env_tok) if !env_tok.is_empty() => {
-            if env_tok.chars().any(char::is_whitespace) {
-                return Err("环境变量 NEXUS_MCP_TOKEN 不能包含空白字符".to_string());
+    let token = if apply_env_overrides {
+        match std::env::var("NEXUS_MCP_TOKEN") {
+            Ok(env_tok) if !env_tok.is_empty() => {
+                if env_tok.chars().any(char::is_whitespace) {
+                    return Err("环境变量 NEXUS_MCP_TOKEN 不能包含空白字符".to_string());
+                }
+                env_tok
             }
-            env_tok
+            _ => file_token,
         }
-        _ => file_token,
+    } else {
+        file_token
     };
 
-    let remote_admin_token = match raw.get("remoteAdminToken") {
+    let file_remote_admin_token = match raw.get("remoteAdminToken") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             if s.is_empty() {
@@ -308,8 +320,74 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         }
         Some(_) => return Err("config.json 的 remoteAdminToken 必须是字符串".to_string()),
     };
+    let remote_admin_token = if apply_env_overrides {
+        match std::env::var("NEXUS_REMOTE_ADMIN_TOKEN") {
+            Ok(env_tok) if !env_tok.is_empty() => {
+                if env_tok.chars().any(char::is_whitespace) {
+                    return Err("环境变量 NEXUS_REMOTE_ADMIN_TOKEN 不能包含空白字符".to_string());
+                }
+                Some(env_tok)
+            }
+            _ => file_remote_admin_token,
+        }
+    } else {
+        file_remote_admin_token
+    };
 
-    let port: u16 = if let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
+    let file_admin_username = match raw.get("adminUsername") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(crate::auth::validate_username(s)?),
+        Some(_) => return Err("config.json 的 adminUsername 必须是字符串".to_string()),
+    };
+    let admin_username = if apply_env_overrides
+        && let Ok(env_user) = std::env::var("NEXUS_ADMIN_USERNAME")
+        && !env_user.trim().is_empty()
+    {
+        Some(
+            crate::auth::validate_username(&env_user)
+                .map_err(|e| format!("环境变量 NEXUS_ADMIN_USERNAME 非法: {e}"))?,
+        )
+    } else {
+        file_admin_username
+    };
+
+    let file_admin_password_hash = match raw.get("adminPasswordHash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(crate::auth::validate_password_hash_format(s)?),
+        Some(_) => return Err("config.json 的 adminPasswordHash 必须是字符串".to_string()),
+    };
+    let admin_password_hash = if apply_env_overrides {
+        if let Ok(env_hash) = std::env::var("NEXUS_ADMIN_PASSWORD_HASH")
+            && !env_hash.trim().is_empty()
+        {
+            Some(
+                crate::auth::validate_password_hash_format(&env_hash)
+                    .map_err(|e| format!("环境变量 NEXUS_ADMIN_PASSWORD_HASH 非法: {e}"))?,
+            )
+        } else if let Ok(env_pw) = std::env::var("NEXUS_ADMIN_PASSWORD")
+            && !env_pw.is_empty()
+        {
+            crate::auth::validate_password(&env_pw)
+                .map_err(|e| format!("环境变量 NEXUS_ADMIN_PASSWORD 非法: {e}"))?;
+            // 若磁盘已有匹配该明文的哈希则沿用原盐值，避免重启无谓重算/覆盖
+            if let Some(ref existing_hash) = file_admin_password_hash
+                && crate::auth::verify_password(&env_pw, existing_hash)
+            {
+                Some(existing_hash.clone())
+            } else {
+                Some(crate::auth::hash_password(&env_pw))
+            }
+        } else {
+            file_admin_password_hash
+        }
+    } else {
+        file_admin_password_hash
+    };
+
+    let port: u16 = if apply_env_overrides
+        && let Ok(env_p) = std::env::var("NEXUS_MCP_PORT")
         && !env_p.trim().is_empty()
     {
         env_p
@@ -379,7 +457,8 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         })?,
         Some(other) => return Err(format!("config.json 的 logLevel 非法: {other}")),
     };
-    let log_level = if let Ok(env_lvl) = std::env::var("NEXUS_MCP_LOG_LEVEL")
+    let log_level = if apply_env_overrides
+        && let Ok(env_lvl) = std::env::var("NEXUS_MCP_LOG_LEVEL")
         && !env_lvl.trim().is_empty()
     {
         LogLevel::parse_str(&env_lvl)
@@ -388,10 +467,19 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         file_log_level
     };
 
-    let ingress_mode = match raw.get("ingressMode") {
+    let file_ingress_mode = match raw.get("ingressMode") {
         None => IngressMode::Google,
         Some(Value::String(s)) => IngressMode::parse_str(s)?,
         Some(other) => return Err(format!("config.json 的 ingressMode 非法: {other}")),
+    };
+    let ingress_mode = if apply_env_overrides
+        && let Ok(env_im) = std::env::var("NEXUS_INGRESS_MODE")
+        && !env_im.trim().is_empty()
+    {
+        IngressMode::parse_str(env_im.trim())
+            .map_err(|e| format!("环境变量 NEXUS_INGRESS_MODE 非法: {e}"))?
+    } else {
+        file_ingress_mode
     };
 
     let tool_annotation_mode = match raw.get("toolAnnotationMode") {
@@ -461,11 +549,22 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
 
     let tunnel_url = norm_opt_url("tunnelUrl")?;
     let tailscale_url = norm_opt_url("tailscaleUrl")?;
-    let tunnel_mode = match raw.get("tunnelMode") {
+    let file_tunnel_mode = match raw.get("tunnelMode") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(TunnelMode::parse_str(s)?),
         Some(other) => return Err(format!("config.json 的 tunnelMode 非法: {other}")),
+    };
+    let tunnel_mode = if apply_env_overrides
+        && let Ok(env_tm) = std::env::var("NEXUS_TUNNEL_MODE")
+        && !env_tm.trim().is_empty()
+    {
+        Some(
+            TunnelMode::parse_str(env_tm.trim())
+                .map_err(|e| format!("环境变量 NEXUS_TUNNEL_MODE 非法: {e}"))?,
+        )
+    } else {
+        file_tunnel_mode
     };
 
     let tunnel: Option<TunnelConfig> = match raw.get("tunnel") {
@@ -474,6 +573,25 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
             serde_json::from_value(v.clone())
                 .map_err(|e| format!("config.json 的 tunnel 格式非法: {e}"))?,
         ),
+    };
+
+    let relay: Option<RelayConfig> = match raw.get("relay") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let mut r: RelayConfig = serde_json::from_value(v.clone())
+                .map_err(|e| format!("config.json 的 relay 格式非法: {e}"))?;
+            let norm_server = normalize_public_url(Some(&r.server_url))
+                .map_err(|e| format!("config.json 的 relay.serverUrl 非法: {e}"))?
+                .ok_or_else(|| "config.json 的 relay.serverUrl 不能为空".to_string())?;
+            r.server_url = norm_server;
+            r.username = r.username.trim().to_string();
+            r.session_token = r.session_token.trim().to_string();
+            if r.username.is_empty() || r.session_token.is_empty() {
+                None
+            } else {
+                Some(r)
+            }
+        }
     };
 
     let mut upstreams = BTreeMap::new();
@@ -565,16 +683,109 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         Some(_) => return Err("config.json 的 requireTargetBinding 必须是布尔值".to_string()),
     };
 
+    let file_disable_local = match raw.get("disableLocalExecutor") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("config.json 的 disableLocalExecutor 必须是布尔值".to_string()),
+    };
+    let disable_local_executor = if apply_env_overrides {
+        match std::env::var("NEXUS_DISABLE_LOCAL_EXECUTOR") {
+            Ok(env_val) if !env_val.trim().is_empty() => {
+                match env_val.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => {
+                        return Err(format!(
+                            "环境变量 NEXUS_DISABLE_LOCAL_EXECUTOR 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                        ));
+                    }
+                }
+            }
+            _ => file_disable_local,
+        }
+    } else {
+        file_disable_local
+    };
+
+    let file_disable_node_dist = match raw.get("disableNodeDist") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("config.json 的 disableNodeDist 必须是布尔值".to_string()),
+    };
+    let disable_node_dist = if apply_env_overrides {
+        match std::env::var("NEXUS_DISABLE_NODE_DIST") {
+            Ok(env_val) if !env_val.trim().is_empty() => {
+                match env_val.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => {
+                        return Err(format!(
+                            "环境变量 NEXUS_DISABLE_NODE_DIST 非法（仅支持 1/0/true/false），收到 {env_val:?}"
+                        ));
+                    }
+                }
+            }
+            _ => file_disable_node_dist,
+        }
+    } else {
+        file_disable_node_dist
+    };
+
+    let mut trusted_proxies: Vec<String> = match raw.get("trustedProxies") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(raw_s) = item.as_str() else {
+                    return Err(format!("config.json 的 trustedProxies[{idx}] 必须是字符串"));
+                };
+                out.push(crate::ingress::validate_trusted_proxy_entry(raw_s)?);
+            }
+            out
+        }
+        Some(_) => return Err("config.json 的 trustedProxies 必须是字符串数组".to_string()),
+    };
+    if apply_env_overrides
+        && let Ok(env_tp) = std::env::var("NEXUS_TRUSTED_PROXIES")
+        && !env_tp.trim().is_empty()
+    {
+        for raw_item in env_tp.split([',', ';', ' ', '\t', '\r', '\n']) {
+            let trimmed = raw_item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let valid = crate::ingress::validate_trusted_proxy_entry(trimmed)?;
+            if !trusted_proxies.iter().any(|existing| existing == &valid) {
+                trusted_proxies.push(valid);
+            }
+        }
+    }
+
+    let local_auto_allow_non_sensitive = match raw.get("localAutoAllowNonSensitive") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("config.json 的 localAutoAllowNonSensitive 必须是布尔值".to_string()),
+    };
+
     let lan_discovery = match raw.get("lanDiscovery") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err("config.json 的 lanDiscovery 必须是布尔值".to_string()),
     };
 
-    let public_url = match raw.get("publicUrl") {
+    let file_public_url = match raw.get("publicUrl") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => normalize_public_url(Some(s))?,
         Some(_) => return Err("config.json 的 publicUrl 必须是字符串".to_string()),
+    };
+    let public_url = if apply_env_overrides
+        && let Ok(env_pub) = std::env::var("NEXUS_PUBLIC_URL")
+        && !env_pub.trim().is_empty()
+    {
+        normalize_public_url(Some(env_pub.trim()))
+            .map_err(|e| format!("环境变量 NEXUS_PUBLIC_URL 非法: {e}"))?
+    } else {
+        file_public_url
     };
 
     let mut nodes = BTreeMap::new();
@@ -600,6 +811,8 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         panel_port,
         token,
         remote_admin_token,
+        admin_username,
+        admin_password_hash,
         shell,
         max_output_bytes,
         default_timeout_ms,
@@ -614,11 +827,16 @@ pub(super) fn parse_config_map(raw: &Map<String, Value>, file: &Path) -> Result<
         tailscale_url,
         tunnel_mode,
         tunnel,
+        relay,
         upstreams,
         upstream_media,
         targets,
         allowed_paths,
         require_target_binding,
+        disable_local_executor,
+        local_auto_allow_non_sensitive,
+        disable_node_dist,
+        trusted_proxies,
         lan_discovery,
         public_url,
         nodes,

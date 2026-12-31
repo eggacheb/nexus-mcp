@@ -64,9 +64,12 @@ pub struct PairCodeView {
     pub code: String,
     pub hub_url: String,
     pub expires_at: u64,
-    pub install_win: String,
-    pub install_unix: String,
-    pub download_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_win: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_unix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
     pub command_win: String,
     pub command_unix: String,
 }

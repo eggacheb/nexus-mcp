@@ -1,0 +1,59 @@
+services:
+  nexus-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # 可选：构建时设为 1 标记预置客户端分发模式（默认 0 保持纯净版零膨胀）
+      # args:
+      #   WITH_CLIENT_DIST: "0"
+    image: nexus-mcp-hub:latest
+    container_name: nexus-mcp-hub
+    restart: unless-stopped
+
+    # 安全加固：非 root、只读根文件系统、移除全部 Linux Capabilities、禁止提权
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    # 强制开启纯中继隔离模式（禁用宿主机/容器内本机执行器）
+    # 客户端分发支持两种部署模式：
+    #   模式 A（默认，纯净服务端）：NEXUS_DISABLE_NODE_DIST: "1"，服务端不托管任何安装包，客户端/安装脚本自动回退 GitHub Releases 下载；
+    #   模式 B（服务端托管分发）：NEXUS_DISABLE_NODE_DIST: "0"，将客户端产物放入 ./data/node-dist/（或设置 NEXUS_DIST_DIR），
+    #     首次启动自动在 ./data/dist-secret.key 生成随机 HMAC-SHA256 签名密钥防爬虫盗刷（也可通过 NEXUS_DIST_SECRET 显式指定）。
+    # NEXUS_TRUSTED_PROXIES 放行 Docker 内部网桥向容器转发的 X-Forwarded-For / X-Real-IP（端口仅绑定 127.0.0.1，严禁直接暴露到 0.0.0.0）
+    environment:
+      NEXUS_DISABLE_LOCAL_EXECUTOR: "1"
+      NEXUS_DISABLE_NODE_DIST: "1"
+      # NEXUS_DIST_DIR: "/data/node-dist"
+      # NEXUS_DIST_SECRET: "${NEXUS_DIST_SECRET}"
+      # 套 CDN 模式 ①（源站直套 Cloudflare / 国内 CDN）：
+      #   内容寻址路由 /node/dl/<sha256_16>/<filename> 默认下发 public immutable 长效缓存头 + ETag/304 + HEAD + Range 206 分片回源。
+      #   若已在 CDN 边缘层自配 WAF/鉴权，可设 NEXUS_DIST_PUBLIC_CDN_PASS=1 允许源站仅凭精确哈希路径免 ticket 回源：
+      # NEXUS_DIST_PUBLIC_CDN_PASS: "0"
+      # NEXUS_DIST_CACHE_CONTROL: "public, max-age=86400, s-maxage=604800, immutable"
+      # 套 CDN 模式 ②（外部对象存储 / 独立 CDN 域名卸载，源站零带宽）：
+      # NEXUS_DIST_CDN_URL: "https://cdn.example.com/nexus-dist"
+      # NEXUS_DIST_CDN_AUTH_KEY: "${NEXUS_DIST_CDN_AUTH_KEY}"
+      NEXUS_TRUSTED_PROXIES: "172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+      NEXUS_MCP_CONFIG: "/data/config.json"
+      NEXUS_MCP_LOG_DIR: "/data/logs"
+      # 推荐直接通过环境变量注入管理员账号与初始密码（也可通过 .env 传入）：
+      # NEXUS_PUBLIC_URL: "https://mcp.example.com"
+      # NEXUS_ADMIN_USERNAME: "admin"
+      # NEXUS_ADMIN_PASSWORD: "${NEXUS_ADMIN_PASSWORD}"
+
+    # 仅绑定宿主机回环端口，由前端 Nginx / Caddy 终止 TLS 并做单域名反向代理
+    ports:
+      - "127.0.0.1:8787:8787"
+
+    # 仅挂载独立数据卷（存放 config.json、tenants.json、tenants/<slug>/、可选 node-dist/ 与 dist-secret.key）
+    # 切勿挂载宿主机根目录或 Docker Socket
+    volumes:
+      - ./data:/data

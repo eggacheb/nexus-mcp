@@ -86,35 +86,35 @@ export class AppErrorBoundary extends React.Component<
           alignItems: "center",
           justifyContent: "center",
           padding: "24px",
-          background: "var(--nx-bg, #f6f7fb)",
-          color: "var(--nx-text, #1c2030)",
+          background: "var(--nx-bg, #ffffff)",
+          color: "var(--nx-text, #17151a)",
           fontFamily:
-            'var(--nx-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif)',
+            'var(--font-sans, "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, sans-serif)',
         }}
       >
         <div
           style={{
             width: "100%",
             maxWidth: "540px",
-            background: "var(--nx-surface, #ffffff)",
-            border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.12))",
-            borderRadius: "14px",
+            background: "var(--nx-surface, #f8f8f8)",
+            border: "none",
+            borderRadius: "22px",
             padding: "24px",
-            boxShadow: "0 10px 30px rgba(15, 23, 42, 0.08)",
+            boxShadow: "none",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "8px" }}>
             <span
               aria-hidden="true"
               style={{
-                width: "10px",
-                height: "10px",
+                width: "8px",
+                height: "8px",
                 borderRadius: "999px",
-                background: "#d9534f",
+                background: "var(--nx-danger, #dc2626)",
                 flexShrink: 0,
               }}
             />
-            <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>
+            <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 500, letterSpacing: "-0.015em" }}>
               界面视图状态异常，已拦截白屏
             </h2>
           </div>
@@ -124,7 +124,7 @@ export class AppErrorBoundary extends React.Component<
               margin: "0 0 14px",
               fontSize: "13px",
               lineHeight: 1.6,
-              color: "var(--nx-text-muted, #5d6478)",
+              color: "var(--nx-text2, rgba(23, 21, 26, 0.62))",
             }}
           >
             可能因热更新过渡期旧版浏览器缓存或本地视图状态（localStorage）不兼容触发渲染异常。点击下方按钮将仅重置前端界面视图缓存并刷新，不会清除任何认证凭据、项目配置或 SQLite 历史数据。
@@ -133,14 +133,14 @@ export class AppErrorBoundary extends React.Component<
           <pre
             style={{
               margin: "0 0 16px",
-              padding: "10px 12px",
+              padding: "12px 14px",
               maxHeight: "180px",
               overflow: "auto",
               fontSize: "12px",
               lineHeight: 1.5,
-              borderRadius: "8px",
-              background: "var(--nx-bg-subtle, rgba(15, 23, 42, 0.04))",
-              border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.08))",
+              borderRadius: "14px",
+              background: "var(--nx-surface-elevated, #ffffff)",
+              border: "none",
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
             }}
@@ -153,13 +153,13 @@ export class AppErrorBoundary extends React.Component<
               type="button"
               onClick={this.handleResetAndReload}
               style={{
-                padding: "8px 14px",
+                padding: "8px 16px",
                 fontSize: "13px",
-                fontWeight: 600,
-                color: "#ffffff",
-                background: "var(--nx-brand, #5165c2)",
+                fontWeight: 500,
+                color: "var(--nx-inverse, #ffffff)",
+                background: "var(--nx-primary-fill, #17151a)",
                 border: "none",
-                borderRadius: "8px",
+                borderRadius: "999px",
                 cursor: "pointer",
               }}
             >
@@ -169,13 +169,13 @@ export class AppErrorBoundary extends React.Component<
               type="button"
               onClick={this.handleDirectReload}
               style={{
-                padding: "8px 14px",
+                padding: "8px 16px",
                 fontSize: "13px",
                 fontWeight: 500,
-                color: "var(--nx-text, #1c2030)",
-                background: "transparent",
-                border: "1px solid var(--nx-border, rgba(28, 32, 48, 0.16))",
-                borderRadius: "8px",
+                color: "var(--nx-text, #17151a)",
+                background: "var(--nx-surface3, #f1f1f3)",
+                border: "none",
+                borderRadius: "999px",
                 cursor: "pointer",
               }}
             >

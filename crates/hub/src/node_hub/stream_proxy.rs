@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -11,7 +12,7 @@ use nexus_executor::wire::{HubToNodeFrame, NodeToHubFrame, StreamDirection};
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
+use crate::ingress::{IngressGuard, is_public_request};
 use crate::oauth::{now_ms, random_token_b64url, stealth_404_response};
 
 use super::json_status;
@@ -312,8 +313,9 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, req.headers());
-        let client_ip =
-            extract_client_ip(remote_addr, req.headers()).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .extract_client_ip(remote_addr, req.headers())
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs
@@ -369,12 +371,18 @@ impl NodeHub {
             .and_then(|s| s.parse::<u64>().ok());
 
         let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
-        slot.lease.mark_active(now_ms());
-        let body = wrap_active_stream_body(
-            req.into_body(),
-            slot.lease,
-            Duration::from_millis(STREAM_IDLE_TIMEOUT_MS),
-            Duration::from_millis(STREAM_MAX_TOTAL_DURATION_MS),
+        let started_ms = now_ms();
+        let last_activity_ms = Arc::new(AtomicU64::new(started_ms));
+        let lease_for_timeout = Arc::clone(&slot.lease);
+        slot.lease.mark_active(started_ms);
+        let body = wrap_body_activity(
+            wrap_active_stream_body(
+                req.into_body(),
+                slot.lease,
+                Duration::from_millis(STREAM_IDLE_TIMEOUT_MS),
+                Duration::from_millis(STREAM_MAX_TOTAL_DURATION_MS),
+            ),
+            Arc::clone(&last_activity_ms),
         );
         if slot
             .handoff_tx
@@ -392,17 +400,37 @@ impl NodeHub {
             return json_status(StatusCode::GONE, &json!({ "error": "stream consumer closed" }));
         }
 
-        // 等待消费端排空整个字节流后再返回 200；若消费端中途断开或报错则返回 502（公网回隐身 404），避免源节点误判成功
-        match ack_rx.await {
-            Ok(Ok(())) => json_status(StatusCode::OK, &json!({ "ok": true })),
-            Ok(Err(err)) => {
+        // 等待消费端排空整个字节流后再返回 200；同时受总时长与滑动空闲超时保护，避免消费端停摆导致永久挂起
+        match wait_for_stream_ack(
+            ack_rx,
+            last_activity_ms,
+            started_ms,
+            STREAM_IDLE_TIMEOUT_MS + 2_000,
+            STREAM_MAX_TOTAL_DURATION_MS,
+        )
+        .await
+        {
+            Ok(()) => json_status(StatusCode::OK, &json!({ "ok": true })),
+            Err(StreamAckError::TimedOut(msg)) => {
+                lease_for_timeout.mark_eof(now_ms());
+                self.cleanup_ticket(ticket);
+                self.logs.warn(
+                    "node.stream.upload_timeout",
+                    &[("ip", json!(client_ip)), ("err", json!(msg))],
+                );
+                if is_pub {
+                    return stealth_404_response();
+                }
+                json_status(StatusCode::GATEWAY_TIMEOUT, &json!({ "error": msg }))
+            }
+            Err(StreamAckError::ConsumerError(err)) => {
                 self.logs.warn("node.stream.upload_err", &[("ip", json!(client_ip)), ("err", json!(err))]);
                 if is_pub {
                     return stealth_404_response();
                 }
                 json_status(StatusCode::BAD_GATEWAY, &json!({ "error": err }))
             }
-            Err(_) => {
+            Err(StreamAckError::ConsumerAborted) => {
                 self.logs.warn("node.stream.consumer_aborted", &[("ip", json!(client_ip))]);
                 if is_pub {
                     return stealth_404_response();
@@ -424,8 +452,9 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, headers);
-        let client_ip =
-            extract_client_ip(remote_addr, headers).unwrap_or_else(|| "unknown".to_string());
+        let client_ip = ingress
+            .extract_client_ip(remote_addr, headers)
+            .unwrap_or_else(|| "unknown".to_string());
         let now = now_ms();
         if ingress.is_ip_locked(&client_ip, now) {
             self.logs
@@ -495,6 +524,73 @@ impl NodeHub {
             h.insert(header::CONTENT_LENGTH, hv);
         }
         resp
+    }
+}
+
+enum StreamAckError {
+    TimedOut(String),
+    ConsumerError(String),
+    ConsumerAborted,
+}
+
+fn wrap_body_activity(body: Body, last_activity_ms: Arc<AtomicU64>) -> Body {
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), last_activity_ms),
+        |(mut s, last_activity_ms)| async move {
+            match s.next().await {
+                Some(Ok(chunk)) => {
+                    last_activity_ms.store(now_ms(), Ordering::Release);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (s, last_activity_ms)))
+                }
+                Some(Err(err)) => {
+                    last_activity_ms.store(now_ms(), Ordering::Release);
+                    Some((Err(std::io::Error::other(err.to_string())), (s, last_activity_ms)))
+                }
+                None => {
+                    last_activity_ms.store(now_ms(), Ordering::Release);
+                    None
+                }
+            }
+        },
+    );
+    Body::from_stream(stream)
+}
+
+async fn wait_for_stream_ack(
+    mut ack_rx: oneshot::Receiver<Result<(), String>>,
+    last_activity_ms: Arc<AtomicU64>,
+    started_at_ms: u64,
+    idle_timeout_ms: u64,
+    max_total_duration_ms: u64,
+) -> Result<(), StreamAckError> {
+    loop {
+        let now = now_ms();
+        let total_elapsed = now.saturating_sub(started_at_ms);
+        if total_elapsed >= max_total_duration_ms {
+            return Err(StreamAckError::TimedOut(
+                "stream upload timed out: exceeded max total duration".to_string(),
+            ));
+        }
+        let last = last_activity_ms.load(Ordering::Acquire);
+        let idle_elapsed = now.saturating_sub(last);
+        if idle_elapsed >= idle_timeout_ms {
+            return Err(StreamAckError::TimedOut(
+                "stream upload timed out: consumer idle timeout".to_string(),
+            ));
+        }
+        let remaining_total = max_total_duration_ms - total_elapsed;
+        let remaining_idle = idle_timeout_ms - idle_elapsed;
+        let sleep_ms = remaining_total.min(remaining_idle).max(1);
+        tokio::select! {
+            res = &mut ack_rx => {
+                return match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(StreamAckError::ConsumerError(err)),
+                    Err(_) => Err(StreamAckError::ConsumerAborted),
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+        }
     }
 }
 

@@ -90,12 +90,30 @@ pub(super) fn is_allowed_redirect_uri(uri: &str) -> bool {
     false
 }
 
+/// 构造 RFC 9728 受保护资源元数据地址：
+/// - 根域入口（如 `https://hub.example.com`）：保持既有 `{base}/.well-known/oauth-protected-resource`；
+/// - 带路径前缀的多租户入口（如 `https://hub.example.com/t/alice`）：按 RFC 9728 §3.1 路径插入规则返回
+///   `https://hub.example.com/.well-known/oauth-protected-resource/t/alice/mcp`。
+pub fn protected_resource_metadata_url(public_base_url: &str) -> String {
+    let base = public_base_url.trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(base) {
+        let path = parsed.path().trim_end_matches('/');
+        if !path.is_empty() {
+            return format!(
+                "{}/.well-known/oauth-protected-resource{path}/mcp",
+                parsed.origin().ascii_serialization()
+            );
+        }
+    }
+    format!("{base}/.well-known/oauth-protected-resource")
+}
+
 impl OAuthProvider {
     pub fn www_authenticate(public_base_url: &str, error: Option<&str>) -> String {
-        let base = public_base_url.trim_end_matches('/');
+        let metadata_url = protected_resource_metadata_url(public_base_url);
         let mut parts = vec![
             "Bearer realm=\"nexus-mcp\"".to_string(),
-            format!("resource_metadata=\"{base}/.well-known/oauth-protected-resource\""),
+            format!("resource_metadata=\"{metadata_url}\""),
             "scope=\"mcp\"".to_string(),
         ];
         if let Some(e) = error {
@@ -108,6 +126,8 @@ impl OAuthProvider {
         pathname == "/oauth"
             || pathname.starts_with("/oauth/")
             || pathname.starts_with("/.well-known/oauth")
+            || pathname == "/.well-known/openid-configuration"
+            || pathname.starts_with("/.well-known/openid-configuration/")
     }
 }
 

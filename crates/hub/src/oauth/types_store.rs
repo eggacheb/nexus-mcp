@@ -69,6 +69,16 @@ pub(super) struct PendingCode {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ConsentNonce {
+    pub(super) client_id: String,
+    pub(super) redirect_uri: String,
+    pub(super) code_challenge: String,
+    pub(super) cookie_hash: String,
+    pub(super) client_ip: String,
+    pub(super) exp: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct RefreshGraceEntry {
     pub(super) client_id: String,
     pub(super) expires_at: u64,
@@ -80,6 +90,8 @@ pub(super) struct RefreshGraceEntry {
 pub struct PairingStatus {
     pub locked: bool,
     pub open_until: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
     pub authorized_clients: usize,
 }
 
@@ -118,11 +130,15 @@ pub struct AuthorizedClientSummary {
 pub(super) struct OAuthInner {
     pub(super) store: OAuthStore,
     pub(super) codes: HashMap<String, PendingCode>,
+    pub(super) consent_nonces: HashMap<String, ConsentNonce>,
     pub(super) refresh_grace: HashMap<String, RefreshGraceEntry>,
     pub(super) approval_failures: HashMap<String, (usize, u64)>,
+    pub(super) authorize_get_hits: HashMap<String, Vec<u64>>,
     pub(super) register_hits: HashMap<String, Vec<u64>>,
     pub(super) last_used_persisted_at: HashMap<String, u64>,
     pub(super) pairing_open_until: Option<u64>,
+    pub(super) pairing_code: Option<String>,
+    pub(super) pairing_pin_failures: usize,
     pub(super) forced_pairing_lock: bool,
     pub(super) persist_blocked: bool,
     pub(super) recovery_warning: Option<String>,
@@ -136,7 +152,7 @@ pub struct OAuthProvider {
 
 impl OAuthProvider {
     pub fn new(store_path: PathBuf) -> Self {
-        let mut forced_pairing_lock = false;
+        let mut forced_pairing_lock = true;
         let mut persist_blocked = false;
         let mut recovery_warning = None;
         let store = if store_path.exists() {
@@ -193,11 +209,15 @@ impl OAuthProvider {
             inner: Mutex::new(OAuthInner {
                 store,
                 codes: HashMap::new(),
+                consent_nonces: HashMap::new(),
                 refresh_grace: HashMap::new(),
                 approval_failures: HashMap::new(),
+                authorize_get_hits: HashMap::new(),
                 register_hits: HashMap::new(),
                 last_used_persisted_at: HashMap::new(),
                 pairing_open_until: None,
+                pairing_code: None,
+                pairing_pin_failures: 0,
                 forced_pairing_lock,
                 persist_blocked,
                 recovery_warning,
@@ -220,6 +240,7 @@ impl OAuthProvider {
         state.store.refresh_tokens.retain(|_, v| v.exp > now);
         state.store.refresh_grace.retain(|_, v| v.exp > now);
         state.codes.retain(|_, v| v.exp > now);
+        state.consent_nonces.retain(|_, v| v.exp > now);
         state.refresh_grace.retain(|_, v| v.expires_at > now);
 
         if let Ok(json_str) = serde_json::to_string(&state.store) {
@@ -261,6 +282,9 @@ impl OAuthProvider {
             && now >= until
         {
             state.pairing_open_until = None;
+            state.pairing_code = None;
+            state.pairing_pin_failures = 0;
+            state.consent_nonces.clear();
         }
     }
 

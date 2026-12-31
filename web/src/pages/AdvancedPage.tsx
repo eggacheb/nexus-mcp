@@ -3,47 +3,30 @@ import { createPortal } from "react-dom";
 import {
   apiGet,
   apiPost,
-  parseCommandPolicyJson,
-  serializeCommandPolicyJson,
   type SettingsPayload,
   type StatusPayload,
-  type UpstreamItem,
-  type UpstreamsSnapshot,
 } from "../lib/api";
+import { IconPower } from "../components/Icons";
 import {
-  applyLogCursorResponse,
-  buildLogsQueryUrl,
-  createLogCursorState,
-  isSameLogFilter,
-  resetLogCursorForFilter,
-  type LogCursorState,
-  type LogsApiPayload,
-} from "../lib/logCursor.mjs";
-import { IconPower, IconRefresh, IconSearch } from "../components/Icons";
-import {
-  Badge,
   Button,
   Card,
   CardHead,
   ConfirmDialog,
+  InfoTip,
   NumberStepper,
   PageHead,
   Segmented,
   Select,
   SettingRow,
-  TableCard,
-  TextInput,
   useToast,
 } from "../components/ui";
-import { CommandPolicySection } from "../features/advanced/CommandPolicySection";
-import { UpstreamsSection } from "../features/advanced/UpstreamsSection";
 import { HistoryRetentionSection } from "../features/settings/HistoryRetentionSection";
 
 const LOG_LEVEL_OPTIONS = [
-  { value: "info", label: "标准 (info)", hint: "常规服务日志" },
-  { value: "warn", label: "警告 (warn)", hint: "仅警告与错误" },
-  { value: "error", label: "错误 (error)", hint: "仅错误输出" },
-  { value: "debug", label: "调试 (debug)", hint: "完整排查输出" },
+  { value: "info", label: "标准" },
+  { value: "warn", label: "警告" },
+  { value: "error", label: "错误" },
+  { value: "debug", label: "调试" },
 ];
 
 const INGRESS_OPTIONS: { value: "google" | "any"; label: string }[] = [
@@ -55,9 +38,9 @@ const TOOL_ANNOTATION_MODE_OPTIONS: {
   value: "standard" | "balanced" | "full";
   label: string;
 }[] = [
-  { value: "standard", label: "严格标准" },
-  { value: "balanced", label: "均衡（默认）" },
-  { value: "full", label: "全量放行" },
+  { value: "standard", label: "严格" },
+  { value: "balanced", label: "均衡" },
+  { value: "full", label: "全量" },
 ];
 
 function serializeEditableSettings(s: SettingsPayload | null): string {
@@ -68,7 +51,6 @@ function serializeEditableSettings(s: SettingsPayload | null): string {
     ingressMode: s.ingressMode,
     toolAnnotationMode: s.toolAnnotationMode ?? "balanced",
     defaultTimeoutMs: s.defaultTimeoutMs,
-    commandPolicy: serializeCommandPolicyJson(parseCommandPolicyJson(s.commandPolicy)),
     historyRetentionDays: s.historyRetentionDays ?? 7,
     logRetentionDays: s.logRetentionDays ?? 7,
     autoArchiveIdleHours: s.autoArchiveIdleHours ?? 24,
@@ -79,6 +61,7 @@ export function AdvancedPage({
   active = true,
   status,
   onRefresh,
+  onOpenHistory,
   tabSwitcher,
   headMetaSlot,
   headActionsSlot,
@@ -86,66 +69,31 @@ export function AdvancedPage({
   active?: boolean;
   status?: StatusPayload | null;
   onRefresh: () => void;
+  onOpenHistory?: () => void;
   tabSwitcher?: React.ReactNode;
   headMetaSlot?: HTMLElement | null;
   headActionsSlot?: HTMLElement | null;
 }) {
   const toast = useToast();
-  const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isRemoteMode = Boolean(status?.remoteAdminMode);
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
+  const isTenantSpace = Boolean(status?.tenantSlug);
+  const canEditRuntimePolicy = !isRemoteMode || isPureRelay;
+  const canEditIngressMode = !isRemoteMode || (isPureRelay && !isTenantSpace);
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const savedSnapshotRef = useRef("");
   savedSnapshotRef.current = savedSnapshot;
-  const [upstreams, setUpstreams] = useState<UpstreamItem[]>([]);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [logQuery, setLogQuery] = useState("");
-  const [logLevelFilter, setLogLevelFilter] = useState("");
-  const logCursorRef = useRef<LogCursorState>(createLogCursorState());
-  const loadAllSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
   const [savingSettings, setSavingSettings] = useState(false);
-  const [refreshingLogs, setRefreshingLogs] = useState(false);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
 
-  const loadLogs = useCallback(
-    async (filter: { q: string; level: string }, manual = false) => {
-      if (manual) setRefreshingLogs(true);
-      const nextFilter = { sidsKey: "", q: filter.q.trim(), level: filter.level.trim() };
-      if (!isSameLogFilter(logCursorRef.current, nextFilter)) {
-        logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, nextFilter);
-        setLogs([]);
-        if (!manual) setRefreshingLogs(false);
-      }
-      const gen = logCursorRef.current.generation;
-      const url = buildLogsQueryUrl(logCursorRef.current, 800);
-      try {
-        const lg = await apiGet<LogsApiPayload>(url);
-        const nextCursor = applyLogCursorResponse(logCursorRef.current, gen, lg, 2000);
-        if (nextCursor !== logCursorRef.current) {
-          logCursorRef.current = nextCursor;
-          setLogs(nextCursor.lines);
-        }
-      } catch (err) {
-        if (manual && gen === logCursorRef.current.generation) {
-          toast((err as Error).message, "error");
-        }
-      } finally {
-        if (manual) {
-          setRefreshingLogs(false);
-        }
-      }
-    },
-    [toast]
-  );
-
-  const loadAll = useCallback(
+  const loadSettings = useCallback(
     async (manual = false) => {
-      const seq = ++loadAllSeqRef.current;
+      const seq = ++loadSeqRef.current;
       try {
-        const [st, up] = await Promise.all([
-          apiGet<SettingsPayload>("/api/settings"),
-          apiGet<UpstreamsSnapshot>("/api/upstreams"),
-        ]);
-        if (seq !== loadAllSeqRef.current) return;
+        const st = await apiGet<SettingsPayload>("/api/settings");
+        if (seq !== loadSeqRef.current) return;
         const curSnap = savedSnapshotRef.current;
         setSettings((prev) =>
           prev && curSnap && serializeEditableSettings(prev) !== curSnap ? prev : st
@@ -155,60 +103,27 @@ export function AdvancedPage({
           savedSnapshotRef.current = nextSnap;
           setSavedSnapshot(nextSnap);
         }
-        setUpstreams(up.upstreams ?? up.servers ?? []);
       } catch (err) {
-        if (seq !== loadAllSeqRef.current) return;
+        if (seq !== loadSeqRef.current) return;
         if (manual) toast((err as Error).message, "error");
       }
     },
     [toast]
   );
 
-  const serverInstanceKey = status ? `${status.pid}:${status.startedAt}` : "";
-  const lastInstanceKeyRef = useRef(serverInstanceKey);
-
   useEffect(() => {
-    if (
-      serverInstanceKey &&
-      lastInstanceKeyRef.current &&
-      serverInstanceKey !== lastInstanceKeyRef.current
-    ) {
-      logCursorRef.current = resetLogCursorForFilter(logCursorRef.current, {
-        sidsKey: "",
-        q: logQuery.trim(),
-        level: logLevelFilter.trim(),
-      });
-      setLogs([]);
-      void loadLogs({ q: logQuery, level: logLevelFilter }, false);
-    }
-    if (serverInstanceKey) {
-      lastInstanceKeyRef.current = serverInstanceKey;
-    }
-  }, [serverInstanceKey, loadLogs, logQuery, logLevelFilter]);
-
-  useEffect(() => {
-    void loadAll(false);
-  }, [loadAll]);
-
-  useEffect(() => {
-    void loadLogs({ q: logQuery, level: logLevelFilter }, false);
-  }, [loadLogs, logQuery, logLevelFilter]);
+    void loadSettings(false);
+  }, [loadSettings]);
 
   const settingsDirty = useMemo(
     () => Boolean(settings) && serializeEditableSettings(settings) !== savedSnapshot,
     [settings, savedSnapshot]
   );
 
-  const parsedPolicy = useMemo(
-    () => parseCommandPolicyJson(settings?.commandPolicy),
-    [settings?.commandPolicy]
-  );
-
   const handleSaveSettings = async () => {
     if (!settings) return;
     setSavingSettings(true);
     try {
-      const normalizedPolicy = serializeCommandPolicyJson(parsedPolicy);
       const historyRetentionDays = settings.historyRetentionDays ?? 7;
       const logRetentionDays = settings.logRetentionDays ?? 7;
       const autoArchiveIdleHours = settings.autoArchiveIdleHours ?? 24;
@@ -219,24 +134,26 @@ export function AdvancedPage({
         logRetentionDays,
         autoArchiveIdleHours,
       };
-      if (!isRemoteMode) {
+      if (canEditRuntimePolicy) {
         payload.shell = settings.shell;
-        payload.ingressMode = settings.ingressMode;
         payload.toolAnnotationMode = settings.toolAnnotationMode ?? "balanced";
-        payload.commandPolicy = normalizedPolicy;
+      }
+      if (canEditIngressMode) {
+        payload.ingressMode = settings.ingressMode;
       }
       await apiPost("/api/settings", payload);
       const updated: SettingsPayload = {
         ...settings,
-        commandPolicy: normalizedPolicy,
         historyRetentionDays,
         logRetentionDays,
         autoArchiveIdleHours,
       };
-      loadAllSeqRef.current += 1;
+      loadSeqRef.current += 1;
       setSettings(updated);
-      setSavedSnapshot(serializeEditableSettings(updated));
-      toast("运行参数、命令策略与自动治理周期已保存", "success");
+      const nextSnap = serializeEditableSettings(updated);
+      savedSnapshotRef.current = nextSnap;
+      setSavedSnapshot(nextSnap);
+      toast("运行参数已保存", "success");
       onRefresh();
     } catch (err) {
       toast((err as Error).message, "error");
@@ -255,35 +172,29 @@ export function AdvancedPage({
     }
   };
 
-  const visibleLogs = logs.filter(Boolean);
-
   const shellOptions = (settings?.supportedShells ?? ["git-bash", "pwsh"]).map((sh) => ({
     value: sh,
     label: sh,
   }));
 
-  const headMetaContent = settingsDirty ? (
-    <Badge tone="warning">存在未保存的参数更改</Badge>
-  ) : (
-    <span className="nx-muted">修改执行参数后点击右侧保存即可生效</span>
-  );
-
   const headActionsContent = (
     <>
-      <Button
-        variant="ghost"
-        className="nx-btn--hover-danger"
-        onClick={() => setConfirmShutdown(true)}
-      >
-        <IconPower size={15} />
-        退出服务
-      </Button>
+      {!isRemoteMode && (
+        <Button
+          variant="ghost"
+          className="nx-btn--hover-danger"
+          onClick={() => setConfirmShutdown(true)}
+        >
+          <IconPower size={15} />
+          退出服务
+        </Button>
+      )}
       <Button
         variant={settingsDirty ? "primary" : "standard"}
         disabled={savingSettings || !settingsDirty}
         onClick={() => void handleSaveSettings()}
       >
-        {savingSettings ? "保存中…" : "保存设置"}
+        {savingSettings ? "保存中…" : "保存"}
       </Button>
     </>
   );
@@ -296,52 +207,82 @@ export function AdvancedPage({
       style={!useExternalHead && !active ? { display: "none" } : undefined}
     >
       {active &&
-        headMetaSlot &&
-        createPortal(<div className="nx-row nx-fade-in">{headMetaContent}</div>, headMetaSlot)}
-      {active &&
         headActionsSlot &&
         createPortal(
           <div className="nx-row nx-fade-in">{headActionsContent}</div>,
           headActionsSlot
         )}
 
-      {!useExternalHead && (
-        <PageHead
-          meta={
-            <>
-              {tabSwitcher}
-              {headMetaContent}
-            </>
-          }
-          actions={headActionsContent}
-        />
-      )}
+      {!useExternalHead && <PageHead meta={tabSwitcher} actions={headActionsContent} />}
 
       <Card>
-        <CardHead title="执行与安全参数" />
-        {isRemoteMode && (
+        <CardHead title="执行与安全" />
+        {isRemoteMode && !isPureRelay && (
           <div className="st-banner" style={{ marginBottom: 12 }}>
             <span className="nx-muted">
-              当前处于远程管理模式：入口门禁、默认解释器（Shell）、子代理工具注解模式与命令闸门仅限在服务端本机面板修改。
+              远程模式：门禁、Shell 与工具注解仅限本机修改
             </span>
           </div>
         )}
         {settings ? (
           <div className="st-setting-list">
-            {!isRemoteMode && (
-              <>
-                <SettingRow title="入站来源限制" desc="限制允许通过公网接入主控的 MCP 客户端来源">
-                  <Segmented
-                    size="sm"
-                    value={settings.ingressMode === "any" ? "any" : "google"}
-                    options={INGRESS_OPTIONS}
-                    onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
-                  />
-                </SettingRow>
+            {canEditIngressMode && (
+              <SettingRow
+                title={
+                  <>
+                    <span>入口门禁</span>
+                    <InfoTip
+                      label="入口门禁"
+                      summary="限制允许通过公网接入主控的 MCP 客户端来源"
+                      items={[
+                        {
+                          label: "官方白名单",
+                          desc: "仅放行 Google 云端 IP 与 UA（推荐 Gemini 网页版），非授权探测回 404 隐身",
+                        },
+                        {
+                          label: "任意客户端",
+                          desc: "放行任何持有有效 OAuth / Bearer 令牌的 MCP 客户端（兼容 Claude、ChatGPT 等）",
+                        },
+                      ]}
+                    />
+                  </>
+                }
+              >
+                <Segmented
+                  size="sm"
+                  value={settings.ingressMode === "any" ? "any" : "google"}
+                  options={INGRESS_OPTIONS}
+                  onChange={(ingressMode) => setSettings({ ...settings, ingressMode })}
+                />
+              </SettingRow>
+            )}
 
+            {canEditRuntimePolicy && (
+              <>
                 <SettingRow
-                  title="子代理工具注解模式"
-                  desc="控制 tools/list 的 readOnlyHint：均衡档额外对子代理放行 target_bind 与 bash（由命令闸门与审批小窗兜底）"
+                  title={
+                    <>
+                      <span>子代理工具注解</span>
+                      <InfoTip
+                        label="子代理工具注解"
+                        summary="控制 tools/list 的 readOnlyHint 声明，决定客户端是否免弹窗自动调用"
+                        items={[
+                          {
+                            label: "严格",
+                            desc: "仅 read / glob / grep / job_output 标为只读，其余工具均需客户端确认",
+                          },
+                          {
+                            label: "均衡（默认）",
+                            desc: "额外放行 target_bind 与 bash，高危命令由命令闸门与审批小窗兜底",
+                          },
+                          {
+                            label: "全量",
+                            desc: "所有内置工具均标为只读免拦截，完全依赖本地命令闸门把关",
+                          },
+                        ]}
+                      />
+                    </>
+                  }
                 >
                   <Segmented
                     size="sm"
@@ -358,7 +299,27 @@ export function AdvancedPage({
                   />
                 </SettingRow>
 
-                <SettingRow title="默认解释器 (Shell)" desc="命令执行与后台进程默认使用的终端环境">
+                <SettingRow
+                  title={
+                    <>
+                      <span>默认 Shell</span>
+                      <InfoTip
+                        label="默认 Shell"
+                        summary="bash 工具与后台进程默认使用的终端解释器"
+                        items={[
+                          {
+                            label: "auto",
+                            desc: "自动探测本机可用终端，Windows 优先 git-bash / pwsh / cmd，macOS 与 Linux 优先 zsh / bash",
+                          },
+                          {
+                            label: "指定解释器",
+                            desc: "强制锁定为所选终端，避免不同环境下的命令语法差异",
+                          },
+                        ]}
+                      />
+                    </>
+                  }
+                >
                   <Select
                     size="sm"
                     minWidth={168}
@@ -371,8 +332,15 @@ export function AdvancedPage({
             )}
 
             <SettingRow
-              title="前台命令超时"
-              desc="前台命令超过该时长未结束时，自动平滑转入后台进程继续运行"
+              title={
+                <>
+                  <span>前台超时转后台</span>
+                  <InfoTip
+                    label="前台超时转后台"
+                    summary="前台执行 bash 超时未退出时，自动转入后台继续运行并返回 jobId，避免长任务阻塞会话或触发客户端超时"
+                  />
+                </>
+              }
             >
               <NumberStepper
                 value={Math.max(1, Math.round(settings.defaultTimeoutMs / 1000))}
@@ -384,7 +352,7 @@ export function AdvancedPage({
               />
             </SettingRow>
 
-            <SettingRow title="日志输出级别" desc="控制服务端服务日志记录粒度">
+            <SettingRow title="日志级别">
               <Select
                 size="sm"
                 minWidth={168}
@@ -397,97 +365,36 @@ export function AdvancedPage({
         ) : (
           <div
             className="nx-muted"
-            style={{ minHeight: 224, display: "flex", alignItems: "center" }}
+            style={{ minHeight: 200, display: "flex", alignItems: "center" }}
           >
-            正在加载运行参数…
+            正在加载…
           </div>
         )}
       </Card>
 
       {settings && (
-        <>
-          {!isRemoteMode && (
-            <CommandPolicySection
-              policy={parsedPolicy}
-              onChange={(nextPolicy) =>
-                setSettings({
-                  ...settings,
-                  commandPolicy: serializeCommandPolicyJson(nextPolicy),
-                })
-              }
-            />
-          )}
-
-          <HistoryRetentionSection
-            policy={{
-              autoArchiveIdleHours: settings.autoArchiveIdleHours ?? 24,
-              logRetentionDays: settings.logRetentionDays ?? 7,
-              historyRetentionDays: settings.historyRetentionDays ?? 7,
-            }}
-            onChangePolicy={(patch) => setSettings((prev) => (prev ? { ...prev, ...patch } : prev))}
-            onPolicySaved={(saved) => {
-              setSettings((prev) => {
-                if (!prev) return prev;
-                const next = { ...prev, ...saved };
-                setSavedSnapshot(serializeEditableSettings(next));
-                return next;
-              });
-              onRefresh();
-            }}
-            onAfterHistoryMutate={() => void loadAll(false)}
-          />
-        </>
+        <HistoryRetentionSection
+          policy={{
+            autoArchiveIdleHours: settings.autoArchiveIdleHours ?? 24,
+            logRetentionDays: settings.logRetentionDays ?? 7,
+            historyRetentionDays: settings.historyRetentionDays ?? 7,
+          }}
+          onChangePolicy={(patch) => setSettings((prev) => (prev ? { ...prev, ...patch } : prev))}
+          onPolicySaved={(saved) => {
+            setSettings((prev) => {
+              if (!prev) return prev;
+              const next = { ...prev, ...saved };
+              const nextSnap = serializeEditableSettings(next);
+              savedSnapshotRef.current = nextSnap;
+              setSavedSnapshot(nextSnap);
+              return next;
+            });
+            onRefresh();
+          }}
+          onAfterHistoryMutate={() => void loadSettings(false)}
+          onOpenHistory={onOpenHistory}
+        />
       )}
-
-      <UpstreamsSection upstreams={upstreams} setUpstreams={setUpstreams} />
-
-      <TableCard
-        barLeft={
-          <>
-            <strong>服务日志</strong>
-            {visibleLogs.length > 0 && (
-              <span className="nx-muted">{visibleLogs.length} 行</span>
-            )}
-          </>
-        }
-        barRight={
-          <>
-            <Select
-              size="sm"
-              minWidth={112}
-              value={logLevelFilter}
-              options={[
-                { value: "", label: "全部级别" },
-                { value: "debug", label: "debug" },
-                { value: "info", label: "info" },
-                { value: "warn", label: "warn" },
-                { value: "error", label: "error" },
-              ]}
-              onChange={setLogLevelFilter}
-            />
-            <TextInput
-              size="sm"
-              prefix={<IconSearch size={14} />}
-              placeholder="筛选日志…"
-              value={logQuery}
-              onChange={setLogQuery}
-            />
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={refreshingLogs}
-              onClick={() => void loadLogs({ q: logQuery, level: logLevelFilter }, true)}
-            >
-              <IconRefresh size={14} className={refreshingLogs ? "is-spinning" : ""} />
-              刷新
-            </Button>
-          </>
-        }
-      >
-        <pre className="st-flush-pre" style={{ padding: "14px 20px", maxHeight: 380 }}>
-          {visibleLogs.length > 0 ? visibleLogs.join("\n") : "暂无日志输出"}
-        </pre>
-      </TableCard>
 
       <ConfirmDialog
         open={confirmShutdown}

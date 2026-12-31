@@ -1,6 +1,6 @@
 [package]
 name = "nexus-executor"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "AGPL-3.0"
 description = "nexus-mcp 执行器：进程内库 + stdio 单行 JSON 执行层"
@@ -22,7 +22,7 @@ sha2 = "0.10"
 base64 = "0.22"
 shlex = "1"
 unicode-normalization = "0.1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -17,3 +17,4 @@ oauth-store.json
 /.scratch
 web/node_modules/
 web/dist/
+/src-tauri/target-client-only/

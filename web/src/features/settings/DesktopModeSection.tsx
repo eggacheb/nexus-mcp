@@ -1,40 +1,61 @@
 import { useCallback, useEffect, useState } from "react";
-import { IconEye, IconEyeOff } from "../../components/Icons";
-import { Badge, Button, Switch, useToast } from "../../components/ui";
+import { IconEye, IconEyeOff, IconKey } from "../../components/Icons";
 import {
+  Badge,
+  Button,
+  CodeTag,
+  ConfirmDialog,
+  InfoTip,
+  Modal,
+  Segmented,
+  StatusIndicator,
+  useToast,
+} from "../../components/ui";
+import type { StatusPayload } from "../../lib/api";
+import {
+  changeRemotePassword,
+  enterLocalMode,
   getDesktopConnectionConfig,
   isTauriDesktop,
   listenDesktopConnectionChanged,
-  saveDesktopConnectionConfig,
-  testRemoteConnection,
+  loginRemoteAccount,
+  logoutDesktopAccount,
   type DesktopMode,
-  type RemoteConnectionTestResult,
 } from "../../lib/tauriDesktop";
 
 export interface DesktopModeSectionProps {
+  status?: StatusPayload | null;
   onConnectionChanged?: () => void;
 }
 
-export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionProps) {
+export function DesktopModeSection({ status, onConnectionChanged }: DesktopModeSectionProps) {
   const toast = useToast();
   const inTauri = isTauriDesktop();
 
   const [loading, setLoading] = useState(inTauri);
   const [savedMode, setSavedMode] = useState<DesktopMode>("local");
   const [savedRemoteUrl, setSavedRemoteUrl] = useState("");
-  const [savedAttachLocalNode, setSavedAttachLocalNode] = useState(false);
+  const [savedUsername, setSavedUsername] = useState("");
+  const [savedRole, setSavedRole] = useState("");
   const [tokenConfigured, setTokenConfigured] = useState(false);
-
-  const [mode, setMode] = useState<DesktopMode>("local");
-  const [remoteUrl, setRemoteUrl] = useState("");
-  const [remoteToken, setRemoteToken] = useState("");
-  const [attachLocalNode, setAttachLocalNode] = useState(false);
   const [localEngineAvailable, setLocalEngineAvailable] = useState(true);
 
-  const [showToken, setShowToken] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [mode, setMode] = useState<DesktopMode>("local");
+  const [editingRemote, setEditingRemote] = useState(false);
+
+  const [serverUrl, setServerUrl] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+
+  const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [testResult, setTestResult] = useState<RemoteConnectionTestResult | null>(null);
+
+  const [pwModalOpen, setPwModalOpen] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [changingPw, setChangingPw] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
 
   const loadConfig = useCallback(async () => {
     if (!inTauri) return;
@@ -43,18 +64,22 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
       if (!cfg) return;
       const nextMode: DesktopMode =
         cfg.mode === "remote" || !cfg.localEngineAvailable ? "remote" : "local";
+      const configured = Boolean(cfg.remoteTokenConfigured);
       setLocalEngineAvailable(cfg.localEngineAvailable);
       setSavedMode(cfg.mode);
       setSavedRemoteUrl(cfg.remoteUrl ?? "");
-      setSavedAttachLocalNode(Boolean(cfg.attachLocalNode));
-      const configured = Boolean(cfg.remoteTokenConfigured) || Boolean(cfg.remoteToken);
+      setSavedUsername(cfg.remoteUsername ?? "");
+      setSavedRole(cfg.remoteRole ?? "");
       setTokenConfigured(configured);
       setMode(nextMode);
-      setRemoteUrl(cfg.remoteUrl ?? "");
-      setRemoteToken("");
-      setAttachLocalNode(Boolean(cfg.attachLocalNode));
+      setServerUrl((cfg.remoteUrl ?? "").replace(/\/t\/[^/]+$/, ""));
+      setUsername(cfg.remoteUsername ?? "");
+      setPassword("");
+      if (nextMode === "remote" && !configured) {
+        setEditingRemote(true);
+      }
     } catch {
-      // 忽略首次读取异常，保持表单可交互
+      // ignore
     } finally {
       setLoading(false);
     }
@@ -81,150 +106,264 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
 
   if (!inTauri) return null;
 
-  const trimmedUrl = remoteUrl.trim();
-  const isDirty =
-    mode !== savedMode ||
-    trimmedUrl !== savedRemoteUrl.trim() ||
-    attachLocalNode !== savedAttachLocalNode ||
-    (mode === "remote" && remoteToken.trim().length > 0);
+  const isConnectedRemote =
+    savedMode === "remote" && tokenConfigured && Boolean(savedRemoteUrl.trim());
+  const effectiveUsername =
+    savedUsername.trim() || status?.accountUsername?.trim() || "";
+  const effectiveRole =
+    savedRole.trim() || status?.accountRole || (status?.tenantsEnabled ? "admin" : "user");
+  const canChangePassword =
+    isConnectedRemote && Boolean(status?.passwordAuthEnabled);
+  const serviceOnline = Boolean(status && status.service?.state === "running");
+  const mcpPort = status?.service?.port ?? 8787;
+
+  const trimmedUrl = serverUrl.trim();
+  const trimmedUser = username.trim();
 
   const handleSelectMode = (next: DesktopMode) => {
+    if (next === mode) return;
     if (next === "local" && !localEngineAvailable) return;
     setMode(next);
-    setTestResult(null);
-  };
-
-  const handleTest = async () => {
-    if (!trimmedUrl) {
-      toast("请先填写远程服务端地址", "error");
-      return;
-    }
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const res = await testRemoteConnection(trimmedUrl, remoteToken.trim());
-      setTestResult(res);
-      if (res.ok) {
-        toast(`连接测试通过（${res.latencyMs} ms）`, "success");
-      } else {
-        toast(res.error || "远程服务端连接失败", "error");
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setTestResult({ ok: false, latencyMs: 0, error: msg });
-      toast(msg, "error");
-    } finally {
-      setTesting(false);
+    if (next === "remote" && !isConnectedRemote) {
+      setEditingRemote(true);
     }
   };
 
-  const handleSave = async () => {
-    if (mode === "local" && !localEngineAvailable) {
-      toast("当前环境未包含本地引擎，请使用远程纯客户端模式", "error");
-      return;
-    }
-    if (mode === "remote" && !trimmedUrl) {
-      toast("请填写远程服务端地址", "error");
-      return;
-    }
+  const handleSwitchToLocal = async () => {
+    if (!localEngineAvailable) return;
     setSaving(true);
     try {
-      const info = await saveDesktopConnectionConfig({
-        mode,
-        remoteUrl: trimmedUrl,
-        remoteToken: remoteToken.trim(),
-        attachLocalNode,
+      const info = await enterLocalMode(savedRemoteUrl);
+      setSavedMode(info.mode);
+      setEditingRemote(false);
+      toast("已切回本机模式", "success");
+      onConnectionChanged?.();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleLogin = async () => {
+    if (!trimmedUrl || !trimmedUser || !password) return;
+    setSaving(true);
+    try {
+      const info = await loginRemoteAccount({
+        serverUrl: trimmedUrl,
+        username: trimmedUser,
+        password,
       });
       setSavedMode(info.mode);
       setSavedRemoteUrl(info.remoteUrl);
-      setSavedAttachLocalNode(info.attachLocalNode);
+      setSavedUsername(info.remoteUsername ?? trimmedUser);
+      setSavedRole(info.remoteRole ?? "");
       setTokenConfigured(info.remoteTokenConfigured);
-      setRemoteToken("");
-      setLocalEngineAvailable(info.localEngineAvailable);
-      toast(
-        info.mode === "remote"
-          ? "已切换至远程纯客户端模式"
-          : "已切换至本地一体化模式",
-        "success"
-      );
+      setPassword("");
+      setEditingRemote(false);
+      toast(`已登录 ${info.remoteUsername || trimmedUser}`, "success");
       onConnectionChanged?.();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      toast(msg, "error");
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    if (!curPw || !newPw) {
+      toast("请填写当前密码与新密码", "error");
+      return;
+    }
+    if (newPw.length < 8) {
+      toast("新密码至少 8 位", "error");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      toast("两次输入的新密码不一致", "error");
+      return;
+    }
+    setChangingPw(true);
+    try {
+      await changeRemotePassword(curPw, newPw);
+      setPwModalOpen(false);
+      setCurPw("");
+      setNewPw("");
+      setConfirmPw("");
+      toast("密码已更新，其余旧设备登录态已失效", "success");
+      onConnectionChanged?.();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setChangingPw(false);
+    }
+  };
+
+  const handleConfirmLogout = async () => {
+    setConfirmLogout(false);
+    setSaving(true);
+    try {
+      await logoutDesktopAccount();
+      toast(savedMode === "remote" ? "已退出账号" : "已返回登录页", "info");
+      onConnectionChanged?.();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <section className="st-group-card dm-card" aria-label="桌面运行模式设置">
+    <section className="st-group-card dm-card" aria-label="服务连接">
       <div className="dm-card__head">
         <div className="dm-card__head-left">
-          <h2 className="dm-card__title">桌面运行模式</h2>
-          <Badge tone={savedMode === "remote" ? "brand" : "neutral"}>
-            {savedMode === "remote" ? "远程纯客户端" : "本地一体化"}
-          </Badge>
+          <h2 className="dm-card__title">服务连接</h2>
+          <InfoTip
+            label="连接模式"
+            items={[
+              {
+                label: "云端服务",
+                desc: "登录已有云端账号，免配公网隧道，自动连接当前电脑",
+              },
+              {
+                label: "本机运行",
+                desc: "在当前电脑独立运行，给网页 AI 使用需在下方开启公网隧道",
+              },
+            ]}
+          />
         </div>
-        <span className="dm-card__meta">
-          {loading
-            ? "读取桌面连接配置…"
-            : "切换本机内置服务或远程服务端连接"}
-        </span>
-      </div>
-
-      <div className="dm-row">
-        <div className="dm-row__info">
-          <div className="dm-row__title">运行模式</div>
-          <div className="dm-row__desc">
-            本地一体化直接在本机运行完整引擎；远程纯客户端连接已部署的远程服务端
-          </div>
-          {!localEngineAvailable ? (
-            <div className="dm-row__warn">
-              当前桌面安装包未检测到内置本地引擎，仅支持远程纯客户端模式
-            </div>
-          ) : null}
-        </div>
-        <div className="dm-row__ctrl">
-          <div className="dm-mode-switch" role="radiogroup" aria-label="桌面运行模式">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === "local"}
-              disabled={!localEngineAvailable || saving}
-              title={
-                localEngineAvailable
-                  ? "使用本机内置引擎运行"
-                  : "当前环境未检测到本地引擎"
-              }
-              className={`dm-mode-switch__btn ${mode === "local" ? "is-active" : ""}`.trim()}
-              onClick={() => handleSelectMode("local")}
-            >
-              本地一体化
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === "remote"}
+        <div className="nx-row" style={{ gap: 8 }}>
+          {loading ? <span className="dm-card__meta">读取中…</span> : null}
+          {localEngineAvailable ? (
+            <Segmented
+              size="sm"
               disabled={saving}
-              className={`dm-mode-switch__btn ${mode === "remote" ? "is-active" : ""}`.trim()}
-              onClick={() => handleSelectMode("remote")}
-            >
-              远程纯客户端
-            </button>
-          </div>
+              value={mode}
+              options={[
+                { value: "local", label: "本机运行" },
+                { value: "remote", label: "云端服务" },
+              ]}
+              onChange={(next) => handleSelectMode(next)}
+            />
+          ) : (
+            <Badge tone="neutral">云端</Badge>
+          )}
         </div>
       </div>
 
-      {mode === "remote" ? (
-        <>
+      {mode === "local" ? (
+        savedMode !== "local" ? (
+          <div className="dm-card__foot">
+            <span className="dm-test-msg is-hint">切回本机运行并启动本地引擎</span>
+            <div className="dm-card__actions">
+              <Button
+                variant="ghost"
+                disabled={saving}
+                onClick={() => setMode(savedMode)}
+              >
+                取消
+              </Button>
+              <Button variant="primary" disabled={saving} onClick={() => void handleSwitchToLocal()}>
+                {saving ? "切换中…" : "确认切回"}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="dm-row" style={{ borderBottom: 0 }}>
+            <div className="dm-row__info">
+              <div className="nx-row" style={{ gap: 8 }}>
+                <StatusIndicator
+                  tone={serviceOnline ? "success" : "neutral"}
+                  label={serviceOnline ? "运行中" : "连接中"}
+                />
+                <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
+              </div>
+            </div>
+            <div className="dm-row__ctrl">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={saving}
+                onClick={() => setConfirmLogout(true)}
+              >
+                登录页
+              </Button>
+            </div>
+          </div>
+        )
+      ) : isConnectedRemote && !editingRemote ? (
+        <div className="dm-row" style={{ borderBottom: 0 }}>
+          <div className="dm-row__info">
+            <div className="nx-row" style={{ gap: 8 }}>
+              <StatusIndicator
+                tone={serviceOnline ? "success" : "warning"}
+                label={serviceOnline ? "已连接" : "重连中"}
+              />
+              <CodeTag title={savedRemoteUrl}>{savedRemoteUrl}</CodeTag>
+              {effectiveUsername && (
+                <Badge tone={effectiveRole === "admin" ? "brand" : "neutral"}>
+                  {effectiveRole === "admin"
+                    ? `${effectiveUsername} · 管理员`
+                    : effectiveUsername}
+                </Badge>
+              )}
+            </div>
+          </div>
+          <div className="dm-row__ctrl">
+            <div className="nx-row" style={{ gap: 6 }}>
+              {canChangePassword && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => {
+                    setCurPw("");
+                    setNewPw("");
+                    setConfirmPw("");
+                    setPwModalOpen(true);
+                  }}
+                >
+                  <IconKey size={13} />
+                  改密
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="standard"
+                disabled={saving}
+                onClick={() => {
+                  setServerUrl(savedRemoteUrl.replace(/\/t\/[^/]+$/, ""));
+                  setUsername(effectiveUsername);
+                  setPassword("");
+                  setEditingRemote(true);
+                }}
+              >
+                切换
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="nx-btn--hover-danger"
+                disabled={saving}
+                onClick={() => setConfirmLogout(true)}
+              >
+                退出
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!saving) void handleLogin();
+          }}
+        >
           <div className="dm-row">
             <div className="dm-row__info">
               <label className="dm-row__title" htmlFor="dm-remote-url">
-                远程服务端地址
+                服务器
               </label>
-              <div className="dm-row__desc">
-                支持公网域名（如 https://mcp.example.com）或局域网服务地址
-              </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
               <div className="nx-input-wrap dm-input">
@@ -232,13 +371,10 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
                   id="dm-remote-url"
                   type="url"
                   className="nx-input-field is-mono"
-                  value={remoteUrl}
+                  value={serverUrl}
                   disabled={saving}
-                  placeholder="https://mcp.example.com"
-                  onChange={(e) => {
-                    setRemoteUrl(e.target.value);
-                    setTestResult(null);
-                  }}
+                  placeholder="https://nexus.example.com"
+                  onChange={(e) => setServerUrl(e.target.value)}
                 />
               </div>
             </div>
@@ -246,120 +382,180 @@ export function DesktopModeSection({ onConnectionChanged }: DesktopModeSectionPr
 
           <div className="dm-row">
             <div className="dm-row__info">
-              <label className="dm-row__title" htmlFor="dm-remote-token">
-                访问密钥 (Bearer Token)
+              <label className="dm-row__title" htmlFor="dm-remote-user">
+                账号
               </label>
-              <div className="dm-row__desc">
-                {tokenConfigured
-                  ? "用于远程鉴权的 Bearer Token，留空将沿用已保存的密钥"
-                  : "填写远程服务端配置的 Bearer Token"}
-              </div>
             </div>
             <div className="dm-row__ctrl dm-row__ctrl--field">
               <div className="nx-input-wrap dm-input">
                 <input
-                  id="dm-remote-token"
-                  type={showToken ? "text" : "password"}
-                  autoComplete="off"
+                  id="dm-remote-user"
+                  type="text"
+                  autoComplete="username"
                   className="nx-input-field is-mono"
-                  value={remoteToken}
+                  value={username}
                   disabled={saving}
-                  placeholder={
-                    tokenConfigured ? "已保存密钥（留空保持不变）" : "输入访问密钥"
-                  }
-                  onChange={(e) => {
-                    setRemoteToken(e.target.value);
-                    setTestResult(null);
-                  }}
+                  placeholder="用户名"
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="dm-row">
+            <div className="dm-row__info">
+              <label className="dm-row__title" htmlFor="dm-remote-pass">
+                密码
+              </label>
+            </div>
+            <div className="dm-row__ctrl dm-row__ctrl--field">
+              <div className="nx-input-wrap dm-input">
+                <input
+                  id="dm-remote-pass"
+                  type={showSecret ? "text" : "password"}
+                  autoComplete="current-password"
+                  className="nx-input-field is-mono"
+                  value={password}
+                  disabled={saving}
+                  placeholder="密码"
+                  onChange={(e) => setPassword(e.target.value)}
                 />
                 <button
                   type="button"
                   className="dm-eye-btn"
-                  aria-label={showToken ? "隐藏访问密钥" : "显示访问密钥"}
-                  title={showToken ? "隐藏访问密钥" : "显示访问密钥"}
-                  onClick={() => setShowToken((v) => !v)}
+                  aria-label={showSecret ? "隐藏密码" : "显示密码"}
+                  onClick={() => setShowSecret((v) => !v)}
                 >
-                  {showToken ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                  {showSecret ? <IconEyeOff size={15} /> : <IconEye size={15} />}
                 </button>
               </div>
             </div>
           </div>
 
-          <div className="dm-row">
-            <div className="dm-row__info">
-              <div className="dm-row__title">同时将本机作为工作节点接入该服务端</div>
-              <div className="dm-row__desc">
-                开启后，远程服务端可调度本机工作区执行文件读写与终端命令
-              </div>
+          <div className="dm-card__foot">
+            <div className="dm-card__status" />
+            <div className="dm-card__actions">
+              {isConnectedRemote && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => {
+                    setEditingRemote(false);
+                    setPassword("");
+                  }}
+                >
+                  取消
+                </Button>
+              )}
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={saving || !trimmedUrl || !trimmedUser || !password}
+              >
+                {saving ? "连接中…" : "登录"}
+              </Button>
             </div>
-            <div className="dm-row__ctrl">
-              <Switch
-                checked={attachLocalNode}
-                disabled={saving}
-                label="同时将本机作为工作节点接入该服务端"
-                onChange={setAttachLocalNode}
+          </div>
+        </form>
+      )}
+
+      <Modal
+        open={pwModalOpen}
+        title="修改密码"
+        width={400}
+        onClose={() => !changingPw && setPwModalOpen(false)}
+        footer={
+          <>
+            <Button size="sm" disabled={changingPw} onClick={() => setPwModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={changingPw || !curPw || !newPw || !confirmPw}
+              onClick={() => void handleChangePassword()}
+            >
+              {changingPw ? "保存中…" : "确认"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          className="nx-stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!changingPw) void handleChangePassword();
+          }}
+        >
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="dm-cur-pw">
+              当前密码
+            </label>
+            <div className="nx-input-wrap dm-input">
+              <input
+                id="dm-cur-pw"
+                type="password"
+                autoComplete="current-password"
+                className="nx-input-field is-mono"
+                value={curPw}
+                disabled={changingPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                placeholder="输入当前密码"
               />
             </div>
           </div>
-        </>
-      ) : null}
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="dm-new-pw">
+              新密码
+            </label>
+            <div className="nx-input-wrap dm-input">
+              <input
+                id="dm-new-pw"
+                type="password"
+                autoComplete="new-password"
+                className="nx-input-field is-mono"
+                value={newPw}
+                disabled={changingPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                placeholder="至少 8 位"
+              />
+            </div>
+          </div>
+          <div className="nx-field">
+            <label className="nx-field-label" htmlFor="dm-confirm-pw">
+              确认新密码
+            </label>
+            <div className="nx-input-wrap dm-input">
+              <input
+                id="dm-confirm-pw"
+                type="password"
+                autoComplete="new-password"
+                className="nx-input-field is-mono"
+                value={confirmPw}
+                disabled={changingPw}
+                onChange={(e) => setConfirmPw(e.target.value)}
+                placeholder="再次输入新密码"
+              />
+            </div>
+          </div>
+          <button type="submit" hidden aria-hidden="true" />
+        </form>
+      </Modal>
 
-      <div className="dm-card__foot">
-        <div className="dm-card__status">
-          {testResult ? (
-            testResult.ok ? (
-              <span className="dm-test-msg is-ok">
-                <span className="dm-test-dot is-ok" aria-hidden="true" />
-                连接正常 · {testResult.latencyMs} ms
-                {testResult.version ? ` · v${testResult.version}` : ""}
-                {typeof testResult.mcpPort === "number"
-                  ? ` · MCP :${testResult.mcpPort}`
-                  : ""}
-                {typeof testResult.nodeCount === "number"
-                  ? ` · ${testResult.nodeCount} 个节点`
-                  : ""}
-              </span>
-            ) : (
-              <span className="dm-test-msg is-err">
-                <span className="dm-test-dot is-err" aria-hidden="true" />
-                连接失败：{testResult.error || "无法访问远程服务端"}
-              </span>
-            )
-          ) : isDirty ? (
-            <span className="dm-test-msg is-hint">
-              配置已修改，点击右侧「保存并切换」立即生效
-            </span>
-          ) : (
-            <span className="dm-test-msg is-hint">
-              切换模式后将自动重连并刷新工作台数据
-            </span>
-          )}
-        </div>
-
-        <div className="dm-card__actions">
-          {mode === "remote" ? (
-            <Button
-              variant="standard"
-              disabled={testing || saving || !trimmedUrl}
-              onClick={() => void handleTest()}
-            >
-              {testing ? "测试中…" : "测试连接"}
-            </Button>
-          ) : null}
-          <Button
-            variant="primary"
-            disabled={
-              saving ||
-              testing ||
-              (mode === "remote" && !trimmedUrl) ||
-              (mode === "local" && !localEngineAvailable)
-            }
-            onClick={() => void handleSave()}
-          >
-            {saving ? "切换中…" : "保存并切换"}
-          </Button>
-        </div>
-      </div>
+      <ConfirmDialog
+        open={confirmLogout}
+        danger={savedMode === "remote"}
+        title={savedMode === "remote" ? "退出登录" : "返回登录页"}
+        message={
+          savedMode === "remote"
+            ? "确定断开当前连接并返回登录页吗？"
+            : "确定暂停本机服务并返回登录页吗？"
+        }
+        confirmLabel={savedMode === "remote" ? "退出" : "返回"}
+        onConfirm={() => void handleConfirmLogout()}
+        onCancel={() => setConfirmLogout(false)}
+      />
     </section>
   );
 }

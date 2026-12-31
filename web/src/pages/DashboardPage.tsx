@@ -2,9 +2,12 @@ import { useState } from "react";
 import { apiPost, parseTimestampMs } from "../lib/api";
 import type { StatusPayload } from "../lib/api";
 import { deriveTunnelView } from "../features/access/tunnelStatus.mjs";
-import { IconPower, IconRefresh } from "../components/Icons";
+import { resolvePublicHttpsMcpUrl } from "../lib/publicUrl";
+import { GEMINI_CONNECTOR_URL, RECOMMENDED_MEMORY_PROMPT } from "../lib/releaseLinks";
+import { openExternalUrl } from "../lib/tauriDesktop";
+import { writeClipboardText } from "../features/workspace/workspaceUtils";
+import { IconCheck, IconExternalLink, IconPower, IconRefresh } from "../components/Icons";
 import {
-  Badge,
   Button,
   Card,
   CardHead,
@@ -18,6 +21,7 @@ import {
   StatusIndicator,
   useToast,
 } from "../components/ui";
+import { openAppUpdater } from "../features/updater/UpdateModal";
 
 function formatPath(p?: string): string {
   return (p ?? "").replace(/\\/g, "/");
@@ -49,7 +53,7 @@ export interface DashboardPageProps {
   svcBusy: boolean;
   onServiceAction: (action: "start" | "stop" | "restart" | "reload") => void;
   onRefreshStatus?: () => void | Promise<unknown>;
-  onNavigate: (tab: "workspace" | "jobs" | "nodes" | "access" | "advanced") => void;
+  onNavigate: (tab: "workspace" | "jobs" | "nodes" | "access" | "userscript" | "advanced") => void;
 }
 
 export function DashboardPage({
@@ -67,6 +71,7 @@ export function DashboardPage({
 }: DashboardPageProps) {
   const toast = useToast();
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const svcRunning = status?.service?.state === "running";
   const healthy = svcRunning && execOk;
@@ -95,11 +100,40 @@ export function DashboardPage({
     }
   };
 
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
   const authorizedClients = status?.security?.authorizedClients ?? 0;
   const locked = status?.security?.locked ?? true;
+  const pairingCode = status?.security?.pairingCode ?? null;
+  const showUnboundGuide = status !== null && authorizedClients === 0;
   const execLatency = status?.executor?.ms;
-  const totalOnlineDevices = onlineNodeCount + (execOk ? 1 : 0);
-  const totalDevices = nodeCount + 1;
+  const totalOnlineDevices = isPureRelay ? onlineNodeCount : onlineNodeCount + (execOk ? 1 : 0);
+  const totalDevices = isPureRelay ? nodeCount : nodeCount + 1;
+  const showDevicesTab = !isPureRelay || nodeCount > 1;
+  const mcpPublicUrl = resolvePublicHttpsMcpUrl({
+    candidates: [publicUrl, status?.publicUrl, status?.tunnel?.publicUrl],
+    tenantSlug: status?.tenantSlug,
+  });
+  const hasPublicHttps = Boolean(mcpPublicUrl);
+  const isCloudMode = tunnelView.mode === "relay";
+
+  const handleOpenPairing = async () => {
+    if (pairingBusy) return;
+    setPairingBusy(true);
+    try {
+      await apiPost("/api/pairing/open");
+      toast("已开启 5 分钟配对窗口", "success");
+      await onRefreshStatus?.();
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, okMsg: string) => {
+    const ok = await writeClipboardText(text);
+    toast(ok ? okMsg : "复制失败，请手动复制", ok ? "success" : "error");
+  };
 
   return (
     <div className="st-page-container">
@@ -111,58 +145,82 @@ export function DashboardPage({
               tone={healthy ? "success" : svcRunning ? "warning" : "error"}
               label={
                 healthy
-                  ? "Nexus 服务运行中"
+                  ? isPureRelay
+                    ? "云端服务在线"
+                    : "Nexus 服务运行中"
                   : svcRunning
-                    ? "执行器连接异常"
+                    ? "本机连接异常"
                     : "Nexus 服务已停止"
               }
             />
             <span className="nx-muted">
               {svcRunning ? `已运行 ${formatUptime(status?.startedAt)}` : "服务未启动"}
+              {!isPureRelay && (
+                <>
+                  {" · "}
+                  {execOk
+                    ? `执行器 ${execLatency !== undefined ? `${execLatency}ms` : "在线"}`
+                    : "执行器离线"}
+                </>
+              )}
               {" · "}
-              {execOk
-                ? `执行器 ${execLatency !== undefined ? `${execLatency}ms` : "在线"}`
-                : "执行器离线"}
-              {" · "}
-              v{status?.version ?? "0.7.0"}
+              {!status?.tenantSlug ? (
+                <button
+                  type="button"
+                  className="st-cell-link"
+                  title="点击检查最新版本"
+                  onClick={() => openAppUpdater({ check: true })}
+                >
+                  v{status?.version ?? "2.1.0"}
+                </button>
+              ) : (
+                <span>v{status?.version ?? "2.1.0"}</span>
+              )}
             </span>
           </>
         }
         actions={
-          <>
-            <Button
-              disabled={svcBusy}
-              onClick={() => onServiceAction("reload")}
-            >
-              <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
-              重载配置
-            </Button>
-            <Button
-              disabled={svcBusy}
-              onClick={() => onServiceAction("restart")}
-            >
-              重启
-            </Button>
-            {svcRunning ? (
+          !isPureRelay ? (
+            <>
               <Button
-                variant="danger"
+                variant="ghost"
                 disabled={svcBusy}
-                onClick={() => onServiceAction("stop")}
+                onClick={() => onServiceAction("reload")}
               >
-                <IconPower size={15} />
-                停止
+                <IconRefresh size={15} className={svcBusy ? "is-spinning" : ""} />
+                重载
               </Button>
-            ) : (
-              <Button
-                variant="primary"
-                disabled={svcBusy}
-                onClick={() => onServiceAction("start")}
-              >
-                <IconPower size={15} />
-                启动
-              </Button>
-            )}
-          </>
+              {!status?.remoteAdminMode && (
+                <>
+                  <Button
+                    disabled={svcBusy}
+                    onClick={() => onServiceAction("restart")}
+                  >
+                    重启
+                  </Button>
+                  {svcRunning ? (
+                    <Button
+                      variant="danger"
+                      disabled={svcBusy}
+                      onClick={() => onServiceAction("stop")}
+                    >
+                      <IconPower size={15} />
+                      停止
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      disabled={svcBusy}
+                      onClick={() => onServiceAction("start")}
+                    >
+                      <IconPower size={15} />
+                      启动
+                    </Button>
+                  )}
+                </>
+              )}
+            </>
+          ) : undefined
         }
       />
 
@@ -173,104 +231,43 @@ export function DashboardPage({
           <StatItem
             label="活跃会话"
             value={activeSessions}
-            unit="个"
             liveDot={activeSessions > 0}
-            note={
-              dormantSessions > 0
-                ? `${dormantSessions} 个历史会话休眠`
-                : activeSessions > 0
-                  ? "实时连接中"
-                  : "当前空闲"
-            }
+            note={dormantSessions > 0 ? `${dormantSessions} 休眠` : undefined}
             onClick={() => onNavigate("workspace")}
           />
           <StatItem
             label="工作项目"
             value={targetCount}
-            unit="个"
-            note="含默认全局工作区"
             onClick={() => onNavigate("workspace")}
           />
           <StatItem
-            label="在线节点"
+            label="在线设备"
             value={totalOnlineDevices}
-            unit={`/ ${totalDevices} 台`}
-            note={nodeCount > 0 ? `本机主控 + ${nodeCount} 台远端` : "本机主控进程内直连"}
-            onClick={() => onNavigate("nodes")}
+            unit={totalDevices > 1 ? `/ ${totalDevices}` : undefined}
+            onClick={() => onNavigate(showDevicesTab ? "nodes" : "access")}
           />
           <StatItem
-            label="OAuth 客户端"
+            label="AI 客户端"
             value={authorizedClients}
-            unit="个"
             tone={!locked ? "warning" : "default"}
-            note={locked ? "配对门禁已锁定" : "配对窗口开放中"}
+            note={!locked ? "配对开放中" : undefined}
             onClick={() => onNavigate("access")}
           />
         </StatStrip>
 
-        {/* 3. Nexus UI 十二栅格 7 + 5 双栏明细卡 */}
-        <div className="st-dash-grid">
-          <Card className="st-dash-grid__main">
-            <CardHead
-              title="连接端点与默认目录"
-              trailing={
+        {/* 3. 单卡收敛连接端点、隧道与沙箱根（零重复状态） */}
+        <Card>
+          <CardHead
+            title="接入状态"
+            trailing={
+              <div className="nx-row" style={{ gap: 14 }}>
                 <button
                   type="button"
                   className="st-cell-link"
                   onClick={() => onNavigate("access")}
                 >
-                  入口与安全设置
+                  连接与接入
                 </button>
-              }
-            />
-            <KvList>
-              <KvRow
-                label="公网 MCP 入口"
-                actions={
-                  publicUrl ? (
-                    <CopyButton size="xs" text={publicUrl} label="复制" />
-                  ) : (
-                    <Button size="xs" onClick={() => onNavigate("access")}>
-                      配置隧道
-                    </Button>
-                  )
-                }
-              >
-                {publicUrl ? (
-                  <CodeTag title={publicUrl}>{publicUrl}</CodeTag>
-                ) : (
-                  <span className="nx-muted">未开启公网隧道，当前仅限本机或局域网访问</span>
-                )}
-              </KvRow>
-
-              <KvRow
-                label="本机直连地址"
-                actions={<CopyButton size="xs" text={localUrl} label="复制" />}
-              >
-                <CodeTag title={localUrl}>{localUrl}</CodeTag>
-              </KvRow>
-
-              <KvRow
-                label="沙箱根"
-                actions={
-                  effectiveRoot ? (
-                    <CopyButton size="xs" text={effectiveRoot} label="复制" />
-                  ) : undefined
-                }
-              >
-                {effectiveRoot ? (
-                  <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
-                ) : (
-                  <span className="nx-muted">-</span>
-                )}
-              </KvRow>
-            </KvList>
-          </Card>
-
-          <Card className="st-dash-grid__side">
-            <CardHead
-              title="运行环境摘要"
-              trailing={
                 <button
                   type="button"
                   className="st-cell-link"
@@ -278,40 +275,180 @@ export function DashboardPage({
                 >
                   运行参数
                 </button>
-              }
-            />
-            <KvList>
-              <KvRow label="本地执行引擎">
-                <StatusIndicator
-                  tone={execOk ? "success" : "error"}
-                  label={execOk ? `Rust 原生直调 (${execLatency ?? 0}ms)` : "离线"}
-                />
-              </KvRow>
-              <KvRow
-                label="公网隧道状态"
-                actions={
-                  tunnelView.canToggle ? (
+              </div>
+            }
+          />
+          <KvList>
+            <KvRow
+              label="MCP 接入地址"
+              actions={
+                <div className="nx-row" style={{ gap: 6 }}>
+                  {!isPureRelay && !isCloudMode && !status?.remoteAdminMode && tunnelView.canToggle ? (
                     <Button
                       size="xs"
                       variant={tunnelView.running ? "danger" : "primary"}
                       disabled={tunnelBusy}
                       onClick={() => void handleToggleTunnel()}
                     >
-                      {tunnelBusy ? "处理中…" : tunnelView.running ? "停止" : "启动"}
+                      {tunnelBusy ? "处理中…" : tunnelView.running ? "停止隧道" : "启动隧道"}
                     </Button>
-                  ) : undefined
-                }
-              >
-                <StatusIndicator tone={tunnelView.tone} label={tunnelView.label} />
-              </KvRow>
-              <KvRow label="注册配对门禁">
-                <Badge tone={locked ? "success" : "warning"}>
-                  {locked ? "已锁定 · 拒绝陌生注册" : "开放配对中"}
-                </Badge>
-              </KvRow>
-            </KvList>
-          </Card>
-        </div>
+                  ) : null}
+                  {mcpPublicUrl ? (
+                    <CopyButton size="xs" text={mcpPublicUrl} label="复制" />
+                  ) : !isPureRelay ? (
+                    <Button size="xs" onClick={() => onNavigate("access")}>
+                      {isCloudMode ? "登录云端" : "配置公网域名 / 云端 →"}
+                    </Button>
+                  ) : null}
+                </div>
+              }
+            >
+              {mcpPublicUrl ? (
+                <>
+                  <CodeTag title={mcpPublicUrl}>{mcpPublicUrl}</CodeTag>
+                  {!isPureRelay && (
+                    <StatusIndicator tone={tunnelView.tone} label={tunnelView.shortLabel} />
+                  )}
+                </>
+              ) : (
+                <StatusIndicator tone="neutral" label="公网 HTTPS 未就绪 · Gemini 仅支持公网 HTTPS 接入" />
+              )}
+            </KvRow>
+
+            {showUnboundGuide && (
+              <div className="db-guide-list" role="region" aria-label="首次接入 Gemini MCP">
+                <div className="db-guide-row">
+                  <div className="db-guide-row__left">
+                    <span className={`ac-guide-step__num${hasPublicHttps ? " is-done" : ""}`}>
+                      {hasPublicHttps ? <IconCheck size={11} /> : "1"}
+                    </span>
+                    <span className="db-guide-row__text">
+                      <strong>开启公网 HTTPS 入口</strong>
+                      {hasPublicHttps
+                        ? "公网 HTTPS 已就绪，可复制上方 MCP 网址并开启配对"
+                        : "Gemini 强制要求公网 HTTPS（不可填本机 http:// 地址）"}
+                    </span>
+                  </div>
+                  <div className="db-guide-row__act">
+                    {hasPublicHttps ? (
+                      <StatusIndicator tone="success" label="已就绪" />
+                    ) : !isPureRelay && !isCloudMode && !status?.remoteAdminMode && tunnelView.canToggle ? (
+                      <Button size="xs" variant="primary" disabled={tunnelBusy} onClick={() => void handleToggleTunnel()}>
+                        {tunnelBusy ? "开启中…" : "一键开启公网隧道"}
+                      </Button>
+                    ) : (
+                      <Button size="xs" variant="primary" onClick={() => onNavigate("access")}>
+                        配置公网域名
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className={`db-guide-row${!hasPublicHttps ? " is-locked" : ""}`}>
+                  <div className="db-guide-row__left">
+                    <span className={`ac-guide-step__num${!hasPublicHttps ? " is-locked" : !locked ? " is-done" : ""}`}>
+                      {hasPublicHttps && !locked ? <IconCheck size={11} /> : "2"}
+                    </span>
+                    <span className="db-guide-row__text">
+                      <strong>开启配对拿 6 位码</strong>
+                      生成 5 分钟有效的一次性验证码
+                    </span>
+                  </div>
+                  <div className="db-guide-row__act">
+                    {!hasPublicHttps ? (
+                      <Button size="xs" disabled title="请先完成第 1 步开启公网 HTTPS">
+                        需先就绪 HTTPS
+                      </Button>
+                    ) : locked ? (
+                      <Button size="xs" variant="primary" disabled={pairingBusy} onClick={() => void handleOpenPairing()}>
+                        {pairingBusy ? "开启中…" : "开启配对"}
+                      </Button>
+                    ) : pairingCode ? (
+                      <button
+                        type="button"
+                        className="db-guide-code"
+                        title="点击复制 6 位配对验证码"
+                        onClick={() => void handleCopyText(pairingCode, "已复制 6 位配对码")}
+                      >
+                        {pairingCode.length === 6 ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}` : pairingCode}
+                      </button>
+                    ) : (
+                      <StatusIndicator tone="info" label="已开启" />
+                    )}
+                  </div>
+                </div>
+
+                <div className={`db-guide-row${!hasPublicHttps ? " is-locked" : ""}`}>
+                  <div className="db-guide-row__left">
+                    <span className={`ac-guide-step__num${!hasPublicHttps ? " is-locked" : ""}`}>3</span>
+                    <span className="db-guide-row__text">
+                      <strong>打开 Gemini 填网址并输码批准</strong>
+                      弹窗粘贴公网 HTTPS 网址（ID 与密钥留空），输入 6 位码批准
+                    </span>
+                  </div>
+                  <div className="db-guide-row__act">
+                    {hasPublicHttps ? (
+                      <>
+                        <Button
+                          size="xs"
+                          onClick={() => {
+                            void openExternalUrl(GEMINI_CONNECTOR_URL).then((ok) => {
+                              if (!ok) toast("未能打开浏览器", "error");
+                            });
+                          }}
+                        >
+                          打开 Gemini 连接器
+                          <IconExternalLink size={12} />
+                        </Button>
+                        <button type="button" className="ac-guide-link" onClick={() => onNavigate("userscript")}>
+                          油猴脚本
+                        </button>
+                        <span className="db-guide-dot" aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          className="ac-guide-link"
+                          onClick={() => void handleCopyText(RECOMMENDED_MEMORY_PROMPT, "已复制长期记忆指令")}
+                        >
+                          复制记忆指令
+                        </button>
+                      </>
+                    ) : (
+                      <Button size="xs" disabled title="请先完成第 1 步开启公网 HTTPS">
+                        需先就绪 HTTPS
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!isPureRelay && (
+              <>
+                <KvRow
+                  label="本机直连"
+                  actions={<CopyButton size="xs" text={localUrl} label="复制" />}
+                >
+                  <CodeTag title={localUrl}>{localUrl}</CodeTag>
+                </KvRow>
+
+                <KvRow
+                  label="沙箱根"
+                  actions={
+                    effectiveRoot ? (
+                      <CopyButton size="xs" text={effectiveRoot} label="复制" />
+                    ) : undefined
+                  }
+                >
+                  {effectiveRoot ? (
+                    <CodeTag title={effectiveRoot}>{effectiveRoot}</CodeTag>
+                  ) : (
+                    <span className="nx-muted">-</span>
+                  )}
+                </KvRow>
+              </>
+            )}
+          </KvList>
+        </Card>
       </div>
     </div>
   );

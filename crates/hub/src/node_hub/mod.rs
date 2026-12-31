@@ -12,7 +12,7 @@ mod ws_handler;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -57,14 +57,17 @@ impl NodeHub {
             stream_ready_waiters: Mutex::new(HashMap::new()),
             stream_done_waiters: Mutex::new(HashMap::new()),
         });
-        Self::spawn_heartbeat_loop(Arc::clone(&hub));
+        Self::spawn_heartbeat_loop(Arc::downgrade(&hub));
         hub
     }
 
-    fn spawn_heartbeat_loop(hub: Arc<Self>) {
+    fn spawn_heartbeat_loop(hub_weak: Weak<Self>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+                let Some(hub) = hub_weak.upgrade() else {
+                    break;
+                };
                 let ts = now_ms();
                 if let Ok(conns) = hub.conns.lock() {
                     for conn in conns.values() {
@@ -74,6 +77,21 @@ impl NodeHub {
                 hub.prune_expired_ephemeral(ts);
             }
         });
+    }
+
+    /// 主动断开当前所有已连接的远端节点 WebSocket（用于租户停用/删除或主控关停）。
+    pub fn disconnect_all(&self) {
+        if let Ok(mut conns) = self.conns.lock() {
+            for (_, conn) in conns.drain() {
+                let _ = conn.close_tx.send(true);
+            }
+        }
+        if let Ok(mut codes) = self.pair_codes.lock() {
+            codes.clear();
+        }
+        if let Ok(mut knocks) = self.knocks.lock() {
+            knocks.clear();
+        }
     }
 
     pub(super) fn prune_expired_ephemeral(&self, now: u64) {
@@ -263,6 +281,80 @@ impl NodeHub {
         Ok(updated)
     }
 
+    /// 确保目标目录已被节点白名单覆盖（若节点处于受限模式且尚未覆盖该目录，则自动追加并实时推送 `GrantsSync`）。
+    /// 返回 `Ok(true)` 表示本次新增或放宽了授权，`Ok(false)` 表示原本已覆盖或节点未限制。
+    pub async fn ensure_path_granted(
+        &self,
+        node_id: &str,
+        raw_path: &str,
+        readonly: bool,
+    ) -> Result<bool, String> {
+        let target_norm = normalize_grant_compare_path(raw_path);
+        if target_norm.is_empty() {
+            return Ok(false);
+        }
+
+        let updated_opt = {
+            let _write_lock = self.config_write_lock.lock().await;
+            let mut cfg = self.config.write().await;
+            let Some(node) = cfg.nodes.get_mut(node_id) else {
+                return Err(format!("设备节点不存在: {node_id}"));
+            };
+            if !node.restricted {
+                return Ok(false);
+            }
+            let already_covered = node.grants.iter().any(|g| {
+                (!g.readonly || readonly)
+                    && path_is_covered_by_grant(&target_norm, &normalize_grant_compare_path(&g.path))
+            });
+            if already_covered {
+                return Ok(false);
+            }
+            // 若已有完全同路径的只读授权且本次需要读写，则原地升级为读写，避免重复项
+            let mut upgraded = false;
+            if !readonly {
+                for g in &mut node.grants {
+                    if normalize_grant_compare_path(&g.path) == target_norm && g.readonly {
+                        g.readonly = false;
+                        upgraded = true;
+                        break;
+                    }
+                }
+            }
+            if !upgraded {
+                node.grants.push(PathGrant {
+                    path: raw_path.to_string(),
+                    readonly,
+                    label: None,
+                });
+            }
+            let snapshot = node.clone();
+            save_config_to_path(&self.config_path, &cfg)?;
+            Some(snapshot)
+        };
+
+        if let Some(updated) = updated_opt {
+            if let Ok(conns) = self.conns.lock()
+                && let Some(conn) = conns.get(node_id)
+            {
+                let _ = conn.try_send_frame(HubToNodeFrame::GrantsSync {
+                    restricted: updated.restricted,
+                    grants: updated.grants.clone(),
+                });
+            }
+            self.logs.info(
+                "node.auto_granted_path",
+                &[
+                    ("node_id", json!(node_id)),
+                    ("path", json!(raw_path)),
+                    ("readonly", json!(readonly)),
+                ],
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub async fn remove_node(&self, node_id: &str) -> Result<bool, String> {
         let existed = {
             let _write_lock = self.config_write_lock.lock().await;
@@ -283,6 +375,36 @@ impl NodeHub {
         }
         Ok(existed)
     }
+}
+
+fn normalize_grant_compare_path(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    if unified == "/" {
+        return "/".to_string();
+    }
+    let trimmed = unified.trim_end_matches('/');
+    // Windows 盘符路径不区分大小写（如 D:/Github 与 d:/github）
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn path_is_covered_by_grant(target_norm: &str, grant_norm: &str) -> bool {
+    if grant_norm.is_empty() {
+        return false;
+    }
+    if grant_norm == "/" {
+        return target_norm.starts_with('/');
+    }
+    if target_norm == grant_norm {
+        return true;
+    }
+    target_norm
+        .strip_prefix(grant_norm)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(super) fn json_status(status: StatusCode, val: &Value) -> Response {

@@ -8,9 +8,9 @@ use super::BuiltinToolsEnv;
 use super::formatting::{
     check_allowed_keys, display_rel_path, fail_result, format_binary_bytes,
     lexical_resolve_cross_os, ok_result, opt_bool, opt_i64, opt_str, opt_u64_range, req_str,
-    resolve_access_root, resolve_execution_target_required, unwrap_exec_response,
-    validate_tool_path_input,
+    resolve_execution_target_required, unwrap_exec_response, validate_tool_path_input,
 };
+use super::sandbox_gate::{PathTargetHint, resolve_or_approve_access_root};
 use super::schemas::MAX_READ_LIMIT;
 
 pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Value>) -> (Value, Option<String>) {
@@ -42,13 +42,16 @@ pub(super) async fn exec_read(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
-    let effective_root = match resolve_access_root(
-        &resolved.root,
+    let effective_root = match resolve_or_approve_access_root(
+        env,
+        "read",
+        &resolved,
         &abs_target,
-        &resolved.node_id,
-        &env.config.allowed_paths,
         false,
-    ) {
+        PathTargetHint::FileOrDir,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),
     };
@@ -293,13 +296,16 @@ pub(super) async fn exec_write(env: &BuiltinToolsEnv<'_>, args: &Map<String, Val
         };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
-    let effective_root = match resolve_access_root(
-        &resolved.root,
+    let effective_root = match resolve_or_approve_access_root(
+        env,
+        "write",
+        &resolved,
         &abs_target,
-        &resolved.node_id,
-        &env.config.allowed_paths,
         true,
-    ) {
+        PathTargetHint::File,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),
     };
@@ -430,13 +436,16 @@ pub(super) async fn exec_edit(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         };
     let tid = resolved.target_id.clone();
     let abs_target = lexical_resolve_cross_os(&resolved.root, &file_path);
-    let effective_root = match resolve_access_root(
-        &resolved.root,
+    let effective_root = match resolve_or_approve_access_root(
+        env,
+        "edit",
+        &resolved,
         &abs_target,
-        &resolved.node_id,
-        &env.config.allowed_paths,
         true,
-    ) {
+        PathTargetHint::File,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), tid),
     };

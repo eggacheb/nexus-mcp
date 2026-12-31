@@ -222,6 +222,12 @@ pub(super) async fn handle_browse_route(
 ) -> Response {
     // 4. 目录选择与默认根目录切换
     if method == Method::POST && pathname == "/api/browse" {
+        if !deps.router.is_local_enabled() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "当前主控已禁用本机执行器，禁止访问宿主机目录" }),
+            );
+        }
         if let Err(r) = reject_if_remote("弹出主控本地文件选择框") {
             return r;
         }
@@ -254,6 +260,12 @@ pub(super) async fn handle_browse_route(
     }
 
     if method == Method::POST && pathname == "/api/root" {
+        if !deps.router.is_local_enabled() {
+            return panel_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "当前主控已禁用本机执行器，禁止修改宿主机目录" }),
+            );
+        }
         if let Err(r) = reject_if_remote("修改沙箱根") {
             return r;
         }

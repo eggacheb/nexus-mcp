@@ -56,6 +56,7 @@ export interface HistoryReplayViewProps {
   openAnchorMenu: (e: React.MouseEvent<HTMLButtonElement>, menu: NonNullable<ContextMenuState>) => void;
   onTerminateSubagent: (sa: SubagentMember, e?: React.MouseEvent) => Promise<void>;
   onBackFromReplay: () => void;
+  backToHistoryLabel?: string;
   onRestoreSession: (s: LogicalSession) => void;
   onRequestDeleteSession: (s: LogicalSession) => void;
 }
@@ -136,14 +137,18 @@ function mergeToolCallsById(existing: ToolCallRecord[], incoming: ToolCallRecord
   );
 }
 
-export function HistoryReplayView(props: HistoryReplayViewProps) {
+const EMPTY_TARGET_IDS = new Set<string>();
+const EMPTY_JOBS: BackgroundJobItem[] = [];
+const NOOP_MOUSE_ENGAGED = () => undefined;
+
+export const HistoryReplayView = React.memo(function HistoryReplayView(props: HistoryReplayViewProps) {
   const {
     historyReplaySid, historyLane, onChangeReplayLane, logicalHistory, loadingHistory,
-    validTargetIds, customTitles, pinnedSet, inspectorTab, setInspectorTab,
-    targetMap, bgJobs, globalRunningJobs, longestGlobalRunningMs, nowTick, jobsFetchedAt,
+    customTitles, pinnedSet, inspectorTab, setInspectorTab,
+    targetMap, bgJobs, nowTick, jobsFetchedAt,
     subagentLookup, jobController, busySid, copiedKey, resolveSessionTitle,
     resolveSessionWorkspacePath, onCopyText, openRenameSession, openWebLinkModal,
-    openAnchorMenu, onTerminateSubagent, onBackFromReplay, onRestoreSession, onRequestDeleteSession,
+    openAnchorMenu, onTerminateSubagent, onBackFromReplay, backToHistoryLabel, onRestoreSession, onRequestDeleteSession,
   } = props;
 
   const [replayJobsScope, setReplayJobsScope] = useState<JobsScopeMode>("session");
@@ -221,7 +226,7 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
     }
     const extraClusters = buildLogicalSessions(
       fallbackRawSessions,
-      validTargetIds,
+      EMPTY_TARGET_IDS,
       customTitles,
       pinnedSet,
       seenMap,
@@ -229,7 +234,7 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
     );
     const existingIds = new Set(logicalHistory.map((s) => s.id));
     return [...logicalHistory, ...extraClusters.filter((cl) => !existingIds.has(cl.id))];
-  }, [logicalHistory, fallbackRawSessions, validTargetIds, customTitles, pinnedSet]);
+  }, [logicalHistory, fallbackRawSessions, customTitles, pinnedSet]);
 
   // 2. 主簇反查 + 跨归档边界泳道簇合并
   const replayMatch = useMemo(() => {
@@ -411,6 +416,39 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
     };
   }, [replaySession, replayBusy, loadedClusterKey, replaySidsKey, effectiveLane, replayCalls]);
 
+  const replayAllJobs = useMemo(() => {
+    if (!replaySession || bgJobs.length === 0) return EMPTY_JOBS;
+    const sidSet = new Set(replaySession.allSids);
+    const shortSet = new Set(replaySession.allSids.map(shortSid));
+    const matched = bgJobs.filter(
+      (j) => Boolean(j.sessionId) && (sidSet.has(j.sessionId!) || shortSet.has(shortSid(j.sessionId!)))
+    );
+    return matched.length > 0 ? matched : EMPTY_JOBS;
+  }, [replaySession, bgJobs]);
+
+  const replayRunningJobs = useMemo(() => {
+    if (replayAllJobs.length === 0) return EMPTY_JOBS;
+    const running = replayAllJobs.filter((j) => j.status === "running");
+    return running.length > 0 ? running : EMPTY_JOBS;
+  }, [replayAllJobs]);
+
+  const handleJumpToRunningJobs = useCallback(() => {
+    setInspectorTab("jobs");
+  }, [setInspectorTab]);
+
+  const handleRefreshInspector = useCallback(() => {
+    toppedUpLanesRef.current.clear();
+    void loadReplayData(replaySidsKey);
+  }, [loadReplayData, replaySidsKey]);
+
+  const handleRestoreCurrent = useCallback(() => {
+    if (replaySession) onRestoreSession(replaySession);
+  }, [onRestoreSession, replaySession]);
+
+  const handleDeleteCurrent = useCallback(() => {
+    if (replaySession) onRequestDeleteSession(replaySession);
+  }, [onRequestDeleteSession, replaySession]);
+
   if ((loadingHistory || fallbackLoading) && !replaySession) {
     return (
       <Card>
@@ -429,7 +467,7 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
           action={
             <Button size="sm" onClick={onBackFromReplay}>
               <IconArrowLeft size={14} />
-              返回历史归档
+              返回{backToHistoryLabel || "历史归档"}
             </Button>
           }
         />
@@ -438,12 +476,7 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
   }
 
   const replayProject = replaySession.targetId ? (targetMap.get(replaySession.targetId) ?? null) : null;
-  const sidSet = new Set(replaySession.allSids);
-  const shortSet = new Set(replaySession.allSids.map(shortSid));
-  const replayAllJobs = bgJobs.filter(
-    (j) => Boolean(j.sessionId) && (sidSet.has(j.sessionId!) || shortSet.has(shortSid(j.sessionId!)))
-  );
-  const replayRunningJobs = replayAllJobs.filter((j) => j.status === "running");
+  const hasLiveReplayJobs = replayRunningJobs.length > 0;
 
   return (
     <SessionInspector
@@ -459,13 +492,13 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
       logsText={replayLogs}
       logBusy={replayBusy}
       busySid={busySid}
-      bgJobs={bgJobs}
-      globalRunningJobs={globalRunningJobs}
+      bgJobs={replayAllJobs}
+      globalRunningJobs={EMPTY_JOBS}
       sessionAllJobs={replayAllJobs}
       sessionRunningJobs={replayRunningJobs}
-      longestGlobalRunningMs={longestGlobalRunningMs}
-      nowTick={nowTick}
-      jobsFetchedAt={jobsFetchedAt}
+      longestGlobalRunningMs={0}
+      nowTick={hasLiveReplayJobs ? nowTick : 0}
+      jobsFetchedAt={hasLiveReplayJobs ? jobsFetchedAt : 0}
       subagentLookup={effectiveSubagentLookup}
       jobController={jobController}
       copiedKey={copiedKey}
@@ -475,17 +508,15 @@ export function HistoryReplayView(props: HistoryReplayViewProps) {
       openRenameSession={openRenameSession}
       openWebLinkModal={openWebLinkModal}
       openAnchorMenu={openAnchorMenu}
-      jumpToRunningJobs={() => setInspectorTab("jobs")}
+      jumpToRunningJobs={handleJumpToRunningJobs}
       onTerminateSubagent={onTerminateSubagent}
-      onRefreshInspector={() => {
-        toppedUpLanesRef.current.clear();
-        void loadReplayData(replaySidsKey);
-      }}
-      onMouseEngagedChange={() => undefined}
+      onRefreshInspector={handleRefreshInspector}
+      onMouseEngagedChange={NOOP_MOUSE_ENGAGED}
       replayMode
       onBackToHistory={onBackFromReplay}
-      onRestoreSession={() => onRestoreSession(replaySession)}
-      onDeletePermanent={() => onRequestDeleteSession(replaySession)}
+      backToHistoryLabel={backToHistoryLabel}
+      onRestoreSession={handleRestoreCurrent}
+      onDeletePermanent={handleDeleteCurrent}
     />
   );
-}
+});

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   apiDelete, apiPost, archiveSessions, deleteSessionsPermanent,
-  pinSessions, terminateSession, type SessionItem, type TargetItem,
+  pinSessions, terminateSession, type NodeItem, type SessionItem, type TargetItem,
 } from "../../lib/api";
 import { buildLogicalSessions } from "./sessionClustering";
 import {
@@ -64,6 +64,9 @@ export function clearLegacyPinnedSids(sids: string[]): string[] {
 
 export function useWorkspaceActions(opts: {
   isRemoteMode?: boolean;
+  localExecutorDisabled?: boolean;
+  managedLocalNodeId?: string | null;
+  remoteNodes?: NodeItem[];
   targets: TargetItem[];
   rawSessions: SessionItem[];
   loading: boolean;
@@ -79,9 +82,13 @@ export function useWorkspaceActions(opts: {
 }) {
   const {
     isRemoteMode = false,
+    localExecutorDisabled = false,
+    managedLocalNodeId = null,
+    remoteNodes = [],
     targets, rawSessions, loading, mainView, setMainView, selection, setSelection,
     agentFilter, setAgentFilter, loadAll, onAfterSessionLifecycleMutate, toast,
   } = opts;
+  const canManageTargets = !isRemoteMode || localExecutorDisabled;
 
   const [legacyPinnedIds, setLegacyPinnedIds] = useState<string[]>(loadLegacyPinnedArray);
   const [optimisticPins, setOptimisticPins] = useState<Record<string, boolean>>({});
@@ -300,17 +307,34 @@ export function useWorkspaceActions(opts: {
   };
 
   const openCreateProject = useCallback(() => {
-    if (isRemoteMode) {
+    if (!canManageTargets) {
       toast("远程管理模式禁止新增工作目标，请在本机面板操作", "info");
+      return;
+    }
+    if (localExecutorDisabled) {
+      const preferred =
+        (managedLocalNodeId
+          ? remoteNodes.find((n) => n.id === managedLocalNodeId && n.online) ??
+            remoteNodes.find((n) => n.id === managedLocalNodeId)
+          : undefined) ??
+        remoteNodes.find((n) => n.online) ??
+        remoteNodes[0];
+      if (!preferred) {
+        toast("请先在「系统设置 → 连接与接入」开启本机工作节点或接入设备节点", "info");
+        return;
+      }
+      setProjectModal({
+        open: true, editingId: null, nodeId: preferred.id, path: "", label: "", saving: false,
+      });
       return;
     }
     setProjectModal({
       open: true, editingId: null, nodeId: "local", path: "", label: "", saving: false,
     });
-  }, [isRemoteMode, toast]);
+  }, [canManageTargets, localExecutorDisabled, managedLocalNodeId, remoteNodes, toast]);
 
   const openEditProject = useCallback((t: TargetItem) => {
-    if (isRemoteMode) {
+    if (!canManageTargets) {
       toast("远程管理模式禁止修改工作目标，请在本机面板操作", "info");
       return;
     }
@@ -318,11 +342,15 @@ export function useWorkspaceActions(opts: {
       open: true, editingId: t.id, nodeId: t.nodeId || "local",
       path: formatPath(t.path), label: t.label ?? "", saving: false,
     });
-  }, [isRemoteMode, toast]);
+  }, [canManageTargets, toast]);
 
   const handleSaveProject = async () => {
-    if (isRemoteMode) {
+    if (!canManageTargets) {
       toast("远程管理模式禁止修改工作目标，请在本机面板操作", "info");
+      return;
+    }
+    if (localExecutorDisabled && (!projectModal.nodeId || projectModal.nodeId === "local")) {
+      toast("当前主控已禁用本机执行器，请选择已配对的远端设备节点", "error");
       return;
     }
     const p = projectModal.path.trim();
@@ -336,11 +364,21 @@ export function useWorkspaceActions(opts: {
 
     setProjectModal((prev) => ({ ...prev, saving: true }));
     try {
-      await apiPost("/api/targets", {
-        id, path: p, label: inferredLabel || undefined, nodeId: projectModal.nodeId || "local",
+      const res = await apiPost<{ autoGranted?: boolean }>("/api/targets", {
+        id,
+        path: p,
+        label: inferredLabel || undefined,
+        nodeId: projectModal.nodeId || "local",
+        autoGrant: true,
       });
       toast(
-        projectModal.editingId ? "已更新项目" : `已创建项目「${inferredLabel || id}」`,
+        projectModal.editingId
+          ? res?.autoGranted
+            ? "已更新项目并自动授权目录"
+            : "已更新项目"
+          : res?.autoGranted
+            ? `已创建项目「${inferredLabel || id}」并自动授权目录`
+            : `已创建项目「${inferredLabel || id}」`,
         "success"
       );
       setProjectModal({
@@ -356,7 +394,7 @@ export function useWorkspaceActions(opts: {
   };
 
   const handleDeleteProject = async () => {
-    if (isRemoteMode) {
+    if (!canManageTargets) {
       setDeleteConfirm(null);
       toast("远程管理模式禁止删除工作目标，请在本机面板操作", "info");
       return;

@@ -6,8 +6,33 @@ use serde_json::Value;
 
 use crate::PathGrant;
 
-/// 一次性配对码前缀：`nxp1_<base64url_nopad({"u": hub_url, "c": secret})>`
+/// 一次性配对码前缀（兼容旧版）：`nxp1_<base64url_nopad({"u": hub_url, "c": secret})>`
 pub const PAIR_CODE_PREFIX: &str = "nxp1_";
+
+/// 新版人类可读 8 位短配对码字符集（32 字符，剔除易混淆的 0/O/1/I）
+pub const SHORT_PAIR_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// 规范化 8 位短配对码：忽略大小写、空白与横杠 `-`，非法字符或长度不符返回 None。
+pub fn normalize_short_pair_code(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(8);
+    for ch in raw.trim().chars() {
+        if ch == '-' || ch.is_ascii_whitespace() {
+            continue;
+        }
+        let up = ch.to_ascii_uppercase();
+        if !up.is_ascii() || !SHORT_PAIR_CODE_ALPHABET.contains(&(up as u8)) {
+            return None;
+        }
+        out.push(up);
+    }
+    if out.len() == 8 { Some(out) } else { None }
+}
+
+/// 格式化为人类可读 `XXXX-XXXX` 形式。
+pub fn format_short_pair_code(raw: &str) -> Option<String> {
+    let norm = normalize_short_pair_code(raw)?;
+    Some(format!("{}-{}", &norm[..4], &norm[4..]))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairTokenPayload {

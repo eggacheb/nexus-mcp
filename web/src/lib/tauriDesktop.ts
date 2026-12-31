@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useState } from "react";
 import {
   FOLDER_PICKER_BUSY_PREFIX,
@@ -27,38 +27,35 @@ export interface DesktopInfo {
   version: string;
   maximized: boolean;
   alwaysOnTop: boolean;
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
   remoteTokenConfigured: boolean;
+  remoteUsername?: string;
+  remoteRole?: string;
   attachLocalNode: boolean;
+  managedLocalNodeId?: string | null;
   localEngineAvailable: boolean;
 }
 
 export type DesktopInfoPayload = DesktopInfo;
 
 export interface DesktopConnectionConfig {
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
-  remoteToken: string;
   remoteTokenConfigured?: boolean;
+  remoteUsername?: string;
+  remoteRole?: string;
   attachLocalNode: boolean;
+  managedLocalNodeId?: string | null;
   localEngineAvailable: boolean;
 }
 
-export interface SaveDesktopConnectionInput {
-  mode: DesktopMode;
-  remoteUrl: string;
-  remoteToken: string;
-  attachLocalNode: boolean;
-}
-
-export interface RemoteConnectionTestResult {
-  ok: boolean;
-  version?: string;
-  mcpPort?: number;
-  nodeCount?: number;
-  latencyMs: number;
-  error?: string;
+export interface RemoteLoginInput {
+  serverUrl: string;
+  username: string;
+  password: string;
 }
 
 export interface PanelApiProxyResponse {
@@ -75,12 +72,18 @@ export interface TauriWindowChromeController {
   platform: TauriPlatform;
   panelPort: number;
   mcpPort: number;
+  version: string;
   maximized: boolean;
   alwaysOnTop: boolean;
+  infoLoaded: boolean;
+  initialized: boolean;
   mode: DesktopMode;
   remoteUrl: string;
   remoteTokenConfigured: boolean;
+  remoteUsername: string;
+  remoteRole: string;
   attachLocalNode: boolean;
+  managedLocalNodeId: string | null;
   localEngineAvailable: boolean;
   startDragging: () => void;
   startResize: (direction: TauriResizeDirection) => void;
@@ -90,6 +93,7 @@ export interface TauriWindowChromeController {
   hideToTray: () => void;
   focusMainWindow: () => void;
   notifyApprovalQueueEmpty: () => void;
+  resizeWindow: (width: number, height: number) => void;
   syncBackgroundTheme: (theme: "light" | "dark") => void;
 }
 
@@ -190,6 +194,67 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   return window.open(parsed.href, "_blank", "noopener,noreferrer") !== null;
 }
 
+export type BrowserExtensionSettingsTarget =
+  | "chrome-tampermonkey"
+  | "chrome-extensions"
+  | "edge-tampermonkey"
+  | "edge-extensions";
+
+export interface BrowserExtensionOpenResult {
+  opened: boolean;
+  url: string;
+  browserName: string;
+}
+
+const EXTENSION_SETTINGS_FALLBACK: Record<
+  BrowserExtensionSettingsTarget,
+  { url: string; browserName: string }
+> = {
+  "chrome-tampermonkey": {
+    url: "chrome://extensions/?id=dhdgffkkebhmkfjojejmpbldmpobfkfo",
+    browserName: "Google Chrome",
+  },
+  "chrome-extensions": {
+    url: "chrome://extensions/",
+    browserName: "Google Chrome",
+  },
+  "edge-tampermonkey": {
+    url: "edge://extensions/?id=iikmkjmpaadaobahmlepeloendndfphd",
+    browserName: "Microsoft Edge",
+  },
+  "edge-extensions": {
+    url: "edge://extensions/",
+    browserName: "Microsoft Edge",
+  },
+};
+
+export async function openBrowserExtensionSettings(
+  target: BrowserExtensionSettingsTarget
+): Promise<BrowserExtensionOpenResult> {
+  const fallback = EXTENSION_SETTINGS_FALLBACK[target];
+  if (!isTauriDesktop()) {
+    return { opened: false, ...fallback };
+  }
+  try {
+    return await invoke<BrowserExtensionOpenResult>(
+      "desktop_open_browser_extension_settings",
+      { target }
+    );
+  } catch (err) {
+    console.error("[desktop] openBrowserExtensionSettings failed:", err);
+    return { opened: false, ...fallback };
+  }
+}
+
+export async function stageDesktopUserscriptInstall(
+  content: string
+): Promise<string> {
+  if (!isTauriDesktop()) {
+    throw new Error("当前非桌面端环境，无法拉起本机一键安装服务");
+  }
+  return invoke<string>("desktop_stage_userscript_install", { content });
+}
+
 export async function getDesktopInfo(): Promise<DesktopInfo | null> {
   if (!isTauriDesktop()) return null;
   return invoke<DesktopInfo>("desktop_get_info");
@@ -200,27 +265,46 @@ export async function getDesktopConnectionConfig(): Promise<DesktopConnectionCon
   return invoke<DesktopConnectionConfig>("desktop_get_connection_config");
 }
 
-export async function saveDesktopConnectionConfig(
-  input: SaveDesktopConnectionInput
-): Promise<DesktopInfo> {
+export async function markDesktopInitialized(): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_mark_initialized");
+}
+
+export async function enterLocalMode(preservedRemoteUrl = ""): Promise<DesktopInfo> {
   return invoke<DesktopInfo>("desktop_save_connection_config", {
     config: {
-      mode: input.mode,
-      remoteUrl: input.remoteUrl,
-      remoteToken: input.remoteToken,
-      attachLocalNode: input.attachLocalNode,
+      mode: "local",
+      remoteUrl: preservedRemoteUrl,
+      remoteToken: "",
+      attachLocalNode: false,
     },
   });
 }
 
-export async function testRemoteConnection(
-  remoteUrl: string,
-  remoteToken: string
-): Promise<RemoteConnectionTestResult> {
-  return invoke<RemoteConnectionTestResult>("desktop_test_remote_connection", {
-    remoteUrl,
-    remoteToken,
+export async function loginRemoteAccount(
+  input: RemoteLoginInput
+): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_login_remote", {
+    input: {
+      serverUrl: input.serverUrl,
+      username: input.username,
+      password: input.password,
+      attachLocalNode: true,
+    },
   });
+}
+
+export async function changeRemotePassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<boolean> {
+  return invoke<boolean>("desktop_change_remote_password", {
+    currentPassword,
+    newPassword,
+  });
+}
+
+export async function logoutDesktopAccount(): Promise<DesktopInfo> {
+  return invoke<DesktopInfo>("desktop_logout");
 }
 
 export async function listenDesktopConnectionChanged(
@@ -303,12 +387,18 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
   const [platform, setPlatform] = useState<TauriPlatform>(detectInitialPlatform);
   const [panelPort, setPanelPort] = useState(8788);
   const [mcpPort, setMcpPort] = useState(8787);
+  const [version, setVersion] = useState("2.1.0");
   const [maximized, setMaximized] = useState(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState(role === "approval");
+  const [infoLoaded, setInfoLoaded] = useState(false);
+  const [initialized, setInitialized] = useState(true);
   const [mode, setMode] = useState<DesktopMode>("local");
   const [remoteUrl, setRemoteUrl] = useState("");
   const [remoteTokenConfigured, setRemoteTokenConfigured] = useState(false);
+  const [remoteUsername, setRemoteUsername] = useState("");
+  const [remoteRole, setRemoteRole] = useState("");
   const [attachLocalNode, setAttachLocalNode] = useState(false);
+  const [managedLocalNodeId, setManagedLocalNodeId] = useState<string | null>(null);
   const [localEngineAvailable, setLocalEngineAvailable] = useState(true);
 
   useEffect(() => {
@@ -328,17 +418,25 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
           setPlatform(info.platform);
           setPanelPort(info.panelPort);
           setMcpPort(info.mcpPort);
+          if (info.version) setVersion(info.version);
+          setInitialized(Boolean(info.initialized));
           setMode(info.mode ?? "local");
           setRemoteUrl(info.remoteUrl ?? "");
           setRemoteTokenConfigured(Boolean(info.remoteTokenConfigured));
+          setRemoteUsername(info.remoteUsername ?? "");
+          setRemoteRole(info.remoteRole ?? "");
           setAttachLocalNode(Boolean(info.attachLocalNode));
+          setManagedLocalNodeId(info.managedLocalNodeId ?? null);
           setLocalEngineAvailable(info.localEngineAvailable !== false);
           if (role === "main") {
             setMaximized(info.maximized);
             setAlwaysOnTop(info.alwaysOnTop);
           }
+          setInfoLoaded(true);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) setInfoLoaded(true);
+        });
     };
 
     syncInfo();
@@ -428,13 +526,30 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     void invoke("desktop_dismiss_approval_if_empty").catch(() => {});
   }, [inTauri]);
 
+  const resizeWindow = useCallback(
+    (width: number, height: number) => {
+      if (!inTauri) return;
+      void getCurrentWindow()
+        .setSize(new LogicalSize(width, height))
+        .catch(() => {});
+    },
+    [inTauri]
+  );
+
   const syncBackgroundTheme = useCallback(
     (theme: "light" | "dark") => {
       if (!inTauri) return;
-      const color = theme === "dark" ? "#0f131d" : "#f4f5f8";
+      const color =
+        role === "approval"
+          ? theme === "dark"
+            ? "#0b0b0d"
+            : "#ffffff"
+          : theme === "dark"
+            ? "#0b0b0d"
+            : "#ffffff";
       void getCurrentWindow().setBackgroundColor(color).catch(() => {});
     },
-    [inTauri]
+    [inTauri, role]
   );
 
   if (!inTauri) return null;
@@ -443,12 +558,18 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     platform,
     panelPort,
     mcpPort,
+    version,
     maximized,
     alwaysOnTop,
+    infoLoaded,
+    initialized,
     mode,
     remoteUrl,
     remoteTokenConfigured,
+    remoteUsername,
+    remoteRole,
     attachLocalNode,
+    managedLocalNodeId,
     localEngineAvailable,
     startDragging,
     startResize,
@@ -458,6 +579,7 @@ export function useTauriWindowChrome(): TauriWindowChromeController | null {
     hideToTray,
     focusMainWindow,
     notifyApprovalQueueEmpty,
+    resizeWindow,
     syncBackgroundTheme,
   };
 }

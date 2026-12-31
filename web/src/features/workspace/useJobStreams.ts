@@ -9,10 +9,12 @@ import { MAX_CLIENT_JOB_STREAM_CHARS, type JobStreamState } from "./workspaceTyp
 
 export interface JobStreamsController {
   expandedJobs: Record<string, boolean>;
+  focusedJobId: string | null;
   jobStreams: Record<string, JobStreamState>;
   killingJobs: Record<string, boolean>;
   jobPreRefs: React.MutableRefObject<Record<string, HTMLPreElement | null>>;
   pullJobOutput: (jobId: string, fromOffset?: number) => Promise<void>;
+  selectJob: (jobId: string | null) => void;
   expandJobAndPull: (jobId: string) => void;
   toggleJobExpand: (job: BackgroundJobItem) => void;
   handleKillJob: (job: BackgroundJobItem, e?: React.MouseEvent) => Promise<void>;
@@ -29,6 +31,7 @@ export function useJobStreams({
   toast: (text: string, tone?: "info" | "success" | "error") => void;
 }): JobStreamsController {
   const [expandedJobs, setExpandedJobs] = useState<Record<string, boolean>>({});
+  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [jobStreams, setJobStreams] = useState<Record<string, JobStreamState>>({});
   const [killingJobs, setKillingJobs] = useState<Record<string, boolean>>({});
   const jobStreamsRef = useRef<Record<string, JobStreamState>>({});
@@ -123,8 +126,13 @@ export function useJobStreams({
     }
   }, []);
 
+  const selectJob = useCallback((jobId: string | null) => {
+    setFocusedJobId(jobId);
+  }, []);
+
   const expandJobAndPull = useCallback(
     (jobId: string) => {
+      setFocusedJobId(jobId);
       setExpandedJobs((prev) => ({ ...prev, [jobId]: true }));
       const existing = jobStreamsRef.current[jobId];
       void pullJobOutput(jobId, existing ? existing.nextOffset : 0);
@@ -160,7 +168,7 @@ export function useJobStreams({
           "info"
         );
         await onAfterKill();
-        if (expandedJobs[job.jobId]) {
+        if (expandedJobs[job.jobId] || focusedJobId === job.jobId) {
           const existing = jobStreamsRef.current[job.jobId];
           void pullJobOutput(job.jobId, existing ? existing.nextOffset : 0);
         }
@@ -174,7 +182,7 @@ export function useJobStreams({
         });
       }
     },
-    [expandedJobs, onAfterKill, pullJobOutput, toast]
+    [expandedJobs, focusedJobId, onAfterKill, pullJobOutput, toast]
   );
 
   const setJobFollowBottom = useCallback(
@@ -226,10 +234,12 @@ export function useJobStreams({
 
   return {
     expandedJobs,
+    focusedJobId,
     jobStreams,
     killingJobs,
     jobPreRefs,
     pullJobOutput,
+    selectJob,
     expandJobAndPull,
     toggleJobExpand,
     handleKillJob,

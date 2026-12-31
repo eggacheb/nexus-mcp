@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{NodeConfig, save_config_to_path};
-use crate::ingress::{IngressGuard, extract_client_ip, is_public_request};
+use crate::ingress::{IngressGuard, is_public_request};
 use crate::oauth::{now_ms, safe_equal, sha256_hex, stealth_404_response};
 
 use super::json_status;
@@ -79,6 +79,7 @@ pub(super) fn sanitize_meta_field(raw: &str, max_chars: usize) -> String {
 struct RpcCancelOnDrop<'a> {
     hub: &'a NodeHub,
     node_id: String,
+    conn_seq: u64,
     req_id: u64,
     completed: bool,
 }
@@ -98,6 +99,7 @@ impl Drop for RpcCancelOnDrop<'_> {
         if still_pending
             && let Ok(conns) = self.hub.conns.lock()
             && let Some(conn) = conns.get(&self.node_id)
+            && conn.conn_seq == self.conn_seq
         {
             let _ = conn.try_send_frame(HubToNodeFrame::Cancel {
                 req_id: self.req_id,
@@ -133,7 +135,7 @@ impl NodeHub {
         ingress: &IngressGuard,
     ) -> Response {
         let is_pub = is_public_request(remote_addr, &headers);
-        let remote_ip = extract_client_ip(remote_addr, &headers);
+        let remote_ip = ingress.extract_client_ip(remote_addr, &headers);
         let client_ip = remote_ip.as_deref().unwrap_or("unknown");
         let now = now_ms();
         if ingress.is_ip_locked(client_ip, now) {
@@ -486,6 +488,7 @@ impl NodeHub {
         let mut cancel_guard = RpcCancelOnDrop {
             hub: self,
             node_id: node_id.to_string(),
+            conn_seq: conn.conn_seq,
             req_id,
             completed: false,
         };
@@ -548,6 +551,7 @@ impl NodeHub {
         let mut cancel_guard = RpcCancelOnDrop {
             hub: self,
             node_id: node_id.to_string(),
+            conn_seq: conn.conn_seq,
             req_id,
             completed: false,
         };

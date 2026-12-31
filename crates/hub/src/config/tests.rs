@@ -214,3 +214,67 @@ fn validate_target_id_rejects_reserved_default_variants() {
         );
     }
 }
+
+#[test]
+fn external_tunnel_mode_auto_detected_and_explicitly_configurable() {
+    use super::TunnelMode;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-hub-cfg-ext-{}-{}",
+        std::process::id(),
+        crate::oauth::now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.json");
+    let root_str = dir.to_string_lossy().replace('\\', "/");
+
+    // 1. 仅配置 tunnelUrl（如本地 SSH 反向隧道 + 自建 Nginx）未写 tunnelMode 时自动识别为 External
+    fs::write(
+        &file,
+        format!(
+            r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788, "tunnelUrl": "https://relay.example.com" }}"#
+        ),
+    )
+    .unwrap();
+    let cfg_legacy = load_config_from_path(&file).unwrap();
+    assert_eq!(cfg_legacy.effective_tunnel_mode(), TunnelMode::External);
+    assert_eq!(cfg_legacy.external_public_url(), Some("https://relay.example.com"));
+
+    // 2. 显式写入 tunnelMode: "none" 时保持 None（允许用户主动关闭）
+    fs::write(
+        &file,
+        format!(
+            r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788, "tunnelMode": "none", "tunnelUrl": "https://relay.example.com" }}"#
+        ),
+    )
+    .unwrap();
+    let cfg_none = load_config_from_path(&file).unwrap();
+    assert_eq!(cfg_none.effective_tunnel_mode(), TunnelMode::None);
+
+    // 3. 显式写入 tunnelMode: "external" 可持久化往返
+    let mut cfg_ext = cfg_none;
+    cfg_ext.tunnel_mode = Some(TunnelMode::External);
+    cfg_ext.public_url = Some("https://mcp.example.com".to_string());
+    save_config_to_path(&file, &cfg_ext).unwrap();
+    let reloaded = load_config_from_path(&file).unwrap();
+    assert_eq!(reloaded.effective_tunnel_mode(), TunnelMode::External);
+    assert_eq!(reloaded.external_public_url(), Some("https://mcp.example.com"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_and_reload_preserves_local_auto_allow_non_sensitive_false() {
+    let dir = std::env::temp_dir().join(format!("nexus-cfg-laans-{}-{}", std::process::id(), crate::oauth::now_ms()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("config.json");
+    let root_str = dir.to_string_lossy().replace("\\", "/");
+    std::fs::write(&file, format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788 }}"#)).expect("seed config");
+    let mut cfg = load_config_from_path(&file).expect("load seed config");
+    cfg.local_auto_allow_non_sensitive = false;
+    save_config_to_path(&file, &cfg).expect("save config");
+    let loaded = load_config_from_path(&file).expect("reload config");
+    assert!(!loaded.local_auto_allow_non_sensitive);
+    let _ = std::fs::remove_dir_all(&dir);
+}

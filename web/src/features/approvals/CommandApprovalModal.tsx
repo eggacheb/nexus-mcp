@@ -1,22 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PendingApprovalItem } from "../../lib/api";
+import { IconChevronDown } from "../../components/Icons";
+import { Modal } from "../../components/ui";
 import {
-  IconChevronDown,
-  IconFolder,
-  IconShieldAlert,
-  IconTerminal,
-} from "../../components/Icons";
-import { ShellCode } from "../../components/ShellCode";
-import {
-  Badge,
-  Button,
-  CodeTag,
-  Modal,
-  TextInput,
-} from "../../components/ui";
-import { formatPath } from "../workspace/workspaceUtils";
+  ApprovalPromptContent,
+  getApprovalSessionActionCopy,
+  getApprovalSourceMeta,
+  isDirectoryQuickAllowEligible,
+  isSensitiveApproval,
+  shouldAutoExpandApproval,
+  splitApprovalReason,
+} from "./ApprovalPromptContent";
 import type { ApprovalAttentionController } from "./useApprovalAttention";
+
+const SWITCH_GUARD_MS = 80;
 
 export function CommandApprovalModal({
   controller,
@@ -34,15 +32,14 @@ export function CommandApprovalModal({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [switchGuard, setSwitchGuard] = useState(false);
-  const [notesById, setNotesById] = useState<Record<string, string>>({});
-  const [notifPerm, setNotifPerm] = useState<string>(() =>
-    typeof window !== "undefined" && "Notification" in window
-      ? Notification.permission
-      : "unsupported"
-  );
-  const denyBtnRef = useRef<HTMLButtonElement>(null);
+  const [expandedState, setExpandedState] = useState<{
+    id: string | null;
+    value: boolean;
+  }>({ id: null, value: false });
+  const [confirmSessionForId, setConfirmSessionForId] = useState<string | null>(null);
   const lastActiveRef = useRef<PendingApprovalItem | null>(null);
-  const prevShownIdRef = useRef<string | null>(null);
+  const prevVisibleIdRef = useRef<string | null>(null);
+  const guardUntilRef = useRef<number>(0);
 
   const resolvedIdx = pending.length
     ? Math.max(
@@ -55,44 +52,132 @@ export function CommandApprovalModal({
     lastActiveRef.current = activeItem;
   }
   const current = activeItem ?? lastActiveRef.current;
+  const activeId = activeItem?.id ?? null;
+  const visibleActiveId = !minimized ? activeId : null;
+
+  // 渲染期同步感知空队列首次弹出、条目切换与取消最小化恢复，首帧即阻断误触
+  const justAppearedOrSwitched =
+    visibleActiveId !== null && visibleActiveId !== prevVisibleIdRef.current;
+  if (justAppearedOrSwitched) {
+    guardUntilRef.current = Date.now() + SWITCH_GUARD_MS;
+  }
+  const effectiveSwitchGuard =
+    switchGuard || justAppearedOrSwitched || Date.now() < guardUntilRef.current;
+
+  const defaultExpanded = shouldAutoExpandApproval(current);
+  const expanded =
+    current && expandedState.id === current.id
+      ? expandedState.value
+      : defaultExpanded;
+  const handleExpandedChange = (next: boolean) => {
+    if (!current) return;
+    setExpandedState({ id: current.id, value: next });
+  };
 
   useEffect(() => {
-    if (!activeItem) {
-      prevShownIdRef.current = null;
+    if (activeId && selectedId !== activeId) {
+      setSelectedId(activeId);
+    }
+  }, [activeId, selectedId]);
+
+  useEffect(() => {
+    setConfirmSessionForId(null);
+  }, [activeId]);
+
+  // 首次弹出、切换条目或取消最小化恢复显示时施加 350ms 同步防误触保护
+  useEffect(() => {
+    if (!visibleActiveId) {
+      prevVisibleIdRef.current = null;
+      guardUntilRef.current = 0;
+      setSwitchGuard(false);
       return;
     }
-    if (selectedId !== activeItem.id) {
-      setSelectedId(activeItem.id);
+    prevVisibleIdRef.current = visibleActiveId;
+    const now = Date.now();
+    if (guardUntilRef.current <= now) {
+      guardUntilRef.current = now + SWITCH_GUARD_MS;
     }
-    // 队列切换条目时对放行按钮加 350ms 防误触保护，防止上一条刚超时消失时鼠标点击穿透误批下一条
-    if (prevShownIdRef.current && prevShownIdRef.current !== activeItem.id) {
-      setSwitchGuard(true);
-      const t = window.setTimeout(() => setSwitchGuard(false), 350);
-      prevShownIdRef.current = activeItem.id;
-      return () => window.clearTimeout(t);
-    }
-    prevShownIdRef.current = activeItem.id;
-  }, [activeItem, selectedId]);
+    setSwitchGuard(true);
+    let t: number | null = null;
+    const scheduleRelease = () => {
+      const remain = guardUntilRef.current - Date.now();
+      if (remain <= 0) {
+        t = null;
+        setSwitchGuard(false);
+        return;
+      }
+      t = window.setTimeout(scheduleRelease, Math.max(16, remain));
+    };
+    t = window.setTimeout(
+      scheduleRelease,
+      Math.max(16, guardUntilRef.current - now)
+    );
+    return () => {
+      if (t !== null) window.clearTimeout(t);
+    };
+  }, [visibleActiveId]);
 
   useEffect(() => {
-    if (!activeItem || minimized) return;
-    const raf = window.requestAnimationFrame(() => {
-      denyBtnRef.current?.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeItem?.id, minimized]);
+    if (!confirmSessionForId) return;
+    const t = window.setTimeout(() => setConfirmSessionForId(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmSessionForId]);
 
-  const totalWindowMs = current
-    ? Math.max(15_000, current.expiresAtMs - current.createdAtMs)
-    : 120_000;
+  useEffect(() => {
+    if (minimized) setConfirmSessionForId(null);
+  }, [minimized]);
+
+  const activeItemRef = useRef(activeItem);
+  activeItemRef.current = activeItem;
+  const decidingIdRef = useRef(decidingId);
+  decidingIdRef.current = decidingId;
+  const handleDecideRef = useRef(handleDecide);
+  handleDecideRef.current = handleDecide;
+  const modalOpen = pending.length > 0 && !minimized;
+
+  // 仅允许 Ctrl+Enter 触发主放行动作，彻底拦截 Enter / Space / Escape 防误触
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && e.key === "Enter") {
+        if (!e.isTrusted || e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const item = activeItemRef.current;
+        if (!item || decidingIdRef.current === item.id || Date.now() < guardUntilRef.current) return;
+        setConfirmSessionForId(null);
+        void handleDecideRef.current(item.id, isDirectoryQuickAllowEligible(item) ? "allow_session" : "allow_once");
+        return;
+      }
+      if (!e.isComposing && (e.key === "Enter" || e.key === " " || e.key === "Escape")) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [modalOpen]);
+
+  const isConfirmingSession = Boolean(
+    activeId && confirmSessionForId === activeId
+  );
+
   const liveRemainingMs = current
     ? Math.max(0, current.expiresAtMs - nowMs)
     : 0;
   const remainingSec = Math.ceil(liveRemainingMs / 1000);
-  const pct = Math.max(0, Math.min(100, (liveRemainingMs / totalWindowMs) * 100));
   const isUrgent = remainingSec <= 20;
   const busy = Boolean(current && decidingId === current.id);
-  const currentNote = current ? (notesById[current.id] ?? "") : "";
+  const headerCopy = current
+    ? splitApprovalReason(current.matchedRule, current.reason)
+    : null;
+  const sourceMeta = current ? getApprovalSourceMeta(current) : null;
+  const sessionActionCopy = current
+    ? getApprovalSessionActionCopy(current)
+    : null;
+  const isSandbox = sourceMeta?.tone === "sandbox";
+  const isSensitive = current ? isSensitiveApproval(current) : false;
+  const isDirQuickAllow = current ? isDirectoryQuickAllowEligible(current) : false;
 
   return (
     <>
@@ -103,46 +188,56 @@ export function CommandApprovalModal({
             className={`appr-float-pill ${isUrgent ? "is-urgent" : ""}`.trim()}
             onClick={() => setMinimized(false)}
           >
-            <span className="appr-float-pill__icon">
-              <IconShieldAlert size={16} />
-            </span>
+            <span
+              className={`appr-live-dot ${isUrgent ? "is-urgent" : ""}`.trim()}
+              aria-hidden="true"
+            />
             <span className="appr-float-pill__text">
-              <strong>{pending.length} 项高危命令待授权</strong>
-              <small>
-                {current.matchedRule} · 剩余 {remainingSec}s（超时自动拒绝）
-              </small>
+              <strong>
+                {headerCopy?.title || current.matchedRule}
+                {pending.length > 1 ? ` (+${pending.length - 1})` : ""}
+              </strong>
+              <small>{remainingSec}s</small>
             </span>
-            <span className="appr-float-pill__cta">点击处理</span>
           </button>,
           document.body
         )}
 
       <Modal
-        open={pending.length > 0 && !minimized}
-        width={620}
+        open={modalOpen}
+        width={560}
         zIndex={9300}
         closeOnBackdrop={false}
+        closeOnEscape={false}
         hideCloseButton
+        instant
         onClose={() => setMinimized(true)}
-        onEscape={() => setMinimized(true)}
-        className="appr-dialog"
+        className={`appr-dialog ${isSensitive ? "is-sensitive" : ""}`.trim()}
         title={
-          <span className="appr-title">
-            <span className="appr-title__badge">
-              <IconShieldAlert size={18} />
-            </span>
-            <span>高危命令执行授权请求</span>
+          <span className="appr-title-row">
+            <span
+              className={`appr-title-dot ${
+                isUrgent
+                  ? "is-urgent"
+                  : isSandbox
+                    ? "is-sandbox"
+                    : "is-danger"
+              }`.trim()}
+              aria-hidden="true"
+            />
+            <span className="appr-headline">{headerCopy?.title ?? "安全授权"}</span>
           </span>
         }
         headerExtra={
           current ? (
-            <div className="nx-row" style={{ gap: 8 }}>
-              {pending.length > 1 && (
-                <div className="appr-queue-nav">
+            <div className="appr-modal-head-right">
+              {pending.length > 1 ? (
+                <div className="dt-appr-pager">
                   <button
                     type="button"
-                    className="appr-queue-nav__btn"
+                    className="dt-appr-pager__btn"
                     disabled={resolvedIdx <= 0}
+                    aria-label="上一条"
                     onClick={() => {
                       const prev = pending[Math.max(0, resolvedIdx - 1)];
                       if (prev) setSelectedId(prev.id);
@@ -155,8 +250,9 @@ export function CommandApprovalModal({
                   </span>
                   <button
                     type="button"
-                    className="appr-queue-nav__btn"
+                    className="dt-appr-pager__btn"
                     disabled={resolvedIdx >= pending.length - 1}
+                    aria-label="下一条"
                     onClick={() => {
                       const nxt = pending[Math.min(pending.length - 1, resolvedIdx + 1)];
                       if (nxt) setSelectedId(nxt.id);
@@ -165,159 +261,115 @@ export function CommandApprovalModal({
                     ›
                   </button>
                 </div>
-              )}
-              <Badge tone={isUrgent ? "danger" : "warning"}>
-                {remainingSec}s 后自动拒绝
-              </Badge>
+              ) : null}
+
+              <span
+                className={`dt-appr-timer ${isUrgent ? "is-urgent" : ""}`.trim()}
+                title="超时未响应将自动拒绝"
+              >
+                {remainingSec}s
+              </span>
+
               <button
                 type="button"
-                className="appr-min-btn"
-                title="暂时收起至右下角悬浮条（Esc）"
+                className="dt-appr-close"
+                aria-label="收起审批窗口"
+                title="收起至右下角"
                 onClick={() => setMinimized(true)}
               >
-                <IconChevronDown size={14} />
-                <span>收起</span>
+                <IconChevronDown size={15} />
               </button>
             </div>
           ) : null
         }
-        footer={
-          current ? (
-            <div className="appr-footer">
-              <div className="appr-footer__left">
-                {notifPerm === "default" && (
+      >
+        {current ? (
+          <div className="appr-modal-stack">
+            {headerCopy?.detail ? (
+              <p className="appr-subline">{headerCopy.detail}</p>
+            ) : null}
+
+            <ApprovalPromptContent
+              item={current}
+              expanded={expanded}
+              onExpandedChange={handleExpandedChange}
+              codeMaxHeight={220}
+            />
+
+            <div key={current.id} className="appr-foot">
+              {isSensitive ? (
+                <span className="appr-foot-spacer" aria-hidden="true" />
+              ) : isDirQuickAllow ? (
+                <div className="appr-aux-group">
                   <button
                     type="button"
-                    className="st-cell-link"
+                    className="appr-session-pill appr-session-pill--compact"
+                    disabled={busy || effectiveSwitchGuard || !activeItem}
                     onClick={() => {
-                      void Notification.requestPermission().then((p) => setNotifPerm(p));
+                      if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                      setConfirmSessionForId(null);
+                      void handleDecide(activeItem.id, "allow_once");
                     }}
                   >
-                    开启后台浏览器提醒
+                    仅本次
                   </button>
-                )}
-              </div>
-              <div className="appr-footer__actions">
-                <Button
-                  ref={denyBtnRef}
-                  size="sm"
-                  variant="danger"
-                  disabled={busy || !activeItem}
-                  onClick={() => void handleDecide(current.id, "deny", currentNote)}
-                >
-                  {busy ? "处理中…" : "拒绝执行"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="tonal"
-                  disabled={busy || switchGuard || !activeItem}
-                  title="在当前节点与当前工作区目录 30 分钟内自动放行命中的同类规则（不会跨工作区或跨规则放行）"
-                  onClick={() => void handleDecide(current.id, "allow_session")}
-                >
-                  本工作区 30 分钟允许同类
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={busy || switchGuard || !activeItem}
-                  onClick={() => void handleDecide(current.id, "allow_once")}
-                >
-                  仅允许这一次
-                </Button>
-              </div>
-            </div>
-          ) : null
-        }
-      >
-        {current && (
-          <div className="appr-body">
-            <div className="appr-progress" aria-hidden="true">
-              <div
-                className={`appr-progress__fill ${isUrgent ? "is-urgent" : ""}`.trim()}
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-
-            <div className="appr-alert-box">
-              <div className="appr-alert-box__head">
-                <Badge tone="warning">拦截规则：{current.matchedRule}</Badge>
-                <span className="appr-alert-box__why">{current.reason}</span>
-              </div>
-              {(current.hits?.length ?? 0) > 1 && (
-                <div className="appr-hits">
-                  {(current.hits ?? []).map((h, idx) => (
-                    <span key={idx} className="appr-hit-chip" title={h.why}>
-                      <code>{h.executable}</code> · {h.rule}
-                    </span>
-                  ))}
+                  {current.canPersist ? (
+                    <button
+                      type="button"
+                      className="appr-session-pill appr-session-pill--compact appr-session-pill--persist"
+                      disabled={busy || effectiveSwitchGuard || !activeItem}
+                      onClick={() => {
+                        if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                        setConfirmSessionForId(null);
+                        void handleDecide(activeItem.id, "allow_permanent");
+                      }}
+                    >
+                      永久信任目录
+                    </button>
+                  ) : null}
                 </div>
+              ) : (
+                <button
+                  type="button"
+                  className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
+                  disabled={busy || effectiveSwitchGuard || !activeItem}
+                  title={isConfirmingSession ? "再次点击确认 30 分钟内自动放行" : sessionActionCopy?.title}
+                  onClick={() => {
+                    if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                    const targetId = activeItem.id;
+                    if (confirmSessionForId !== targetId) { setConfirmSessionForId(targetId); return; }
+                    setConfirmSessionForId(null);
+                    void handleDecide(targetId, "allow_session");
+                  }}
+                >
+                  {isConfirmingSession ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？` : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
+                </button>
               )}
-            </div>
-
-            <div className="appr-meta-grid">
-              <div className="appr-meta-item">
-                <span className="appr-meta-item__k">调用工具 / 解释器</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>
-                    <IconTerminal size={12} />
-                    <span>
-                      {current.toolName} · {current.shellKind}
-                    </span>
-                  </CodeTag>
-                </span>
+              <div className="appr-foot__btns">
+                <button
+                  type="button"
+                  className="appr-btn appr-btn--deny"
+                  disabled={busy || !activeItem}
+                  onClick={() => { if (!activeItem || busy) return; setConfirmSessionForId(null); void handleDecide(activeItem.id, "deny"); }}
+                >
+                  {busy ? "处理中…" : "拒绝"}
+                </button>
+                <button
+                  type="button"
+                  className={`appr-btn appr-btn--allow ${isSensitive ? "appr-btn--allow-danger" : ""}`.trim()}
+                  disabled={busy || effectiveSwitchGuard || !activeItem}
+                  onClick={() => {
+                    if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                    setConfirmSessionForId(null);
+                    void handleDecide(activeItem.id, isDirQuickAllow ? "allow_session" : "allow_once");
+                  }}
+                >
+                  {isSensitive ? "谨慎允许本次 (Ctrl+Enter)" : isDirQuickAllow ? "允许该目录 (Ctrl+Enter)" : "允许本次 (Ctrl+Enter)"}
+                </button>
               </div>
-
-              <div className="appr-meta-item">
-                <span className="appr-meta-item__k">执行节点 / 发起方</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>{current.nodeLabel || current.nodeId}</CodeTag>
-                  <Badge tone={current.isSubagent ? "brand" : "neutral"}>
-                    {current.isSubagent
-                      ? `子代理${current.agentRole ? ` · ${current.agentRole}` : ""} (#${current.sid})`
-                      : `主控会话 (#${current.sid})`}
-                  </Badge>
-                </span>
-              </div>
-
-              <div className="appr-meta-item appr-meta-item--full">
-                <span className="appr-meta-item__k">执行目录 (Working Directory)</span>
-                <span className="appr-meta-item__v">
-                  <CodeTag>
-                    <IconFolder size={12} />
-                    <span>
-                      {current.targetLabel ? `${current.targetLabel} · ` : ""}
-                      {formatPath(current.cwd)}
-                    </span>
-                  </CodeTag>
-                </span>
-              </div>
-            </div>
-
-            <div className="appr-cmd-section">
-              <ShellCode
-                frameless
-                code={current.command}
-                label="待确认的完整命令（敏感凭据已脱敏）"
-                copyable
-                maxHeight={220}
-              />
-            </div>
-
-            <div className="appr-note-row">
-              <TextInput
-                size="sm"
-                value={currentNote}
-                onChange={(val) =>
-                  setNotesById((prev) => ({
-                    ...prev,
-                    [current.id]: val,
-                  }))
-                }
-                placeholder="拒绝原因备注（可选，拒绝时将一并回传给 AI 引导其改用安全替代方案）…"
-              />
             </div>
           </div>
-        )}
+        ) : null}
       </Modal>
     </>
   );

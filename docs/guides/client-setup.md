@@ -11,10 +11,10 @@
 ### 首次配对
 
 1. 打开 `nexus-mcp` 桌面端**面板**（点击系统托盘 / macOS 菜单栏图标唤起主窗口）。
-2. 在连接信息区域复制公网 MCP 地址（形如 `https://<你的公网域名>/mcp`）与 **MCP 令牌**。
-3. 打开 Gemini 网页版 → 进入 **设置 → 应用连接器 / 自定义 MCP** → 添加新的自定义 MCP 连接器，填入上述 MCP 地址并保存。
+2. 在连接信息区域复制公网 MCP 地址（形如 `https://<你的公网域名>/mcp`），点击 **「开启配对」** 获取 **6 位一次性配对验证码**（5 分钟有效）。
+3. 点击面板上的 **「打开 Gemini 连接器」**（或直接访问 `https://gemini.google.com/customize/connectors?mcp_url=`），打开页面后在弹窗手动粘贴 MCP 网址（OAuth 客户端 ID 与密钥留空）并保存。
 4. 浏览器会自动跳转到本服务的 OAuth **授权页**：
-   - 粘贴刚才复制的 **MCP 令牌**并点击批准。
+   - 输入刚才获取的 **6 位一次性配对验证码**并点击批准（批准后系统自动重新上锁；对话时请切换为 **任务** 模式）。
 5. 跳回 Gemini 后，确认连接器列表出现 11 个内置工具（`read`、`write`、`edit`、`bash`、`glob`、`grep`、`job_start`、`job_output`、`job_kill`、`target_bind`、`file_transfer`）以及你已启用的**上游 MCP** 工具，即接入成功。
 
 > **工具表与注解变更后的刷新提示**：Gemini 网页版会快照缓存连接器的工具定义，不会自动响应服务端推送的 `notifications/tools/list_changed`。在**面板**或 `config.json` 中切换「工具注解模式」（`toolAnnotationMode`）、首次增删命名**工作目标**、切换 `requireTargetBinding` 或修改直出**上游 MCP** 后，请前往 Gemini 连接器设置手动点击 **`Sync schema`** 同步最新定义。
@@ -51,7 +51,7 @@ ChatGPT 连接器或其他非 Google 云端连接器支持直接携带静态 `Au
 3. 复制公网 MCP 地址（`https://<你的公网域名>/mcp`）和 **MCP 令牌**。
 4. 在目标连接器的自定义 MCP 配置中：
    - **Server URL**：填写 `https://<你的公网域名>/mcp`
-   - **鉴权方式**：选择 Bearer Token（或自定义请求头 `Authorization: Bearer <你的 MCP 令牌>`）；如果该连接器走 OAuth 流程，同样按「开放配对 5 分钟 → **授权页**输入 **MCP 令牌**」完成。
+   - **鉴权方式**：选择 Bearer Token（或自定义请求头 `Authorization: Bearer <你的 MCP 令牌>`）；如果该连接器走 OAuth 流程，同样按「开启配对 5 分钟 → **授权页**输入 **6 位一次性配对验证码**」完成。
 
 > **安全提醒**：切到 `any` 模式后，请务必确保 `config.json` 中的 `token` 是强随机字符串（默认首次启动已自动生成），绝不要把 `token` 设为空字符串配合公网**隧道**使用。
 >

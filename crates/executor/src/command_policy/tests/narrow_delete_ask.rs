@@ -307,8 +307,9 @@ fn t01_outside_and_dynamic_deletes_fail_closed_to_outside_delete() {
 
 #[test]
 fn t01_priority_order_and_shred_grant_key() {
-    // 递归 > 越界/动态 > 批量
-    assert_grant_key("rm -rf ../*.txt", "git-bash", win(), "builtin:rm_rf");
+    // 越界递归 > 越界/动态 > 批量（防止工作区内 30 分钟递归授权越界复用）
+    assert_grant_key("rm -rf ../*.txt", "git-bash", win(), "builtin:rm_rf_outside");
+    assert_grant_key("rm -rf ./dist", "git-bash", win(), "builtin:rm_rf");
     assert_grant_key("rm ../*.txt", "git-bash", win(), "builtin:outside_delete");
     assert_grant_key(
         "Remove-Item -Include *.log ../x",
@@ -318,6 +319,12 @@ fn t01_priority_order_and_shred_grant_key() {
     );
     assert_grant_key(
         "Remove-Item -Recurse -Include *.log ../x",
+        "pwsh",
+        win(),
+        "builtin:remove_item_recursive_outside",
+    );
+    assert_grant_key(
+        "Remove-Item -Recurse -Include *.log ./dist",
         "pwsh",
         win(),
         "builtin:remove_item_recursive",

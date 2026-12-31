@@ -158,6 +158,53 @@ export interface OAuthClientItem {
   stateDetail?: string;
 }
 
+export interface RelayTunnelInfo {
+  configured: boolean;
+  connected: boolean;
+  connecting: boolean;
+  serverUrl?: string | null;
+  username?: string | null;
+  role?: string | null;
+  slug?: string | null;
+  spaceUrl?: string | null;
+  error?: string | null;
+  authFailed?: boolean;
+  updateRequired?: boolean;
+  minClientVersion?: string | null;
+  serverVersion?: string | null;
+}
+
+export interface UpdateSnapshot {
+  currentVersion: string;
+  state:
+    | "idle"
+    | "checking"
+    | "available"
+    | "up_to_date"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "installed_dry_run"
+    | "error"
+    | string;
+  hasUpdate: boolean;
+  latestVersion?: string | null;
+  releaseNotes?: string | null;
+  releaseUrl?: string | null;
+  downloadUrl?: string | null;
+  fileName?: string | null;
+  checksumUrl?: string | null;
+  publishedAt?: string | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  checkedAt?: number | null;
+  error?: string | null;
+  canAutoInstall: boolean;
+  required: boolean;
+  minClientVersion?: string | null;
+  serverVersion?: string | null;
+}
+
 export interface StatusPayload {
   service: {
     state: "running" | "stopped";
@@ -189,7 +236,9 @@ export interface StatusPayload {
       approvalUrl?: string;
       error?: string;
     };
+    relay?: RelayTunnelInfo;
   };
+  relay?: RelayTunnelInfo;
   root: string;
   panelPort: number;
   version: string;
@@ -208,6 +257,7 @@ export interface StatusPayload {
     ingressBlockedCount: number;
     locked: boolean;
     openUntil: number | string | null;
+    pairingCode?: string | null;
     authorizedClients: number;
   };
   publicUrl: string;
@@ -220,7 +270,65 @@ export interface StatusPayload {
   pendingApprovalSummary?: string;
   pendingApprovalRule?: string;
   remoteAdminMode?: boolean;
+  localExecutorDisabled?: boolean;
+  nodeDistDisabled?: boolean;
+  tenantSlug?: string | null;
+  tenantsEnabled?: boolean;
+  accountUsername?: string | null;
+  accountRole?: "admin" | "user" | string;
+  passwordAuthEnabled?: boolean;
   oauthRecoveryWarning?: string | null;
+}
+
+export interface TenantSummaryItem {
+  slug: string;
+  username?: string;
+  label: string;
+  note?: string | null;
+  enabled: boolean;
+  hasPassword?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  mcpUrl: string;
+  remoteUrl: string;
+  ingressMode: string;
+  pairingLocked: boolean;
+  pairingOpenUntil?: number | null;
+  authorizedClients: number;
+  nodeCount: number;
+  onlineNodeCount: number;
+  online?: boolean;
+  connectedAt?: number | null;
+  targetCount: number;
+  activeSessions: number;
+  pendingApprovalsCount: number;
+}
+
+export interface TenantsListResponse {
+  hubBaseUrl: string;
+  relayMode?: boolean;
+  localExecutorDisabled: boolean;
+  nodeDistDisabled?: boolean;
+  serverVersion?: string | null;
+  minClientVersion?: string | null;
+  tenants: TenantSummaryItem[];
+}
+
+export interface TenantCredentialsBundle {
+  serverUrl?: string;
+  username?: string;
+  password?: string | null;
+  mcpUrl: string;
+  mcpToken?: string | null;
+  remoteUrl: string;
+  remoteAdminToken?: string | null;
+}
+
+export interface TenantCreateResponse {
+  ok: boolean;
+  tenant: TenantSummaryItem;
+  credentials: TenantCredentialsBundle;
+  pairCode?: PairCodePayload | null;
 }
 
 export interface NodeGrantItem {
@@ -263,6 +371,7 @@ export interface NodesSnapshot {
   knocks: KnockItem[];
   hubUrl: string;
   lanUrls: string[];
+  nodeDistDisabled?: boolean;
 }
 
 export interface PairCodePayload {

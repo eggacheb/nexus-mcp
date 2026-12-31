@@ -2,7 +2,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use crate::{HubServer, HubStartOptions};
-use nexus_node::{NodeAgentOptions, redeem_pair_code, run_node_agent};
+use nexus_node::{NodeAgentOptions, redeem_pair_code_with_server, run_node_agent};
 
 const HTTP_LOCAL_TEST: &str = concat!("http:", "//127.0.0.1:");
 const REMOTE_ORIGIN_TEST: &str = concat!("https:", "//desktop.nexus.example");
@@ -121,7 +121,8 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
         .await
         .unwrap();
     let pair_code = pair_resp["code"].as_str().unwrap();
-    assert!(pair_code.starts_with("nxp1_"));
+    assert_eq!(pair_code.len(), 9);
+    assert_eq!(pair_code.as_bytes()[4], b'-');
     assert!(pair_resp["installWin"].as_str().unwrap().contains("/node/install.ps1?code="));
 
     // 模拟经公网反代（携带 CF-Connecting-IP）无配对码访问 /node/install.ps1 -> 必须隐身 404
@@ -147,7 +148,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     assert!(ps1_text.contains("--install"));
 
     // 3. 兑换配对码并启动真实客户端节点反向连入 WebSocket
-    let creds = redeem_pair_code(pair_code, None)
+    let creds = redeem_pair_code_with_server(pair_code, Some(&format!("http://127.0.0.1:{mcp_port}")), None)
         .await
         .expect("客户端成功兑换配对码");
     let remote_node_id = creds.node_id.clone();
@@ -257,7 +258,7 @@ async fn end_to_end_multi_node_install_dist_pairing_remote_exec_and_stream_trans
     assert_eq!(init_json["result"]["protocolVersion"], json!("2025-11-25"));
     assert_eq!(
         init_json["result"]["serverInfo"]["title"],
-        json!("Nexus MCP Workspace Hub")
+        json!("Nexus MCP")
     );
     assert!(
         init_json["result"]["instructions"]
@@ -1214,7 +1215,7 @@ async fn remote_admin_token_isolation_and_api_boundary_adr0020() {
         .await
         .unwrap();
     let pair_code = pair_resp["code"].as_str().unwrap();
-    let creds = redeem_pair_code(pair_code, None).await.expect("兑换配对码");
+    let creds = redeem_pair_code_with_server(pair_code, Some(&format!("http://127.0.0.1:{mcp_port}")), None).await.expect("兑换配对码");
     let node_id = creds.node_id.clone();
 
     let upd_node = client
@@ -4613,7 +4614,7 @@ async fn v4_t01_job_output_tail_only_75s_wait_and_terminal_history_backfill() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v4_t02_file_transfer_verified_move_across_five_topologies_and_guards() {
     use nexus_executor::PathGrant;
-    use nexus_node::{NodeAgentOptions, redeem_pair_code, run_node_agent};
+    use nexus_node::{NodeAgentOptions, redeem_pair_code_with_server, run_node_agent};
     use tokio::sync::watch;
 
     let tmp = std::env::temp_dir().join(format!(
@@ -4709,7 +4710,8 @@ async fn v4_t02_file_transfer_verified_move_across_five_topologies_and_guards() 
                 .await
                 .unwrap();
             let code = pair_resp["code"].as_str().unwrap();
-            let mut creds = redeem_pair_code(code, None).await.unwrap();
+            let hub_url = pair_resp["hubUrl"].as_str().unwrap();
+            let mut creds = redeem_pair_code_with_server(code, Some(hub_url), None).await.unwrap();
             let nid = creds.node_id.clone();
             creds.local_grants = Some(grants);
             let (stop_tx, stop_rx) = watch::channel(false);

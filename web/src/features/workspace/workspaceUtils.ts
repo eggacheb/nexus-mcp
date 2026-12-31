@@ -126,7 +126,8 @@ export function formatDuration(ms?: number): string {
 export function toolCategoryClass(tool: string): string {
   if (tool === "read" || tool === "glob" || tool === "grep") return "cat-read";
   if (tool === "edit" || tool === "write" || tool === "file_transfer") return "cat-write";
-  if (tool === "target_bind") return "cat-bind";
+  if (tool.startsWith("job_")) return "cat-job";
+  if (tool === "target_bind" || tool === "session_bind") return "cat-bind";
   return "cat-exec";
 }
 

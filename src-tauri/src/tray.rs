@@ -1,5 +1,6 @@
-//! Tauri 2 跨平台系统托盘宿主：纯 Rust 内存合成 32x32 抗锯齿三色状态图标、
-//! 快捷管控菜单、轮询状态同步与跨平台待授权系统通知。
+//! Tauri 2 跨平台系统托盘宿主：纯 Rust 内存合成 32x32 无框透明三叶结图标
+//! （正常态与任务栏完全一致，仅异常/待授权态附加克制透明切口角标）、快捷管控菜单、
+//! 轮询状态同步与跨平台待授权系统通知。
 
 use std::fs;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::state::DesktopSharedState;
 
 const TRAY_ID: &str = "nexus-main";
 const ICON_SIZE: u32 = 32;
+static BRAND_LOGO: Image<'static> = tauri::include_image!("icons/128x128.png");
 
 const MENU_OPEN_WORKBENCH: &str = "tray-open-workbench";
 const MENU_RESTART_SERVICE: &str = "tray-restart-service";
@@ -319,81 +321,72 @@ pub fn install(app: &AppHandle, state: &Arc<DesktopSharedState>) -> tauri::Resul
     Ok(())
 }
 
-fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
-    let qx = (px - cx).abs() - (half_w - radius);
-    let qy = (py - cy).abs() - (half_h - radius);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let inside = qx.max(qy).min(0.0);
-    outside + inside - radius
-}
+fn sample_brand_logo_alpha(u: f32, v: f32) -> f32 {
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return 0.0;
+    }
+    let width = BRAND_LOGO.width() as usize;
+    let height = BRAND_LOGO.height() as usize;
+    if width < 2 || height < 2 {
+        return 0.0;
+    }
+    let rgba = BRAND_LOGO.rgba();
+    let fx = u * (width - 1) as f32;
+    let fy = v * (height - 1) as f32;
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
 
-fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let vx = bx - ax;
-    let vy = by - ay;
-    let wx = px - ax;
-    let wy = py - ay;
-    let len_sq = vx * vx + vy * vy;
-    let t = if len_sq > 0.0 {
-        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let alpha_at = |x: usize, y: usize| -> f32 {
+        rgba[(y * width + x) * 4 + 3] as f32 / 255.0
     };
-    let dx = px - (ax + t * vx);
-    let dy = py - (ay + t * vy);
-    (dx * dx + dy * dy).sqrt()
+    let top = alpha_at(x0, y0) * (1.0 - tx) + alpha_at(x1, y0) * tx;
+    let bottom = alpha_at(x0, y1) * (1.0 - tx) + alpha_at(x1, y1) * tx;
+    top * (1.0 - ty) + bottom * ty
 }
 
-fn is_inside_n_glyph(px: f32, py: f32) -> bool {
-    if !(7.8..=21.6).contains(&py) {
-        return false;
-    }
-    let left_bar = (8.0..=10.8).contains(&px);
-    let right_bar = (18.6..=21.4).contains(&px);
-    let diag = dist_to_segment(px, py, 9.5, 8.8, 19.9, 20.6) <= 1.38;
-    left_bar || right_bar || diag
-}
+fn sample_icon_subpixel(px: f32, py: f32, color: LightColor) -> (f32, f32, f32, f32) {
+    // 仅待授权/告警（Yellow）或停止/离线（Red）时在右下角绘制克制状态点，并用 1.4px 透明切口与主体隔开；
+    // 正常运行（Green）保持与桌面任务栏完全一致的纯净无框三叶结，不叠加白底、边框或绿点。
+    let badge_rgb = match color {
+        LightColor::Green => None,
+        LightColor::Yellow => Some((245.0, 158.0, 11.0)),
+        LightColor::Red => Some((220.0, 38.0, 38.0)),
+    };
 
-fn sample_icon_subpixel(px: f32, py: f32, dot_rgb: (f32, f32, f32)) -> (f32, f32, f32, f32) {
-    // 右下角三色状态圆点（圆心 24.5, 24.5）：带深色外环分隔底板与系统任务栏
-    let dot_dx = px - 24.5;
-    let dot_dy = py - 24.5;
-    let dot_dist = (dot_dx * dot_dx + dot_dy * dot_dy).sqrt();
-    if dot_dist <= 4.7 {
-        return (dot_rgb.0, dot_rgb.1, dot_rgb.2, 1.0);
-    }
-    if dot_dist <= 6.4 {
-        return (13.0, 16.0, 23.0, 1.0);
+    if let Some((br, bg, bb)) = badge_rgb {
+        let dot_dx = px - 26.2;
+        let dot_dy = py - 26.2;
+        let dot_dist = (dot_dx * dot_dx + dot_dy * dot_dy).sqrt();
+        if dot_dist <= 4.0 {
+            return (br, bg, bb, 1.0);
+        }
+        if dot_dist <= 5.4 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
     }
 
-    // 圆角品牌底板（范围 2..27.4，圆角半径 6.4）
-    let box_sdf = sdf_rounded_box(px, py, 14.7, 14.7, 12.7, 12.7, 6.4);
-    if box_sdf > 0.0 {
+    // 居中铺满无框透明三叶结（1.5..30.5，边长 29px），与桌面任务栏图标观感统一
+    let u = (px - 1.5) / 29.0;
+    let v = (py - 1.5) / 29.0;
+    let logo_opacity = if matches!(color, LightColor::Red) {
+        0.52
+    } else {
+        1.0
+    };
+    let alpha = sample_brand_logo_alpha(u, v) * logo_opacity;
+    if alpha <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-
-    if is_inside_n_glyph(px, py) {
-        return (244.0, 246.0, 251.0, 1.0);
-    }
-
-    // 1px 内描边高光与深色渐变底板
-    if box_sdf >= -1.05 {
-        return (46.0, 53.0, 72.0, 1.0);
-    }
-    let grad = ((py - 2.0) / 25.4).clamp(0.0, 1.0);
-    let r = 26.0 - 8.0 * grad;
-    let g = 30.0 - 9.0 * grad;
-    let b = 42.0 - 11.0 * grad;
-    (r, g, b, 1.0)
+    // 温润黑墨 (#17151A)，与任务栏三叶结和 Auri 主墨色一致
+    (23.0, 21.0, 26.0, alpha)
 }
 
-/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿圆角品牌底板 + 右下角三色状态灯 RGBA 图标。
+/// 纯 Rust 合成 32x32 4x4 超采样抗锯齿无框透明三叶结 RGBA 图标（正常态纯净无点，异常态右下透明切口角标）。
 pub fn render_status_icon(color: LightColor) -> Image<'static> {
-    let dot_rgb = match color {
-        LightColor::Green => (34.0, 197.0, 94.0),
-        LightColor::Yellow => (245.0, 158.0, 11.0),
-        LightColor::Red => (239.0, 68.0, 68.0),
-    };
-
     let mut rgba = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
     let grid = 4u32;
     let samples = (grid * grid) as f32;
@@ -409,7 +402,7 @@ pub fn render_status_icon(color: LightColor) -> Image<'static> {
                 for sx in 0..grid {
                     let px = x as f32 + (sx as f32 + 0.5) / grid as f32;
                     let py = y as f32 + (sy as f32 + 0.5) / grid as f32;
-                    let (r, g, b, a) = sample_icon_subpixel(px, py, dot_rgb);
+                    let (r, g, b, a) = sample_icon_subpixel(px, py, color);
                     sum_r += r * a;
                     sum_g += g * a;
                     sum_b += b * a;
@@ -530,12 +523,16 @@ mod tests {
         assert_ne!(yellow.rgba(), red.rgba());
         assert_ne!(green.rgba(), red.rgba());
 
-        // 四角留白应完全透明，右下角状态灯中心 (24, 24) 应不透明且呈现对应主色
+        // 无白底无描边：四角与左上留白区域 (4, 4) 应完全透明；正常态不叠加绿点，告警/离线态在 (26, 26) 呈现对应角标
         assert_eq!(green.rgba()[3], 0);
-        let dot_idx = ((24 * 32 + 24) * 4) as usize;
-        assert_eq!(green.rgba()[dot_idx + 3], 255);
-        assert!(green.rgba()[dot_idx + 1] > green.rgba()[dot_idx]);
-        assert!(red.rgba()[dot_idx] > red.rgba()[dot_idx + 1]);
+        let bg_idx = ((4 * 32 + 4) * 4) as usize;
+        assert_eq!(green.rgba()[bg_idx + 3], 0);
+        let dot_idx = ((26 * 32 + 26) * 4) as usize;
+        assert!(green.rgba()[dot_idx + 1] <= green.rgba()[dot_idx] + 5);
+        assert_eq!(yellow.rgba()[dot_idx + 3], 255);
+        assert!(yellow.rgba()[dot_idx] > 220 && yellow.rgba()[dot_idx + 1] > 120);
+        assert_eq!(red.rgba()[dot_idx + 3], 255);
+        assert!(red.rgba()[dot_idx] > 200 && red.rgba()[dot_idx + 1] < 80);
     }
 
     #[test]

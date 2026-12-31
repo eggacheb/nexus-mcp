@@ -6,8 +6,10 @@ mod exec_job_tools;
 mod file_transfer;
 mod formatting;
 mod fs_tools;
+mod sandbox_gate;
 mod schemas;
 mod search_tools;
+pub mod sensitive_path;
 mod target_bind;
 #[cfg(test)]
 mod tests;

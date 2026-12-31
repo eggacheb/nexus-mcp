@@ -338,7 +338,12 @@ pub(super) async fn handle_stream_open(
                 committed: false,
             };
 
-            let mut part_file = match tokio::fs::File::create(&target.part_path).await {
+            let mut part_file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target.part_path)
+                .await
+            {
                 Ok(f) => f,
                 Err(e) => {
                     let _ = tx.try_send(NodeToHubFrame::StreamDone {

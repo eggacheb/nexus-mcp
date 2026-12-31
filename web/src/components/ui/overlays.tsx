@@ -8,7 +8,7 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { IconCheck, IconCopy, IconX } from "../Icons";
+import { IconCheck, IconCopy, IconHelpCircle, IconX } from "../Icons";
 import { Button } from "./controls";
 
 /* ============================================================================
@@ -173,9 +173,184 @@ export function TabStage<T extends string>({
   );
 }
 
+const FrozenTabSlot = React.memo(
+  function FrozenTabSlot({
+    children,
+  }: {
+    active: boolean;
+    children: React.ReactNode;
+  }) {
+    return <>{children}</>;
+  },
+  (prev, next) =>
+    (!prev.active && !next.active) ||
+    (prev.active === next.active && prev.children === next.children)
+);
+
+interface TabSlideContextValue {
+  current: string;
+  exiting: string | null;
+  dir: TabMotionDir;
+}
+
+const TabSlideContext = createContext<TabSlideContextValue | null>(null);
+
 /**
- * Keep-alive tab stage for preserve-mounted panels (Settings nodes/access/advanced).
- * Re-triggers directional glide animation cleanly each time `active` becomes true.
+ * True side-by-side GPU horizontal slide deck for keep-alive tabs (Settings).
+ * - Outgoing and incoming pages sit side-by-side separated by a crisp 24px gap
+ *   on a single composited track (`translate3d` only, opacity 1) — zero overlap,
+ *   zero double-exposure text ghosting, zero 1-frame flash.
+ * - Hidden/exiting panels are frozen via FrozenTabSlot (0ms React work).
+ */
+export function TabSlideViewport<T extends string>({
+  activeKey,
+  order,
+  gap = 24,
+  duration = 340,
+  className = "",
+  children,
+}: {
+  activeKey: T;
+  order: readonly T[];
+  gap?: number;
+  duration?: number;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const animRef = useRef<Animation | null>(null);
+
+  const [state, setState] = useState<{
+    current: T;
+    exiting: T | null;
+    dir: TabMotionDir;
+    seq: number;
+  }>({
+    current: activeKey,
+    exiting: null,
+    dir: "initial",
+    seq: 0,
+  });
+
+  if (state.current !== activeKey) {
+    const prevIdx = order.indexOf(state.current);
+    const nextIdx = order.indexOf(activeKey);
+    const dir: TabMotionDir =
+      prevIdx !== -1 && nextIdx !== -1 && nextIdx < prevIdx ? "backward" : "forward";
+    setState({
+      current: activeKey,
+      exiting: state.current,
+      dir,
+      seq: state.seq + 1,
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      animRef.current?.cancel();
+      animRef.current = null;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (state.seq === 0 || !state.exiting) return;
+    const viewport = viewportRef.current;
+    const track = trackRef.current;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    animRef.current?.cancel();
+    animRef.current = null;
+
+    if (!viewport || !track || typeof track.animate !== "function" || reduced) {
+      setState((prev) => (prev.seq === state.seq ? { ...prev, exiting: null } : prev));
+      return;
+    }
+
+    const width = viewport.getBoundingClientRect().width;
+    if (width <= 0) {
+      setState((prev) => (prev.seq === state.seq ? { ...prev, exiting: null } : prev));
+      return;
+    }
+
+    const offsetPx = width + gap;
+    const startX = state.dir === "backward" ? -offsetPx : offsetPx;
+    const activeSeq = state.seq;
+
+    const anim = track.animate(
+      [
+        { transform: `translate3d(${startX}px, 0, 0)` },
+        { transform: "translate3d(0px, 0, 0)" },
+      ],
+      {
+        duration,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        fill: "none",
+      }
+    );
+    animRef.current = anim;
+
+    anim.onfinish = () => {
+      if (animRef.current !== anim) return;
+      animRef.current = null;
+      setState((prev) => (prev.seq === activeSeq ? { ...prev, exiting: null } : prev));
+    };
+    anim.oncancel = () => {
+      if (animRef.current === anim) {
+        animRef.current = null;
+      }
+    };
+  }, [state.seq, state.exiting, state.dir, gap, duration]);
+
+  const ctxValue = React.useMemo<TabSlideContextValue>(
+    () => ({ current: state.current, exiting: state.exiting, dir: state.dir }),
+    [state.current, state.exiting, state.dir]
+  );
+
+  return (
+    <div
+      ref={viewportRef}
+      className={`nx-tab-viewport ${state.exiting ? "is-sliding" : ""} ${className}`.trim()}
+      style={{ ["--nx-slide-gap" as string]: `${gap}px` }}
+    >
+      <div ref={trackRef} className="nx-tab-track">
+        <TabSlideContext.Provider value={ctxValue}>{children}</TabSlideContext.Provider>
+      </div>
+    </div>
+  );
+}
+
+export function TabSlidePanel({
+  tabKey,
+  className = "",
+  children,
+}: {
+  tabKey: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const ctx = useContext(TabSlideContext);
+  const active = ctx ? ctx.current === tabKey : true;
+  const exiting = Boolean(ctx && ctx.exiting === tabKey && !active);
+  const exitSide = exiting ? (ctx?.dir === "backward" ? "right" : "left") : null;
+  const isVisible = active || exiting;
+
+  return (
+    <div
+      data-tab-state={active ? "active" : exiting ? "exiting" : "hidden"}
+      aria-hidden={!active || undefined}
+      className={`nx-keepalive-panel ${exitSide === "left" ? "is-exiting-left" : ""} ${exitSide === "right" ? "is-exiting-right" : ""} ${className}`.trim()}
+      style={isVisible ? undefined : { display: "none" }}
+    >
+      <FrozenTabSlot active={active}>{children}</FrozenTabSlot>
+    </div>
+  );
+}
+
+/**
+ * Legacy single-panel keep-alive wrapper retained for backward compatibility.
  */
 export function TabKeepAlivePanel({
   active,
@@ -188,28 +363,15 @@ export function TabKeepAlivePanel({
   className?: string;
   children: React.ReactNode;
 }) {
-  const panelRef = useRef<HTMLDivElement>(null);
-  const wasActiveRef = useRef(active);
-
-  useLayoutEffect(() => {
-    if (active && !wasActiveRef.current && panelRef.current) {
-      const el = panelRef.current;
-      el.classList.remove("nx-tab-stage");
-      void el.offsetWidth;
-      el.classList.add("nx-tab-stage");
-    }
-    wasActiveRef.current = active;
-  }, [active]);
-
   return (
     <div
-      ref={panelRef}
       data-tab-dir={dir}
+      data-tab-state={active ? "active" : "hidden"}
       aria-hidden={!active || undefined}
-      className={`nx-tab-stage ${className}`.trim()}
+      className={`nx-keepalive-panel ${className}`.trim()}
       style={active ? undefined : { display: "none" }}
     >
-      {children}
+      <FrozenTabSlot active={active}>{children}</FrozenTabSlot>
     </div>
   );
 }
@@ -256,17 +418,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {items.map((item) => (
         <div
           key={item.id}
-          className={`nx-toast ${item.leaving ? "is-leaving" : ""}`.trim()}
+          className={`nx-toast ${item.tone === "error" ? "is-error" : ""} ${item.leaving ? "is-leaving" : ""}`.trim()}
         >
           <span
             className="nx-status__dot"
             style={{
               background:
                 item.tone === "error"
-                  ? "var(--nx-status-error)"
-                  : item.tone === "success"
-                    ? "var(--nx-status-success)"
-                    : "var(--nx-status-info)",
+                  ? "#ffffff"
+                  : "var(--nx-cyan-bright, #06b6d4)",
             }}
           />
           <span>{item.text}</span>
@@ -363,10 +523,12 @@ export function Modal({
   footer,
   width = 520,
   closeOnBackdrop = true,
+  closeOnEscape = true,
   onEscape,
   headerExtra,
   hideCloseButton = false,
   zIndex,
+  instant = false,
   className = "",
 }: {
   open: boolean;
@@ -376,18 +538,22 @@ export function Modal({
   footer?: React.ReactNode;
   width?: number;
   closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
   onEscape?: () => void;
   headerExtra?: React.ReactNode;
   hideCloseButton?: boolean;
   zIndex?: number;
+  instant?: boolean;
   className?: string;
 }) {
-  const { mounted, state } = usePresence(open, 150);
+  const presence = usePresence(open, instant ? 0 : 150);
+  const mounted = instant ? open : presence.mounted;
+  const state = instant ? (open ? "open" : "closing") : presence.state;
   const mouseDownOnBackdropRef = useRef(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEscapeLayer(open, onEscape ?? onClose);
+  useEscapeLayer(open && closeOnEscape, onEscape ?? onClose);
 
   useEffect(() => {
     if (open) {
@@ -409,7 +575,7 @@ export function Modal({
   return createPortal(
     <div
       data-state={state}
-      className="nx-modal-backdrop"
+      className={instant ? "nx-modal-backdrop is-instant" : "nx-modal-backdrop"}
       style={zIndex !== undefined ? { zIndex } : undefined}
       onMouseDown={(e) => {
         mouseDownOnBackdropRef.current = e.target === e.currentTarget;
@@ -425,7 +591,7 @@ export function Modal({
       <div
         ref={dialogRef}
         data-state={state}
-        className={`app-dialog ${className}`.trim()}
+        className={`app-dialog ${instant ? 'is-instant' : ''} ${className}`.trim()}
         style={{ maxWidth: width }}
         role="dialog"
         aria-modal="true"
@@ -507,5 +673,184 @@ export function ConfirmDialog({
     >
       <p className="app-dialog__message">{message}</p>
     </Modal>
+  );
+}
+
+/**
+ * Progressive-disclosure monochrome popover tip (? icon beside a setting label).
+ * Keeps the page spotless at rest; hover, focus, or click reveals structured guidance.
+ */
+export function InfoTip({
+  label,
+  summary,
+  items,
+  children,
+}: {
+  label: string;
+  summary?: string;
+  items?: ReadonlyArray<{ label: string; desc: string }>;
+  children?: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const { mounted, state } = usePresence(open, 140);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const openTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; upward: boolean }>({
+    top: -9999,
+    left: -9999,
+    upward: false,
+  });
+
+  const clearTimers = useCallback(() => {
+    if (openTimerRef.current) {
+      window.clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const closeAll = useCallback(() => {
+    clearTimers();
+    setPinned(false);
+    setOpen(false);
+  }, [clearTimers]);
+
+  useEscapeLayer(open, closeAll);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  const updatePos = useCallback(() => {
+    const btn = triggerRef.current;
+    const pop = popoverRef.current;
+    if (!btn || !pop) return;
+    const rect = btn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const popW = popRect.width || 300;
+    const popH = popRect.height || 120;
+    const gap = 8;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const upward = spaceBelow < popH + gap + 12 && rect.top > popH + gap + 12;
+    const top = upward ? rect.top - popH - gap : rect.bottom + gap;
+    const idealLeft = rect.left - 12;
+    const left = Math.max(12, Math.min(idealLeft, window.innerWidth - popW - 12));
+    setPos({ top, left, upward });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!mounted) return;
+    updatePos();
+    const onReflow = () => updatePos();
+    window.addEventListener("resize", onReflow);
+    window.addEventListener("scroll", onReflow, true);
+    return () => {
+      window.removeEventListener("resize", onReflow);
+      window.removeEventListener("scroll", onReflow, true);
+    };
+  }, [mounted, updatePos]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
+      closeAll();
+    };
+    document.addEventListener("mousedown", onDocDown, true);
+    return () => document.removeEventListener("mousedown", onDocDown, true);
+  }, [open, closeAll]);
+
+  const handleEnter = () => {
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (open) return;
+    openTimerRef.current = window.setTimeout(() => {
+      openTimerRef.current = null;
+      setOpen(true);
+    }, 80);
+  };
+
+  const handleLeave = () => {
+    if (openTimerRef.current) {
+      window.clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (pinned) return;
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, 150);
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`nx-infotip__trigger ${open ? "is-open" : ""}`.trim()}
+        aria-label={`${label}说明`}
+        aria-expanded={open}
+        onMouseEnter={handleEnter}
+        onMouseLeave={handleLeave}
+        onFocus={() => setOpen(true)}
+        onBlur={(e) => {
+          if (pinned) return;
+          const next = e.relatedTarget as Node | null;
+          if (next && popoverRef.current?.contains(next)) return;
+          setOpen(false);
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          clearTimers();
+          if (pinned) {
+            setPinned(false);
+            setOpen(false);
+          } else {
+            setPinned(true);
+            setOpen(true);
+          }
+        }}
+      >
+        <IconHelpCircle size={14} />
+      </button>
+
+      {mounted &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            role="tooltip"
+            data-state={state}
+            className={`nx-infotip__popover ${pos.upward ? "is-up" : ""}`.trim()}
+            style={{ top: pos.top, left: pos.left }}
+            onMouseEnter={handleEnter}
+            onMouseLeave={handleLeave}
+          >
+            {summary && <div className="nx-infotip__summary">{summary}</div>}
+            {items && items.length > 0 && (
+              <dl className={`nx-infotip__list ${summary ? "has-summary" : ""}`.trim()}>
+                {items.map((item) => (
+                  <div key={item.label} className="nx-infotip__row">
+                    <dt className="nx-infotip__key">{item.label}</dt>
+                    <dd className="nx-infotip__desc">{item.desc}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {children}
+          </div>,
+          document.body
+        )}
+    </>
   );
 }

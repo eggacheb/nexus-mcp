@@ -65,6 +65,7 @@ export function Segmented<T extends string>({
   onChange,
   disabled = false,
   fullWidth = false,
+  equalWidth = false,
   size = "md",
 }: {
   value: T;
@@ -72,50 +73,80 @@ export function Segmented<T extends string>({
   onChange: (next: T) => void;
   disabled?: boolean;
   fullWidth?: boolean;
+  equalWidth?: boolean;
   size?: "sm" | "md";
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
-  const [thumb, setThumb] = useState<{ x: number; w: number; visible: boolean }>({
+  const initializedRef = useRef(false);
+  const wasHiddenRef = useRef(false);
+  const prevValueRef = useRef<T>(value);
+  const [thumb, setThumb] = useState<{
+    x: number;
+    w: number;
+    visible: boolean;
+    animate: boolean;
+  }>({
     x: 0,
     w: 0,
     visible: false,
+    animate: false,
   });
-  const [ready, setReady] = useState(false);
 
-  const measureThumb = useCallback(() => {
-    const activeBtn = itemRefs.current.get(value);
-    if (!activeBtn) {
-      setThumb((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const nextX = activeBtn.offsetLeft;
-    const nextW = activeBtn.offsetWidth;
-    setThumb((prev) =>
-      prev.x === nextX && prev.w === nextW && prev.visible
-        ? prev
-        : { x: nextX, w: nextW, visible: nextW > 0 }
-    );
-  }, [value]);
+  const optionsKey = options.map((o) => `${o.value}\0${o.label}`).join("\n");
+
+  const measureThumb = useCallback(
+    (allowAnimate: boolean) => {
+      const root = rootRef.current;
+      const activeBtn = itemRefs.current.get(value);
+      if (!root || !activeBtn) {
+        setThumb((prev) => (prev.visible ? { ...prev, visible: false, animate: false } : prev));
+        return;
+      }
+      const rootRect = root.getBoundingClientRect();
+      const btnRect = activeBtn.getBoundingClientRect();
+      // Ignore hidden subtrees (e.g. display: none kept-alive tabs) so the thumb never resets to x=0
+      if (rootRect.width <= 0 || btnRect.width <= 0) {
+        wasHiddenRef.current = true;
+        return;
+      }
+      const nextX = btnRect.left - rootRect.left;
+      const nextW = btnRect.width;
+      const shouldAnimate =
+        allowAnimate && initializedRef.current && !wasHiddenRef.current;
+      initializedRef.current = true;
+      wasHiddenRef.current = false;
+      setThumb((prev) => {
+        if (
+          Math.abs(prev.x - nextX) < 0.15 &&
+          Math.abs(prev.w - nextW) < 0.15 &&
+          prev.visible &&
+          prev.animate === shouldAnimate
+        ) {
+          return prev;
+        }
+        return { x: nextX, w: nextW, visible: true, animate: shouldAnimate };
+      });
+    },
+    [value]
+  );
 
   useLayoutEffect(() => {
-    measureThumb();
-    if (!ready) {
-      const raf = window.requestAnimationFrame(() => setReady(true));
-      return () => window.cancelAnimationFrame(raf);
-    }
-  }, [measureThumb, options, ready]);
+    const valueChanged = prevValueRef.current !== value;
+    prevValueRef.current = value;
+    measureThumb(valueChanged);
+  }, [value, optionsKey, measureThumb]);
 
   useEffect(() => {
     const root = rootRef.current;
     if (!root || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => measureThumb());
+    const ro = new ResizeObserver(() => measureThumb(false));
     ro.observe(root);
     for (const btn of itemRefs.current.values()) {
       ro.observe(btn);
     }
     return () => ro.disconnect();
-  }, [measureThumb, options]);
+  }, [measureThumb, optionsKey]);
 
   const activeIdx = Math.max(
     0,
@@ -135,8 +166,8 @@ export function Segmented<T extends string>({
     <div
       ref={rootRef}
       role="radiogroup"
-      data-ready={ready && thumb.visible ? "true" : "false"}
-      className={`nx-segmented ${fullWidth ? "nx-segmented--full" : ""} ${size === "sm" ? "nx-segmented--sm" : ""}`.trim()}
+      data-ready={thumb.animate && thumb.visible ? "true" : "false"}
+      className={`nx-segmented ${fullWidth ? "nx-segmented--full" : ""} ${equalWidth ? "nx-segmented--equal" : ""} ${size === "sm" ? "nx-segmented--sm" : ""}`.trim()}
     >
       <span
         aria-hidden="true"

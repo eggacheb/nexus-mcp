@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiDelete, apiGet, apiPost, formatRelativeTime } from "../lib/api";
 import type { KnockItem, NodeItem, NodesSnapshot, StatusPayload } from "../lib/api";
+import { useDesktopConnectionInfo } from "../lib/tauriDesktop";
 import {
   IconCheck,
   IconEdit,
@@ -41,12 +42,15 @@ export function NodesPage({
   onFusedChange?: (fused: boolean) => void;
 }) {
   const toast = useToast();
+  const desktopConn = useDesktopConnectionInfo();
   const isRemoteMode = !status || Boolean(status.remoteAdminMode);
+  const isPureRelay = Boolean(status?.localExecutorDisabled);
   const [snapshot, setSnapshot] = useState<NodesSnapshot>({
     nodes: [],
     knocks: [],
     hubUrl: "",
     lanUrls: [],
+    nodeDistDisabled: Boolean(status?.nodeDistDisabled),
   });
   const [loading, setLoading] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -63,6 +67,7 @@ export function NodesPage({
         knocks: data.knocks ?? [],
         hubUrl: data.hubUrl ?? "",
         lanUrls: data.lanUrls ?? [],
+        nodeDistDisabled: Boolean(data.nodeDistDisabled),
       });
     } catch {
       // 轮询抖动静默忽略
@@ -83,12 +88,14 @@ export function NodesPage({
     return () => window.clearInterval(timer);
   }, [active, loadNodes]);
 
-  const hasKnocks = snapshot.knocks.length > 0;
+  const localDisabled = Boolean(status?.localExecutorDisabled);
+  const blockHostNodeWrite = isRemoteMode && !localDisabled;
+  const hasBanners = snapshot.knocks.length > 0;
   useEffect(() => {
     if (active) {
-      onFusedChange?.(!hasKnocks);
+      onFusedChange?.(!hasBanners);
     }
-  }, [active, hasKnocks, onFusedChange]);
+  }, [active, hasBanners, onFusedChange]);
 
   const handleApproveKnock = async (k: KnockItem) => {
     setKnockBusyId(k.id);
@@ -133,19 +140,23 @@ export function NodesPage({
 
   const execOk = status?.executor?.ok !== false && status?.executor?.state !== "offline";
   const onlineCount = snapshot.nodes.filter((n) => n.online).length;
-  const totalOnline = onlineCount + (execOk ? 1 : 0);
-  const totalDevices = snapshot.nodes.length + 1;
+  const totalOnline = onlineCount + (localDisabled ? 0 : execOk ? 1 : 0);
+  const totalDevices = snapshot.nodes.length + (localDisabled ? 0 : 1);
   const mcpPort = status?.service?.port ?? 8787;
 
-  const headMetaContent = (
-    <span className="nx-muted">
-      共 <strong>{totalDevices}</strong> 台设备（<strong>{totalOnline}</strong> 台在线）
-    </span>
-  );
+  const headMetaContent =
+    totalDevices > 1 ? (
+      <span className="nx-muted">
+        <strong>{totalOnline}</strong> / {totalDevices} 在线
+      </span>
+    ) : null;
 
   const headActionsContent = (
     <>
       <Button
+        variant="ghost"
+        title="刷新节点"
+        aria-label="刷新节点"
         disabled={loading}
         onClick={() => {
           onRefresh();
@@ -153,12 +164,13 @@ export function NodesPage({
         }}
       >
         <IconRefresh size={15} className={loading ? "is-spinning" : ""} />
-        刷新
       </Button>
-      <Button variant="primary" onClick={() => setAddOpen(true)}>
-        <IconPlus size={16} />
-        添加设备
-      </Button>
+      {!blockHostNodeWrite && (
+        <Button variant="primary" onClick={() => setAddOpen(true)}>
+          <IconPlus size={16} />
+          添加设备
+        </Button>
+      )}
     </>
   );
 
@@ -181,7 +193,7 @@ export function NodesPage({
 
       {!useExternalHead && (
         <PageHead
-          fused={!hasKnocks}
+          fused={!hasBanners}
           meta={
             <>
               {tabSwitcher}
@@ -212,7 +224,8 @@ export function NodesPage({
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={busy}
+                disabled={busy || blockHostNodeWrite}
+                title={blockHostNodeWrite ? "远程管理模式禁止处理局域网敲门接入，请在本机操作" : undefined}
                 onClick={() => void handleRejectKnock(k)}
               >
                 <IconX size={14} />
@@ -233,46 +246,48 @@ export function NodesPage({
         );
       })}
 
-      <TableCard fusedTop={!hasKnocks}>
+      <TableCard fusedTop={!hasBanners}>
         <div className="st-table-wrap">
           <table className="st-table">
             <thead>
               <tr>
-                <th>设备节点</th>
-                <th>运行状态</th>
-                <th>系统 / 架构</th>
-                <th>来源地址</th>
-                <th>目录隔离策略</th>
-                <th className="is-right">操作</th>
+                <th>设备</th>
+                <th>状态</th>
+                <th>环境</th>
+                <th>地址</th>
+                <th>目录范围</th>
+                <th className="is-right" aria-label="操作" />
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td>
-                  <div className="nx-row" style={{ gap: 8 }}>
-                    <span className="nx-strong">本机主控</span>
-                    <CodeTag>local</CodeTag>
-                  </div>
-                </td>
-                <td>
-                  <StatusIndicator
-                    tone={execOk ? "success" : "error"}
-                    label={execOk ? `在线 · ${status?.executor?.ms ?? 0}ms` : "执行器异常"}
-                  />
-                </td>
-                <td>
-                  <span className="nx-muted">宿主进程内 · v{status?.version ?? "0.7.0"}</span>
-                </td>
-                <td>
-                  <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
-                </td>
-                <td>
-                  <Badge>按项目沙箱隔离</Badge>
-                </td>
-                <td className="is-right">
-                  <span className="nx-muted">当前宿主</span>
-                </td>
-              </tr>
+              {!localDisabled && (
+                <tr>
+                  <td>
+                    <div className="nx-row" style={{ gap: 8 }}>
+                      <span className="nx-strong">本机</span>
+                      <CodeTag>local</CodeTag>
+                    </div>
+                  </td>
+                  <td>
+                    <StatusIndicator
+                      tone={execOk ? "success" : "error"}
+                      label={execOk ? `在线 · ${status?.executor?.ms ?? 0}ms` : "执行器异常"}
+                    />
+                  </td>
+                  <td>
+                    <span className="nx-muted">宿主进程内 · v{status?.version ?? "2.1.0"}</span>
+                  </td>
+                  <td>
+                    <CodeTag>{`127.0.0.1:${mcpPort}`}</CodeTag>
+                  </td>
+                  <td>
+                    <span className="nx-muted">按项目沙箱</span>
+                  </td>
+                  <td className="is-right">
+                    <span className="nx-muted">—</span>
+                  </td>
+                </tr>
+              )}
 
               {snapshot.nodes.map((node) => {
                 const grantCount = node.grants?.length ?? 0;
@@ -284,15 +299,21 @@ export function NodesPage({
                   : `离线${node.lastSeenAt ? ` (${formatRelativeTime(node.lastSeenAt)})` : ""}`;
                 const scopeLabel = node.restricted
                   ? grantCount > 0
-                    ? `白名单 (${grantCount} 个目录)`
+                    ? `白名单 (${grantCount})`
                     : "白名单未授权"
-                  : "按项目沙箱隔离";
+                  : "按项目沙箱";
+
+                const isManagedLocal = Boolean(
+                  desktopConn?.managedLocalNodeId &&
+                    desktopConn.managedLocalNodeId === node.id
+                );
 
                 return (
                   <tr key={node.id} className={node.online ? "" : "is-muted"}>
                     <td>
                       <div className="nx-row" style={{ gap: 8 }}>
                         <span className="nx-strong">{node.label || node.id}</span>
+                        {isManagedLocal && <Badge tone="brand">本机</Badge>}
                         {node.label && node.label !== node.id && <CodeTag>{node.id}</CodeTag>}
                       </div>
                     </td>
@@ -313,17 +334,13 @@ export function NodesPage({
                       )}
                     </td>
                     <td>
-                      <Badge
-                        tone={
-                          node.restricted
-                            ? grantCount > 0
-                              ? "brand"
-                              : "warning"
-                            : "neutral"
-                        }
-                      >
-                        {scopeLabel}
-                      </Badge>
+                      {node.restricted ? (
+                        <Badge tone={grantCount > 0 ? "brand" : "warning"}>
+                          {scopeLabel}
+                        </Badge>
+                      ) : (
+                        <span className="nx-muted">{scopeLabel}</span>
+                      )}
                     </td>
                     <td className="is-right">
                       <div className="st-table-actions">
@@ -335,15 +352,17 @@ export function NodesPage({
                           <IconEdit size={13} />
                           设置
                         </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="nx-btn--hover-danger"
-                          title="移除此节点"
-                          onClick={() => setDeleteNode(node)}
-                        >
-                          <IconTrash size={14} />
-                        </Button>
+                        {!blockHostNodeWrite && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="nx-btn--hover-danger"
+                            title="移除此节点"
+                            onClick={() => setDeleteNode(node)}
+                          >
+                            <IconTrash size={14} />
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -353,27 +372,27 @@ export function NodesPage({
           </table>
         </div>
 
-        {snapshot.nodes.length === 0 && (
+        {localDisabled && snapshot.nodes.length === 0 && (
           <div className="st-table-foot-hint">
-            <span>尚未接入其他电脑 · 支持同局域网免码自动发现，或跨网一次性配对码接入</span>
-            <button type="button" className="st-cell-link" onClick={() => setAddOpen(true)}>
-              添加第一台远端设备
-            </button>
+            <span>暂无已接入设备</span>
           </div>
         )}
       </TableCard>
 
       <AddNodeModal
         open={addOpen}
+        version={status?.version}
         mcpPort={mcpPort}
         hubUrl={snapshot.hubUrl}
         lanUrls={snapshot.lanUrls}
+        nodeDistDisabled={Boolean(snapshot.nodeDistDisabled || status?.nodeDistDisabled)}
+        relayTunnelActive={status?.tunnel?.mode === "relay"}
         onClose={() => setAddOpen(false)}
       />
 
       <EditNodeGrantsModal
         node={editingNode}
-        remoteMode={isRemoteMode}
+        remoteMode={isRemoteMode && !isPureRelay}
         onClose={() => setEditingNode(null)}
         onSaved={() => loadNodes(true)}
       />
@@ -381,10 +400,10 @@ export function NodesPage({
       <ConfirmDialog
         open={Boolean(deleteNode)}
         danger
-        title="移除设备节点"
+        title="移除设备"
         message={
           deleteNode
-            ? `确定移除设备节点「${deleteNode.label || deleteNode.id}」吗？移除后该节点的连接凭证将立即失效。`
+            ? `确定移除设备「${deleteNode.label || deleteNode.id}」吗？移除后该设备将立即断开连接`
             : ""
         }
         confirmLabel="移除"

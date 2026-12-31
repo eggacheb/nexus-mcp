@@ -3,14 +3,15 @@
  * 三平台发布打包与隔离成品冒烟脚本（纯 Rust + Tauri 2 + React 19）：
  *   node scripts/package.mjs [--stage-only] [--smoke] [--headless-only] [--skip-build]
  *
- * - Windows: 组装 4 二进制（nexus-mcp.exe / nexus-server.exe / nexus-node.exe / nexus-executor.exe），
+ * - Windows (x64): 组装桌面 2 二进制（nexus-mcp.exe / nexus-server.exe，内置执行器与 --mode node），
  *   产出 NSIS 安装包 nexus-mcp_<ver>_x64-setup.exe、桌面绿色包 nexus-mcp-<ver>-win64.zip
- *   与无头精简包 nexus-mcp-headless-<ver>-win64.zip（含 nexus-server.exe + nexus-node.exe）。
- * - macOS (darwin-arm64): 组装 Nexus MCP.app（4 二进制 + icon.icns + Info.plist + ad-hoc 签名），
- *   产出 nexus-mcp-<ver>-darwin-arm64.zip、nexus-mcp-headless-<ver>-darwin-arm64.zip
- *   与 SHA256SUMS-darwin-arm64.txt。
- * - Linux (x64): 产出无头精简包 nexus-mcp-headless-<ver>-linux-x64.tar.gz 与 SHA256SUMS-linux-x64.txt。
- * - --smoke: 在独立临时目录与两个互异随机端口上拉起 build/package 中的成品 nexus-server，
+ *   与 SHA256SUMS.txt。
+ * - macOS (darwin-arm64): 组装 Nexus MCP.app（2 二进制 + icon.icns + Info.plist + ad-hoc 签名），
+ *   产出 nexus-mcp-<ver>-darwin-arm64.zip 与 SHA256SUMS-darwin-arm64.txt。
+ * - Linux (x64): 默认同时产出桌面端 nexus-mcp-<ver>-linux-x64.tar.gz（含 nexus-mcp + nexus-server + 图标与 .desktop 入口）
+ *   与无头精简包 nexus-mcp-headless-<ver>-linux-x64.tar.gz（x86_64-unknown-linux-musl 全静态，含 nexus-server + nexus-node）
+ *   及 SHA256SUMS-linux-x64.txt；传入 --headless-only 时仅构建无头精简包。
+ * - --smoke: 在独立临时目录与两个互异随机端口上拉起成品 nexus-server，
  *   验证 /health、MCP initialize 与 tools/list，退出前树杀子进程树并清理临时目录，绝不触碰线上运行目录。
  */
 import { execFileSync, execSync, spawn } from "node:child_process";
@@ -89,10 +90,10 @@ export function resolvePackageArtifactNames(version) {
   return {
     winSetup: `nexus-mcp_${version}_x64-setup.exe`,
     winZip: `nexus-mcp-${version}-win64.zip`,
-    winHeadlessZip: `nexus-mcp-headless-${version}-win64.zip`,
+    winChecksums: "SHA256SUMS.txt",
     macZip: `nexus-mcp-${version}-darwin-arm64.zip`,
-    macHeadlessZip: `nexus-mcp-headless-${version}-darwin-arm64.zip`,
     macChecksums: "SHA256SUMS-darwin-arm64.txt",
+    linuxDesktopTarGz: `nexus-mcp-${version}-linux-x64.tar.gz`,
     linuxHeadlessTarGz: `nexus-mcp-headless-${version}-linux-x64.tar.gz`,
     linuxChecksums: "SHA256SUMS-linux-x64.txt",
   };
@@ -172,7 +173,7 @@ function writeGuideTxt(targetDir, version) {
     "快速开始：",
     "1. 双击 nexus-mcp.exe 启动桌面工作台（关闭窗口最小化到托盘）。",
     "2. 首次启动会在同目录生成 config.json 与默认工作区，并在桌面工作台内配置沙箱根目录与隧道。",
-    "3. 如需无界面部署或作为远程工作节点运行，请使用同目录下的 nexus-server.exe / nexus-node.exe。",
+    "3. 如需无界面部署或作为远程工作节点运行，请使用同目录下的 nexus-server.exe（或加 --mode node）。",
     "",
   ].join("\r\n");
   writeFileSync(path.join(targetDir, "使用说明.txt"), guide, "utf8");
@@ -200,7 +201,7 @@ async function ensureNsis() {
   mkdirSync(nsisExtractDir, { recursive: true });
 
   step("下载 NSIS 3.11（固定校验和）");
-  const response = await fetch(NSIS_URL);
+  const response = await fetch(NSIS_URL, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) fail(`下载 NSIS 失败：HTTP ${response.status}`);
   const buffer = Buffer.from(await response.arrayBuffer());
   const digest = createHash("sha256").update(buffer).digest("hex");
@@ -223,51 +224,27 @@ function createZipWin(sourceDir, outZipPath) {
 }
 
 async function packageWindows(opts, version) {
+  if (opts.headlessOnly) {
+    fail(
+      "无头精简包仅面向 Linux x64 产出；Windows 请直接运行 npm run package 打包桌面端，或运行 npm run package:linux:headless 经 WSL2 构建 Linux 无头包。",
+    );
+  }
   const names = resolvePackageArtifactNames(version);
   if (!opts.skipBuild) {
-    if (opts.headlessOnly) {
-      step("编译 Windows 无头服务端与工作节点（nexus-server + nexus-node）");
-      execSync(
-        "cargo build --release --manifest-path crates/Cargo.toml -p nexus-server -p nexus-node",
-        { cwd: rootDir, stdio: "inherit" },
-      );
-    } else {
-      step("编译 Windows 全量产物（build:server + build:desktop）");
-      execSync("npm run build", { cwd: rootDir, stdio: "inherit" });
-    }
+    step("编译 Windows 桌面全量产物（build:server + build:desktop）");
+    execSync("npm run build", { cwd: rootDir, stdio: "inherit" });
   }
 
   const serverSrc = path.join(rootDir, "crates", "target", "release", "nexus-server.exe");
-  const nodeSrc = path.join(rootDir, "crates", "target", "release", "nexus-node.exe");
-  requireFile(serverSrc, "请先运行 npm run build:server。");
-  requireFile(nodeSrc, "请先运行 npm run build:server。");
-
-  // 组装无头精简包目录
-  rmSync(headlessStageDir, { recursive: true, force: true });
-  mkdirSync(headlessStageDir, { recursive: true });
-  copyFileSync(serverSrc, path.join(headlessStageDir, "nexus-server.exe"));
-  copyFileSync(nodeSrc, path.join(headlessStageDir, "nexus-node.exe"));
-
-  if (opts.headlessOnly) {
-    const headlessZip = path.join(releaseDir, names.winHeadlessZip);
-    step(`打包 Windows 无头精简包 (${names.winHeadlessZip})`);
-    createZipWin(headlessStageDir, headlessZip);
-    console.log(`\n完成：${headlessZip}`);
-    return;
-  }
-
   const desktopSrc = path.join(rootDir, "src-tauri", "target", "release", "nexus-mcp.exe");
-  const execSrc = path.join(rootDir, "crates", "target", "release", "nexus-executor.exe");
+  requireFile(serverSrc, "请先运行 npm run build:server。");
   requireFile(desktopSrc, "请先运行 npm run build:desktop。");
-  requireFile(execSrc, "请先运行 npm run build:server。");
 
-  step("组装 Windows 4 二进制暂存目录（build/package）");
+  step("组装 Windows 桌面 2 二进制暂存目录（build/package）");
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
   copyFileSync(desktopSrc, path.join(stageDir, "nexus-mcp.exe"));
   copyFileSync(serverSrc, path.join(stageDir, "nexus-server.exe"));
-  copyFileSync(nodeSrc, path.join(stageDir, "nexus-node.exe"));
-  copyFileSync(execSrc, path.join(stageDir, "nexus-executor.exe"));
   writeGuideTxt(stageDir, version);
 
   if (opts.stageOnly) {
@@ -281,10 +258,6 @@ async function packageWindows(opts, version) {
   const zipPath = path.join(releaseDir, names.winZip);
   createZipWin(stageDir, zipPath);
 
-  step(`打包 Windows 无头精简包 (${names.winHeadlessZip})`);
-  const headlessZipPath = path.join(releaseDir, names.winHeadlessZip);
-  createZipWin(headlessStageDir, headlessZipPath);
-
   const makensis = await ensureNsis();
   step(`构建 NSIS 安装包 (${names.winSetup})`);
   const setupPath = path.join(releaseDir, names.winSetup);
@@ -297,66 +270,41 @@ async function packageWindows(opts, version) {
   );
   requireFile(setupPath, "NSIS 安装包未生成。");
 
+  const sumsPath = path.join(releaseDir, names.winChecksums);
+  const sumsContent = [
+    `${sha256File(setupPath)}  ${names.winSetup}`,
+    `${sha256File(zipPath)}  ${names.winZip}`,
+    "",
+  ].join("\n");
+  writeFileSync(sumsPath, sumsContent, "utf8");
+
   console.log(`\nWindows 打包完成（版本 ${version}）：`);
   console.log(`- setup:    ${setupPath}`);
   console.log(`- zip:      ${zipPath}`);
-  console.log(`- headless: ${headlessZipPath}`);
+  console.log(`- checksum: ${sumsPath}`);
 }
 
 function packageMacOs(opts, version) {
   if (process.arch !== "arm64") {
     fail(`按 ADR-0014 仅官方支持 darwin-arm64 打包，当前架构为 ${process.arch}`);
   }
+  if (opts.headlessOnly) {
+    fail("无头精简包仅面向 Linux x64 产出；macOS 请直接运行 npm run package 打包 darwin-arm64 桌面应用。");
+  }
   const names = resolvePackageArtifactNames(version);
   if (!opts.skipBuild) {
-    if (opts.headlessOnly) {
-      step("编译 macOS 无头服务端与工作节点");
-      execSync(
-        "cargo build --release --manifest-path crates/Cargo.toml -p nexus-server -p nexus-node",
-        { cwd: rootDir, stdio: "inherit" },
-      );
-    } else {
-      step("编译 macOS 全量产物（build:server + build:desktop）");
-      execSync("npm run build", { cwd: rootDir, stdio: "inherit" });
-    }
+    step("编译 macOS 桌面全量产物（build:server + build:desktop）");
+    execSync("npm run build", { cwd: rootDir, stdio: "inherit" });
   }
 
   const serverSrc = path.join(rootDir, "crates", "target", "release", "nexus-server");
-  const nodeSrc = path.join(rootDir, "crates", "target", "release", "nexus-node");
-  requireFile(serverSrc, "请先运行 npm run build:server。");
-  requireFile(nodeSrc, "请先运行 npm run build:server。");
-
-  // 准备无头精简包
-  rmSync(headlessStageDir, { recursive: true, force: true });
-  mkdirSync(headlessStageDir, { recursive: true });
-  for (const [src, bin] of [
-    [serverSrc, "nexus-server"],
-    [nodeSrc, "nexus-node"],
-  ]) {
-    const dst = path.join(headlessStageDir, bin);
-    copyFileSync(src, dst);
-    chmodSync(dst, 0o755);
-    execFileSync("codesign", ["--force", "--sign", "-", dst], { stdio: "inherit" });
-  }
-
-  if (opts.headlessOnly) {
-    mkdirSync(releaseDir, { recursive: true });
-    const headlessZip = path.join(releaseDir, names.macHeadlessZip);
-    rmSync(headlessZip, { force: true });
-    execFileSync("ditto", ["-c", "-k", headlessStageDir, headlessZip], { stdio: "inherit" });
-    requireFile(headlessZip, "macOS 无头 zip 未生成。");
-    console.log(`\n完成：${headlessZip}`);
-    return;
-  }
-
   const desktopSrc = path.join(rootDir, "src-tauri", "target", "release", "nexus-mcp");
-  const execSrc = path.join(rootDir, "crates", "target", "release", "nexus-executor");
   const iconSrc = path.join(rootDir, "src-tauri", "icons", "icon.icns");
+  requireFile(serverSrc, "请先运行 npm run build:server。");
   requireFile(desktopSrc, "请先运行 npm run build:desktop。");
-  requireFile(execSrc, "请先运行 npm run build:server。");
   requireFile(iconSrc, "缺少 src-tauri/icons/icon.icns。");
 
-  step("组装 Nexus MCP.app（4 二进制 + icon.icns + Info.plist + ad-hoc 签名）");
+  step("组装 Nexus MCP.app（2 二进制 + icon.icns + Info.plist + ad-hoc 签名）");
   rmSync(stageDir, { recursive: true, force: true });
   const appBundle = path.join(stageDir, MACOS_APP_BUNDLE_NAME);
   const macOsDir = path.join(appBundle, "Contents", "MacOS");
@@ -367,8 +315,6 @@ function packageMacOs(opts, version) {
   for (const [src, bin] of [
     [desktopSrc, "nexus-mcp"],
     [serverSrc, "nexus-server"],
-    [nodeSrc, "nexus-node"],
-    [execSrc, "nexus-executor"],
   ]) {
     const dst = path.join(macOsDir, bin);
     copyFileSync(src, dst);
@@ -395,40 +341,80 @@ function packageMacOs(opts, version) {
   execFileSync("ditto", ["-c", "-k", "--keepParent", appBundle, zipPath], { stdio: "inherit" });
   requireFile(zipPath, "macOS 桌面 zip 未生成。");
 
-  const headlessZipPath = path.join(releaseDir, names.macHeadlessZip);
-  rmSync(headlessZipPath, { force: true });
-  execFileSync("ditto", ["-c", "-k", headlessStageDir, headlessZipPath], { stdio: "inherit" });
-  requireFile(headlessZipPath, "macOS 无头 zip 未生成。");
-
   const sumsPath = path.join(releaseDir, names.macChecksums);
-  const sumsContent = [
-    `${sha256File(zipPath)}  ${names.macZip}`,
-    `${sha256File(headlessZipPath)}  ${names.macHeadlessZip}`,
-    "",
-  ].join("\n");
-  writeFileSync(sumsPath, sumsContent, "utf8");
+  writeFileSync(sumsPath, `${sha256File(zipPath)}  ${names.macZip}\n`, "utf8");
 
   console.log(`\nmacOS 打包完成（版本 ${version}）：`);
   console.log(`- app:      ${appBundle}`);
   console.log(`- zip:      ${zipPath}`);
-  console.log(`- headless: ${headlessZipPath}`);
   console.log(`- checksum: ${sumsPath}`);
+}
+
+function resolveLinuxTarget() {
+  const target = process.env.NEXUS_LINUX_TARGET?.trim() || "x86_64-unknown-linux-musl";
+  if (!/^[A-Za-z0-9._-]+$/.test(target)) {
+    fail(`NEXUS_LINUX_TARGET 格式不合法：${target}`);
+  }
+  return target;
+}
+
+function renderLinuxDesktopEntry(version) {
+  return [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Name=Nexus MCP",
+    `Comment=Nexus MCP ${version} Desktop Workbench`,
+    "Exec=./nexus-mcp",
+    "Icon=nexus-mcp",
+    "Terminal=false",
+    "Categories=Development;Utility;",
+    "",
+  ].join("\n");
 }
 
 function packageLinux(opts, version) {
   const names = resolvePackageArtifactNames(version);
-  if (!opts.skipBuild) {
-    step("编译 Linux x64 无头服务端与工作节点（nexus-server + nexus-node）");
-    execSync(
-      "cargo build --release --manifest-path crates/Cargo.toml -p nexus-server -p nexus-node",
-      { cwd: rootDir, stdio: "inherit" },
-    );
+  const target = resolveLinuxTarget();
+  const buildEnv = { ...process.env };
+  if (target === "x86_64-unknown-linux-musl" && !buildEnv.CC_x86_64_unknown_linux_musl) {
+    buildEnv.CC_x86_64_unknown_linux_musl = "musl-gcc";
   }
 
-  const serverSrc = path.join(rootDir, "crates", "target", "release", "nexus-server");
-  const nodeSrc = path.join(rootDir, "crates", "target", "release", "nexus-node");
-  requireFile(serverSrc, "请先运行 cargo build --release -p nexus-server -p nexus-node。");
-  requireFile(nodeSrc, "请先运行 cargo build --release -p nexus-server -p nexus-node。");
+  if (!opts.skipBuild) {
+    step(`编译 Linux x64 无头服务端与工作节点（${target}：nexus-server + nexus-node）`);
+    execFileSync(
+      "cargo",
+      [
+        "build",
+        "--release",
+        "--manifest-path",
+        "crates/Cargo.toml",
+        "--target",
+        target,
+        "-p",
+        "nexus-server",
+        "-p",
+        "nexus-node",
+      ],
+      { cwd: rootDir, env: buildEnv, stdio: "inherit" },
+    );
+    if (!opts.headlessOnly) {
+      step("编译 Linux x64 桌面端（build:desktop）");
+      execSync("npm run build:desktop", { cwd: rootDir, stdio: "inherit" });
+    }
+  }
+
+  const targetOutDir = path.join(rootDir, "crates", "target", target, "release");
+  const serverSrc = path.join(targetOutDir, "nexus-server");
+  const nodeSrc = path.join(targetOutDir, "nexus-node");
+  requireFile(
+    serverSrc,
+    `请先运行 cargo build --release --manifest-path crates/Cargo.toml --target ${target} -p nexus-server -p nexus-node。`,
+  );
+  requireFile(
+    nodeSrc,
+    `请先运行 cargo build --release --manifest-path crates/Cargo.toml --target ${target} -p nexus-server -p nexus-node。`,
+  );
 
   rmSync(headlessStageDir, { recursive: true, force: true });
   mkdirSync(headlessStageDir, { recursive: true });
@@ -441,23 +427,60 @@ function packageLinux(opts, version) {
     chmodSync(dst, 0o755);
   }
 
+  let hasDesktopStage = false;
+  if (!opts.headlessOnly) {
+    const desktopSrc = path.join(rootDir, "src-tauri", "target", "release", "nexus-mcp");
+    const iconSrc = path.join(rootDir, "src-tauri", "icons", "128x128.png");
+    requireFile(desktopSrc, "请先运行 npm run build:desktop。");
+    step("组装 Linux x64 桌面暂存目录（build/package）");
+    rmSync(stageDir, { recursive: true, force: true });
+    mkdirSync(stageDir, { recursive: true });
+    for (const [src, bin] of [
+      [desktopSrc, "nexus-mcp"],
+      [serverSrc, "nexus-server"],
+    ]) {
+      const dst = path.join(stageDir, bin);
+      copyFileSync(src, dst);
+      chmodSync(dst, 0o755);
+    }
+    if (existsSync(iconSrc)) {
+      copyFileSync(iconSrc, path.join(stageDir, "nexus-mcp.png"));
+    }
+    writeFileSync(path.join(stageDir, "nexus-mcp.desktop"), renderLinuxDesktopEntry(version), "utf8");
+    hasDesktopStage = true;
+  }
+
   if (opts.stageOnly) {
-    console.log(`\nLinux 无头暂存组装完成：${headlessStageDir}`);
+    console.log(`\nLinux 暂存组装完成：${hasDesktopStage ? stageDir : headlessStageDir}`);
     return;
   }
 
   mkdirSync(releaseDir, { recursive: true });
-  const tarPath = path.join(releaseDir, names.linuxHeadlessTarGz);
-  rmSync(tarPath, { force: true });
-  execFileSync("tar", ["-czf", tarPath, "-C", headlessStageDir, "nexus-server", "nexus-node"], {
+  const headlessTarPath = path.join(releaseDir, names.linuxHeadlessTarGz);
+  rmSync(headlessTarPath, { force: true });
+  execFileSync("tar", ["-czf", headlessTarPath, "-C", headlessStageDir, "nexus-server", "nexus-node"], {
     stdio: "inherit",
   });
-  requireFile(tarPath, "Linux 无头 tar.gz 未生成。");
+  requireFile(headlessTarPath, "Linux 无头 tar.gz 未生成。");
+
+  const sumLines = [];
+  let desktopTarPath = "";
+  if (hasDesktopStage) {
+    desktopTarPath = path.join(releaseDir, names.linuxDesktopTarGz);
+    rmSync(desktopTarPath, { force: true });
+    execFileSync("tar", ["-czf", desktopTarPath, "-C", stageDir, "."], {
+      stdio: "inherit",
+    });
+    requireFile(desktopTarPath, "Linux 桌面 tar.gz 未生成。");
+    sumLines.push(`${sha256File(desktopTarPath)}  ${names.linuxDesktopTarGz}`);
+  }
+  sumLines.push(`${sha256File(headlessTarPath)}  ${names.linuxHeadlessTarGz}`);
 
   const sumsPath = path.join(releaseDir, names.linuxChecksums);
-  writeFileSync(sumsPath, `${sha256File(tarPath)}  ${names.linuxHeadlessTarGz}\n`, "utf8");
-  console.log(`\nLinux 无头打包完成（版本 ${version}）：`);
-  console.log(`- tar.gz:   ${tarPath}`);
+  writeFileSync(sumsPath, `${sumLines.join("\n")}\n`, "utf8");
+  console.log(`\nLinux 打包完成（版本 ${version}，headless target=${target}）：`);
+  if (desktopTarPath) console.log(`- desktop:  ${desktopTarPath}`);
+  console.log(`- headless: ${headlessTarPath}`);
   console.log(`- checksum: ${sumsPath}`);
 }
 
@@ -579,8 +602,10 @@ async function runPackageSmoke() {
   const env = { ...process.env };
   delete env.NEXUS_MCP_CONFIG;
   delete env.NEXUS_MCP_PORT;
+  delete env.NEXUS_MCP_PANEL_PORT;
   delete env.NEXUS_MCP_ROOT;
   delete env.NEXUS_MCP_TOKEN;
+  delete env.NEXUS_MCP_DATA_DIR;
 
   const child = spawn(serverBin, ["--config", cfgPath, "--no-panel"], {
     cwd: tmpDir,

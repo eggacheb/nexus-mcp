@@ -303,16 +303,41 @@ pub(super) fn build_stream_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化流式 HTTP 客户端失败: {e}"))
 }
 
-/// 使用一次性配对码 `nxp1_...` 向主控兑换长效节点凭证。
+/// 使用一次性配对码（兼容旧版 `nxp1_...` 或新版 `XXXX-XXXX` 短码）向主控兑换长效节点凭证。
 pub async fn redeem_pair_code(
     pair_code: &str,
     requested_label: Option<&str>,
 ) -> Result<NodeCredentials, String> {
-    let decoded = decode_pair_code(pair_code)?;
-    let hub_url = validate_hub_base_url(&decoded.u)?;
+    redeem_pair_code_with_server(pair_code, None, requested_label).await
+}
+
+/// 使用一次性配对码向主控兑换长效节点凭证，支持显式 `--server <url>` 或 `https://hub#XXXX-XXXX`。
+pub async fn redeem_pair_code_with_server(
+    pair_code: &str,
+    server_url: Option<&str>,
+    requested_label: Option<&str>,
+) -> Result<NodeCredentials, String> {
+    let trimmed = pair_code.trim();
+    let (raw_hub_url, secret) = if trimmed.starts_with("nxp1_") {
+        let decoded = decode_pair_code(trimmed)?;
+        (decoded.u, decoded.c)
+    } else if let Some((url_part, code_part)) = trimmed.split_once('#') {
+        let norm = nexus_executor::wire::normalize_short_pair_code(code_part)
+            .ok_or_else(|| "配对码格式无效：请提供 8 位短配对码（如 K7M9-4P2X）或旧版 nxp1_ 配对码".to_string())?;
+        (url_part.trim().to_string(), norm)
+    } else if let Some(norm) = nexus_executor::wire::normalize_short_pair_code(trimmed) {
+        let srv = server_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "使用 8 位短配对码时必须同时提供 --server <主控地址>".to_string())?;
+        (srv.to_string(), norm)
+    } else {
+        return Err("配对码格式无效：请提供 8 位短配对码（如 K7M9-4P2X）或旧版 nxp1_ 配对码".to_string());
+    };
+    let hub_url = validate_hub_base_url(&raw_hub_url)?;
     let client = build_http_client()?;
     let req_body = PairRedeemRequest {
-        secret: decoded.c,
+        secret,
         hostname: detect_hostname(),
         os: detect_os_label().to_string(),
         arch: std::env::consts::ARCH.to_string(),

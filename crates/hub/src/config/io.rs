@@ -135,7 +135,7 @@ pub(super) fn generate_hex_token(bytes_len: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
+fn load_config_from_path_inner(file: &Path, apply_env_overrides: bool) -> Result<AppConfig, String> {
     let raw_map: Map<String, Value> = if file.exists() {
         let content = fs::read_to_string(file)
             .map_err(|e| format!("读取 config.json 失败 ({}): {e}", file.display()))?;
@@ -170,7 +170,16 @@ pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
         initial.as_object().cloned().unwrap_or_default()
     };
 
-    parse_config_map(&raw_map, file)
+    parse_config_map(&raw_map, file, apply_env_overrides)
+}
+
+pub fn load_config_from_path(file: &Path) -> Result<AppConfig, String> {
+    load_config_from_path_inner(file, true)
+}
+
+/// 严格按文件加载配置（不套用进程级环境变量覆盖），供多租户隔离空间使用以防根级密钥或入口变量污染租户。
+pub fn load_config_from_path_without_env(file: &Path) -> Result<AppConfig, String> {
+    load_config_from_path_inner(file, false)
 }
 
 pub fn load_config() -> Result<AppConfig, String> {
@@ -238,6 +247,10 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         "autoArchiveIdleHours".into(),
         json!(config.effective_auto_archive_idle_hours()),
     );
+    map.insert(
+        "localAutoAllowNonSensitive".into(),
+        Value::Bool(config.local_auto_allow_non_sensitive),
+    );
 
     let set_or_remove = |m: &mut Map<String, Value>, key: &str, opt: Option<Value>| {
         if let Some(v) = opt {
@@ -252,6 +265,24 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         "remoteAdminToken",
         config
             .remote_admin_token
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!(s)),
+    );
+    set_or_remove(
+        &mut map,
+        "adminUsername",
+        config
+            .admin_username
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!(s)),
+    );
+    set_or_remove(
+        &mut map,
+        "adminPasswordHash",
+        config
+            .admin_password_hash
             .as_ref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| json!(s)),
@@ -274,6 +305,14 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
             .tunnel
             .as_ref()
             .and_then(|t| serde_json::to_value(t).ok()),
+    );
+    set_or_remove(
+        &mut map,
+        "relay",
+        config
+            .relay
+            .as_ref()
+            .and_then(|r| serde_json::to_value(r).ok()),
     );
     set_or_remove(
         &mut map,
@@ -314,6 +353,25 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         &mut map,
         "requireTargetBinding",
         config.require_target_binding.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
+        "disableLocalExecutor",
+        config.disable_local_executor.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
+        "disableNodeDist",
+        config.disable_node_dist.map(|b| json!(b)),
+    );
+    set_or_remove(
+        &mut map,
+        "trustedProxies",
+        if config.trusted_proxies.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&config.trusted_proxies).ok()
+        },
     );
     set_or_remove(
         &mut map,

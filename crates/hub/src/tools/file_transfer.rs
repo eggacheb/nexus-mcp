@@ -7,8 +7,9 @@ use super::BuiltinToolsEnv;
 use super::formatting::{
     append_recoverable_hint, check_allowed_keys, display_rel_path, fail_result,
     format_binary_bytes, lexical_resolve_cross_os, ok_result, opt_bool, opt_str, req_str,
-    resolve_access_root, resolve_execution_target_required, validate_tool_path_input,
+    resolve_execution_target_required, validate_tool_path_input,
 };
+use super::sandbox_gate::{PathTargetHint, resolve_or_approve_access_root};
 
 pub(super) async fn exec_file_transfer(
     env: &BuiltinToolsEnv<'_>,
@@ -73,23 +74,29 @@ pub(super) async fn exec_file_transfer(
     let src_abs = lexical_resolve_cross_os(&src_resolved.root, &src_path_raw);
     let dst_abs = lexical_resolve_cross_os(&dst_resolved.root, &dst_path_raw);
 
-    let src_eff_root = match resolve_access_root(
-        &src_resolved.root,
+    let src_eff_root = match resolve_or_approve_access_root(
+        env,
+        "file_transfer",
+        &src_resolved,
         &src_abs,
-        &src_resolved.node_id,
-        &env.config.allowed_paths,
         delete_source,
-    ) {
+        PathTargetHint::File,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
-    let dst_eff_root = match resolve_access_root(
-        &dst_resolved.root,
+    let dst_eff_root = match resolve_or_approve_access_root(
+        env,
+        "file_transfer",
+        &dst_resolved,
         &dst_abs,
-        &dst_resolved.node_id,
-        &env.config.allowed_paths,
         true,
-    ) {
+        PathTargetHint::File,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return (fail_result(e), dst_resolved.target_id.or(src_resolved.target_id)),
     };
