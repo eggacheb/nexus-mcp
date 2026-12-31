@@ -11,7 +11,8 @@ export interface CommandPolicyConfig {
 
 export type ApprovalKind = "command" | "sandbox_access";
 
-export type ApprovalDecisionKind = "allow_once" | "allow_session" | "deny";
+export type ApprovalDecisionKind = "allow_once" | "allow_session" | "allow_permanent" | "deny";
+export type ApprovalDecision = ApprovalDecisionKind;
 
 export interface AskHitItem {
   rule: string;
@@ -50,6 +51,10 @@ export interface PendingApprovalItem {
   writeRequired?: boolean;
   execRequired?: boolean;
   exactScopeOnly?: boolean;
+  isSensitive?: boolean;
+  riskLevel?: string;
+  sensitiveReason?: string;
+  canPersist?: boolean;
 }
 
 export interface ResolvedApprovalItem {

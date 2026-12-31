@@ -13,6 +13,8 @@ import {
   ApprovalPromptContent,
   getApprovalSessionActionCopy,
   getApprovalSourceMeta,
+  isDirectoryQuickAllowEligible,
+  isSensitiveApproval,
   shouldAutoExpandApproval,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
@@ -21,7 +23,7 @@ import { useApprovalAttention } from "./useApprovalAttention";
 const APPROVAL_WINDOW_WIDTH = 560;
 const APPROVAL_MIN_HEIGHT = 240;
 const APPROVAL_MAX_HEIGHT = 560;
-const SWITCH_GUARD_MS = 350;
+const SWITCH_GUARD_MS = 80;
 
 export interface DesktopApprovalWindowProps {
   chrome: TauriWindowChromeController | null;
@@ -42,8 +44,17 @@ export function DesktopApprovalWindow({
   const onRefreshStatusRef = useRef(onRefreshStatus);
   onRefreshStatusRef.current = onRefreshStatus;
 
+  const notifyQueueEmptyRef = useRef<(() => void) | undefined>(undefined);
+  const dismissSentRef = useRef(false);
+
   const handleAfterDecision = useCallback(() => {
     onRefreshStatusRef.current();
+  }, []);
+
+  const handleOptimisticEmpty = useCallback(() => {
+    if (dismissSentRef.current) return;
+    dismissSentRef.current = true;
+    notifyQueueEmptyRef.current?.();
   }, []);
 
   const {
@@ -58,6 +69,7 @@ export function DesktopApprovalWindow({
     status,
     toast,
     onAfterDecision: handleAfterDecision,
+    onOptimisticEmpty: handleOptimisticEmpty,
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -70,14 +82,13 @@ export function DesktopApprovalWindow({
   const [wakeEpoch, setWakeEpoch] = useState(0);
 
   const sheetRef = useRef<HTMLDivElement>(null);
-  const denyBtnRef = useRef<HTMLButtonElement>(null);
   const prevGuardTokenRef = useRef<string | null>(null);
   const guardUntilRef = useRef<number>(0);
   const prevPendingLenRef = useRef<number>(0);
   const lastHeightRef = useRef<number>(0);
-  const dismissSentRef = useRef(false);
 
   const notifyQueueEmpty = chrome?.notifyApprovalQueueEmpty;
+  notifyQueueEmptyRef.current = notifyQueueEmpty;
   const hideToTray = chrome?.hideToTray;
   const startDragging = chrome?.startDragging;
   const resizeWindow = chrome?.resizeWindow;
@@ -165,26 +176,57 @@ export function DesktopApprovalWindow({
     currentId && confirmSessionForId === currentId
   );
 
-  // 默认聚焦「拒绝」按钮，防止盲按回车或空格误放行高危命令
-  useEffect(() => {
-    if (!current) return;
-    const raf = window.requestAnimationFrame(() => {
-      denyBtnRef.current?.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [current?.id]);
+  const activeItemRef = useRef(current);
+  activeItemRef.current = current;
+  const decidingIdRef = useRef(decidingId);
+  decidingIdRef.current = decidingId;
+  const handleDecideRef = useRef(handleDecide);
+  handleDecideRef.current = handleDecide;
+  const hasCurrent = current !== null;
 
-  // Esc 快捷隐藏独立授权小窗至托盘
+  // 仅允许 Ctrl+Enter 触发主放行动作，彻底拦截 Enter / Space / Escape 防误触
   useEffect(() => {
+    if (!hasCurrent) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing) {
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && e.key === "Enter") {
+        if (!e.isTrusted || e.repeat) return;
         e.preventDefault();
-        hideToTray?.();
+        e.stopPropagation();
+        const item = activeItemRef.current;
+        if (!item || decidingIdRef.current === item.id || Date.now() < guardUntilRef.current) return;
+        setConfirmSessionForId(null);
+        void handleDecideRef.current(item.id, isDirectoryQuickAllowEligible(item) ? "allow_session" : "allow_once");
+        return;
+      }
+      if (!e.isComposing && (e.key === "Enter" || e.key === " " || e.key === "Escape")) {
+        e.preventDefault();
+        e.stopPropagation();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hideToTray]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [hasCurrent]);
+
+  // 监听 Tauri 主进程推送的 approval://present 事件，立即刷新待审批队列
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const mod = await import("@tauri-apps/api/event");
+        if (disposed) return;
+        unlisten = await mod.listen("approval://present", () => {
+          dismissSentRef.current = false;
+          setWakeEpoch((n) => n + 1);
+          void refreshApprovals();
+          onRefreshStatusRef.current();
+        });
+      } catch {
+        // 非 Tauri 环境静默降级
+      }
+    })();
+    return () => { disposed = true; unlisten?.(); };
+  }, [refreshApprovals]);
 
   // 跟随折叠/展开内容动态调整桌面授权小窗高度
   useLayoutEffect(() => {
@@ -299,13 +341,15 @@ export function DesktopApprovalWindow({
     ? getApprovalSessionActionCopy(current)
     : null;
   const isSandbox = sourceMeta?.tone === "sandbox";
+  const isSensitive = current ? isSensitiveApproval(current) : false;
+  const isDirQuickAllow = current ? isDirectoryQuickAllowEligible(current) : false;
 
   return (
     <div className="dt-appr-window" data-theme={resolvedTheme}>
       {current ? (
         <div
           ref={sheetRef}
-          className={`dt-appr-sheet ${isMac ? "is-mac" : ""}`.trim()}
+          className={`dt-appr-sheet ${isMac ? "is-mac" : ""} ${isSensitive ? "is-sensitive" : ""}`.trim()}
           onMouseDown={handleDragMouseDown}
         >
           <div className="dt-appr-head-block" data-tauri-drag-region>
@@ -370,7 +414,7 @@ export function DesktopApprovalWindow({
                   type="button"
                   className="dt-appr-close"
                   aria-label="隐藏审批小窗"
-                  title="隐藏至托盘（Esc）"
+                  title="隐藏至托盘"
                   onClick={() => hideToTray?.()}
                 >
                   <IconX size={14} />
@@ -393,56 +437,74 @@ export function DesktopApprovalWindow({
           />
 
           <footer key={current.id} className="appr-foot" data-no-drag>
-            <button
-              type="button"
-              className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
-              disabled={busy || effectiveSwitchGuard}
-              title={
-                isConfirmingSession
-                  ? "再次点击确认 30 分钟内自动放行"
-                  : sessionActionCopy?.title
-              }
-              onClick={() => {
-                if (busy || Date.now() < guardUntilRef.current) return;
-                const targetId = current.id;
-                if (confirmSessionForId !== targetId) {
-                  setConfirmSessionForId(targetId);
-                  return;
-                }
-                setConfirmSessionForId(null);
-                void handleDecide(targetId, "allow_session");
-              }}
-            >
-              {isConfirmingSession
-                ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
-                : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
-            </button>
-
+            {isSensitive ? (
+              <span className="appr-foot-spacer" aria-hidden="true" />
+            ) : isDirQuickAllow ? (
+              <div className="appr-aux-group">
+                <button
+                  type="button"
+                  className="appr-session-pill appr-session-pill--compact"
+                  disabled={busy || effectiveSwitchGuard}
+                  onClick={() => {
+                    if (busy || Date.now() < guardUntilRef.current) return;
+                    setConfirmSessionForId(null);
+                    void handleDecide(current.id, "allow_once");
+                  }}
+                >
+                  仅本次
+                </button>
+                {current.canPersist ? (
+                  <button
+                    type="button"
+                    className="appr-session-pill appr-session-pill--compact appr-session-pill--persist"
+                    disabled={busy || effectiveSwitchGuard}
+                    onClick={() => {
+                      if (busy || Date.now() < guardUntilRef.current) return;
+                      setConfirmSessionForId(null);
+                      void handleDecide(current.id, "allow_permanent");
+                    }}
+                  >
+                    永久信任目录
+                  </button>
+                ) : null}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
+                disabled={busy || effectiveSwitchGuard}
+                title={isConfirmingSession ? "再次点击确认 30 分钟内自动放行" : sessionActionCopy?.title}
+                onClick={() => {
+                  if (busy || Date.now() < guardUntilRef.current) return;
+                  const targetId = current.id;
+                  if (confirmSessionForId !== targetId) { setConfirmSessionForId(targetId); return; }
+                  setConfirmSessionForId(null);
+                  void handleDecide(targetId, "allow_session");
+                }}
+              >
+                {isConfirmingSession ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？` : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
+              </button>
+            )}
             <div className="appr-foot__btns">
               <button
-                ref={denyBtnRef}
                 type="button"
                 className="appr-btn appr-btn--deny"
                 disabled={busy}
-                onClick={() => {
-                  if (busy) return;
-                  setConfirmSessionForId(null);
-                  void handleDecide(current.id, "deny");
-                }}
+                onClick={() => { if (busy) return; setConfirmSessionForId(null); void handleDecide(current.id, "deny"); }}
               >
                 {busy ? "处理中…" : "拒绝"}
               </button>
               <button
                 type="button"
-                className="appr-btn appr-btn--allow"
+                className={`appr-btn appr-btn--allow ${isSensitive ? "appr-btn--allow-danger" : ""}`.trim()}
                 disabled={busy || effectiveSwitchGuard}
                 onClick={() => {
                   if (busy || Date.now() < guardUntilRef.current) return;
                   setConfirmSessionForId(null);
-                  void handleDecide(current.id, "allow_once");
+                  void handleDecide(current.id, isDirQuickAllow ? "allow_session" : "allow_once");
                 }}
               >
-                允许
+                {isSensitive ? "谨慎允许本次 (Ctrl+Enter)" : isDirQuickAllow ? "允许该目录 (Ctrl+Enter)" : "允许本次 (Ctrl+Enter)"}
               </button>
             </div>
           </footer>

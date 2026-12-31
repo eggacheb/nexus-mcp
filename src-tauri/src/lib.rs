@@ -287,6 +287,7 @@ pub fn run() {
         profile_generation: AtomicU64::new(0),
         remote_http,
         latest_status: Mutex::new(initial_status),
+        dismissed_approval_seq: AtomicU64::new(0),
         full_exit_requested: AtomicBool::new(false),
         shutdown_timeout: resolve_shutdown_timeout(),
     });
@@ -487,6 +488,7 @@ pub fn run() {
                         last_target_key = target_key;
                         last_instance_key.clear();
                         last_notified_seq = 0;
+                        poll_state.set_dismissed_approval_seq(0);
                     }
 
                     let mapped = match active_profile.mode {
@@ -506,6 +508,7 @@ pub fn run() {
                     {
                         last_instance_key = mapped.server_instance_key.clone();
                         last_notified_seq = 0;
+                        poll_state.set_dismissed_approval_seq(0);
                     }
                     let auto_on = autostart::startup_dir()
                         .map(|d| autostart::is_enabled_in(&d))
@@ -516,31 +519,44 @@ pub fn run() {
                     if mapped.pending_approvals_count == 0
                         && mapped.pending_approval_latest_seq == 0
                     {
-                        if last_notified_seq > 0 {
+                        if last_notified_seq > 0
+                            || approval_window::is_effectively_visible(&poll_handle)
+                        {
                             approval_window::dismiss(&poll_handle);
                         }
                         last_notified_seq = 0;
+                        poll_state.set_dismissed_approval_seq(0);
                     } else if mapped.pending_approvals_count == 0 {
+                        poll_state.set_dismissed_approval_seq(0);
                         approval_window::dismiss(&poll_handle);
-                    } else if mapped.pending_approval_latest_seq > last_notified_seq {
-                        last_notified_seq = mapped.pending_approval_latest_seq;
-                        let body = format_approval_notification_body(&mapped);
-                        tray::notify_pending_approval(
-                            &poll_handle,
-                            "Nexus MCP 高危命令待授权",
-                            &body,
-                        );
-                        let (main_visible, main_focused) =
-                            window_state::is_main_visible_and_focused(&poll_handle);
-                        if !main_visible || !main_focused {
-                            approval_window::present(&poll_handle);
+                    } else {
+                        if mapped.pending_approval_latest_seq > last_notified_seq {
+                            last_notified_seq = mapped.pending_approval_latest_seq;
+                            let body = format_approval_notification_body(&mapped);
+                            tray::notify_pending_approval(
+                                &poll_handle,
+                                "Nexus MCP 高危命令待授权",
+                                &body,
+                            );
+                        }
+                        // 状态持续保障：只要仍有未被用户主动收起的待审批，
+                        // 且主窗口不可见/已最小化/未获焦、独立审批小窗未可见未最小化，就立即唤起
+                        let dismissed_seq = poll_state.dismissed_approval_seq();
+                        if mapped.pending_approval_latest_seq > dismissed_seq {
+                            let (main_effectively_visible, main_focused) =
+                                window_state::is_main_visible_and_focused(&poll_handle);
+                            if (!main_effectively_visible || !main_focused)
+                                && !approval_window::is_effectively_visible(&poll_handle)
+                            {
+                                approval_window::present(&poll_handle);
+                            }
                         }
                     }
 
                     let ticks = if mapped.pending_approvals_count > 0 {
-                        15
+                        5
                     } else {
-                        30
+                        9
                     };
                     for _ in 0..ticks {
                         if poll_stop.load(Ordering::Relaxed) {
@@ -559,6 +575,7 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. } => {
                     if window.label() == approval_window::APPROVAL_LABEL {
                         api.prevent_close();
+                        shared_for_events.record_current_approval_dismissed();
                         approval_window::dismiss(window.app_handle());
                     } else if window.label() == window_state::MAIN_LABEL
                         && tray::is_ready()

@@ -25,7 +25,7 @@ export interface ApprovalAttentionController {
   refreshApprovals: () => Promise<void>;
 }
 
-export type ApprovalPreviewMode = "1" | "urgent" | "sandbox" | "single" | "all";
+export type ApprovalPreviewMode = "1" | "urgent" | "sandbox" | "sensitive" | "single" | "all";
 
 export function getApprovalPreviewMode(): ApprovalPreviewMode | null {
   if (!import.meta.env.DEV || typeof window === "undefined") return null;
@@ -35,6 +35,7 @@ export function getApprovalPreviewMode(): ApprovalPreviewMode | null {
       val === "1" ||
       val === "urgent" ||
       val === "sandbox" ||
+      val === "sensitive" ||
       val === "single" ||
       val === "all"
     ) {
@@ -146,6 +147,9 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     writeRequired: false,
     execRequired: false,
     exactScopeOnly: false,
+    canPersist: true,
+    isSensitive: false,
+    riskLevel: "normal",
   };
 
   const sandboxWriteLong: PendingApprovalItem = {
@@ -176,6 +180,9 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     writeRequired: true,
     execRequired: false,
     exactScopeOnly: false,
+    canPersist: true,
+    isSensitive: false,
+    riskLevel: "normal",
   };
 
   const sandboxExactRemote: PendingApprovalItem = {
@@ -207,8 +214,45 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     exactScopeOnly: true,
   };
 
+  const sandboxSensitive: PendingApprovalItem = {
+    id: "preview-sandbox-sensitive",
+    seq: 6,
+    kind: "sandbox_access",
+    createdAtMs: now - 1_500,
+    expiresAtMs: now + ttl1,
+    remainingMs: ttl1,
+    toolName: "read",
+    sessionId: "preview-session-sensitive",
+    sid: "9b41e82a",
+    isSubagent: false,
+    nodeId: "local",
+    nodeLabel: "本机主控",
+    targetId: "prj_nexus",
+    targetLabel: "nexus-mcp",
+    cwd: "D:/Github/nexus-mcp",
+    shellKind: "read",
+    command: "read C:/Users/Administrator/.ssh/id_ed25519",
+    commandSummary: "read C:/Users/Administrator/.ssh/id_ed25519",
+    matchedRule: "敏感路径访问授权",
+    reason: "目标路径命中高危敏感目录规则（仅支持单次精确放行）",
+    hits: [],
+    targetPath: "C:/Users/Administrator/.ssh/id_ed25519",
+    grantScope: "C:/Users/Administrator/.ssh/id_ed25519",
+    writeRequired: false,
+    execRequired: false,
+    exactScopeOnly: true,
+    isSensitive: true,
+    riskLevel: "critical",
+    sensitiveReason: "路径位于 .ssh 密钥目录，可能包含私钥或系统敏感凭据，请仔细核对后再决定是否放行",
+    canPersist: false,
+  };
+
+  if (mode === "sensitive") {
+    return [sandboxSensitive];
+  }
   if (mode === "all") {
     return [
+      sandboxSensitive,
       cmdLongSubagent,
       cmdShortMain,
       sandboxReadShort,
@@ -217,7 +261,7 @@ function createPreviewApprovals(): PendingApprovalItem[] {
     ];
   }
   if (mode === "sandbox") {
-    return [sandboxReadShort, sandboxWriteLong, sandboxExactRemote];
+    return [sandboxReadShort, sandboxWriteLong, sandboxSensitive, sandboxExactRemote];
   }
   if (mode === "single") {
     return [cmdLongSubagent];
@@ -225,14 +269,39 @@ function createPreviewApprovals(): PendingApprovalItem[] {
   return [cmdLongSubagent, cmdShortMain];
 }
 
+const DECIDED_ID_TTL_MS = 5_000;
+
+function normalizeScopePrefix(raw?: string | null): string {
+  if (!raw) return "";
+  return raw.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function isCoveredByOptimisticScope(candidate: PendingApprovalItem, target: PendingApprovalItem): boolean {
+  if (candidate.id === target.id) return true;
+  if (target.kind !== "sandbox_access" || candidate.kind !== "sandbox_access") return false;
+  if (target.isSensitive || target.exactScopeOnly || candidate.isSensitive || candidate.exactScopeOnly) return false;
+  if (candidate.nodeId !== target.nodeId) return false;
+  const scope = normalizeScopePrefix(target.grantScope);
+  const candPath = normalizeScopePrefix(candidate.targetPath || candidate.grantScope);
+  if (!scope || !candPath) return false;
+  return candPath === scope || candPath.startsWith(scope + "/");
+}
+
+function pruneDecidedIds(map: Map<string, number>, now: number): void {
+  for (const [id, ts] of map.entries()) {
+    if (now - ts >= DECIDED_ID_TTL_MS) map.delete(id);
+  }
+}
 export function useApprovalAttention({
   status,
   toast,
   onAfterDecision,
+  onOptimisticEmpty,
 }: {
   status: StatusPayload | null;
   toast: (msg: string, tone?: "info" | "success" | "error") => void;
   onAfterDecision?: () => void;
+  onOptimisticEmpty?: () => void;
 }): ApprovalAttentionController {
   const previewMode = isApprovalPreviewMode();
   const [pending, setPending] = useState<PendingApprovalItem[]>(() =>
@@ -242,7 +311,7 @@ export function useApprovalAttention({
   const [approvalsOk, setApprovalsOk] = useState(previewMode);
   const [approvalsError, setApprovalsError] = useState<string | null>(null);
   const [minimized, setMinimized] = useState(false);
-  const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [decidingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const lastSeenSeqRef = useRef<number>(0);
@@ -250,6 +319,7 @@ export function useApprovalAttention({
   const savedTitleRef = useRef<string>("");
   const pendingRef = useRef<PendingApprovalItem[]>(pending);
   pendingRef.current = pending;
+  const decidedIdsRef = useRef<Map<string, number>>(new Map());
 
   // 服务端原地热更新或重启后内存序号从 1 重新递增，检测到实例变更立即归零游标
   const serverInstanceKey = status ? `${status.pid ?? 0}:${status.startedAt ?? ""}` : "";
@@ -276,7 +346,9 @@ export function useApprovalAttention({
     try {
       const snap = await fetchApprovals();
       if (seq !== refreshSeqRef.current) return;
-      const nextPending = snap.pending ?? [];
+      const now = Date.now();
+      pruneDecidedIds(decidedIdsRef.current, now);
+      const nextPending = (snap.pending ?? []).filter((p) => !decidedIdsRef.current.has(p.id));
       setPending(nextPending);
       setActiveGrants(snap.activeGrants ?? 0);
       setApprovalsOk(true);
@@ -420,46 +492,73 @@ export function useApprovalAttention({
         const msg = isSandbox
           ? decision === "allow_once"
             ? `预览：已模拟批准本次${sandboxActionNoun}`
-            : decision === "allow_session"
-              ? `预览：已模拟 30 分钟内允许${sandboxSessionVerb}`
-              : `预览：已模拟拒绝${sandboxActionNoun}`
+            : decision === "allow_permanent"
+              ? "预览：已模拟永久加入信任目录"
+              : decision === "allow_session"
+                ? `预览：已模拟 30 分钟内允许${sandboxSessionVerb}`
+                : `预览：已模拟拒绝${sandboxActionNoun}`
           : decision === "allow_once"
             ? "预览：已模拟批准本次执行"
-            : decision === "allow_session"
-              ? "预览：已模拟 30 分钟内允许同类"
-              : "预览：已模拟拒绝执行";
+            : decision === "allow_permanent"
+              ? "预览：已模拟永久加入信任目录"
+              : decision === "allow_session"
+                ? "预览：已模拟 30 分钟内允许同类"
+                : "预览：已模拟拒绝执行";
         toast(msg, decision === "deny" ? "info" : "success");
         return;
       }
-      setDecidingId(id);
+      const now = Date.now();
+      pruneDecidedIds(decidedIdsRef.current, now);
+      const canCascade = Boolean(targetItem && (decision === "allow_session" || decision === "allow_permanent"));
+      const removedIds: string[] = [id];
+      const nextItems = pendingRef.current.filter((item) => {
+        if (item.id === id) return false;
+        if (canCascade && targetItem && isCoveredByOptimisticScope(item, targetItem)) {
+          removedIds.push(item.id);
+          return false;
+        }
+        return true;
+      });
+      for (const rid of removedIds) decidedIdsRef.current.set(rid, now);
       refreshSeqRef.current += 1;
-      try {
-        const snap = await decideApproval(id, decision, note);
-        refreshSeqRef.current += 1;
-        setPending(snap.pending ?? []);
-        setActiveGrants(snap.activeGrants ?? 0);
-        setNowMs(Date.now());
-        const msg = isSandbox
-          ? decision === "allow_once"
-            ? `已批准本次${sandboxActionNoun}`
-            : decision === "allow_session"
-              ? `已批准，30 分钟内允许${sandboxSessionVerb}`
-              : `已拒绝该${sandboxActionNoun}`
-          : decision === "allow_once"
-            ? "已批准本次命令执行"
-            : decision === "allow_session"
-              ? "已批准，并在当前工作区 30 分钟内放行同类规则"
-              : "已拒绝执行该高危命令";
-        toast(msg, decision === "deny" ? "info" : "success");
-        onAfterDecision?.();
-      } catch (err) {
-        toast((err as Error).message, "error");
-        await refreshApprovals();
-      } finally {
-        setDecidingId(null);
+      pendingRef.current = nextItems;
+      setPending(nextItems);
+      setNowMs(now);
+      if (nextItems.length === 0) {
+        setMinimized(false);
+        onOptimisticEmpty?.();
       }
+
+      void decideApproval(id, decision, note)
+        .then((snap) => {
+          refreshSeqRef.current += 1;
+          pruneDecidedIds(decidedIdsRef.current, Date.now());
+          const filtered = (snap.pending ?? []).filter((p) => !decidedIdsRef.current.has(p.id));
+          pendingRef.current = filtered;
+          setPending(filtered);
+          setActiveGrants(snap.activeGrants ?? 0);
+          setNowMs(Date.now());
+          const msg = isSandbox
+            ? decision === "allow_once" ? `已批准本次${sandboxActionNoun}`
+              : decision === "allow_permanent" ? "已永久加入信任目录"
+              : decision === "allow_session" ? `已批准，30 分钟内允许${sandboxSessionVerb}`
+              : `已拒绝该${sandboxActionNoun}`
+            : decision === "allow_once" ? "已批准本次命令执行"
+              : decision === "allow_permanent" ? "已永久加入信任目录"
+              : decision === "allow_session" ? "已批准，并在当前工作区 30 分钟内放行同类规则"
+              : "已拒绝执行该高危命令";
+          toast(msg, decision === "deny" ? "info" : "success");
+          onAfterDecision?.();
+        })
+        .catch((err) => {
+          const errMsg = err instanceof Error ? err.message : String(err ?? "");
+          if (/404|not found|不存在|已处理|过期/i.test(errMsg)) return;
+          for (const rid of removedIds) decidedIdsRef.current.delete(rid);
+          toast(errMsg || "审批操作失败", "error");
+          void refreshApprovals();
+        });
     },
-    [onAfterDecision, previewMode, refreshApprovals, toast]
+    [onAfterDecision, onOptimisticEmpty, previewMode, refreshApprovals, toast]
   );
 
   return {

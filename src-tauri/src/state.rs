@@ -68,6 +68,8 @@ pub struct DesktopSharedState {
     pub profile_generation: AtomicU64,
     pub remote_http: crate::profile::RemoteHttpClient,
     pub latest_status: Mutex<MappedStatus>,
+    /// 用户主动在独立审批小窗点击关闭/隐藏时记录的已忽略最新审批序号；无待审批时归零。
+    pub dismissed_approval_seq: AtomicU64,
     pub full_exit_requested: AtomicBool,
     pub shutdown_timeout: Duration,
 }
@@ -93,6 +95,22 @@ impl DesktopSharedState {
 
     pub fn bump_profile_generation(&self) -> u64 {
         self.profile_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn dismissed_approval_seq(&self) -> u64 {
+        self.dismissed_approval_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn set_dismissed_approval_seq(&self, seq: u64) {
+        self.dismissed_approval_seq.store(seq, Ordering::SeqCst);
+    }
+
+    /// 记录用户主动收起审批小窗时当前已见的最新待审批序号，避免轮询立刻重新弹出同一批请求。
+    pub fn record_current_approval_dismissed(&self) {
+        let latest = self.latest_status.lock().pending_approval_latest_seq;
+        if latest > 0 {
+            self.dismissed_approval_seq.fetch_max(latest, Ordering::SeqCst);
+        }
     }
 
     /// 校验自 `expected_gen` 以来连接配置代次未变更，且 `initialized` / `mode` / `remote_url` / `remote_username` 保持一致。
@@ -588,6 +606,7 @@ mod tests {
             server: Arc::new(StdMutex::new(None)),
             local_node: StdMutex::new(None),
             latest_status: Mutex::new(initial_mapped_status_for_profile(&profile, 8787)),
+            dismissed_approval_seq: AtomicU64::new(0),
             profile: Mutex::new(profile),
             switch_lock: AsyncMutex::new(()),
             profile_generation: AtomicU64::new(0),

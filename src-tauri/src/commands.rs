@@ -531,6 +531,7 @@ pub fn desktop_hide_window(
 ) -> Result<(), String> {
     ensure_known_window(&window)?;
     if window.label() == APPROVAL_LABEL || label.as_deref() == Some(APPROVAL_LABEL) {
+        state.record_current_approval_dismissed();
         crate::approval_window::dismiss(&app);
     } else {
         ensure_main_window(&window)?;
@@ -899,6 +900,7 @@ pub async fn desktop_dismiss_approval_if_empty(
 
     if empty_now {
         state.latest_status.lock().pending_approvals_count = 0;
+        state.set_dismissed_approval_seq(0);
         crate::approval_window::dismiss(&app);
     }
     Ok(())

@@ -523,10 +523,12 @@ export function Modal({
   footer,
   width = 520,
   closeOnBackdrop = true,
+  closeOnEscape = true,
   onEscape,
   headerExtra,
   hideCloseButton = false,
   zIndex,
+  instant = false,
   className = "",
 }: {
   open: boolean;
@@ -536,18 +538,22 @@ export function Modal({
   footer?: React.ReactNode;
   width?: number;
   closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
   onEscape?: () => void;
   headerExtra?: React.ReactNode;
   hideCloseButton?: boolean;
   zIndex?: number;
+  instant?: boolean;
   className?: string;
 }) {
-  const { mounted, state } = usePresence(open, 150);
+  const presence = usePresence(open, instant ? 0 : 150);
+  const mounted = instant ? open : presence.mounted;
+  const state = instant ? (open ? "open" : "closing") : presence.state;
   const mouseDownOnBackdropRef = useRef(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEscapeLayer(open, onEscape ?? onClose);
+  useEscapeLayer(open && closeOnEscape, onEscape ?? onClose);
 
   useEffect(() => {
     if (open) {
@@ -569,7 +575,7 @@ export function Modal({
   return createPortal(
     <div
       data-state={state}
-      className="nx-modal-backdrop"
+      className={instant ? "nx-modal-backdrop is-instant" : "nx-modal-backdrop"}
       style={zIndex !== undefined ? { zIndex } : undefined}
       onMouseDown={(e) => {
         mouseDownOnBackdropRef.current = e.target === e.currentTarget;
@@ -585,7 +591,7 @@ export function Modal({
       <div
         ref={dialogRef}
         data-state={state}
-        className={`app-dialog ${className}`.trim()}
+        className={`app-dialog ${instant ? 'is-instant' : ''} ${className}`.trim()}
         style={{ maxWidth: width }}
         role="dialog"
         aria-modal="true"

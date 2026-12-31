@@ -309,7 +309,7 @@ pub(crate) fn validate_connection_input_with_engine(
 }
 
 fn has_existing_local_install_state(data_dir: &Path) -> bool {
-    if data_dir.join("oauth.json").is_file() {
+    if data_dir.join("oauth-store.json").is_file() || data_dir.join("oauth.json").is_file() {
         return true;
     }
     let cfg_path = data_dir.join("config.json");

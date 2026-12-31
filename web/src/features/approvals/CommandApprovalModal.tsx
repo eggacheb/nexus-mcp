@@ -7,12 +7,14 @@ import {
   ApprovalPromptContent,
   getApprovalSessionActionCopy,
   getApprovalSourceMeta,
+  isDirectoryQuickAllowEligible,
+  isSensitiveApproval,
   shouldAutoExpandApproval,
   splitApprovalReason,
 } from "./ApprovalPromptContent";
 import type { ApprovalAttentionController } from "./useApprovalAttention";
 
-const SWITCH_GUARD_MS = 350;
+const SWITCH_GUARD_MS = 80;
 
 export function CommandApprovalModal({
   controller,
@@ -35,7 +37,6 @@ export function CommandApprovalModal({
     value: boolean;
   }>({ id: null, value: false });
   const [confirmSessionForId, setConfirmSessionForId] = useState<string | null>(null);
-  const denyBtnRef = useRef<HTMLButtonElement>(null);
   const lastActiveRef = useRef<PendingApprovalItem | null>(null);
   const prevVisibleIdRef = useRef<string | null>(null);
   const guardUntilRef = useRef<number>(0);
@@ -126,13 +127,36 @@ export function CommandApprovalModal({
     if (minimized) setConfirmSessionForId(null);
   }, [minimized]);
 
+  const activeItemRef = useRef(activeItem);
+  activeItemRef.current = activeItem;
+  const decidingIdRef = useRef(decidingId);
+  decidingIdRef.current = decidingId;
+  const handleDecideRef = useRef(handleDecide);
+  handleDecideRef.current = handleDecide;
+  const modalOpen = pending.length > 0 && !minimized;
+
+  // 仅允许 Ctrl+Enter 触发主放行动作，彻底拦截 Enter / Space / Escape 防误触
   useEffect(() => {
-    if (!activeItem || minimized) return;
-    const raf = window.requestAnimationFrame(() => {
-      denyBtnRef.current?.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeItem?.id, minimized]);
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && e.key === "Enter") {
+        if (!e.isTrusted || e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const item = activeItemRef.current;
+        if (!item || decidingIdRef.current === item.id || Date.now() < guardUntilRef.current) return;
+        setConfirmSessionForId(null);
+        void handleDecideRef.current(item.id, isDirectoryQuickAllowEligible(item) ? "allow_session" : "allow_once");
+        return;
+      }
+      if (!e.isComposing && (e.key === "Enter" || e.key === " " || e.key === "Escape")) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [modalOpen]);
 
   const isConfirmingSession = Boolean(
     activeId && confirmSessionForId === activeId
@@ -152,6 +176,8 @@ export function CommandApprovalModal({
     ? getApprovalSessionActionCopy(current)
     : null;
   const isSandbox = sourceMeta?.tone === "sandbox";
+  const isSensitive = current ? isSensitiveApproval(current) : false;
+  const isDirQuickAllow = current ? isDirectoryQuickAllowEligible(current) : false;
 
   return (
     <>
@@ -178,14 +204,15 @@ export function CommandApprovalModal({
         )}
 
       <Modal
-        open={pending.length > 0 && !minimized}
+        open={modalOpen}
         width={560}
         zIndex={9300}
         closeOnBackdrop={false}
+        closeOnEscape={false}
         hideCloseButton
+        instant
         onClose={() => setMinimized(true)}
-        onEscape={() => setMinimized(true)}
-        className="appr-dialog"
+        className={`appr-dialog ${isSensitive ? "is-sensitive" : ""}`.trim()}
         title={
           <span className="appr-title-row">
             <span
@@ -247,7 +274,7 @@ export function CommandApprovalModal({
                 type="button"
                 className="dt-appr-close"
                 aria-label="收起审批窗口"
-                title="收起至右下角（Esc）"
+                title="收起至右下角"
                 onClick={() => setMinimized(true)}
               >
                 <IconChevronDown size={15} />
@@ -270,56 +297,74 @@ export function CommandApprovalModal({
             />
 
             <div key={current.id} className="appr-foot">
-              <button
-                type="button"
-                className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
-                disabled={busy || effectiveSwitchGuard || !activeItem}
-                title={
-                  isConfirmingSession
-                    ? "再次点击确认 30 分钟内自动放行"
-                    : sessionActionCopy?.title
-                }
-                onClick={() => {
-                  if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
-                  const targetId = activeItem.id;
-                  if (confirmSessionForId !== targetId) {
-                    setConfirmSessionForId(targetId);
-                    return;
-                  }
-                  setConfirmSessionForId(null);
-                  void handleDecide(targetId, "allow_session");
-                }}
-              >
-                {isConfirmingSession
-                  ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？`
-                  : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
-              </button>
-
+              {isSensitive ? (
+                <span className="appr-foot-spacer" aria-hidden="true" />
+              ) : isDirQuickAllow ? (
+                <div className="appr-aux-group">
+                  <button
+                    type="button"
+                    className="appr-session-pill appr-session-pill--compact"
+                    disabled={busy || effectiveSwitchGuard || !activeItem}
+                    onClick={() => {
+                      if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                      setConfirmSessionForId(null);
+                      void handleDecide(activeItem.id, "allow_once");
+                    }}
+                  >
+                    仅本次
+                  </button>
+                  {current.canPersist ? (
+                    <button
+                      type="button"
+                      className="appr-session-pill appr-session-pill--compact appr-session-pill--persist"
+                      disabled={busy || effectiveSwitchGuard || !activeItem}
+                      onClick={() => {
+                        if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                        setConfirmSessionForId(null);
+                        void handleDecide(activeItem.id, "allow_permanent");
+                      }}
+                    >
+                      永久信任目录
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className={`appr-session-pill ${isConfirmingSession ? "is-confirming" : ""}`.trim()}
+                  disabled={busy || effectiveSwitchGuard || !activeItem}
+                  title={isConfirmingSession ? "再次点击确认 30 分钟内自动放行" : sessionActionCopy?.title}
+                  onClick={() => {
+                    if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
+                    const targetId = activeItem.id;
+                    if (confirmSessionForId !== targetId) { setConfirmSessionForId(targetId); return; }
+                    setConfirmSessionForId(null);
+                    void handleDecide(targetId, "allow_session");
+                  }}
+                >
+                  {isConfirmingSession ? `确认${sessionActionCopy?.label ?? " 30 分钟内允许同类"}？` : (sessionActionCopy?.label ?? "30 分钟内允许同类")}
+                </button>
+              )}
               <div className="appr-foot__btns">
                 <button
-                  ref={denyBtnRef}
                   type="button"
                   className="appr-btn appr-btn--deny"
                   disabled={busy || !activeItem}
-                  onClick={() => {
-                    if (!activeItem || busy) return;
-                    setConfirmSessionForId(null);
-                    void handleDecide(activeItem.id, "deny");
-                  }}
+                  onClick={() => { if (!activeItem || busy) return; setConfirmSessionForId(null); void handleDecide(activeItem.id, "deny"); }}
                 >
                   {busy ? "处理中…" : "拒绝"}
                 </button>
                 <button
                   type="button"
-                  className="appr-btn appr-btn--allow"
+                  className={`appr-btn appr-btn--allow ${isSensitive ? "appr-btn--allow-danger" : ""}`.trim()}
                   disabled={busy || effectiveSwitchGuard || !activeItem}
                   onClick={() => {
                     if (!activeItem || busy || Date.now() < guardUntilRef.current) return;
                     setConfirmSessionForId(null);
-                    void handleDecide(activeItem.id, "allow_once");
+                    void handleDecide(activeItem.id, isDirQuickAllow ? "allow_session" : "allow_once");
                   }}
                 >
-                  允许
+                  {isSensitive ? "谨慎允许本次 (Ctrl+Enter)" : isDirQuickAllow ? "允许该目录 (Ctrl+Enter)" : "允许本次 (Ctrl+Enter)"}
                 </button>
               </div>
             </div>

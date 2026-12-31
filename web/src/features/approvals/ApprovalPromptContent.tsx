@@ -51,6 +51,14 @@ const SHELL_FLOW_KEYWORDS = new Set([
   "coproc",
 ]);
 
+export function isSensitiveApproval(item: PendingApprovalItem): boolean {
+  return Boolean(item.isSensitive);
+}
+
+export function isDirectoryQuickAllowEligible(item: PendingApprovalItem): boolean {
+  return item.kind === "sandbox_access" && !item.isSensitive && !item.exactScopeOnly;
+}
+
 export function resolveSandboxAccessLevel(
   item: PendingApprovalItem
 ): SandboxAccessLevel {
@@ -565,6 +573,10 @@ export function ApprovalPromptContent({
   }, [item.id]);
 
   const isSandboxAccess = item.kind === "sandbox_access";
+  const isSensitive = isSensitiveApproval(item);
+  const sensitiveText =
+    item.sensitiveReason?.trim() ||
+    "该路径包含密钥、凭据或系统敏感配置，请仔细核对后再决定是否放行";
 
   const clause = useMemo(
     () => extractDangerousClause(item.command, item.hits),
@@ -635,7 +647,12 @@ export function ApprovalPromptContent({
       : levelLabel;
 
     return (
-      <div className="appr-card-island">
+      <div className={`appr-card-island ${isSensitive ? "is-sensitive" : ""}`.trim()}>
+        {isSensitive ? (
+          <div className="appr-sensitive-top">
+            <span className="appr-sensitive-badge">敏感路径 · 请谨慎选择</span>
+          </div>
+        ) : null}
         {pathCollapsible ? (
           <button
             type="button"
@@ -703,6 +720,12 @@ export function ApprovalPromptContent({
           </Collapse>
         ) : null}
 
+        {isSensitive ? (
+          <div className="appr-sensitive-banner" role="alert">
+            {sensitiveText}
+          </div>
+        ) : null}
+
         <div className="appr-meta-grid">
           <div className="appr-meta-col appr-meta-col--grow">
             <span className="appr-meta-col__k">授权范围</span>
@@ -728,7 +751,12 @@ export function ApprovalPromptContent({
   }
 
   return (
-    <div className="appr-card-island">
+    <div className={`appr-card-island ${isSensitive ? "is-sensitive" : ""}`.trim()}>
+      {isSensitive ? (
+        <div className="appr-sensitive-top">
+          <span className="appr-sensitive-badge">敏感路径 · 请谨慎选择</span>
+        </div>
+      ) : null}
       {clause.collapsible ? (
         <button
           type="button"
@@ -814,6 +842,12 @@ export function ApprovalPromptContent({
             </div>
           </div>
         </Collapse>
+      ) : null}
+
+      {isSensitive ? (
+        <div className="appr-sensitive-banner" role="alert">
+          {sensitiveText}
+        </div>
       ) : null}
 
       <div className="appr-meta-grid">
