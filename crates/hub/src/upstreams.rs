@@ -1293,6 +1293,7 @@ mod tests {
             trusted_proxies: Vec::new(),
             lan_discovery: None,
             public_url: None,
+            local_auto_allow_non_sensitive: true,
             nodes: BTreeMap::new(),
         };
         cfg.upstreams.insert(

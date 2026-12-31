@@ -23,6 +23,7 @@ pub const MAX_PENDING_APPROVALS: usize = 20;
 pub enum ApprovalDecisionKind {
     AllowOnce,
     AllowSession,
+    AllowPermanent,
     Deny,
 }
 
@@ -31,6 +32,7 @@ impl ApprovalDecisionKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "allow_once" => Some(Self::AllowOnce),
             "allow_session" => Some(Self::AllowSession),
+            "allow_permanent" => Some(Self::AllowPermanent),
             "deny" => Some(Self::Deny),
             _ => None,
         }
@@ -97,6 +99,9 @@ pub struct ApprovalCreateParams {
     pub grant_scope: Option<String>,
     pub write_required: bool,
     pub exact_scope_only: bool,
+    pub is_sensitive: bool,
+    pub risk_level: String,
+    pub sensitive_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +143,24 @@ pub struct PendingApprovalView {
     pub exec_required: bool,
     #[serde(default)]
     pub exact_scope_only: bool,
+    #[serde(default)]
+    pub is_sensitive: bool,
+    #[serde(default = "default_risk_level")]
+    pub risk_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_reason: Option<String>,
+    #[serde(default)]
+    pub can_persist: bool,
+}
+
+fn default_risk_level() -> String {
+    "normal".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct DecideResult {
+    pub record: ResolvedApprovalRecord,
+    pub persist_local_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,7 +194,7 @@ pub struct ApprovalStatusDigest {
 struct PendingEntry {
     view: PendingApprovalView,
     scope_key: String,
-    tx: oneshot::Sender<(ApprovalDecisionKind, Option<String>)>,
+    waiters: Vec<(u64, oneshot::Sender<(ApprovalDecisionKind, Option<String>)>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,19 +218,21 @@ struct BrokerInner {
 
 pub struct ApprovalBroker {
     seq: AtomicU64,
+    waiter_seq: AtomicU64,
     inner: Mutex<BrokerInner>,
 }
 
 struct PendingCleanupGuard {
     broker: Arc<ApprovalBroker>,
     seq: u64,
+    waiter_id: u64,
     disarmed: bool,
 }
 
 impl Drop for PendingCleanupGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            self.broker.cancel_pending_by_seq(self.seq, "cancelled");
+            self.broker.cancel_waiter_by_seq(self.seq, self.waiter_id, "cancelled");
         }
     }
 }
@@ -220,6 +245,85 @@ fn is_windows_drive_or_unc(stripped: &str) -> bool {
 }
 
 /// 越界/动态删除规则禁止写入或命中 30 分钟同类放行缓存，每次必须显式确认。
+fn sorted_grant_keys(hits: &[AskHit]) -> Vec<String> {
+    let mut keys: Vec<String> = hits.iter().map(|h| h.grant_key.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn compute_safe_lca_scope(a: &str, b: &str) -> Option<String> {
+    let at = a.trim_end_matches('/');
+    let bt = b.trim_end_matches('/');
+    let a_segs: Vec<&str> = at.split('/').filter(|x| !x.is_empty()).collect();
+    let b_segs: Vec<&str> = bt.split('/').filter(|x| !x.is_empty()).collect();
+    let common: Vec<&str> = a_segs.iter().zip(b_segs.iter()).take_while(|(x, y)| x == y).map(|(x, _)| *x).collect();
+    if common.is_empty() { return None; }
+    let f = common[0].to_ascii_lowercase();
+    if f.len() == 2 && f.as_bytes()[0].is_ascii_alphabetic() && f.as_bytes()[1] == b':' {
+        if f == "c:" {
+            if common.len() < 2 { return None; }
+            let s1 = common[1].to_ascii_lowercase();
+            if matches!(s1.as_str(), "windows" | "program files" | "program files (x86)") { return None; }
+            if s1 == "users" {
+                if common.len() < 5 || matches!(common[3].to_ascii_lowercase().as_str(), "desktop" | "documents" | "downloads" | "appdata") { return None; }
+            } else if common.len() < 3 { return None; }
+        } else if common.len() < 3 { return None; }
+        return Some(common.join("/"));
+    }
+    if at.starts_with('/') && bt.starts_with('/') {
+        let s0 = common[0].to_ascii_lowercase();
+        if s0 == "home" || s0 == "users" {
+            if common.len() < 4 || matches!(common[2].to_ascii_lowercase().as_str(), "desktop" | "documents" | "downloads" | "library" | ".config") { return None; }
+        } else if matches!(s0.as_str(), "root" | "opt" | "workspace") {
+            if common.len() < 3 { return None; }
+        } else { return None; }
+        return Some(format!("/{}", common.join("/")));
+    }
+    None
+}
+
+fn scope_prefix_covers(parent: &str, child: &str) -> bool {
+    !parent.is_empty()
+        && (child == parent
+            || (child.starts_with(parent)
+                && child.as_bytes().get(parent.len()) == Some(&b'/')))
+}
+
+fn sandbox_grants_cover(
+    grants: &HashMap<(String, String), SandboxGrantEntry>,
+    node_id: &str,
+    abs_path: &str,
+    kind: SandboxAccessKind,
+    exact_only_match: bool,
+    now: u64,
+) -> Option<(String, bool)> {
+    let norm_target = normalize_scope_key_for_node(node_id, abs_path);
+    if norm_target.is_empty() || is_filesystem_root_scope(&norm_target) {
+        return None;
+    }
+    let mut best: Option<(&SandboxGrantEntry, usize)> = None;
+    for ((nid, norm_scope), entry) in grants {
+        if entry.expires_at_ms <= now || nid != node_id || is_filesystem_root_scope(norm_scope) {
+            continue;
+        }
+        match kind {
+            SandboxAccessKind::Read => {}
+            SandboxAccessKind::Write => if !entry.write_allowed { continue; },
+            SandboxAccessKind::Exec => if !entry.exec_allowed { continue; },
+        }
+        let matched = if exact_only_match || entry.exact_only {
+            norm_target == *norm_scope
+        } else {
+            scope_prefix_covers(norm_scope.as_str(), norm_target.as_str())
+        };
+        if matched && best.is_none_or(|(_, blen)| norm_scope.len() >= blen) {
+            best = Some((entry, norm_scope.len()));
+        }
+    }
+    best.map(|(e, _)| (e.raw_scope.clone(), e.exact_only))
+}
+
 fn is_non_cacheable_command_grant(grant_key: &str) -> bool {
     grant_key == "builtin:outside_delete" || grant_key.ends_with("_outside")
 }
@@ -278,6 +382,7 @@ impl Default for ApprovalBroker {
     fn default() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            waiter_seq: AtomicU64::new(0),
             inner: Mutex::new(BrokerInner {
                 pending: BTreeMap::new(),
                 seq_by_id: HashMap::new(),
@@ -411,6 +516,32 @@ impl ApprovalBroker {
         None
     }
 
+    /// 仅匹配精确路径授权（用于敏感文件/敏感目录，避免父目录宽授权误放行）。
+    pub fn find_exact_sandbox_grant_for_kind(
+        &self,
+        node_id: &str,
+        abs_path: &str,
+        kind: SandboxAccessKind,
+    ) -> Option<String> {
+        let now = now_ms();
+        let norm_target = normalize_scope_key_for_node(node_id, abs_path);
+        if norm_target.is_empty() || is_filesystem_root_scope(&norm_target) {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else { return None; };
+        guard.sandbox_grants.retain(|_, e| e.expires_at_ms > now);
+        let key = (node_id.to_string(), norm_target);
+        let entry = guard.sandbox_grants.get_mut(&key)?;
+        let allowed = match kind {
+            SandboxAccessKind::Read => true,
+            SandboxAccessKind::Write => entry.write_allowed,
+            SandboxAccessKind::Exec => entry.exec_allowed,
+        };
+        if !allowed { return None; }
+        entry.expires_at_ms = now.saturating_add(SESSION_GRANT_TTL_MS);
+        Some(entry.raw_scope.clone())
+    }
+
     pub fn clear_all_grants(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.scoped_grants.clear();
@@ -441,99 +572,109 @@ impl ApprovalBroker {
         } else {
             params.session_id.chars().take(8).collect()
         };
-
         let (tx, rx) = oneshot::channel();
+        let waiter_id = self.waiter_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let norm_scope = normalize_scope_key_for_node(&params.node_id, &params.scope_key);
+        let req_keys = sorted_grant_keys(&params.hits);
         let seq = {
             let Ok(mut guard) = self.inner.lock() else {
-                return ApprovalOutcome::Denied {
-                    note: Some("审批队列状态异常，请稍后重试".to_string()),
-                };
+                return ApprovalOutcome::Denied { note: Some("审批队列状态异常，请稍后重试".to_string()) };
             };
-            if guard.pending.len() >= MAX_PENDING_APPROVALS {
-                return ApprovalOutcome::Denied {
-                    note: Some(format!(
-                        "待审批高危命令队列已满（上限 {MAX_PENDING_APPROVALS} 条），已拒绝本次请求；请先在客户端处理待审队列后重试。"
-                    )),
+            let dedup_match: Option<(u64, Option<String>)> = guard.pending.iter().find_map(|(&existing_seq, existing)| {
+                if existing.view.kind != params.kind || existing.view.node_id != params.node_id { return None; }
+                match params.kind {
+                    ApprovalKind::SandboxAccess => {
+                        if existing.view.is_sensitive != params.is_sensitive { return None; }
+                        if !existing.view.exact_scope_only && !existing.view.is_sensitive && !params.exact_scope_only && !params.is_sensitive {
+                            if existing.view.session_id != params.session_id || (params.write_required && !existing.view.write_required) || (exec_required && !existing.view.exec_required) {
+                                return None;
+                            }
+                            if scope_prefix_covers(&existing.scope_key, &norm_scope) { return Some((existing_seq, None)); }
+                            if scope_prefix_covers(&norm_scope, &existing.scope_key) { return Some((existing_seq, Some(norm_scope.clone()))); }
+                            compute_safe_lca_scope(&existing.scope_key, &norm_scope).map(|lca| (existing_seq, Some(lca)))
+                        } else {
+                            (existing.scope_key == norm_scope && existing.view.write_required == params.write_required && existing.view.exec_required == exec_required).then_some((existing_seq, None))
+                        }
+                    }
+                    ApprovalKind::Command => {
+                        (existing.view.session_id == params.session_id && existing.scope_key == norm_scope && sorted_grant_keys(&existing.view.hits) == req_keys).then_some((existing_seq, None))
+                    }
+                }
+            });
+            if let Some((existing_seq, upgrade_scope)) = dedup_match {
+                if let Some(entry) = guard.pending.get_mut(&existing_seq) {
+                    if let Some(new_scope) = upgrade_scope {
+                        let seg_count = new_scope.split('/').filter(|x| !x.is_empty()).count();
+                        let display = entry.view.grant_scope.as_deref().or(entry.view.target_path.as_deref()).map(|orig| {
+                            let no = orig.replace(char::from(92), "/");
+                            let is_u = no.starts_with('/');
+                            let parts: Vec<&str> = no.trim_end_matches('/').split('/').filter(|x| !x.is_empty()).collect();
+                            if parts.len() >= seg_count {
+                                let j = parts[..seg_count].join("/");
+                                if is_u { format!("/{j}") } else { j }
+                            } else { new_scope.clone() }
+                        }).unwrap_or_else(|| new_scope.clone());
+                        entry.scope_key = new_scope;
+                        entry.view.grant_scope = Some(display.clone());
+                        entry.view.target_path = Some(display);
+                    }
+                    entry.waiters.push((waiter_id, tx));
+                    existing_seq
+                } else { return ApprovalOutcome::Cancelled; }
+            } else {
+                if guard.pending.len() >= MAX_PENDING_APPROVALS {
+                    return ApprovalOutcome::Denied { note: Some(format!("待审批高危命令队列已满（上限 {MAX_PENDING_APPROVALS} 条），已拒绝本次请求；请先在客户端处理待审队列后重试。")) };
+                }
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let id = format!("appr-{seq}");
+                let can_persist = params.kind == ApprovalKind::SandboxAccess && params.node_id == "local" && !params.is_sensitive && !params.exact_scope_only;
+                let risk_level = if params.risk_level.trim().is_empty() { if params.is_sensitive { "critical" } else { "normal" }.to_string() } else { params.risk_level };
+                let view = PendingApprovalView {
+                    id: id.clone(), seq, kind: params.kind, created_at_ms: now, expires_at_ms, remaining_ms: clamped_sec.saturating_mul(1_000),
+                    tool_name: params.tool_name, session_id: params.session_id, sid: sid_short, agent_role: params.agent_role, is_subagent: params.is_subagent,
+                    node_id: params.node_id, node_label: params.node_label, target_id: params.target_id, target_label: params.target_label,
+                    cwd: params.cwd.replace('\\', "/"), shell_kind: params.shell_kind,
+                    command: redact_command(&params.raw_command), command_summary: redact_command_summary(&params.raw_command),
+                    matched_rule: params.matched_rule, reason: params.reason, hits: params.hits,
+                    target_path: params.target_path.map(|x| x.replace('\\', "/")), grant_scope: params.grant_scope.map(|x| x.replace('\\', "/")),
+                    write_required: params.write_required, exec_required, exact_scope_only: params.exact_scope_only,
+                    is_sensitive: params.is_sensitive, risk_level, sensitive_reason: params.sensitive_reason, can_persist,
                 };
+                guard.seq_by_id.insert(id, seq);
+                guard.pending.insert(seq, PendingEntry { view, scope_key: norm_scope, waiters: vec![(waiter_id, tx)] });
+                seq
             }
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let id = format!("appr-{seq}");
-            let norm_scope = normalize_scope_key_for_node(&params.node_id, &params.scope_key);
-            let view = PendingApprovalView {
-                id: id.clone(),
-                seq,
-                kind: params.kind,
-                created_at_ms: now,
-                expires_at_ms,
-                remaining_ms: clamped_sec.saturating_mul(1_000),
-                tool_name: params.tool_name,
-                session_id: params.session_id,
-                sid: sid_short,
-                agent_role: params.agent_role,
-                is_subagent: params.is_subagent,
-                node_id: params.node_id,
-                node_label: params.node_label,
-                target_id: params.target_id,
-                target_label: params.target_label,
-                cwd: params.cwd.replace('\\', "/"),
-                shell_kind: params.shell_kind,
-                command: redact_command(&params.raw_command),
-                command_summary: redact_command_summary(&params.raw_command),
-                matched_rule: params.matched_rule,
-                reason: params.reason,
-                hits: params.hits,
-                target_path: params.target_path.map(|s| s.replace('\\', "/")),
-                grant_scope: params.grant_scope.map(|s| s.replace('\\', "/")),
-                write_required: params.write_required,
-                exec_required,
-                exact_scope_only: params.exact_scope_only,
-            };
-            guard.seq_by_id.insert(id, seq);
-            guard.pending.insert(
-                seq,
-                PendingEntry {
-                    view,
-                    scope_key: norm_scope,
-                    tx,
-                },
-            );
-            seq
         };
-
-        let mut cleanup = PendingCleanupGuard {
-            broker: Arc::clone(self),
-            seq,
-            disarmed: false,
-        };
-
+        let mut cleanup = PendingCleanupGuard { broker: Arc::clone(self), seq, waiter_id, disarmed: false };
         match tokio::time::timeout(Duration::from_secs(clamped_sec), rx).await {
             Ok(Ok((decision, note))) => {
                 cleanup.disarmed = true;
                 match decision {
-                    ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowSession => {
-                        ApprovalOutcome::Allowed(decision)
-                    }
+                    ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowSession | ApprovalDecisionKind::AllowPermanent => ApprovalOutcome::Allowed(decision),
                     ApprovalDecisionKind::Deny => ApprovalOutcome::Denied { note },
                 }
             }
-            Ok(Err(_)) => {
-                cleanup.disarmed = true;
-                ApprovalOutcome::Cancelled
-            }
-            Err(_) => {
-                cleanup.disarmed = true;
-                self.cancel_pending_by_seq(seq, "timeout");
-                ApprovalOutcome::TimedOut
-            }
+            Ok(Err(_)) => { cleanup.disarmed = true; ApprovalOutcome::Cancelled }
+            Err(_) => { cleanup.disarmed = true; self.cancel_waiter_by_seq(seq, waiter_id, "timeout"); ApprovalOutcome::TimedOut }
         }
     }
+    /// 服务端鉴权兜底：仅本机非敏感普通目录审批允许 "allow_permanent" 写入 config.allowed_paths。
+    pub fn can_persist_approval(&self, id: &str) -> Option<bool> {
+        let guard = self.inner.lock().ok()?;
+        let seq = *guard.seq_by_id.get(id.trim())?;
+        let entry = guard.pending.get(&seq)?;
+        Some(
+            entry.view.kind == ApprovalKind::SandboxAccess
+                && entry.view.node_id == "local"
+                && !entry.view.is_sensitive
+                && !entry.view.exact_scope_only,
+        )
+    }
+    pub fn decide(&self, id: &str, decision: ApprovalDecisionKind, note: Option<String>) -> Result<ResolvedApprovalRecord, String> {
+        self.decide_ext(id, decision, note).map(|r| r.record)
+    }
 
-    pub fn decide(
-        &self,
-        id: &str,
-        decision: ApprovalDecisionKind,
-        note: Option<String>,
-    ) -> Result<ResolvedApprovalRecord, String> {
+    pub fn decide_ext(&self, id: &str, decision: ApprovalDecisionKind, note: Option<String>) -> Result<DecideResult, String> {
         let trimmed_id = id.trim();
         let now = now_ms();
         let mut guard = self.inner.lock().map_err(|_| "授权锁异常".to_string())?;
@@ -543,87 +684,69 @@ impl ApprovalBroker {
         let Some(entry) = guard.pending.remove(&seq) else {
             return Err(format!("授权请求 {trimmed_id} 已结束"));
         };
-
-        let clean_note = note
-            .map(|s| s.trim().chars().take(200).collect::<String>())
-            .filter(|s| !s.is_empty());
-
-        // 修复超时/断连竞态：若等待方通道已关闭或结果投递失败，绝不写入 30 分钟授权缓存或成功记录
-        if entry.tx.is_closed() || entry.tx.send((decision, clean_note.clone())).is_err() {
+        let clean_note = note.map(|x| x.trim().chars().take(200).collect::<String>()).filter(|x| !x.is_empty());
+        let mut delivered = 0usize;
+        for (_, tx) in entry.waiters {
+            if !tx.is_closed() && tx.send((decision, clean_note.clone())).is_ok() { delivered += 1; }
+        }
+        if delivered == 0 {
             return Err(format!("授权请求 {trimmed_id} 已超时或已取消，无法生效"));
         }
-
-        if decision == ApprovalDecisionKind::AllowSession {
+        let mut persist_local_dir: Option<String> = None;
+        if matches!(decision, ApprovalDecisionKind::AllowSession | ApprovalDecisionKind::AllowPermanent) {
             let exp = now.saturating_add(SESSION_GRANT_TTL_MS);
             match entry.view.kind {
                 ApprovalKind::Command => {
                     for h in &entry.view.hits {
                         if !is_non_cacheable_command_grant(&h.grant_key) {
-                            guard.scoped_grants.insert(
-                                (
-                                    entry.view.node_id.clone(),
-                                    entry.scope_key.clone(),
-                                    h.grant_key.clone(),
-                                ),
-                                exp,
-                            );
+                            guard.scoped_grants.insert((entry.view.node_id.clone(), entry.scope_key.clone(), h.grant_key.clone()), exp);
                         }
                     }
                 }
                 ApprovalKind::SandboxAccess => {
                     if let Some(ref raw_scope) = entry.view.grant_scope {
-                        let norm_scope =
-                            normalize_scope_key_for_node(&entry.view.node_id, raw_scope);
+                        let norm_scope = normalize_scope_key_for_node(&entry.view.node_id, raw_scope);
                         if !norm_scope.is_empty() && !is_filesystem_root_scope(&norm_scope) {
                             let key = (entry.view.node_id.clone(), norm_scope);
-                            let (prev_write, prev_exec) = guard
-                                .sandbox_grants
-                                .get(&key)
-                                .filter(|g| g.expires_at_ms > now)
-                                .map(|g| (g.write_allowed, g.exec_allowed))
-                                .unwrap_or((false, false));
-                            guard.sandbox_grants.insert(
-                                key,
-                                SandboxGrantEntry {
-                                    raw_scope: raw_scope.clone(),
-                                    expires_at_ms: exp,
-                                    write_allowed: prev_write || entry.view.write_required,
-                                    exec_allowed: prev_exec || entry.view.exec_required,
-                                    exact_only: entry.view.exact_scope_only,
-                                },
-                            );
+                            let full_dir_grant = !entry.view.is_sensitive && !entry.view.exact_scope_only;
+                            let (prev_write, prev_exec) = guard.sandbox_grants.get(&key).filter(|g| g.expires_at_ms > now).map(|g| (g.write_allowed, g.exec_allowed)).unwrap_or((false, false));
+                            let (write_allowed, exec_allowed, exact_only) = if full_dir_grant { (true, true, false) } else { (prev_write || entry.view.write_required, prev_exec || entry.view.exec_required, true) };
+                            guard.sandbox_grants.insert(key, SandboxGrantEntry { raw_scope: raw_scope.clone(), expires_at_ms: exp, write_allowed, exec_allowed, exact_only });
+                            if decision == ApprovalDecisionKind::AllowPermanent && entry.view.node_id == "local" && full_dir_grant {
+                                persist_local_dir = Some(raw_scope.clone());
+                            }
                         }
                     }
                 }
             }
+            let cascade_seqs: Vec<u64> = guard.pending.iter().filter_map(|(&cseq, centry)| match centry.view.kind {
+                ApprovalKind::SandboxAccess => {
+                    let kind = if centry.view.exec_required { SandboxAccessKind::Exec } else if centry.view.write_required { SandboxAccessKind::Write } else { SandboxAccessKind::Read };
+                    let check_path = centry.view.target_path.as_deref().unwrap_or(&centry.scope_key);
+                    sandbox_grants_cover(&guard.sandbox_grants, &centry.view.node_id, check_path, kind, centry.view.is_sensitive, now).is_some().then_some(cseq)
+                }
+                ApprovalKind::Command => (!centry.view.hits.is_empty() && !centry.view.hits.iter().any(|h| is_non_cacheable_command_grant(&h.grant_key)) && centry.view.hits.iter().all(|h| guard.scoped_grants.get(&(centry.view.node_id.clone(), centry.scope_key.clone(), h.grant_key.clone())).is_some_and(|&e| e > now))).then_some(cseq),
+            }).collect();
+            for cseq in cascade_seqs {
+                if let Some(centry) = guard.pending.remove(&cseq) {
+                    guard.seq_by_id.remove(&centry.view.id);
+                    for (_, ctx) in centry.waiters { let _ = ctx.send((decision, None)); }
+                    if guard.recent.len() >= MAX_RECENT_DECISIONS { guard.recent.pop_front(); }
+                    guard.recent.push_back(ResolvedApprovalRecord { id: centry.view.id, seq: centry.view.seq, decided_at_ms: now, outcome: "allow_cascade".to_string(), tool_name: centry.view.tool_name, sid: centry.view.sid, node_id: centry.view.node_id, cwd: centry.view.cwd, command_summary: centry.view.command_summary, matched_rule: centry.view.matched_rule, note: None });
+                }
+            }
         }
-
         let outcome_str = match decision {
             ApprovalDecisionKind::AllowOnce => "allow_once",
             ApprovalDecisionKind::AllowSession => "allow_session",
+            ApprovalDecisionKind::AllowPermanent => "allow_permanent",
             ApprovalDecisionKind::Deny => "deny",
         };
-        let record = ResolvedApprovalRecord {
-            id: entry.view.id.clone(),
-            seq: entry.view.seq,
-            decided_at_ms: now,
-            outcome: outcome_str.to_string(),
-            tool_name: entry.view.tool_name.clone(),
-            sid: entry.view.sid.clone(),
-            node_id: entry.view.node_id.clone(),
-            cwd: entry.view.cwd.clone(),
-            command_summary: entry.view.command_summary.clone(),
-            matched_rule: entry.view.matched_rule.clone(),
-            note: clean_note,
-        };
-        if guard.recent.len() >= MAX_RECENT_DECISIONS {
-            guard.recent.pop_front();
-        }
+        let record = ResolvedApprovalRecord { id: entry.view.id.clone(), seq: entry.view.seq, decided_at_ms: now, outcome: outcome_str.to_string(), tool_name: entry.view.tool_name.clone(), sid: entry.view.sid.clone(), node_id: entry.view.node_id.clone(), cwd: entry.view.cwd.clone(), command_summary: entry.view.command_summary.clone(), matched_rule: entry.view.matched_rule.clone(), note: clean_note };
+        if guard.recent.len() >= MAX_RECENT_DECISIONS { guard.recent.pop_front(); }
         guard.recent.push_back(record.clone());
-
-        Ok(record)
+        Ok(DecideResult { record, persist_local_dir })
     }
-
     pub fn list_snapshot(&self) -> (Vec<PendingApprovalView>, Vec<ResolvedApprovalRecord>, usize) {
         self.list_snapshot_redacted(&[])
     }
@@ -691,33 +814,20 @@ impl ApprovalBroker {
         }
     }
 
-    fn cancel_pending_by_seq(&self, seq: u64, outcome: &str) {
+    fn cancel_waiter_by_seq(&self, seq: u64, waiter_id: u64, outcome: &str) {
         let now = now_ms();
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
-        if let Some(entry) = guard.pending.remove(&seq) {
+        let Ok(mut guard) = self.inner.lock() else { return; };
+        let remove_entry = if let Some(entry) = guard.pending.get_mut(&seq) {
+            entry.waiters.retain(|(wid, _)| *wid != waiter_id);
+            entry.waiters.is_empty()
+        } else { false };
+        if remove_entry && let Some(entry) = guard.pending.remove(&seq) {
             guard.seq_by_id.remove(&entry.view.id);
-            if guard.recent.len() >= MAX_RECENT_DECISIONS {
-                guard.recent.pop_front();
-            }
-            guard.recent.push_back(ResolvedApprovalRecord {
-                id: entry.view.id,
-                seq: entry.view.seq,
-                decided_at_ms: now,
-                outcome: outcome.to_string(),
-                tool_name: entry.view.tool_name,
-                sid: entry.view.sid,
-                node_id: entry.view.node_id,
-                cwd: entry.view.cwd,
-                command_summary: entry.view.command_summary,
-                matched_rule: entry.view.matched_rule,
-                note: None,
-            });
+            if guard.recent.len() >= MAX_RECENT_DECISIONS { guard.recent.pop_front(); }
+            guard.recent.push_back(ResolvedApprovalRecord { id: entry.view.id, seq: entry.view.seq, decided_at_ms: now, outcome: outcome.to_string(), tool_name: entry.view.tool_name, sid: entry.view.sid, node_id: entry.view.node_id, cwd: entry.view.cwd, command_summary: entry.view.command_summary, matched_rule: entry.view.matched_rule, note: None });
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +868,12 @@ mod tests {
                     grant_scope: None,
                     write_required: false,
                     exact_scope_only: false,
+
+                    is_sensitive: false,
+
+                    risk_level: "normal".into(),
+
+                    sensitive_reason: None,
                 },
                 30,
             )
@@ -835,6 +951,12 @@ mod tests {
             grant_scope: None,
             write_required: false,
             exact_scope_only: false,
+
+            is_sensitive: false,
+
+            risk_level: "normal".into(),
+
+            sensitive_reason: None,
         };
 
         let mut waiters = Vec::with_capacity(MAX_PENDING_APPROVALS);
@@ -908,6 +1030,12 @@ mod tests {
                     grant_scope: Some("D:/projects/docs".into()),
                     write_required: false,
                     exact_scope_only: false,
+
+                    is_sensitive: false,
+
+                    risk_level: "normal".into(),
+
+                    sensitive_reason: None,
                 },
                 30,
             )
@@ -939,7 +1067,7 @@ mod tests {
         );
         assert_eq!(
             broker.find_sandbox_grant("local", "D:/projects/docs/README.md", true),
-            None
+            Some(("D:/projects/docs".into(), false))
         );
         assert_eq!(
             broker.find_sandbox_grant("node-2", "D:/projects/docs/README.md", false),
@@ -971,6 +1099,12 @@ mod tests {
                     grant_scope: Some("D:/projects/docs".into()),
                     write_required: true,
                     exact_scope_only: false,
+
+                    is_sensitive: false,
+
+                    risk_level: "normal".into(),
+
+                    sensitive_reason: None,
                 },
                 30,
             )
@@ -1017,6 +1151,12 @@ mod tests {
                     grant_scope: Some("D:/orphan.txt".into()),
                     write_required: false,
                     exact_scope_only: true,
+
+                    is_sensitive: false,
+
+                    risk_level: "normal".into(),
+
+                    sensitive_reason: None,
                 },
                 30,
             )
@@ -1075,6 +1215,12 @@ mod tests {
                         grant_scope: Some("D:/projects/app".into()),
                         write_required: true,
                         exact_scope_only: false,
+
+                        is_sensitive: false,
+
+                        risk_level: "normal".into(),
+
+                        sensitive_reason: None,
                     },
                     false,
                     30,
@@ -1104,8 +1250,8 @@ mod tests {
                 "D:/projects/app/a.txt",
                 SandboxAccessKind::Exec
             ),
-            None,
-            "Write 30 分钟授权绝不能隐式放行 Exec"
+            Some(("D:/projects/app".into(), false)),
+            "非敏感目录授权一次性授予 Read|Write|Exec 全权限位"
         );
 
         // 2. Exec 30 分钟授权：序列化包含 writeRequired=false, execRequired=true；绝不放行 Write
@@ -1134,6 +1280,12 @@ mod tests {
                         grant_scope: Some("D:/projects/tools".into()),
                         write_required: false,
                         exact_scope_only: false,
+
+                        is_sensitive: false,
+
+                        risk_level: "normal".into(),
+
+                        sensitive_reason: None,
                     },
                     true,
                     30,
@@ -1163,8 +1315,8 @@ mod tests {
                 "D:/projects/tools/a.txt",
                 SandboxAccessKind::Write
             ),
-            None,
-            "Exec 30 分钟授权绝不能隐式放行 Write"
+            Some(("D:/projects/tools".into(), false)),
+            "非敏感目录授权一次性授予 Read|Write|Exec 全权限位"
         );
 
         // 3. 文件系统根目录即使走 AllowSession 也绝不落表 30 分钟缓存
@@ -1195,6 +1347,12 @@ mod tests {
                             grant_scope: Some(scope_owned),
                             write_required: false,
                             exact_scope_only: true,
+
+                            is_sensitive: false,
+
+                            risk_level: "normal".into(),
+
+                            sensitive_reason: None,
                         },
                         false,
                         30,
@@ -1268,9 +1426,13 @@ mod tests {
                         write_required: false,
                         exec_required: false,
                         exact_scope_only: false,
+                        is_sensitive: false,
+                        risk_level: "normal".into(),
+                        sensitive_reason: None,
+                        can_persist: false,
                     },
                     scope_key: normalize_scope_key_for_node("local", "D:/repo"),
-                    tx: tx_cmd,
+                    waiters: vec![(1, tx_cmd)],
                 },
             );
 
@@ -1306,9 +1468,13 @@ mod tests {
                         write_required: true,
                         exec_required: false,
                         exact_scope_only: false,
+                        is_sensitive: false,
+                        risk_level: "normal".into(),
+                        sensitive_reason: None,
+                        can_persist: false,
                     },
                     scope_key: normalize_scope_key_for_node("local", "D:/outside"),
-                    tx: tx_sb,
+                    waiters: vec![(2, tx_sb)],
                 },
             );
         }
@@ -1379,6 +1545,12 @@ mod tests {
                         grant_scope: Some("/srv/App".into()),
                         write_required: false,
                         exact_scope_only: false,
+
+                        is_sensitive: false,
+
+                        risk_level: "normal".into(),
+
+                        sensitive_reason: None,
                     },
                     false,
                     30,
@@ -1446,6 +1618,12 @@ mod tests {
                     grant_scope: None,
                     write_required: false,
                     exact_scope_only: false,
+
+                    is_sensitive: false,
+
+                    risk_level: "normal".into(),
+
+                    sensitive_reason: None,
                 },
                 30,
             )
@@ -1487,6 +1665,12 @@ mod tests {
                         grant_scope: None,
                         write_required: false,
                         exact_scope_only: false,
+
+                        is_sensitive: false,
+
+                        risk_level: "normal".into(),
+
+                        sensitive_reason: None,
                     },
                     30,
                 )
@@ -1502,5 +1686,80 @@ mod tests {
             !broker.has_scoped_grant("local", "D:/repo", &[outside_hit]),
             "越界递归删除 grant_key 绝不可写入或命中 30 分钟缓存"
         );
+    }
+
+    #[tokio::test]
+    async fn approval_broker_does_not_merge_write_into_pending_read_waiters() {
+        let broker = ApprovalBroker::new();
+        let make_sb = |tool: &str, sid: &str, write: bool| ApprovalCreateParams {
+            kind: ApprovalKind::SandboxAccess,
+            tool_name: tool.into(),
+            session_id: sid.into(),
+            agent_role: None,
+            is_subagent: false,
+            node_id: "local".into(),
+            node_label: "本机主控".into(),
+            scope_key: "D:/projects/app".into(),
+            target_id: None,
+            target_label: None,
+            cwd: "D:/workspace".into(),
+            shell_kind: tool.into(),
+            raw_command: format!("{tool} D:/projects/app/a.txt"),
+            matched_rule: "跨目录授权".into(),
+            reason: "test".into(),
+            hits: Vec::new(),
+            target_path: Some("D:/projects/app/a.txt".into()),
+            grant_scope: Some("D:/projects/app".into()),
+            write_required: write,
+            exact_scope_only: false,
+            is_sensitive: false,
+            risk_level: "normal".into(),
+            sensitive_reason: None,
+        };
+        let b1 = Arc::clone(&broker);
+        let w_read = tokio::spawn(async move { b1.wait_for_approval_with_exec(make_sb("read", "sid-1", false), false, 30).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b2 = Arc::clone(&broker);
+        let w_write = tokio::spawn(async move { b2.wait_for_approval_with_exec(make_sb("write", "sid-1", true), false, 30).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (pending, _, _) = broker.list_snapshot();
+        assert_eq!(pending.len(), 2, "Write 请求绝不能合并进挂起的 Read 审批 waiters");
+        let read_item = pending.iter().find(|p| !p.write_required).unwrap();
+        broker.decide(&read_item.id, ApprovalDecisionKind::AllowOnce, None).unwrap();
+        assert!(matches!(w_read.await.unwrap(), ApprovalOutcome::Allowed(ApprovalDecisionKind::AllowOnce)));
+        let (pending_after, _, _) = broker.list_snapshot();
+        assert_eq!(pending_after.len(), 1, "AllowOnce 放行 Read 后 Write 仍须独立等待审批");
+        broker.decide(&pending_after[0].id, ApprovalDecisionKind::Deny, None).unwrap();
+        assert!(matches!(w_write.await.unwrap(), ApprovalOutcome::Denied { .. }));
+    }
+
+    #[tokio::test]
+    async fn approval_broker_coalesces_sibling_subdirs_to_lca_but_never_container() {
+        let broker = ApprovalBroker::new();
+        let make_sb = |scope: &str| ApprovalCreateParams {
+            kind: ApprovalKind::SandboxAccess, tool_name: "read".into(), session_id: "sid-lca".into(),
+            agent_role: None, is_subagent: false, node_id: "remote-1".into(), node_label: "remote".into(),
+            target_id: None, target_label: None, cwd: scope.into(), shell_kind: "read".into(),
+            raw_command: format!("read {scope}/file.txt"), matched_rule: "跨目录读取授权".into(), reason: "测试 LCA".into(),
+            scope_key: scope.into(), hits: Vec::new(), target_path: Some(format!("{scope}/file.txt")),
+            grant_scope: Some(scope.into()), write_required: false, exact_scope_only: false, is_sensitive: false,
+            risk_level: "normal".into(), sensitive_reason: None,
+        };
+        let b1 = Arc::clone(&broker);
+        let w1 = tokio::spawn(async move { b1.wait_for_approval_with_exec(make_sb("D:/Github/electron/src/v8"), false, 30).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let b2 = Arc::clone(&broker);
+        let w2 = tokio::spawn(async move { b2.wait_for_approval_with_exec(make_sb("D:/Github/electron/patches"), false, 30).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let (pending, _, _) = broker.list_snapshot();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].grant_scope.as_deref(), Some("D:/Github/electron"));
+        let b3 = Arc::clone(&broker);
+        let w3 = tokio::spawn(async move { b3.wait_for_approval_with_exec(make_sb("D:/Github/other-repo/src"), false, 30).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let (pending2, _, _) = broker.list_snapshot();
+        assert_eq!(pending2.len(), 2, "D:/Github 仅 2 段，绝不允许将两个独立仓库合并");
+        for item in &pending2 { broker.decide(&item.id, ApprovalDecisionKind::Deny, None).unwrap(); }
+        let _ = (w1.await, w2.await, w3.await);
     }
 }

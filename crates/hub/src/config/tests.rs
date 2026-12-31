@@ -263,3 +263,18 @@ fn external_tunnel_mode_auto_detected_and_explicitly_configurable() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_and_reload_preserves_local_auto_allow_non_sensitive_false() {
+    let dir = std::env::temp_dir().join(format!("nexus-cfg-laans-{}-{}", std::process::id(), crate::oauth::now_ms()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("config.json");
+    let root_str = dir.to_string_lossy().replace("\\", "/");
+    std::fs::write(&file, format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788 }}"#)).expect("seed config");
+    let mut cfg = load_config_from_path(&file).expect("load seed config");
+    cfg.local_auto_allow_non_sensitive = false;
+    save_config_to_path(&file, &cfg).expect("save config");
+    let loaded = load_config_from_path(&file).expect("reload config");
+    assert!(!loaded.local_auto_allow_non_sensitive);
+    let _ = std::fs::remove_dir_all(&dir);
+}

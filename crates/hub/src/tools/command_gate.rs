@@ -11,7 +11,7 @@ use nexus_executor::{
 };
 use serde_json::json;
 
-use crate::approvals::{ApprovalCreateParams, ApprovalKind, ApprovalOutcome, normalize_scope_key};
+use crate::approvals::{ApprovalCreateParams, ApprovalKind, ApprovalOutcome, normalize_scope_key_for_node};
 use crate::config::resolve_shell_spec;
 
 use super::{BuiltinToolsEnv, ResolvedTarget};
@@ -98,7 +98,7 @@ pub(super) async fn enforce_hub_command_gate(
             matched_rule,
             hits,
         } => {
-            let scope_key = normalize_scope_key(effective_root);
+            let scope_key = normalize_scope_key_for_node(&resolved.node_id, effective_root);
             let sid_full = env
                 .session
                 .session_id()
@@ -168,6 +168,9 @@ pub(super) async fn enforce_hub_command_gate(
                         grant_scope: None,
                         write_required: false,
                         exact_scope_only: false,
+                        is_sensitive: false,
+                        risk_level: "high".to_string(),
+                        sensitive_reason: None,
                     },
                     timeout_sec,
                 )

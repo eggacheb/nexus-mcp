@@ -247,6 +247,10 @@ pub fn save_config_to_path(file: &Path, config: &AppConfig) -> Result<(), String
         "autoArchiveIdleHours".into(),
         json!(config.effective_auto_archive_idle_hours()),
     );
+    map.insert(
+        "localAutoAllowNonSensitive".into(),
+        Value::Bool(config.local_auto_allow_non_sensitive),
+    );
 
     let set_or_remove = |m: &mut Map<String, Value>, key: &str, opt: Option<Value>| {
         if let Some(v) = opt {

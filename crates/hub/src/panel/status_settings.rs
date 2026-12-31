@@ -298,6 +298,7 @@ pub(super) async fn handle_status_settings_route(
                 "ingressMode",
                 "toolAnnotationMode",
                 "shell",
+                "localAutoAllowNonSensitive",
                 "token",
                 "remoteAdminToken",
                 "tunnelUrl",
@@ -332,6 +333,7 @@ pub(super) async fn handle_status_settings_route(
         let mut next_history_retention_days: Option<u32> = None;
         let mut next_log_retention_days: Option<u32> = None;
         let mut next_auto_archive_idle_hours: Option<u32> = None;
+        let mut next_local_auto_allow: Option<bool> = None;
 
         if let Some(v) = body_map.get("shell") {
             let Some(s) = v.as_str() else {
@@ -474,6 +476,13 @@ pub(super) async fn handle_status_settings_route(
             next_auto_archive_idle_hours = Some(hours);
         }
 
+        if let Some(v) = body_map.get("localAutoAllowNonSensitive") {
+            let Some(b) = v.as_bool() else {
+                return panel_json(StatusCode::BAD_REQUEST, &json!({ "error": "localAutoAllowNonSensitive 必须是布尔值" }));
+            };
+            next_local_auto_allow = Some(b);
+        }
+
         let trigger_sweep = next_history_retention_days.is_some()
             || next_log_retention_days.is_some()
             || next_auto_archive_idle_hours.is_some();
@@ -515,6 +524,9 @@ pub(super) async fn handle_status_settings_route(
             if let Some(idle_hours) = next_auto_archive_idle_hours {
                 candidate.auto_archive_idle_hours = Some(idle_hours);
             }
+            if let Some(b) = next_local_auto_allow {
+                candidate.local_auto_allow_non_sensitive = b;
+            }
             let cfg_path = deps.config_path.clone();
             let to_save = candidate.clone();
             let save_res =
@@ -542,6 +554,7 @@ pub(super) async fn handle_status_settings_route(
                 ("historyRetentionDays", json!(candidate.effective_history_retention_days())),
                 ("logRetentionDays", json!(candidate.effective_log_retention_days())),
                 ("autoArchiveIdleHours", json!(candidate.effective_auto_archive_idle_hours())),
+                ("localAutoAllowNonSensitive", json!(candidate.local_auto_allow_non_sensitive)),
             ];
             let changed = prev_annotation_mode != candidate.tool_annotation_mode;
             {

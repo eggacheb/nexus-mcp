@@ -761,6 +761,12 @@ pub(super) fn parse_config_map(
         }
     }
 
+    let local_auto_allow_non_sensitive = match raw.get("localAutoAllowNonSensitive") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("config.json 的 localAutoAllowNonSensitive 必须是布尔值".to_string()),
+    };
+
     let lan_discovery = match raw.get("lanDiscovery") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -828,6 +834,7 @@ pub(super) fn parse_config_map(
         allowed_paths,
         require_target_binding,
         disable_local_executor,
+        local_auto_allow_non_sensitive,
         disable_node_dist,
         trusted_proxies,
         lan_discovery,

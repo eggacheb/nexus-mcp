@@ -4,13 +4,35 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::BuiltinToolsEnv;
+use crate::approvals::SandboxAccessKind;
+use super::sensitive_path::detect_sensitive_path;
 use super::formatting::{
-    check_allowed_keys, fail_result, lexical_resolve_cross_os, ok_result, opt_bool, opt_str,
+    canonicalize_nearest_ancestor, check_allowed_keys, fail_result, lexical_resolve_cross_os, ok_result, opt_bool, opt_str,
     opt_u64_range, req_str, resolve_execution_target_required, unwrap_exec_response,
     validate_tool_path_input,
 };
 use super::sandbox_gate::{PathTargetHint, resolve_or_approve_access_root};
 use super::schemas::{MAX_GREP_CONTEXT, MAX_SEARCH_LIMIT};
+
+fn is_unauthorized_sensitive_hit(
+    env: &BuiltinToolsEnv<'_>,
+    node_id: &str,
+    base_dir: &str,
+    raw_path: &str,
+) -> bool {
+    let abs = lexical_resolve_cross_os(base_dir, raw_path);
+    let canon = if node_id == "local" { canonicalize_nearest_ancestor(&abs) } else { abs.clone() };
+    let is_sens = detect_sensitive_path(raw_path).is_some()
+        || detect_sensitive_path(&abs).is_some()
+        || detect_sensitive_path(&canon).is_some();
+    if !is_sens { return false; }
+    env.approvals.find_exact_sandbox_grant_for_kind(node_id, &canon, SandboxAccessKind::Read).is_none()
+        && env.approvals.find_exact_sandbox_grant_for_kind(node_id, &abs, SandboxAccessKind::Read).is_none()
+}
+
+fn sensitive_skip_notice(skipped: usize) -> String {
+    format!("\n\n[已跳过 {skipped} 个未授权敏感文件（如 .env / 密钥），如需读取请单独调用 read 触发授权确认]")
+}
 
 fn has_regex_meta(pat: &str) -> bool {
     pat.chars().any(|c| {
@@ -97,12 +119,22 @@ pub(super) async fn exec_glob(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         Err(e) => return (fail_result(e), tid),
     };
 
-    let paths: Vec<&str> = resp
+    let raw_paths: Vec<&str> = resp
         .get("paths")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let mut paths: Vec<&str> = Vec::with_capacity(raw_paths.len());
+    let mut skipped_sens: HashSet<&str> = HashSet::new();
+    for p in raw_paths {
+        if is_unauthorized_sensitive_hit(env, &resolved.node_id, &effective_root, p) {
+            skipped_sens.insert(p);
+        } else {
+            paths.push(p);
+        }
+    }
 
+    if paths.is_empty() && !skipped_sens.is_empty() { return (ok_result(sensitive_skip_notice(skipped_sens.len()).trim_start().to_string()), tid); }
     if paths.is_empty() {
         let rec_hint = if !pattern.contains('/') && !pattern.contains('\\') && !pattern.contains("**")
         {
@@ -132,6 +164,7 @@ pub(super) async fn exec_glob(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     } else {
         text.push_str(&format!("\n\n共 {total_matches} 个匹配。"));
     }
+    if !skipped_sens.is_empty() { text.push_str(&sensitive_skip_notice(skipped_sens.len())); }
     (ok_result(text), tid)
 }
 
@@ -271,12 +304,14 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
     let truncated = resp.get("truncated").and_then(Value::as_bool).unwrap_or(false);
 
     if output_mode == "files_with_matches" {
-        let files: Vec<&str> = resp
-            .get("files")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+        let raw_files: Vec<&str> = resp.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let mut files: Vec<&str> = Vec::with_capacity(raw_files.len());
+        let mut skipped_sens: HashSet<&str> = HashSet::new();
+        for f in raw_files {
+            if is_unauthorized_sensitive_hit(env, &resolved.node_id, &effective_root, f) { skipped_sens.insert(f); } else { files.push(f); }
+        }
         if files.is_empty() {
+            if !skipped_sens.is_empty() { return (ok_result(sensitive_skip_notice(skipped_sens.len()).trim_start().to_string()), tid); }
             return (ok_result(zero_match_hint()), tid);
         }
         let mut body = files.join("\n");
@@ -288,6 +323,7 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         } else {
             body.push_str(&format!("\n\n共 {} 个匹配文件。", files.len()));
         }
+        if !skipped_sens.is_empty() { body.push_str(&sensitive_skip_notice(skipped_sens.len())); }
         return (ok_result(body), tid);
     }
 
@@ -298,28 +334,31 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         };
         let mut sum_counts = 0u64;
         let mut lines = Vec::with_capacity(counts_arr.len());
+        let mut skipped_sens: HashSet<&str> = HashSet::new();
         for item in counts_arr {
             let p = item.get("path").and_then(Value::as_str).unwrap_or("");
             let c = item.get("count").and_then(Value::as_u64).unwrap_or(0);
+            if is_unauthorized_sensitive_hit(env, &resolved.node_id, &effective_root, p) { skipped_sens.insert(p); continue; }
             sum_counts += c;
             lines.push(format!("{p}: {c}"));
         }
-        let total_matches = resp
-            .get("total_matches")
-            .and_then(Value::as_u64)
-            .unwrap_or(sum_counts);
+        if lines.is_empty() && !skipped_sens.is_empty() {
+            return (ok_result(sensitive_skip_notice(skipped_sens.len()).trim_start().to_string()), tid);
+        }
+        let total_matches = if skipped_sens.is_empty() { resp.get("total_matches").and_then(Value::as_u64).unwrap_or(sum_counts) } else { sum_counts };
         let mut body = lines.join("\n");
         if truncated {
             body.push_str(&format!(
                 "\n\n已显示前 {} 个匹配文件（已统计 {total_matches} 处匹配），还有更多未显示；用 glob 参数限定文件类型、指定 path 缩小搜索范围，或换更精确的 pattern。",
-                counts_arr.len()
+                lines.len()
             ));
         } else {
             body.push_str(&format!(
                 "\n\n共 {total_matches} 处匹配，分布于 {} 个文件。",
-                counts_arr.len()
+                lines.len()
             ));
         }
+        if !skipped_sens.is_empty() { body.push_str(&sensitive_skip_notice(skipped_sens.len())); }
         return (ok_result(body), tid);
     }
 
@@ -333,12 +372,14 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
 
     let mut match_count = 0usize;
     let mut matched_files = HashSet::new();
+    let mut skipped_sens: HashSet<&str> = HashSet::new();
     let mut sections: Vec<String> = Vec::new();
     let mut current_path: Option<&str> = None;
     let mut current_lines: Vec<String> = Vec::new();
 
     for m in matches_arr {
         let p = m.get("path").and_then(Value::as_str).unwrap_or("");
+        if is_unauthorized_sensitive_hit(env, &resolved.node_id, &effective_root, p) { skipped_sens.insert(p); continue; }
         let line_no = m.get("line").and_then(Value::as_u64).unwrap_or(0);
         let is_ctx = m.get("is_context").and_then(Value::as_bool).unwrap_or(false);
         let line_trunc = m
@@ -375,6 +416,7 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
         sections.push(format!("{prev_p}\n{}", current_lines.join("\n")));
     }
 
+    if sections.is_empty() && !skipped_sens.is_empty() { return (ok_result(sensitive_skip_notice(skipped_sens.len()).trim_start().to_string()), tid); }
     let mut body = sections.join("\n\n");
     if truncated {
         let by_bytes = resp
@@ -395,5 +437,6 @@ pub(super) async fn exec_grep(env: &BuiltinToolsEnv<'_>, args: &Map<String, Valu
             matched_files.len()
         ));
     }
+    if !skipped_sens.is_empty() { body.push_str(&sensitive_skip_notice(skipped_sens.len())); }
     (ok_result(body), tid)
 }

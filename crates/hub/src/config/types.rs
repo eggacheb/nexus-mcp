@@ -356,6 +356,8 @@ pub struct AppConfig {
     pub require_target_binding: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_local_executor: Option<bool>,
+    #[serde(default = "default_true", rename = "localAutoAllowNonSensitive")]
+    pub local_auto_allow_non_sensitive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_node_dist: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

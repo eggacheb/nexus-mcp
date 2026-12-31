@@ -20,6 +20,7 @@ use super::formatting::{
     has_win_device_or_verbatim_prefix, is_lexically_within, is_windows_style_root,
     resolve_access_root, strip_win_verbatim_prefix,
 };
+use super::sensitive_path::detect_sensitive_path;
 use super::{BuiltinToolsEnv, ResolvedTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,14 +45,20 @@ struct SandboxAccessPlan {
 
 const PROJECT_MARKERS: &[&str] = &[
     ".git",
+    ".gclient",
+    ".gclient_entries",
+    ".repo",
     "Cargo.toml",
     "package.json",
+    "pnpm-workspace.yaml",
     "pyproject.toml",
     "go.mod",
     "pom.xml",
     "build.gradle",
     "build.gradle.kts",
     "CMakeLists.txt",
+    "WORKSPACE",
+    "MODULE.bazel",
     "Makefile",
 ];
 
@@ -230,29 +237,105 @@ fn first_missing_dir_under(existing_root: &str, deep_dir: &str) -> String {
     canonicalize_nearest_ancestor(deep_dir)
 }
 
-fn infer_local_project_root(
-    start_dir: &str,
-    config: &AppConfig,
-    current_root: &str,
-    fold: bool,
-) -> String {
-    let mut cur = normalize_slashes(start_dir);
-    for _ in 0..4 {
-        if is_filesystem_root(&cur) || encloses_existing_target(&cur, config, current_root, fold) {
+fn is_reserved_container_dir(raw: &str) -> bool {
+    let lower = normalize_scope_key_for_node("local", raw).trim_end_matches('/').to_ascii_lowercase();
+    if matches!(lower.as_str(), "c:/users" | "c:/windows" | "c:/program files" | "c:/program files (x86)" | "/tmp" | "/var" | "/etc" | "/usr") {
+        return true;
+    }
+    if lower.ends_with("/appdata/local") || lower.ends_with("/appdata/roaming") || lower.ends_with("/appdata/local/temp") {
+        return true;
+    }
+    let tmp_norm = normalize_scope_key_for_node("local", &std::env::temp_dir().to_string_lossy()).trim_end_matches('/').to_ascii_lowercase();
+    if !tmp_norm.is_empty() && lower == tmp_norm {
+        return true;
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let base = normalize_scope_key_for_node("local", val.trim()).trim_end_matches('/').to_ascii_lowercase();
+            if !base.is_empty() && (lower == base || ["desktop", "documents", "downloads", "appdata", "library", ".config"].iter().any(|sub| lower == format!("{base}/{sub}"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn infer_container_project_root(start_dir: &str) -> Option<String> {
+    const CC: &[&str] = &["github", "gitlab", "projects", "project", "work", "workspace", "repos", "repo", "code", "dev", "src"];
+    let norm = normalize_slashes(start_dir);
+    let trimmed = norm.trim_end_matches('/');
+    let b = trimmed.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segs[0].to_ascii_lowercase() != "c:" && segs.len() >= 3 && CC.contains(&segs[1].to_ascii_lowercase().as_str()) {
+            return Some(format!("{}/{}/{}", segs[0], segs[1], segs[2]));
+        }
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let h = normalize_slashes(val.trim());
+            let ht = h.trim_end_matches('/');
+            if ht.is_empty() { continue; }
+            let prefix = format!("{ht}/");
+            let rest = if cfg!(windows) {
+                (trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix)).then(|| &trimmed[prefix.len()..])
+            } else { trimmed.strip_prefix(&prefix) };
+            if let Some(r) = rest {
+                let segs: Vec<&str> = r.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= 2 && CC.contains(&segs[0].to_ascii_lowercase().as_str()) {
+                    return Some(format!("{ht}/{}/{}", segs[0], segs[1]));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_local_project_root(start_dir: &str, config: &AppConfig, current_root: &str, fold: bool) -> String {
+    let start = normalize_slashes(start_dir);
+    let mut cur = start.clone();
+    let mut outermost: Option<String> = None;
+    for _ in 0..24 {
+        if is_filesystem_root(&cur) || is_user_home_root(&cur) || is_reserved_container_dir(&cur) || encloses_existing_target(&cur, config, current_root, fold) {
             break;
         }
-        if has_project_marker(Path::new(&cur)) {
-            return cur;
-        }
-        let Some(parent) = parent_path_cross_os(&cur) else {
-            break;
-        };
-        if is_filesystem_root(&parent) || encloses_existing_target(&parent, config, current_root, fold) {
+        if has_project_marker(Path::new(&cur)) { outermost = Some(cur.clone()); }
+        let Some(parent) = parent_path_cross_os(&cur) else { break; };
+        if is_filesystem_root(&parent) || is_user_home_root(&parent) || is_reserved_container_dir(&parent) || encloses_existing_target(&parent, config, current_root, fold) {
             break;
         }
         cur = parent;
     }
-    normalize_slashes(start_dir)
+    if let Some(root) = outermost { return root; }
+    if let Some(cand) = infer_container_project_root(&start) {
+        if !is_filesystem_root(&cand) && !is_user_home_root(&cand) && !is_reserved_container_dir(&cand) && !encloses_existing_target(&cand, config, current_root, fold) {
+            return cand;
+        }
+    }
+    start
+}
+
+const KNOWN_FILE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "toml", "yaml", "yml",
+    "md", "txt", "log", "env", "py", "go", "java", "kt", "c", "h", "cpp", "hpp",
+    "cs", "rb", "php", "sh", "bash", "zsh", "ps1", "bat", "cmd", "sql", "html",
+    "css", "scss", "less", "xml", "svg", "png", "jpg", "jpeg", "gif", "webp",
+    "pdf", "zip", "tar", "gz", "bz2", "xz", "7z", "csv", "tsv", "ini", "cfg",
+    "conf", "lock", "pem", "key", "p12", "pfx", "kdbx", "jks", "keystore",
+    "wasm", "bin", "exe", "dll", "so", "dylib", "vue", "svelte",
+];
+
+fn is_user_home_root(raw: &str) -> bool {
+    let norm = normalize_scope_key_for_node("local", raw);
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && normalize_scope_key_for_node("local", trimmed) == norm {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn remote_segment_looks_like_file(raw_path: &str) -> bool {
@@ -272,7 +355,10 @@ fn remote_segment_looks_like_file(raw_path: &str) -> bool {
         && dot_idx > 0
         && dot_idx + 1 < seg.len()
     {
-        return true;
+        let ext = seg[dot_idx + 1..].to_ascii_lowercase();
+        if KNOWN_FILE_EXTENSIONS.contains(&ext.as_str()) {
+            return true;
+        }
     }
     false
 }
@@ -338,6 +424,17 @@ fn plan_sandbox_access(
 
         // 目标父目录尚未创建（如 write 新建深层文件）：执行根回落到最近已存在目录，但授权范围收紧到首层待建目录
         if let Some(existing_anc) = nearest_existing_local_dir(&base_dir) {
+            if !is_filesystem_root(&existing_anc)
+                && !is_user_home_root(&existing_anc)
+                && !encloses_existing_target(&existing_anc, config, &effective_root, fold)
+            {
+                let inferred = infer_local_project_root(&existing_anc, config, &effective_root, fold);
+                return SandboxAccessPlan {
+                    grant_scope: inferred.clone(),
+                    exec_root: inferred,
+                    exact_scope_only: false,
+                };
+            }
             let scoped = first_missing_dir_under(&existing_anc, &base_dir);
             return SandboxAccessPlan {
                 grant_scope: scoped,
@@ -496,6 +593,49 @@ async fn resolve_or_approve_access_root_with_kind(
         || is_windows_style_root(&effective_abs)
         || (resolved.node_id == "local" && cfg!(target_os = "macos"));
 
+    let sid_full = env.session.session_id().unwrap_or_else(|| "stdio".to_string());
+    let sid_short: String = sid_full.chars().take(8).collect();
+    // 双端敏感路径检测：同时校验原始请求路径与 canonicalize 后的真实物理路径，防止软链接/Junction/8.3 短名绕过
+    let sensitive_hit = detect_sensitive_path(abs_path).or_else(|| detect_sensitive_path(&effective_abs));
+    if let Some(sens) = sensitive_hit {
+        if resolved.node_id == "local" && env.config.effective_disable_local_executor() { return Err(format!("敏感路径拒绝访问：本机执行器已禁用（{}）", sens.reason)); }
+        if has_unsafe_path_shape(&effective_abs) { return Err(format!("敏感路径拒绝访问：检测到不安全路径形态（{}）", sens.reason)); }
+        if resolved.node_id != "local" && !env.router.node_hub().is_node_online(&resolved.node_id) {
+            return Err(format!("远端设备节点 \"{}\" 当前不在线，无法访问路径", resolved.node_id));
+        }
+        if let Some(broker) = env.approvals_opt() {
+            let exec_root_for_sens = if is_lexically_within(&effective_workspace_root, &effective_abs, fold) {
+                resolved.root.clone()
+            } else if resolved.node_id == "local" && find_best_local_allowed_grant(&env.config.allowed_paths, &effective_abs, fold).is_some() {
+                resolve_access_root(&resolved.root, &effective_abs, &resolved.node_id, &env.config.allowed_paths, access_kind.requires_write_or_exec())?
+            } else {
+                plan_sandbox_access(env.config, resolved, &effective_abs, hint).exec_root
+            };
+            if broker.find_exact_sandbox_grant_for_kind(&resolved.node_id, &effective_abs, access_kind).is_some() { return Ok(exec_root_for_sens); }
+            let node_label = if resolved.node_id == "local" { "本机主控".to_string() } else { env.config.nodes.get(&resolved.node_id).map(|n| if n.label.trim().is_empty() { n.id.clone() } else { n.label.clone() }).unwrap_or_else(|| resolved.node_id.clone()) };
+            let meta = env.session.get_meta();
+            let target_label = resolved.target_id.as_ref().and_then(|tid| env.config.targets.get(tid)).and_then(|t| t.label.clone());
+            let timeout_sec = env.config.command_policy.approval_timeout_sec.clamp(15, 600);
+            let display_abs = effective_abs.clone();
+            let reason = format!("{}：{}", sens.reason, display_abs);
+            env.logs.warn("approval.sensitive_pending", &[("sid", json!(sid_short)), ("tool", json!(tool_name)), ("node", json!(resolved.node_id)), ("path", json!(display_abs)), ("reason", json!(sens.reason))]);
+            let outcome = broker.wait_for_approval_with_exec(ApprovalCreateParams {
+                kind: ApprovalKind::SandboxAccess, tool_name: tool_name.to_string(), session_id: sid_full, agent_role: meta.agent_role, is_subagent: meta.is_subagent == Some(true),
+                node_id: resolved.node_id.clone(), node_label, scope_key: normalize_scope_key_for_node(&resolved.node_id, &display_abs), target_id: resolved.target_id.clone(), target_label,
+                cwd: resolved.root.clone(), shell_kind: tool_name.to_string(), raw_command: format!("{tool_name} {display_abs}"), matched_rule: "敏感路径访问审批".to_string(), reason,
+                hits: Vec::new(), target_path: Some(display_abs.clone()), grant_scope: Some(display_abs.clone()), write_required: access_kind.requires_write(), exact_scope_only: true,
+                is_sensitive: true, risk_level: sens.risk_level.to_string(), sensitive_reason: Some(sens.reason.to_string()),
+            }, access_kind.requires_exec(), timeout_sec).await;
+            return match outcome {
+                ApprovalOutcome::Allowed(_) => Ok(exec_root_for_sens),
+                ApprovalOutcome::Denied { note } => Err(format!("用户在审批小窗中拒绝访问敏感路径：{display_abs}（{}）。{}", sens.reason, note.as_deref().map(|n| format!("\n用户备注: {n}")).unwrap_or_default())),
+                ApprovalOutcome::TimedOut => Err(format!("等待敏感路径访问授权超时（{timeout_sec} 秒未操作，目标：{display_abs}），已拒绝访问。")),
+                ApprovalOutcome::Cancelled => Err("敏感路径访问授权请求已取消，未执行操作。".to_string()),
+            };
+        } else {
+            return Err(format!("敏感路径拒绝访问：当前无交互审批通道，已默认拦截 {}（{}）。", effective_abs, sens.reason));
+        }
+    }
     // 1. 真实路径已在当前绑定工作区内，零开销直接放行
     if is_lexically_within(&effective_workspace_root, &effective_abs, fold) {
         return Ok(resolved.root.clone());
@@ -512,6 +652,17 @@ async fn resolve_or_approve_access_root_with_kind(
             &env.config.allowed_paths,
             access_kind.requires_write_or_exec(),
         );
+    }
+
+    // 2.5 同一 node_id 下已注册的任意工作项目根目录内且非敏感路径，直接放行
+    if sensitive_hit.is_none() {
+        for t in env.config.targets.values() {
+            if t.node_id != resolved.node_id { continue; }
+            let t_root = if resolved.node_id == "local" { canonicalize_nearest_ancestor(&t.path) } else { normalize_slashes(&t.path) };
+            if is_lexically_within(&t_root, &effective_abs, fold) {
+                return Ok(t_root);
+            }
+        }
     }
 
     // 3. 安全硬边界：禁用本机执行器、规范化后非法路径、文件系统根目录、远端节点离线或受限节点白名单外均不放行
@@ -556,11 +707,16 @@ async fn resolve_or_approve_access_root_with_kind(
         }
     }
 
-    let sid_full = env
-        .session
-        .session_id()
-        .unwrap_or_else(|| "stdio".to_string());
-    let sid_short: String = sid_full.chars().take(8).collect();
+    // 3.5 本地会话自动放行仅限非敏感、非根目录的只读访问（Read）；跨工作区 Write / Exec 必须弹窗审批
+    if resolved.node_id == "local"
+        && !env.config.effective_disable_local_executor()
+        && env.config.local_auto_allow_non_sensitive
+        && access_kind == SandboxAccessKind::Read
+        && sensitive_hit.is_none()
+    {
+        let plan = plan_sandbox_access(env.config, resolved, &effective_abs, hint);
+        return Ok(plan.exec_root);
+    }
 
     // 4. 命中 30 分钟跨目录授权缓存直接放行（Read / Write / Exec 权限严格解耦）
     if let Some((granted_scope, exact_only)) = env.approvals.find_sandbox_grant_for_kind(
@@ -661,6 +817,9 @@ async fn resolve_or_approve_access_root_with_kind(
                 grant_scope: Some(plan.grant_scope.clone()),
                 write_required: access_kind.requires_write(),
                 exact_scope_only: plan.exact_scope_only,
+                is_sensitive: false,
+                risk_level: "normal".to_string(),
+                sensitive_reason: None,
             },
             access_kind.requires_exec(),
             timeout_sec,
@@ -959,6 +1118,28 @@ mod tests {
         assert!(pending.is_empty());
         assert_eq!(active_grants, 0);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn infer_local_project_root_prefers_outermost_marker_and_container_fallback() {
+        let tmp = std::env::temp_dir().join(format!("nexus-sb-proj-{}-{}", std::process::id(), crate::oauth::now_ms()));
+        let outer = tmp.join("repo-outer");
+        let inner = outer.join("crates").join("sub");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join("Cargo.toml"), "[workspace]").unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[package]").unwrap();
+        let other_ws = tmp.join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let cfg_path = tmp.join("config.json");
+        let root_str = other_ws.to_string_lossy().replace("\\", "/");
+        std::fs::write(&cfg_path, format!(r#"{{ "root": "{root_str}", "port": 18787, "panelPort": 18788 }}"#)).unwrap();
+        let cfg = crate::config::load_config_from_path(&cfg_path).unwrap();
+        let inferred = infer_local_project_root(&inner.to_string_lossy(), &cfg, &cfg.root, cfg!(windows));
+        assert_eq!(normalize_scope_key_for_node("local", &inferred), normalize_scope_key_for_node("local", &outer.to_string_lossy()));
+        assert_eq!(infer_container_project_root("D:/Github/electron/src/v8").as_deref(), Some("D:/Github/electron"));
+        assert_eq!(infer_container_project_root("D:/Github"), None);
+        assert_eq!(infer_container_project_root("C:/Github/electron/src"), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
