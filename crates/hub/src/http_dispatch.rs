@@ -17,12 +17,12 @@ use crate::approvals::ApprovalBroker;
 use crate::config::{AppConfig, get_runtime_identity};
 use crate::history_db::HistoryDb;
 use crate::ingress::{
-    IngressGuard, handle_icon_request, is_lan_direct_request, is_public_request,
+    ICON_PNG, ICON_SVG, IngressGuard, is_lan_direct_request, is_public_request,
 };
 use crate::log_store::LogStore;
 use crate::mcp::{McpDispatchDeps, handle_authenticated_mcp};
 use crate::media::{MediaLinkStore, MediaRecord, parse_media_token};
-use crate::node_dist::handle_node_dist_request;
+use crate::node_dist::{build_dist_manifest_json_with_urls, etag_matches, handle_node_dist_request_with_mode, load_or_init_dist_secret, sign_dist_ticket_bucketed};
 use crate::node_hub::{NodeHub, wrap_upload_body_with_ack};
 use crate::oauth::{OAuthProvider, now_ms, safe_equal, stealth_404_response};
 use crate::panel::{PanelDeps, PanelServiceControl, dispatch_panel_api_request};
@@ -96,6 +96,137 @@ fn json_simple(status: StatusCode, val: &Value) -> Response {
         HeaderValue::from_static("noindex, nofollow"),
     );
     resp
+}
+
+struct CachedStaticAsset {
+    etag: String,
+    gzip: Option<Vec<u8>>,
+}
+
+fn build_cached_static_asset(raw: &[u8], compress: bool) -> CachedStaticAsset {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw);
+    let mut hex16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex16.push_str(&format!("{b:02x}"));
+    }
+    let gzip = if compress {
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        if enc.write_all(raw).is_ok() {
+            enc.finish().ok().filter(|gz| gz.len() < raw.len())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    CachedStaticAsset {
+        etag: format!("\"{hex16}\""),
+        gzip,
+    }
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|val| {
+            val.split(',').any(|item| {
+                let mut parts = item.trim().split(';');
+                let enc = parts.next().unwrap_or("").trim();
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                !parts.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+            })
+        })
+}
+
+fn serve_cached_static_asset(
+    method: &Method,
+    req_headers: &HeaderMap,
+    content_type: &'static str,
+    raw: &'static [u8],
+    meta: &CachedStaticAsset,
+    cache_control: &'static str,
+) -> Response {
+    if *method != Method::GET && *method != Method::HEAD {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return resp;
+    }
+    let use_gzip = meta.gzip.is_some() && accepts_gzip(req_headers);
+    let apply_headers = |resp: &mut Response, len: usize| {
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if let Ok(ev) = HeaderValue::from_str(&meta.etag) {
+            h.insert(header::ETAG, ev);
+        }
+        if use_gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, cl);
+        }
+    };
+    if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && etag_matches(inm, &meta.etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        apply_headers(&mut resp, 0);
+        return resp;
+    }
+    let payload: &[u8] = if use_gzip {
+        meta.gzip.as_deref().unwrap_or(raw)
+    } else {
+        raw
+    };
+    let len = payload.len();
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(payload.to_vec())
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    apply_headers(&mut resp, len);
+    resp
+}
+
+fn handle_cached_icon_request(method: &Method, req_headers: &HeaderMap, pathname: &str) -> Option<Response> {
+    static SVG_META: OnceLock<CachedStaticAsset> = OnceLock::new();
+    static PNG_META: OnceLock<CachedStaticAsset> = OnceLock::new();
+    match pathname {
+        "/favicon.svg" => {
+            let meta = SVG_META.get_or_init(|| build_cached_static_asset(ICON_SVG.as_bytes(), true));
+            Some(serve_cached_static_asset(
+                method,
+                req_headers,
+                "image/svg+xml; charset=utf-8",
+                ICON_SVG.as_bytes(),
+                meta,
+                "public, max-age=604800, immutable",
+            ))
+        }
+        "/icon.png" | "/apple-touch-icon.png" | "/favicon.ico" => {
+            let meta = PNG_META.get_or_init(|| build_cached_static_asset(ICON_PNG, false));
+            Some(serve_cached_static_asset(
+                method,
+                req_headers,
+                "image/png",
+                ICON_PNG,
+                meta,
+                "public, max-age=604800, immutable",
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn is_cross_site_login_request(headers: &HeaderMap, expected_origin: &str) -> bool {
@@ -317,11 +448,20 @@ async fn handle_scoped_request(
     // ========================================================================
     // A. 多节点控制面、零落盘流式数据面与客户端自托管分发（/node/*）
     // ========================================================================
-    if method == Method::GET
-        && (pathname == "/node/install.ps1" || pathname == "/node/install.sh" || pathname == "/node/bin")
+    if (method == Method::GET || method == Method::HEAD)
+        && (pathname == "/node/install.ps1"
+            || pathname == "/node/install.sh"
+            || pathname == "/node/bin"
+            || pathname == "/node/pkg"
+            || pathname == "/node/manifest"
+            || pathname.starts_with("/node/dl/"))
     {
-        // 纯服务端/多租户中继模式可显式关闭客户端分发，避免服务端托管安装包或脚本
-        if state.disable_node_dist {
+        // 纯服务端/多租户中继模式可显式关闭安装包与脚本分发；/node/manifest 仍对已授权请求返回 available:false 供回退 GitHub Releases
+        if state.disable_node_dist
+            && pathname != "/node/manifest"
+            && pathname != "/node/install.sh"
+            && pathname != "/node/install.ps1"
+        {
             return stealth_404_response();
         }
         let query = req.uri().query().map(String::from);
@@ -329,7 +469,7 @@ async fn handle_scoped_request(
         let cfg_snapshot = state.config.read().await.clone();
         let (_, hub_base) =
             resolve_scoped_base_urls(&state, remote_addr, &headers, &cfg_snapshot).await;
-        return handle_node_dist_request(
+        return handle_node_dist_request_with_mode(
             &pathname,
             query.as_deref(),
             Some(remote_addr),
@@ -337,6 +477,8 @@ async fn handle_scoped_request(
             &hub_base,
             &state.shared_node_dist_dir,
             &state.node_hub,
+            state.disable_node_dist,
+            method == Method::HEAD,
         )
         .await;
     }
@@ -777,6 +919,33 @@ async fn handle_scoped_request(
             tenants: state.tenants.clone(),
             root_public_base,
         });
+        if req.method() == Method::GET && pathname == "/api/dist/manifest" {
+            let signed_ticket = if state.disable_node_dist {
+                None
+            } else {
+                let secret = load_or_init_dist_secret(&state.shared_node_dist_dir);
+                Some(sign_dist_ticket_bucketed(&secret, "*"))
+            };
+            let prefix = state.tenant_slug.as_deref().map(|slug| format!("/t/{slug}"));
+            let lan_base = if state.tenant_slug.is_some() || !state.router.is_local_enabled() {
+                None
+            } else {
+                crate::node_hub::detect_lan_ipv4_urls(panel_deps.service_ctrl.mcp_port()).into_iter().next()
+            };
+            let public_base = panel_deps.root_public_base.as_deref();
+            let manifest = build_dist_manifest_json_with_urls(
+                &state.shared_node_dist_dir,
+                state.disable_node_dist,
+                signed_ticket.as_deref(),
+                prefix.as_deref(),
+                None,
+                None,
+                lan_base.as_deref(),
+                public_base,
+            )
+            .await;
+            return json_simple(StatusCode::OK, &manifest);
+        }
         return dispatch_panel_api_request(&panel_deps, req, true).await;
     }
 
@@ -821,7 +990,7 @@ async fn handle_scoped_request(
         );
     }
 
-    if let Some(icon_resp) = handle_icon_request(&method, &pathname) {
+    if let Some(icon_resp) = handle_cached_icon_request(&method, &headers, &pathname) {
         return icon_resp;
     }
 

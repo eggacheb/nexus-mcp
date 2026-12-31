@@ -52,7 +52,7 @@ fn print_help() {
   nexus-server [--config <config.json>] [--no-panel] [--disable-local-executor] [--disable-node-dist]
   nexus-server --mode relay [--config <config.json>]
   nexus-server --mode hub [--config <config.json>] [--disable-local-executor] [--disable-node-dist]
-  nexus-server --mode node [--install] [--pair <nxp1_配对码> | --knock <主控地址>]
+  nexus-server --mode node [--install] [--server <主控URL> --pair <XXXX-XXXX> | --knock <主控地址>]
   nexus-server --stdio [--config <config.json>]",
         env!("CARGO_PKG_VERSION")
     );

@@ -18,6 +18,6 @@ pub use cli::run_node_cli;
 pub use lan_knock::knock_and_wait;
 pub use pairing::{
     NodeCredentials, detect_default_shell_label, detect_hostname, detect_os_label,
-    load_node_credentials, redeem_pair_code, save_node_credentials,
+    load_node_credentials, redeem_pair_code, redeem_pair_code_with_server, save_node_credentials,
 };
 pub use ws_loop::{NodeAgentOptions, run_node_agent};

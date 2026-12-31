@@ -497,6 +497,7 @@ impl PanelDeps {
             "pendingApprovalRule": approval_digest.latest_rule,
             "remoteAdminMode": guards::is_remote_authenticated(),
             "localExecutorDisabled": local_disabled,
+            "localAutoAllowNonSensitive": cfg.local_auto_allow_non_sensitive,
             "nodeDistDisabled": self.disable_node_dist,
             "tenantSlug": self.tenant_slug,
             "tenantsEnabled": effective_tenants_enabled,
@@ -582,6 +583,7 @@ impl PanelDeps {
             "historyRetentionDays": cfg.effective_history_retention_days(),
             "logRetentionDays": cfg.effective_log_retention_days(),
             "autoArchiveIdleHours": cfg.effective_auto_archive_idle_hours(),
+            "localAutoAllowNonSensitive": cfg.local_auto_allow_non_sensitive,
         })
     }
 }
@@ -772,6 +774,41 @@ pub async fn dispatch_panel_api_request(
             if pathname == "/api/relay" || pathname.starts_with("/api/relay/") {
                 return relay_api::handle_relay_route(deps, method, &pathname, &headers, body)
                     .await;
+            }
+
+            if method == axum::http::Method::GET && pathname == "/api/dist/manifest" {
+                let data_dir = deps.config_path.parent().unwrap_or_else(|| Path::new("."));
+                let signed_ticket = if deps.disable_node_dist {
+                    None
+                } else {
+                    let secret = crate::node_dist::load_or_init_dist_secret(data_dir);
+                    Some(crate::node_dist::sign_dist_ticket_bucketed(&secret, "*"))
+                };
+                let prefix = deps.tenant_slug.as_deref().map(|slug| format!("/t/{slug}"));
+                let lan_base = if deps.is_tenant() || !deps.router.is_local_enabled() {
+                    None
+                } else {
+                    crate::node_hub::detect_lan_ipv4_urls(deps.service_ctrl.mcp_port()).into_iter().next()
+                };
+                let is_relay_mode = !deps.is_tenant()
+                    && deps.config.read().await.effective_tunnel_mode() == crate::config::TunnelMode::Relay;
+                let public_base = if is_relay_mode {
+                    None
+                } else {
+                    Some(deps.effective_hub_base_url().await)
+                };
+                let manifest = crate::node_dist::build_dist_manifest_json_with_urls(
+                    data_dir,
+                    deps.disable_node_dist,
+                    signed_ticket.as_deref(),
+                    prefix.as_deref(),
+                    None,
+                    None,
+                    lan_base.as_deref(),
+                    public_base.as_deref(),
+                )
+                .await;
+                return panel_json(StatusCode::OK, &manifest);
             }
 
             if pathname == "/api/nodes" || pathname.starts_with("/api/nodes/") {
