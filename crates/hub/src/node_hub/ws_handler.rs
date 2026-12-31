@@ -79,6 +79,7 @@ pub(super) fn sanitize_meta_field(raw: &str, max_chars: usize) -> String {
 struct RpcCancelOnDrop<'a> {
     hub: &'a NodeHub,
     node_id: String,
+    conn_seq: u64,
     req_id: u64,
     completed: bool,
 }
@@ -98,6 +99,7 @@ impl Drop for RpcCancelOnDrop<'_> {
         if still_pending
             && let Ok(conns) = self.hub.conns.lock()
             && let Some(conn) = conns.get(&self.node_id)
+            && conn.conn_seq == self.conn_seq
         {
             let _ = conn.try_send_frame(HubToNodeFrame::Cancel {
                 req_id: self.req_id,
@@ -486,6 +488,7 @@ impl NodeHub {
         let mut cancel_guard = RpcCancelOnDrop {
             hub: self,
             node_id: node_id.to_string(),
+            conn_seq: conn.conn_seq,
             req_id,
             completed: false,
         };
@@ -548,6 +551,7 @@ impl NodeHub {
         let mut cancel_guard = RpcCancelOnDrop {
             hub: self,
             node_id: node_id.to_string(),
+            conn_seq: conn.conn_seq,
             req_id,
             completed: false,
         };

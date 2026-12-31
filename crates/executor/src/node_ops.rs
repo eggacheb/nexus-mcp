@@ -932,7 +932,11 @@ pub(crate) fn run_file_copy(request: &FileCopyRequest, cancel: &AtomicBool) -> V
     };
 
     let part_path = make_part_path(&dst_target.write_path);
-    let mut part_file = match File::create(&part_path) {
+    let mut part_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+    {
         Ok(f) => f,
         Err(err) => return error_response(id, format!("创建目标临时文件失败: {err}")),
     };

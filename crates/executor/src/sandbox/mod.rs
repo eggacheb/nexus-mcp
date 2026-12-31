@@ -99,6 +99,29 @@ pub(crate) fn classify_with_options(
             return Containment::Inside;
         }
         Containment::Outside
+    } else if normalize_backslash {
+        let norm_sep = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let r = norm_sep(root);
+        let t = norm_sep(target);
+        if r.is_empty() || t.is_empty() {
+            return Containment::Outside;
+        }
+        let r_trimmed = r.trim_end_matches('/');
+        let t_trimmed = t.trim_end_matches('/');
+        if t_trimmed == r_trimmed {
+            return Containment::RootItself;
+        }
+        if r_trimmed.is_empty() {
+            return if t.starts_with('/') {
+                Containment::Inside
+            } else {
+                Containment::Outside
+            };
+        }
+        if t.starts_with(r_trimmed) && t[r_trimmed.len()..].starts_with('/') {
+            return Containment::Inside;
+        }
+        Containment::Outside
     } else {
         if target == root {
             return Containment::RootItself;

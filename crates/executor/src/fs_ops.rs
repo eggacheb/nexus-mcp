@@ -3,9 +3,11 @@
 pub(crate) use crate::glob_search::{GlobRequest, run_glob};
 pub(crate) use crate::grep_search::{GrepRequest, run_grep};
 
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -476,6 +478,97 @@ pub(crate) fn run_write(request: &WriteRequest) -> Value {
     write_bytes(request, &target.write_path, &target.rel_path)
 }
 
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    struct TempFileGuard {
+        path: std::path::PathBuf,
+        committed: bool,
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let orig_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+
+    let (part_path, mut file) = {
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..5 {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".nexus-tmp-{pid}-{ts}-{seq}.part"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    opened = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "failed to create unique temp file")
+                }));
+            }
+        }
+    };
+
+    let mut guard = TempFileGuard {
+        path: part_path.clone(),
+        committed: false,
+    };
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Some(perms) = orig_perms {
+        let _ = fs::set_permissions(&part_path, perms);
+    }
+
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut last_err = None;
+    for i in 0..attempts {
+        match fs::rename(&part_path, target) {
+            Ok(()) => {
+                guard.committed = true;
+                return Ok(());
+            }
+            Err(err) => {
+                if i + 1 < attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+}
+
 /// 整文件覆盖写：内容原样字节落盘，UTF-8 编码，换行风格保持传入形态；
 /// 若覆盖的已有文件带 UTF-8 BOM 则自动保留单个 BOM，并回报新建/覆盖状态。
 fn write_bytes(request: &WriteRequest, path: &Path, rel_path: &str) -> Value {
@@ -494,9 +587,9 @@ fn write_bytes(request: &WriteRequest, path: &Path, rel_path: &str) -> Value {
         combined.extend_from_slice(UTF8_BOM);
         combined.extend_from_slice(content_bytes);
         let len = combined.len();
-        (len, fs::write(path, &combined))
+        (len, atomic_write_bytes(path, &combined))
     } else {
-        (content_bytes.len(), fs::write(path, content_bytes))
+        (content_bytes.len(), atomic_write_bytes(path, content_bytes))
     };
     // 与 read 保持一致：仅剥离单个前导 UTF-8 BOM 统计行数
     let lines_written = request
@@ -876,7 +969,7 @@ fn run_edit_single(
             },
         );
     }
-    if let Err(err) = fs::write(&canonical, &final_bytes) {
+    if let Err(err) = atomic_write_bytes(&canonical, &final_bytes) {
         return error_response(id, format!("写入文件失败: {rel_path} ({err})"));
     }
     // 基于替换后的 body 计算首处改动的新行号区间，保证增删行后首行区间与新片段严格一致
@@ -1064,7 +1157,7 @@ fn run_edit_multi(request: &EditRequest, edits: &[EditHunk]) -> Value {
             },
         );
     }
-    if let Err(err) = fs::write(&canonical, &final_bytes) {
+    if let Err(err) = atomic_write_bytes(&canonical, &final_bytes) {
         return error_response(id, format!("写入文件失败: {rel_path} ({err})"));
     }
 

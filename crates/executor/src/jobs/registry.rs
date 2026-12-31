@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -458,6 +458,7 @@ pub fn kill_all_running_jobs() {
         .expect("任务注册表锁不应中毒")
         .snapshot_running_jobs();
     for job in running {
+        job.killed.store(true, Ordering::Release);
         job.terminate_tree();
     }
 }
@@ -482,6 +483,7 @@ pub fn kill_running_jobs_matching_scopes(scopes: &[String]) {
         })
         .collect();
     for job in running {
+        job.killed.store(true, Ordering::Release);
         job.terminate_tree();
     }
 }
