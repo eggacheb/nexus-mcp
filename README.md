@@ -57,6 +57,13 @@
 - **Linux**：支持 `Linux server` 与 `desktop` 双版本，仅提供 `x64 (amd64)` 架构
 - **macOS**：推荐使用下方一键脚本免除隔离标记与繁琐步骤，仅提供 `ARM64 (Apple Silicon)` 架构
 
+跨平台一键安装（支持 `--server` 优先走服务端签名分发，未托管时自动回退 GitHub Releases 并校验 SHA-256）：
+
+```bash
+# macOS / Linux 通用（可追加 --server https://<你的服务端域名>）
+curl -fsSL https://raw.githubusercontent.com/eggacheb/nexus-mcp/main/scripts/install.sh | sh
+```
+
 macOS 一键安装（自动校验 SHA-256 并免除隔离标记）：
 
 ```bash
@@ -78,7 +85,7 @@ xattr -dr com.apple.quarantine "$HOME/Applications/Nexus MCP.app"
 > MCP 服务必须暴露到公网并启用 `HTTPS`，以下两种方式任选其一
 
 - **本机模式**：使用公网隧道（临时隧道 / Tailscale / 命名隧道 / 外部中转 / SSH 隧道）获取 HTTPS 入口，将本地服务映射到公网
-- **云端模式**：将服务端部署到公网，采用「服务端 + 复数客户端」架构接入
+- **云端模式**：将服务端部署到公网，采用「服务端 + 复数客户端」架构接入（Docker 默认 `NEXUS_DISABLE_NODE_DIST=1` 纯净镜像仅作中继；设为 `0` 可开启服务端托管二进制签名分发与防爬虫保护）
 
 配置完成后，按以下步骤对接网页端：
 

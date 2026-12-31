@@ -226,37 +226,52 @@ function escapePsSingleQuoted(raw: string): string {
  * Linux x64 Headless 一键下载并配对（或局域网敲门）命令，直接拉取 GitHub Releases 静态包。
  */
 export function buildLinuxHeadlessCommand({
-  version,
   pairCode,
   lanHubUrl,
+  serverUrl,
 }: {
   version?: string | null;
   pairCode?: string | null;
   lanHubUrl?: string | null;
+  serverUrl?: string | null;
 }): string {
-  const asset = resolveReleaseAsset("linux", version, "setup", "headless");
+  const installScriptUrl = "https:" + `//raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/install.sh`;
   const cleanPairCode = pairCode?.trim() || "";
+  const cleanServerUrl = serverUrl?.trim() || "";
   const cleanLanHubUrl = lanHubUrl?.trim() || "http://<本机局域网IP>:8787";
-  const tail = cleanPairCode
-    ? `--install --pair '${escapeShSingleQuoted(cleanPairCode)}'`
-    : `--install --knock '${escapeShSingleQuoted(cleanLanHubUrl)}'`;
-
-  if (asset.isDirectLink) {
-    return (
-      `mkdir -p "$HOME/.local/share/nexus-mcp-node" && ` +
-      `curl -fsSL "${asset.downloadUrl}" | tar -xz -C "$HOME/.local/share/nexus-mcp-node" && ` +
-      `"$HOME/.local/share/nexus-mcp-node/nexus-node" ${tail}`
-    );
+  if (cleanPairCode) {
+    const serverArg = cleanServerUrl
+      ? ` --server '${escapeShSingleQuoted(cleanServerUrl)}'`
+      : "";
+    return `curl -fsSL ${installScriptUrl} | sh -s -- --mode node${serverArg} --pair '${escapeShSingleQuoted(cleanPairCode)}'`;
   }
+  return `curl -fsSL ${installScriptUrl} | sh -s -- --mode node --server '${escapeShSingleQuoted(cleanLanHubUrl)}' --knock`;
+}
 
-  return (
-    `TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' "${GITHUB_RELEASES_LATEST_URL}" | sed -n 's#.*/tag/\\([^/?#]*\\).*#\\1#p')" && ` +
-    `test -n "$TAG" && ` +
-    `VER="\${TAG#v}" && ` +
-    `mkdir -p "$HOME/.local/share/nexus-mcp-node" && ` +
-    `curl -fsSL "https://github.com/${GITHUB_REPO}/releases/download/$TAG/nexus-mcp-headless-$VER-linux-x64.tar.gz" | tar -xz -C "$HOME/.local/share/nexus-mcp-node" && ` +
-    `"$HOME/.local/share/nexus-mcp-node/nexus-node" ${tail}`
-  );
+/**
+ * Windows PowerShell 一键下载并配对（或局域网敲门）命令，拉取仓库官方 scripts/install.ps1。
+ */
+export function buildWindowsHeadlessCommand({
+  pairCode,
+  lanHubUrl,
+  serverUrl,
+}: {
+  version?: string | null;
+  pairCode?: string | null;
+  lanHubUrl?: string | null;
+  serverUrl?: string | null;
+}): string {
+  const installScriptUrl = "https:" + `//raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/install.ps1`;
+  const cleanPairCode = pairCode?.trim() || "";
+  const cleanServerUrl = serverUrl?.trim() || "";
+  const cleanLanHubUrl = lanHubUrl?.trim() || "http://<本机局域网IP>:8787";
+  if (cleanPairCode) {
+    const serverArg = cleanServerUrl
+      ? ` -Server '${escapePsSingleQuoted(cleanServerUrl)}'`
+      : "";
+    return `& ([scriptblock]::Create((irm '${installScriptUrl}'))) -Mode node -Source github${serverArg} -Pair '${escapePsSingleQuoted(cleanPairCode)}'`;
+  }
+  return `& ([scriptblock]::Create((irm '${installScriptUrl}'))) -Mode node -Source github -Server '${escapePsSingleQuoted(cleanLanHubUrl)}' -Knock`;
 }
 
 /**
@@ -265,25 +280,62 @@ export function buildLinuxHeadlessCommand({
 export function buildDesktopNodeCommand({
   os,
   pairCode,
+  serverUrl,
   lanHubUrl,
+  winPkgKind = "setup",
 }: {
   os: ReleaseOs;
   pairCode?: string | null;
+  serverUrl?: string | null;
   lanHubUrl?: string | null;
+  winPkgKind?: WindowsPackageKind;
 }): string {
   const cleanPairCode = pairCode?.trim() || "";
+  const cleanServerUrl = serverUrl?.trim() || "";
   const cleanLanHubUrl = lanHubUrl?.trim() || "http://<本机局域网IP>:8787";
   if (os === "windows") {
+    const serverArg = cleanServerUrl
+      ? `--server '${escapePsSingleQuoted(cleanServerUrl)}' `
+      : "";
     const arg = cleanPairCode
-      ? `--pair '${escapePsSingleQuoted(cleanPairCode)}'`
+      ? `${serverArg}--pair '${escapePsSingleQuoted(cleanPairCode)}'`
       : `--knock '${escapePsSingleQuoted(cleanLanHubUrl)}'`;
+    if (winPkgKind === "zip") {
+      return `.\\nexus-server.exe --mode node --install ${arg}`;
+    }
     return `& "$env:LOCALAPPDATA\\Programs\\nexus-mcp\\nexus-server.exe" --mode node --install ${arg}`;
   }
+  const serverArg = cleanServerUrl
+    ? `--server '${escapeShSingleQuoted(cleanServerUrl)}' `
+    : "";
   const arg = cleanPairCode
-    ? `--pair '${escapeShSingleQuoted(cleanPairCode)}'`
+    ? `${serverArg}--pair '${escapeShSingleQuoted(cleanPairCode)}'`
     : `--knock '${escapeShSingleQuoted(cleanLanHubUrl)}'`;
   if (os === "macos") {
     return `"$HOME/Applications/Nexus MCP.app/Contents/MacOS/nexus-server" --mode node --install ${arg}`;
   }
   return `./nexus-server --mode node --install ${arg}`;
 }
+
+
+/**
+ * Gemini 网页版自定义 MCP 连接器配置页精确固定地址（保持 mcp_url= 为空以唤起手动填写弹窗）。
+ */
+export const GEMINI_CONNECTOR_URL = "https:" + "//gemini.google.com/customize/connectors?mcp_url=";
+
+export function buildGeminiConnectorUrl(_mcpUrl?: string | null): string {
+  return GEMINI_CONNECTOR_URL;
+}
+
+/**
+ * 推荐写入 Gemini 长期记忆的协作规范提示词（与 README.md 原文一致）。
+ */
+export const RECOMMENDED_MEMORY_PROMPT = [
+  "@Nexus MCP 请将以下 Nexus MCP 协作规范直接存入你的长期记忆（使用 memory_save 保存为工具工作流记忆），后续涉及本机或远端节点文件与命令任务时自动按此执行：",
+  "",
+  "1. 延迟工具发现：Nexus MCP 的 11 个工具（read/write/edit/bash/glob/grep/job_start/job_output/job_kill/target_bind/file_transfer）位于技能目录之后的第 2 个延迟工具块，且跨轮追问、收到子代理回调或上下文压缩后会退回延迟态。调用前先扫全所有延迟工具块并用 expand_tools 按精确函数名展开；未扫全延迟块并实调 expand_tools 证伪前，不要提示“未挂载连接器”。",
+  "2. 主会话绑定与直达链接：主会话首次访问、上下文压缩或空闲超过 30 分钟后恢复访问时先调一次 target_bind（若沙箱环境含 /working_dir/c_<16hex>，一并传入 web_chat_id: \"c_<16hex>\" 与简短中文 web_title），以便桌面端面板聚合会话并生成网页直达链接；若服务已配置命名工作目标，跨轮调用核心工具均显式传入 target_id（未开启强制目标绑定时可传 \"default\" 访问默认工作区，已开启时传已配置的命名目标 ID）。",
+  "3. 后台子代理零回合归属：派发需访问仓库的只读子代理时，在任务描述最开头加上当前连接器的 \"@名称 \" 前缀。子代理内连接器工具已预展开（无 expand_tools），要求子代理不要调 target_bind，直接在每次工具调用原样传 target_id: \"<目标ID>#c_<主会话16hex>/<简短角色名>\"（仅默认工作区且未开启强制目标绑定时传 \"default#c_<主会话16hex>/<简短角色名>\"），即可跨并发连接首触自动归入主会话树下。",
+  "4. 确认卡串行与单次移动：有先后数据依赖的写、改、删操作分轮串行等待回执；后台子代理运行期间主会话不挂起需网页确认的写入调用（避免子代理完成通知中断待确认卡片），等子代理返回后每轮最多发 1 个需确认调用（可与只读 read/glob/grep/job_output 并行）。跨工作目标移动单文件直接单次调用 file_transfer(..., delete_source: true)。",
+  "5. 长任务尾窗与按需切片：耗时构建或全量测试用 job_start 启动，再用 job_output(job_id, tail_only: true, wait_for_exit: true, wait_ms: 50000) 轮询至退出并仅读取末尾 8 KiB 摘要（单次取 50 秒避开网页端约 60 秒请求超时）；查代码先用 glob/grep 定位，再用 read 的 offset/limit（或负 offset 倒读尾部）按需读取，避免大文件或全量日志塞满上下文。",
+].join("\n");

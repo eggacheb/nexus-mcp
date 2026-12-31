@@ -177,6 +177,7 @@ export const HistoryStage = React.memo(function HistoryStage(props: HistoryStage
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
   const [rawHistorySessions, setRawHistorySessions] = useState<SessionItem[]>([]);
+  const [hasMoreFromServer, setHasMoreFromServer] = useState(false);
   const [sessionLimit, setSessionLimit] = useState(INITIAL_HISTORY_SESSION_LIMIT);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
@@ -203,8 +204,20 @@ export const HistoryStage = React.memo(function HistoryStage(props: HistoryStage
       const targetLimit = overrideLimit ?? sessionLimitRef.current;
       if (!silent) setLoadingHistory(true);
       try {
-        const res = await fetchHistorySessions({ limit: targetLimit });
-        setRawHistorySessions(Array.isArray(res?.sessions) ? res.sessions : []);
+        // 并发拉取常规列表与已归档列表（按 archived_at 倒序），避免活跃/休眠大簇占满 limit 截断刚归档会话
+        const [allRes, archRes] = await Promise.all([
+          fetchHistorySessions({ limit: targetLimit }),
+          fetchHistorySessions({ state: "archived", limit: targetLimit }),
+        ]);
+        const allList = Array.isArray(allRes?.sessions) ? allRes.sessions : [];
+        const archList = Array.isArray(archRes?.sessions) ? archRes.sessions : [];
+        const merged = new Map<string, SessionItem>();
+        for (const item of allList) merged.set(item.sessionId, item);
+        for (const item of archList) merged.set(item.sessionId, item);
+        setRawHistorySessions(Array.from(merged.values()));
+        setHasMoreFromServer(
+          (allList.length >= targetLimit || archList.length >= targetLimit) && targetLimit < 1200
+        );
       } catch (err) {
         if (!silent) toast((err as Error).message, "error");
       } finally {
@@ -214,8 +227,7 @@ export const HistoryStage = React.memo(function HistoryStage(props: HistoryStage
     [toast]
   );
 
-  const hasMoreServerSessions =
-    rawHistorySessions.length >= sessionLimit && sessionLimit < 1200;
+  const hasMoreServerSessions = hasMoreFromServer;
 
   const handleLoadMoreServerSessions = useCallback(async () => {
     if (loadingMoreSessions) return;

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiGet } from "../lib/api";
+import { resolvePublicHttpsMcpUrl } from "../lib/publicUrl";
+import { GEMINI_CONNECTOR_URL } from "../lib/releaseLinks";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
   CredentialsPayload,
@@ -178,11 +180,10 @@ export function NewChatPage({
     : basePrompt;
 
   const currentDir = formatPath(selectedProject ? selectedProject.path : defaultRoot);
-  const publicMcpUrl =
-    creds?.publicUrl?.trim() ||
-    status?.publicUrl?.trim() ||
-    status?.tunnel?.publicUrl?.trim() ||
-    "";
+  const publicMcpUrl = resolvePublicHttpsMcpUrl({
+    candidates: [creds?.publicUrl, status?.publicUrl, status?.tunnel?.publicUrl],
+    tenantSlug: status?.tenantSlug,
+  });
   const svcLoading = status === null;
   const svcRunning = status?.service?.state === "running";
 
@@ -262,7 +263,8 @@ export function NewChatPage({
     el.style.height = `${Math.max(136, Math.min(280, el.scrollHeight))}px`;
   }, [taskText]);
 
-  const showStatusNotice = !svcLoading && (!svcRunning || !publicMcpUrl);
+  const isUnboundClient = svcRunning && Boolean(publicMcpUrl) && (status?.security?.authorizedClients ?? 0) === 0;
+  const showStatusNotice = !svcLoading && (!svcRunning || !publicMcpUrl || isUnboundClient);
 
   return (
     <div className="st-page-container nc-page">
@@ -271,7 +273,13 @@ export function NewChatPage({
           <div className="nc-notice">
             <StatusIndicator
               tone={!svcRunning ? "error" : "warning"}
-              label={!svcRunning ? "服务未运行" : "仅本机直连"}
+              label={
+                !svcRunning
+                  ? "服务未运行"
+                  : !publicMcpUrl
+                    ? "公网 HTTPS 未就绪"
+                    : "尚未绑定 Gemini MCP 连接器"
+              }
             />
             {svcRunning && !publicMcpUrl && (
               <button
@@ -279,8 +287,30 @@ export function NewChatPage({
                 className="nc-head-link"
                 onClick={() => onOpenSettingsTab("access")}
               >
-                配置公网入口 →
+                开启公网隧道 / 配置 HTTPS →
               </button>
+            )}
+            {isUnboundClient && (
+              <div className="nx-row" style={{ gap: 10 }}>
+                <button
+                  type="button"
+                  className="nc-head-link"
+                  onClick={() => {
+                    void openExternalUrl(GEMINI_CONNECTOR_URL).then((ok) => {
+                      if (!ok) toast("未能打开浏览器", "error");
+                    });
+                  }}
+                >
+                  打开 Gemini 配置页 ↗
+                </button>
+                <button
+                  type="button"
+                  className="nc-head-link"
+                  onClick={() => onOpenSettingsTab("access")}
+                >
+                  前往连接与接入 →
+                </button>
+              </div>
             )}
           </div>
         )}

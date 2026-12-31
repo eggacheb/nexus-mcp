@@ -1150,3 +1150,78 @@ fn v4_t05_cold_path_replays_scoped_subagent_handles_orthogonally() {
     db.shutdown_flush(Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn archived_query_sorts_by_archived_at_and_is_not_starved_by_live_rows() {
+    let dir = temp_db_dir("archived_sort_regression");
+    let (db, _) = HistoryDb::open(&dir, 30).expect("open history db");
+    let base = 1_798_000_000_000u64;
+
+    // 1) Insert 6 recent active/dormant sessions with newer last_seen
+    for i in 0..6u64 {
+        db.upsert_session(PersistedSessionRow {
+            session_id: format!("live-{i}"),
+            created_at: base + 100_000 + i * 1_000,
+            last_seen: base + 200_000 + i * 1_000,
+            status: if i % 2 == 0 { "active" } else { "dormant" }.into(),
+            resumable: true,
+            tool_call_count: 1,
+            target_id: None,
+            client_name: None,
+            meta: SessionWebMeta::default(),
+            archived_at: None,
+            pinned: false,
+        });
+    }
+    // 2) Insert 2 older sessions and archive the OLDER one MOST RECENTLY
+    db.upsert_session(PersistedSessionRow {
+        session_id: "arch-old-last-seen-new-arch".into(),
+        created_at: base + 1_000,
+        last_seen: base + 2_000,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: None,
+        client_name: None,
+        meta: SessionWebMeta::default(),
+        archived_at: Some(base + 900_000),
+        pinned: false,
+    });
+    db.upsert_session(PersistedSessionRow {
+        session_id: "arch-newer-last-seen-old-arch".into(),
+        created_at: base + 50_000,
+        last_seen: base + 60_000,
+        status: "archived".into(),
+        resumable: false,
+        tool_call_count: 1,
+        target_id: None,
+        client_name: None,
+        meta: SessionWebMeta::default(),
+        archived_at: Some(base + 500_000),
+        pinned: false,
+    });
+    db.flush_sync(Duration::from_secs(2));
+
+    // State=All with limit=4 is filled by live sessions, but counts.archived is still accurate
+    let all_res = db.query_history_sessions(&HistorySessionQuery {
+        state: HistorySessionStateFilter::All,
+        limit: 4,
+        ..Default::default()
+    });
+    assert_eq!(all_res.counts.archived, 2);
+    assert!(all_res.sessions.iter().all(|s| s.row.status != "archived"));
+
+    // State=Archived with limit=2 returns both archived rows, newest archived_at FIRST
+    let arch_res = db.query_history_sessions(&HistorySessionQuery {
+        state: HistorySessionStateFilter::Archived,
+        limit: 2,
+        ..Default::default()
+    });
+    assert_eq!(arch_res.sessions.len(), 2);
+    assert_eq!(arch_res.sessions[0].row.session_id, "arch-old-last-seen-new-arch");
+    assert_eq!(arch_res.sessions[1].row.session_id, "arch-newer-last-seen-old-arch");
+
+    db.shutdown_flush(Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}

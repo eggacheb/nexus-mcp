@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiDelete, apiGet, apiPost, HttpStatusError, parseTimestampMs } from "../lib/api";
-import { normalizeReleaseVersion } from "../lib/releaseLinks";
+import { resolvePublicHttpsMcpUrl } from "../lib/publicUrl";
+import { GEMINI_CONNECTOR_URL, normalizeReleaseVersion } from "../lib/releaseLinks";
 import { openAppUpdater } from "../features/updater/UpdateModal";
 import { openExternalUrl } from "../lib/tauriDesktop";
 import type {
@@ -58,7 +59,6 @@ const LOCAL_TUNNEL_OPTIONS: { value: TunnelMode; label: string }[] = [
   { value: "external", label: "外部反代" },
 ];
 
-const GEMINI_WEB_URL = "https:" + "//gemini.google.com";
 const ACCESS_GUIDE_DISMISSED_KEY = "nexus:access-guide-dismissed:v1";
 
 function readGuideDismissed(): boolean {
@@ -590,7 +590,11 @@ export function AccessPage({
   const hideHostTunnel = isTenantSpace || isPureRelay || isRemoteAdmin;
   const relayInfo = status?.relay ?? status?.tunnel?.relay ?? null;
   const relayConfigured = Boolean(relayInfo?.configured);
-  const activeMcpUrl = creds?.publicUrl || creds?.url || "";
+  const activeMcpUrl = resolvePublicHttpsMcpUrl({
+    candidates: [creds?.publicUrl, status?.publicUrl, status?.tunnel?.publicUrl],
+    tenantSlug: status?.tenantSlug,
+  });
+  const localListenUrl = creds?.url || "";
   const savedPublicUrl = (status?.publicUrl ?? "").trim();
   const urlDirty = publicUrlInput.trim() !== savedPublicUrl;
 
@@ -610,10 +614,33 @@ export function AccessPage({
   const tailscaleApprovalUrl = tunnelView.tailscaleApprovalUrl;
   const tunnelTone = tunnelView.tone;
   const tunnelShortLabel = tunnelView.shortLabel;
-  const isLocalOnlyEndpoint =
+  const hasPublicHttps = Boolean(activeMcpUrl);
+  const isLocalOnlyEndpoint = !hasPublicHttps;
+  const tunnelSectionRef = useRef<HTMLDivElement | null>(null);
+  const canQuickStartTunnel =
     !hideHostTunnel &&
-    (!activeMcpUrl ||
-      /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(activeMcpUrl));
+    displayRunMode === "local" &&
+    (displayTunnelMode === "none" || (tunnelView.canToggle && !tunnelView.running));
+  const scrollToTunnelConfig = () => {
+    tunnelSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  const handleQuickStartPublicHttps = async () => {
+    if (tunnelBusy) return;
+    setTunnelBusy(true);
+    try {
+      if (displayTunnelMode === "none") {
+        await apiPost<StatusPayload>("/api/tunnel", { action: "mode", mode: "quick" });
+      }
+      await apiPost<StatusPayload>("/api/tunnel", { action: "start" });
+      toast("正在开启临时公网隧道…", "success");
+      await onRefresh();
+      await load(true);
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!active || hideHostTunnel || isModeTransitioning || tunnelView.state !== "connecting") {
@@ -655,126 +682,99 @@ export function AccessPage({
 
       {/* 1. AI 接入卡片（顶部悬浮临时初次接入胶囊） */}
       <div className="ac-access-stack">
-        {!guideDismissed && (
+        {(!guideDismissed || (status?.security?.authorizedClients ?? 0) === 0) && (
           <div
             className={`ac-guide-pill${guideExpanded ? " is-expanded" : ""}`}
             role="region"
             aria-label="初次使用接入引导"
           >
             <div className="ac-guide-pill__bar">
-              <button
-                type="button"
-                className="ac-guide-pill__trigger"
-                aria-expanded={guideExpanded}
-                onClick={() => setGuideExpanded((v) => !v)}
-              >
-                <span className="ac-guide-pill__dot" aria-hidden="true" />
+              <button type="button" className="ac-guide-pill__trigger" aria-expanded={guideExpanded} onClick={() => setGuideExpanded((v) => !v)}>
+                <span className={`ac-guide-pill__dot`} aria-hidden="true" />
                 <span className="ac-guide-pill__title">初次使用如何接入？</span>
                 <span className="ac-guide-pill__sep" aria-hidden="true" />
                 <span className="ac-guide-pill__summary">
-                  先点「开启配对」拿 6 位码，Gemini 只填网址，ID 与密钥留空
+                  {!hasPublicHttps
+                    ? "前提：Gemini 强制要求公网 HTTPS，请先完成第 1 步开启公网入口"
+                    : "公网 HTTPS 已就绪 · 开启配对拿 6 位码，Gemini 仅填网址（ID 与密钥留空）"}
                 </span>
                 <span className="ac-guide-pill__more">
                   {guideExpanded ? "收起" : "步骤"}
-                  <IconChevronDown
-                    size={13}
-                    className={`ac-guide-pill__chev${guideExpanded ? " is-open" : ""}`}
-                  />
+                  <IconChevronDown size={13} className={`ac-guide-pill__chev${guideExpanded ? " is-open" : ""}`} />
                 </span>
               </button>
-              <button
-                type="button"
-                className="ac-guide-pill__close"
-                aria-label="关闭引导"
-                title="不再显示"
-                onClick={handleDismissGuide}
-              >
+              <button type="button" className="ac-guide-pill__close" aria-label="关闭引导" title="不再显示" onClick={handleDismissGuide}>
                 <IconX size={13} />
               </button>
             </div>
-
-            {guideExpanded && (
-              <div className="ac-guide-pill__steps">
-                <div className="ac-guide-step">
-                  <div className="ac-guide-step__head">
-                    <span className={`ac-guide-step__num${!locked ? " is-done" : ""}`}>
-                      {!locked ? <IconCheck size={11} /> : "1"}
-                    </span>
-                    <span className="ac-guide-step__title">开启配对拿 6 位码</span>
+            <div className="ac-guide-pill__panel" aria-hidden={!guideExpanded} inert={!guideExpanded ? true : undefined}>
+              <div className="ac-guide-pill__panel-inner">
+                <div className="ac-guide-pill__steps">
+                  <div className={`ac-guide-step${!hasPublicHttps ? "" : ""}`}>
+                    <div className="ac-guide-step__head">
+                      <span className={`ac-guide-step__num${hasPublicHttps ? " is-done" : ""}`}>{hasPublicHttps ? <IconCheck size={11} /> : "1"}</span>
+                      <span className="ac-guide-step__title">开启公网 HTTPS 入口</span>
+                    </div>
+                    <p className="ac-guide-step__desc">Gemini 仅支持公网 HTTPS 访问，请先开启临时/命名隧道、连接云端或配置自有 HTTPS 反代域名</p>
+                    <div className="ac-guide-step__act">
+                      {hasPublicHttps ? (
+                        <span className="ac-guide-chip is-done">✓ 公网 HTTPS 已就绪</span>
+                      ) : canQuickStartTunnel ? (
+                        <>
+                          <button type="button" className="ac-guide-chip is-accent" disabled={tunnelBusy} onClick={() => void handleQuickStartPublicHttps()}>
+                            {tunnelBusy ? "开启中…" : "一键开启临时隧道"}
+                          </button>
+                          <button type="button" className="ac-guide-chip" onClick={scrollToTunnelConfig}>去下方配置 HTTPS ↓</button>
+                        </>
+                      ) : !hideHostTunnel ? (
+                        <button type="button" className="ac-guide-chip is-accent" onClick={scrollToTunnelConfig}>去下方配置 HTTPS ↓</button>
+                      ) : (
+                        <button type="button" className="ac-guide-chip" disabled>需先配置公网 HTTPS</button>
+                      )}
+                    </div>
                   </div>
-                  <p className="ac-guide-step__desc">
-                    点击下方「开启配对」生成一次性验证码，有效期 5 分钟
-                  </p>
-                  <div className="ac-guide-step__act">
-                    {locked ? (
+                  <div className={`ac-guide-step${!hasPublicHttps ? " is-locked" : ""}`}>
+                    <div className="ac-guide-step__head">
+                      <span className={`ac-guide-step__num${!hasPublicHttps ? " is-locked" : !locked ? " is-done" : ""}`}>{hasPublicHttps && !locked ? <IconCheck size={11} /> : "2"}</span>
+                      <span className="ac-guide-step__title">开启配对拿 6 位码</span>
+                    </div>
+                    <p className="ac-guide-step__desc">公网 HTTPS 就绪后生成 5 分钟有效的一次性验证码，并复制下方公网 MCP 网址</p>
+                    <div className="ac-guide-step__act">
+                      {!hasPublicHttps ? (
+                        <button type="button" className="ac-guide-chip" disabled title="请先完成第 1 步开启公网 HTTPS">需先就绪 HTTPS</button>
+                      ) : locked ? (
+                        <button type="button" className="ac-guide-chip is-accent" disabled={pairingBusy} onClick={() => void handlePairing(true)}>{pairingBusy ? "开启中…" : "立即开启"}</button>
+                      ) : pairingCode ? (
+                        <button type="button" className="ac-guide-chip is-code" title="点击复制 6 位配对验证码" onClick={() => void handleCopyPairingPin()}>
+                          6 位码: {pairingCode.length === 6 ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}` : pairingCode}
+                        </button>
+                      ) : (
+                        <span className="ac-guide-chip is-done">已开启配对</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className={`ac-guide-step${!hasPublicHttps ? " is-locked" : ""}`}>
+                    <div className="ac-guide-step__head">
+                      <span className={`ac-guide-step__num${!hasPublicHttps ? " is-locked" : ""}`}>3</span>
+                      <span className="ac-guide-step__title">Gemini 填网址并输码批准</span>
+                    </div>
+                    <p className="ac-guide-step__desc">弹窗手动粘贴公网 HTTPS 网址（ID 与密钥留空），在跳转授权页填入 6 位码批准</p>
+                    <div className="ac-guide-step__act">
                       <button
                         type="button"
-                        className="ac-guide-chip is-accent"
-                        disabled={pairingBusy}
-                        onClick={() => void handlePairing(true)}
+                        className={hasPublicHttps ? "ac-guide-chip is-accent" : "ac-guide-chip"}
+                        disabled={!hasPublicHttps}
+                        title={!hasPublicHttps ? "请先完成第 1 步开启公网 HTTPS" : "打开 Gemini 连接器配置页"}
+                        onClick={() => { void openExternalUrl(GEMINI_CONNECTOR_URL).then((ok) => { if (!ok) toast("未能打开浏览器", "error"); }); }}
                       >
-                        {pairingBusy ? "开启中…" : "立即开启"}
+                        Gemini
+                        <IconExternalLink size={11} />
                       </button>
-                    ) : pairingCode ? (
-                      <button
-                        type="button"
-                        className="ac-guide-chip is-code"
-                        title="点击复制 6 位配对验证码"
-                        onClick={() => void handleCopyPairingPin()}
-                      >
-                        {pairingCode.length === 6
-                          ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}`
-                          : pairingCode}
-                      </button>
-                    ) : (
-                      <span className="ac-guide-chip is-done">已开启配对</span>
-                    )}
+                    </div>
                   </div>
-                </div>
-
-                <div className="ac-guide-step">
-                  <div className="ac-guide-step__head">
-                    <span className="ac-guide-step__num">2</span>
-                    <span className="ac-guide-step__title">Gemini 只填 MCP 网址</span>
-                  </div>
-                  <p className="ac-guide-step__desc">
-                    添加自定义关联应用时仅粘贴 MCP 网址，客户端 ID 与密钥全部留空
-                  </p>
-                  <div className="ac-guide-step__act">
-                    <button
-                      type="button"
-                      className="ac-guide-chip"
-                      disabled={!activeMcpUrl}
-                      onClick={() => void handleCopyEndpoint()}
-                    >
-                      {copiedJustNow ? "已复制网址" : "复制网址"}
-                    </button>
-                    <button
-                      type="button"
-                      className="ac-guide-chip"
-                      onClick={() => {
-                        void openExternalUrl(GEMINI_WEB_URL).then((ok) => {
-                          if (!ok) toast("未能打开浏览器", "error");
-                        });
-                      }}
-                    >
-                      Gemini
-                      <IconExternalLink size={11} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="ac-guide-step">
-                  <div className="ac-guide-step__head">
-                    <span className="ac-guide-step__num">3</span>
-                    <span className="ac-guide-step__title">授权页填码批准</span>
-                  </div>
-                  <p className="ac-guide-step__desc">
-                    在打开的授权页输入 6 位验证码并批准，通过后系统自动重新上锁
-                  </p>
                 </div>
               </div>
-            )}
+            </div>
           </div>
         )}
 
@@ -813,8 +813,10 @@ export function AccessPage({
               <Button
                 size="xs"
                 variant="ghost"
+                disabled={!hasPublicHttps}
+                title={!hasPublicHttps ? "请先开启公网 HTTPS 入口" : "打开 Gemini 连接器配置页"}
                 onClick={() => {
-                  void openExternalUrl(GEMINI_WEB_URL).then((ok) => {
+                  void openExternalUrl(GEMINI_CONNECTOR_URL).then((ok) => {
                     if (!ok) toast("未能打开浏览器", "error");
                   });
                 }}
@@ -829,10 +831,10 @@ export function AccessPage({
         <div className="ac-bar-wrap">
           <div className={`ac-endpoint-bar${!locked ? " is-pairing" : ""}`}>
             <div className="ac-endpoint-bar__left">
-              <span className="ac-endpoint-url" title={activeMcpUrl}>
-                {activeMcpUrl || "等待就绪…"}
+              <span className="ac-endpoint-url" title={activeMcpUrl || localListenUrl}>
+                {activeMcpUrl || "公网 HTTPS 未就绪 · Gemini 仅支持公网 HTTPS 接入"}
               </span>
-              {isLocalOnlyEndpoint && <Badge tone="warning">仅本机</Badge>}
+              {isLocalOnlyEndpoint && <Badge tone="neutral">未就绪</Badge>}
             </div>
 
             <div className="ac-endpoint-actions">
@@ -845,22 +847,22 @@ export function AccessPage({
                 {copiedJustNow ? <IconCheck size={14} /> : <IconCopy size={14} />}
                 {copiedJustNow ? "已复制" : "复制"}
               </Button>
-              {locked ? (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={pairingBusy}
-                  onClick={() => void handlePairing(true)}
-                >
+              {!hasPublicHttps ? (
+                canQuickStartTunnel ? (
+                  <Button size="sm" variant="primary" disabled={tunnelBusy} onClick={() => void handleQuickStartPublicHttps()}>
+                    {tunnelBusy ? "开启中…" : "一键开启公网隧道"}
+                  </Button>
+                ) : !hideHostTunnel ? (
+                  <Button size="sm" variant="primary" onClick={scrollToTunnelConfig}>配置公网 HTTPS ↓</Button>
+                ) : (
+                  <Button size="sm" variant="standard" disabled title="请先就绪公网 HTTPS 入口">需先就绪 HTTPS</Button>
+                )
+              ) : locked ? (
+                <Button size="sm" variant="primary" disabled={pairingBusy} onClick={() => void handlePairing(true)}>
                   {pairingBusy ? "开启中…" : "开启配对"}
                 </Button>
               ) : (
-                <Button
-                  size="sm"
-                  variant="tonal"
-                  disabled={pairingBusy}
-                  onClick={() => void handlePairing(false)}
-                >
+                <Button size="sm" variant="tonal" disabled={pairingBusy} onClick={() => void handlePairing(false)}>
                   {pairingBusy ? "锁定中…" : "锁定"}
                 </Button>
               )}
@@ -900,6 +902,7 @@ export function AccessPage({
         </div>
 
         {!hideHostTunnel && (
+          <div ref={tunnelSectionRef}>
           <KvList className="ac-local-kv">
             <KvRow
               label={
@@ -1295,6 +1298,7 @@ export function AccessPage({
               </KvRow>
             )}
           </KvList>
+          </div>
         )}
       </Card>
       </div>
